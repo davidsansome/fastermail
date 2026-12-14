@@ -6,10 +6,10 @@ import SyncEngine
 
 /// Outcome of verifying an incoming APNs alert push payload's RFC 8291 ciphertext.
 public enum NSEPushVerificationResult: Equatable, Sendable {
-    /// Decrypted and authenticated a valid JMAP `StateChange` payload.
+    /// Decrypted and authenticated a valid JMAP `StateChange` payload with non-empty `changed` map.
     case verifiedStateChange(accountIds: Set<String>)
-    /// Worker truncated >4KB ciphertext (`fm.truncated == true`); verify via bounded JMAP fetch.
-    case truncatedFallback
+    /// Payload carried `fm.truncated == true` without authenticated ciphertext; MUST NOT bypass forgery checks.
+    case unauthenticatedTruncated
     /// Decrypted a JMAP `PushVerification` payload (not a user-facing email alert).
     case pushVerification
     /// Ciphertext was missing, corrupted, wrong key, tampered tag, or invalid JSON (possible forged push).
@@ -32,7 +32,7 @@ public enum NSEPushContentFormatter: Sendable {
         let fm = userInfo["fm"] as? [AnyHashable: Any]
 
         if let truncated = fm?["truncated"] as? Bool, truncated {
-            return .truncatedFallback
+            return .unauthenticatedTruncated
         }
 
         let ciphertext =
@@ -66,64 +66,79 @@ public enum NSEPushContentFormatter: Sendable {
         case "PushVerification":
             return .pushVerification
         case "StateChange":
-            let changed = json["changed"] as? [String: Any] ?? [:]
+            guard let changed = json["changed"] as? [String: Any], !changed.isEmpty else {
+                return .forgeryOrInvalid(reason: "StateChange payload has empty changed map")
+            }
             return .verifiedStateChange(accountIds: Set(changed.keys))
         default:
             return .forgeryOrInvalid(reason: "Unexpected JMAP push @type '\(type)'")
         }
     }
 
-    /// Downgrades a notification cleanly when decryption fails (possible forged push via leaked URL)
-    /// or when a non-Inbox/Spam delivery occurs without Apple's notification filtering entitlement.
+    /// Downgrades a notification cleanly on a fresh mutable copy when decryption fails
+    /// (possible forged push via leaked URL) or when a non-Inbox/Spam delivery occurs without
+    /// Apple's notification filtering entitlement. Strips all untrusted `userInfo` keys.
     public static func downgrade(
         _ content: UNMutableNotificationContent,
         neutralBody: String
     ) -> UNMutableNotificationContent {
-        content.title = "Fastermail"
-        content.subtitle = ""
-        content.body = neutralBody
-        content.sound = nil
-        content.categoryIdentifier = ""
-        content.interruptionLevel = .passive
-        content.relevanceScore = 0
-        return content
+        let copy = (content.mutableCopy() as? UNMutableNotificationContent) ?? UNMutableNotificationContent()
+        copy.title = "Fastermail"
+        copy.subtitle = ""
+        copy.body = neutralBody
+        copy.sound = nil
+        copy.categoryIdentifier = ""
+        copy.interruptionLevel = .passive
+        copy.relevanceScore = 0
+        copy.userInfo = sanitizedBaseUserInfo(from: copy.userInfo)
+        return copy
     }
 
-    /// Populates rich email notification fields from the newest fetched Inbox `EmailRecord`.
+    /// Populates rich email notification fields on a fresh mutable copy from the newest fetched
+    /// Inbox `EmailRecord`, stripping untrusted APNs `userInfo` keys before writing verified IDs.
     public static func populateEmailNotification(
         _ content: UNMutableNotificationContent,
         email: EmailRecord,
         accountId: String,
         inboxUnreadCount: Int?
     ) -> UNMutableNotificationContent {
+        let copy = (content.mutableCopy() as? UNMutableNotificationContent) ?? UNMutableNotificationContent()
         let sender = email.parsedFrom.first?.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-        content.title = (sender?.isEmpty == false) ? sender! : "New Message"
+        copy.title = (sender?.isEmpty == false) ? sender! : "New Message"
 
         let trimmedSubject = email.subject.trimmingCharacters(in: .whitespacesAndNewlines)
-        content.subtitle = trimmedSubject.isEmpty ? "(No Subject)" : trimmedSubject
+        copy.subtitle = trimmedSubject.isEmpty ? "(No Subject)" : trimmedSubject
 
         let preview = email.preview.trimmingCharacters(in: .whitespacesAndNewlines)
         if !preview.isEmpty {
-            content.body = preview
+            copy.body = preview
         } else if let text = email.textBody?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
-            content.body = String(text.prefix(200))
+            copy.body = String(text.prefix(200))
         } else {
-            content.body = "New message"
+            copy.body = "New message"
         }
 
-        content.threadIdentifier = email.threadId
-        content.categoryIdentifier = emailCategoryIdentifier
-        content.interruptionLevel = .active
+        copy.threadIdentifier = email.threadId
+        copy.categoryIdentifier = emailCategoryIdentifier
+        copy.interruptionLevel = .active
         if let inboxUnreadCount {
-            content.badge = NSNumber(value: max(0, inboxUnreadCount))
+            copy.badge = NSNumber(value: max(0, inboxUnreadCount))
         }
 
-        var updatedUserInfo = content.userInfo
+        var updatedUserInfo = sanitizedBaseUserInfo(from: copy.userInfo)
         updatedUserInfo["threadId"] = email.threadId
         updatedUserInfo["emailId"] = email.id
         updatedUserInfo["accountId"] = accountId
-        content.userInfo = updatedUserInfo
-        return content
+        copy.userInfo = updatedUserInfo
+        return copy
+    }
+
+    private static func sanitizedBaseUserInfo(from userInfo: [AnyHashable: Any]) -> [AnyHashable: Any] {
+        var clean: [AnyHashable: Any] = [:]
+        if let aps = userInfo["aps"] {
+            clean["aps"] = aps
+        }
+        return clean
     }
 
     /// Handles the non-Inbox / Spam case (zero new Inbox messages fetched):
@@ -141,12 +156,22 @@ public enum NSEPushContentFormatter: Sendable {
     }
 
     /// Detects whether the current bundle carries `com.apple.developer.usernotifications.filtering`
-    /// in its embedded provisioning profile or Info.plist flag.
+    /// via the `FMNotificationFilteringEnabled` Info.plist flag (preferred for TestFlight/App Store
+    /// builds where `embedded.mobileprovision` is stripped) or embedded provisioning profile fallback.
     public static func detectFilteringEntitlement(bundle: Bundle = .main) -> Bool {
-        if let plistFlag = bundle.object(forInfoDictionaryKey: "FMNotificationFilteringEnabled") as? Bool,
-           plistFlag
-        {
-            return true
+        if let rawFlag = bundle.object(forInfoDictionaryKey: "FMNotificationFilteringEnabled") {
+            if let boolFlag = rawFlag as? Bool {
+                return boolFlag
+            }
+            if let stringFlag = rawFlag as? String {
+                let normalized = stringFlag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if normalized == "yes" || normalized == "true" || normalized == "1" {
+                    return true
+                }
+                if normalized == "no" || normalized == "false" || normalized == "0" {
+                    return false
+                }
+            }
         }
         guard let profileURL = bundle.url(forResource: "embedded", withExtension: "mobileprovision"),
               let data = try? Data(contentsOf: profileURL)
@@ -179,14 +204,16 @@ public enum NSEPushContentFormatter: Sendable {
         return enabled
     }
 
-    /// DB-free bounded JMAP fallback used when `AppGroupDatabase.openForExtension()` fails with
-    /// `StorageError.schemaVersionMismatch` (so the NSE skips DB writes while STILL displaying the
-    /// fetched notification with sender, subject, preview, and unread badge!).
+    /// DB-free bounded JMAP fallback used when `AppGroupDatabase.openForExtension()` fails on an
+    /// authenticated push (so the NSE skips DB writes while STILL displaying genuinely new unseen
+    /// Inbox mail). Strictly bounded with `after: now - 300s` and `notKeyword: "$seen"` so old
+    /// Inbox emails are never loudly re-announced on Junk or non-Inbox deliveries.
     public static func fetchLatestInboxWithoutDatabase(
         accountId: String,
         client: JMAPClient,
         limit: Int = 5,
-        maxBodyValueBytes: Int = 4096
+        maxBodyValueBytes: Int = 4096,
+        now: Date = Date()
     ) async throws -> (emails: [EmailRecord], inboxUnreadCount: Int?) {
         // Step 1: Discover Inbox mailbox id and unread count.
         let mailboxResp = try await client.getMailboxes(
@@ -201,11 +228,18 @@ public enum NSEPushContentFormatter: Sendable {
 
         try Task.checkCancellation()
 
-        // Step 2: Single batched bounded Email/query -> Email/get(maxBodyValueBytes:)
+        // Step 2: Single batched bounded Email/query (recent + unseen only) -> Email/get(maxBodyValueBytes:)
+        let recentCutoff = now.addingTimeInterval(-300)
         var builder = JMAPRequestBuilder(using: [JMAPCapability.core, JMAPCapability.mail])
         let queryReq = EmailQueryRequest(
             accountId: accountId,
-            filter: .condition(EmailFilterCondition(inMailbox: inbox.id)),
+            filter: .condition(
+                EmailFilterCondition(
+                    inMailbox: inbox.id,
+                    after: recentCutoff,
+                    notKeyword: "$seen"
+                )
+            ),
             sort: [Comparator(property: "receivedAt", isAscending: false)],
             position: 0,
             limit: max(1, limit)
@@ -233,10 +267,15 @@ public enum NSEPushContentFormatter: Sendable {
             expectedMethod: "Email/get"
         )
 
-        let records = getResp.list.map { email in
+        let cutoffEpoch = recentCutoff.timeIntervalSince1970
+        let records = getResp.list.compactMap { email -> EmailRecord? in
             var record = SyncRecordMapper.emailRecord(from: email, accountId: accountId, bodyFetched: false)
             record.bodyFetched = false
             record.needsFtsIndex = true
+            // Defense-in-depth: never announce already-read or stale Inbox mail on fallback.
+            guard record.isUnread, record.receivedAt >= cutoffEpoch else {
+                return nil
+            }
             return record
         }
         return (records, inbox.unreadThreads ?? inbox.unreadEmails)

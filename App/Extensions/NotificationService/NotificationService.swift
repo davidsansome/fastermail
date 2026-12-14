@@ -30,6 +30,8 @@ import SyncEngine
 public final class NotificationService: UNNotificationServiceExtension, @unchecked Sendable {
     /// Hard internal deadline (20s) leaving 10s of headroom inside Apple's 30s NSE budget.
     private static let hardDeadline: Duration = .seconds(20)
+    /// Maximum time to wait for an in-flight DB/network task to quiesce after expiration before invoking `contentHandler`.
+    private static let expirationQuiesceTimeout: Duration = .milliseconds(1500)
 
     private struct DeliveryState: @unchecked Sendable {
         var contentHandler: ((UNNotificationContent) -> Void)?
@@ -42,10 +44,17 @@ public final class NotificationService: UNNotificationServiceExtension, @uncheck
 
     private let state = Mutex(DeliveryState())
 
+    private enum KeyPairLoadOutcome {
+        case loaded(NSERFC8291KeyPair)
+        case missing
+        case keychainError(Error)
+    }
+
     public override func didReceive(
         _ request: UNNotificationRequest,
         withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void
     ) {
+        // Keep `bestAttempt` immutable in `DeliveryState`; all formatting mutates a fresh `mutableCopy()`.
         let bestAttempt = (request.content.mutableCopy() as? UNMutableNotificationContent)
             ?? UNMutableNotificationContent()
 
@@ -59,7 +68,7 @@ public final class NotificationService: UNNotificationServiceExtension, @uncheck
         let deadlineTask = Task { [weak self] in
             do {
                 try await Task.sleep(for: Self.hardDeadline)
-                self?.expireAndDeliver()
+                await self?.expireAndDeliverAsync()
             } catch {
                 // Cancelled on normal completion.
             }
@@ -67,35 +76,83 @@ public final class NotificationService: UNNotificationServiceExtension, @uncheck
         state.withLock { $0.deadlineTask = deadlineTask }
 
         let keychain = Self.makeResilientKeychain()
-        let keyPair = try? NSERFC8291Crypto.loadKeyPair(keychain: keychain)
-        let verification = NSEPayloadProcessor.verifyAlertPayload(
-            userInfo: request.content.userInfo,
-            keyPair: keyPair
-        )
+        let keyPairLoad: KeyPairLoadOutcome
+        do {
+            if let loaded = try NSERFC8291Crypto.loadKeyPair(keychain: keychain) {
+                keyPairLoad = .loaded(loaded)
+            } else {
+                keyPairLoad = .missing
+            }
+        } catch let storageError as StorageError {
+            // Distinguish transient Keychain lock/availability errors (e.g. errSecInteractionNotAllowed)
+            // from a genuinely missing keypair.
+            if case .keychainError = storageError {
+                keyPairLoad = .keychainError(storageError)
+            } else {
+                keyPairLoad = .missing
+            }
+        } catch {
+            keyPairLoad = .missing
+        }
 
         let hasFilteringEntitlement = NSEPayloadProcessor.detectFilteringEntitlement()
+        let isAuthenticatedPush: Bool
+        var verifiedAccountIds: Set<String>?
 
-        switch verification {
-        case .forgeryOrInvalid:
-            // Possible forged push via leaked webhook URL: downgrade cleanly instead of alerting loudly.
-            let downgraded = NSEPayloadProcessor.downgrade(
-                bestAttempt,
-                neutralBody: "You may have new mail"
+        switch keyPairLoad {
+        case .keychainError:
+            // Keychain temporarily inaccessible (e.g. device locked before first unlock):
+            // do NOT classify as forgery; require strict DB-verified unseen Inbox mail if credentials allow.
+            isAuthenticatedPush = false
+
+        case .loaded(let keyPair):
+            let verification = NSEPayloadProcessor.verifyAlertPayload(
+                userInfo: request.content.userInfo,
+                keyPair: keyPair
             )
-            deliver(downgraded)
-            return
+            switch verification {
+            case .forgeryOrInvalid:
+                let downgraded = NSEPayloadProcessor.downgrade(
+                    bestAttempt,
+                    neutralBody: "You may have new mail"
+                )
+                deliver(downgraded)
+                return
 
-        case .pushVerification:
-            // Verification challenge should never interrupt the user.
-            let suppressedOrDowngraded = NSEPayloadProcessor.handleNoNewInboxEmail(
-                bestAttempt: bestAttempt,
-                hasFilteringEntitlement: hasFilteringEntitlement
+            case .pushVerification:
+                let suppressedOrDowngraded = NSEPayloadProcessor.handleNoNewInboxEmail(
+                    bestAttempt: bestAttempt,
+                    hasFilteringEntitlement: hasFilteringEntitlement
+                )
+                deliver(suppressedOrDowngraded)
+                return
+
+            case .unauthenticatedTruncated:
+                // NEVER skip forgery checks on `fm.truncated == true`; downgrade unless DB fetch
+                // confirms genuinely new unseen Inbox mail.
+                isAuthenticatedPush = false
+
+            case .verifiedStateChange(let accounts):
+                isAuthenticatedPush = true
+                verifiedAccountIds = accounts
+            }
+
+        case .missing:
+            let verification = NSEPayloadProcessor.verifyAlertPayload(
+                userInfo: request.content.userInfo,
+                keyPair: nil
             )
-            deliver(suppressedOrDowngraded)
-            return
-
-        case .verifiedStateChange, .truncatedFallback:
-            break
+            switch verification {
+            case .unauthenticatedTruncated:
+                isAuthenticatedPush = false
+            case .forgeryOrInvalid, .pushVerification, .verifiedStateChange:
+                let downgraded = NSEPayloadProcessor.downgrade(
+                    bestAttempt,
+                    neutralBody: "You may have new mail"
+                )
+                deliver(downgraded)
+                return
+            }
         }
 
         guard let token = try? keychain.string(forKey: "fastmail.apiToken"),
@@ -103,15 +160,16 @@ public final class NotificationService: UNNotificationServiceExtension, @uncheck
               let accountId = try? keychain.string(forKey: "fastmail.accountId"),
               !accountId.isEmpty
         else {
-            deliver(bestAttempt)
+            if isAuthenticatedPush {
+                deliver(bestAttempt)
+            } else {
+                deliver(NSEPayloadProcessor.downgrade(bestAttempt, neutralBody: "You may have new mail"))
+            }
             return
         }
 
-        // If StateChange explicitly lists account IDs and none match our active account, downgrade cleanly.
-        if case .verifiedStateChange(let changedAccounts) = verification,
-           !changedAccounts.isEmpty,
-           !changedAccounts.contains(accountId)
-        {
+        // For authenticated StateChange pushes, require our active accountId to be in `changed`.
+        if let verifiedAccountIds, !verifiedAccountIds.contains(accountId) {
             let content = NSEPayloadProcessor.handleNoNewInboxEmail(
                 bestAttempt: bestAttempt,
                 hasFilteringEntitlement: hasFilteringEntitlement
@@ -131,17 +189,13 @@ public final class NotificationService: UNNotificationServiceExtension, @uncheck
 
         let workTask = Task { [weak self] in
             guard let self else { return }
-            defer {
-                // Guarantee SQLite WAL/SHM locks are always released before extension exits.
-                NotificationCenter.default.post(name: Database.suspendNotification, object: nil)
-            }
-
-            let finalContent = await self.processVerifiedPush(
+            let finalContent = await self.processPush(
                 accountId: accountId,
                 client: client,
                 helper: helper,
                 bestAttempt: bestAttempt,
-                hasFilteringEntitlement: hasFilteringEntitlement
+                hasFilteringEntitlement: hasFilteringEntitlement,
+                isAuthenticatedPush: isAuthenticatedPush
             )
             self.deliver(finalContent)
         }
@@ -149,17 +203,23 @@ public final class NotificationService: UNNotificationServiceExtension, @uncheck
     }
 
     public override func serviceExtensionTimeWillExpire() {
-        expireAndDeliver()
+        // Cancel work & interrupt SQLite synchronously so quiesce begins immediately,
+        // then await brief quiesce before invoking `contentHandler`.
+        let (workTask, fallback) = cancelAndInterruptForExpiration()
+        Task { [weak self] in
+            await self?.waitForQuiesceAndDeliver(workTask: workTask, fallback: fallback)
+        }
     }
 
     // MARK: - Bounded Fetch & Formatting Pipeline
 
-    private func processVerifiedPush(
+    private func processPush(
         accountId: String,
         client: JMAPClient,
         helper: NSESyncHelper,
         bestAttempt: UNMutableNotificationContent,
-        hasFilteringEntitlement: Bool
+        hasFilteringEntitlement: Bool,
+        isAuthenticatedPush: Bool
     ) async -> UNNotificationContent {
         var fetchedEmails: [EmailRecord] = []
         var unreadCount: Int?
@@ -169,11 +229,24 @@ public final class NotificationService: UNNotificationServiceExtension, @uncheck
             try Task.checkCancellation()
             fetchedEmails = result.fetchedEmails
             unreadCount = Self.readInboxUnreadCountForExtension(accountId: accountId)
-        } catch StorageError.schemaVersionMismatch,
-                StorageError.appGroupContainerUnavailable,
-                SyncEngineError.mailboxNotFound {
-            // Schema version mismatch or unavailable extension DB: skip DB write while STILL
-            // performing a bounded read-only JMAP fetch to display the rich notification!
+        } catch is CancellationError {
+            return bestAttempt
+        } catch StorageError.databaseTerminallyExpired {
+            return bestAttempt
+        } catch {
+            // Unauthenticated pushes (e.g. `fm.truncated == true` or Keychain unavailable) MUST NOT
+            // bypass DB confirmation; downgrade cleanly instead of announcing potentially stale mail.
+            guard isAuthenticatedPush else {
+                return NSEPayloadProcessor.downgrade(bestAttempt, neutralBody: "You may have new mail")
+            }
+
+            // Network / JMAP errors won't be helped by retrying JMAP without DB.
+            if error is URLError || error is JMAPError {
+                return bestAttempt
+            }
+
+            // Any non-cancellation DB-open error (schema mismatch, missing container, SQLite busy/locked,
+            // corruption, mailboxNotFound): attempt a strictly bounded read-only JMAP fallback.
             do {
                 let fallback = try await NSEPayloadProcessor.fetchLatestInboxWithoutDatabase(
                     accountId: accountId,
@@ -186,14 +259,17 @@ public final class NotificationService: UNNotificationServiceExtension, @uncheck
             } catch {
                 return bestAttempt
             }
-        } catch is CancellationError {
-            return bestAttempt
-        } catch {
-            // Transient network/JMAP failure: fall back cleanly to best-attempt content.
-            return bestAttempt
         }
 
-        guard let latest = fetchedEmails.first else {
+        // For unauthenticated pushes, require genuinely new AND unseen Inbox mail confirmed by DB.
+        let candidateEmails = isAuthenticatedPush
+            ? fetchedEmails
+            : fetchedEmails.filter(\.isUnread)
+
+        guard let latest = candidateEmails.first else {
+            if !isAuthenticatedPush {
+                return NSEPayloadProcessor.downgrade(bestAttempt, neutralBody: "You may have new mail")
+            }
             // No new Inbox email arrived (e.g. Sieve rule routed email to Junk or another folder).
             return NSEPayloadProcessor.handleNoNewInboxEmail(
                 bestAttempt: bestAttempt,
@@ -209,9 +285,9 @@ public final class NotificationService: UNNotificationServiceExtension, @uncheck
         )
     }
 
-    // MARK: - Expiration & Delivery (0xdead10cc Safe)
+    // MARK: - Expiration & Delivery (0xdead10cc Safe & Overlap Safe)
 
-    private func expireAndDeliver() {
+    private func cancelAndInterruptForExpiration() -> (Task<Void, Never>?, UNMutableNotificationContent?) {
         let (helper, fallback, workTask, deadlineTask) = state.withLock {
             s -> (NSESyncHelper?, UNMutableNotificationContent?, Task<Void, Never>?, Task<Void, Never>?) in
             let current = (s.activeHelper, s.bestAttemptContent, s.workTask, s.deadlineTask)
@@ -223,8 +299,30 @@ public final class NotificationService: UNNotificationServiceExtension, @uncheck
         deadlineTask?.cancel()
         workTask?.cancel()
         helper?.handleExpiration()
-        // Always post suspendNotification on expiration so GRDB releases all WAL/SHM locks before exit.
-        NotificationCenter.default.post(name: Database.suspendNotification, object: nil)
+        return (workTask, fallback)
+    }
+
+    private func expireAndDeliverAsync() async {
+        let (workTask, fallback) = cancelAndInterruptForExpiration()
+        await waitForQuiesceAndDeliver(workTask: workTask, fallback: fallback)
+    }
+
+    private func waitForQuiesceAndDeliver(
+        workTask: Task<Void, Never>?,
+        fallback: UNMutableNotificationContent?
+    ) async {
+        if let workTask {
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    await workTask.value
+                }
+                group.addTask {
+                    try? await Task.sleep(for: Self.expirationQuiesceTimeout)
+                }
+                _ = await group.next()
+                group.cancelAll()
+            }
+        }
         if let fallback {
             deliver(fallback)
         }
@@ -246,8 +344,10 @@ public final class NotificationService: UNNotificationServiceExtension, @uncheck
         }
         deadlineTask?.cancel()
         workTask?.cancel()
-        // Ensure GRDB connections are suspended before handing control back to the OS.
-        NotificationCenter.default.post(name: Database.suspendNotification, object: nil)
+        // NOTE: Never post raw unconditional `Database.suspendNotification` here;
+        // `AppGroupDatabase.withExtensionAccess` manages process-wide ref-counted suspend/resume
+        // safely across overlapping `didReceive` invocations, and `helper.handleExpiration()`
+        // handles terminal expiration.
         handler?(content)
     }
 
@@ -260,7 +360,6 @@ public final class NotificationService: UNNotificationServiceExtension, @uncheck
             return nil
         }
         defer {
-            db.suspend()
             try? db.close()
         }
         return try? db.withExtensionAccess(postDarwinNotificationOnSuccess: false) { writer in
@@ -288,6 +387,7 @@ public final class NotificationService: UNNotificationServiceExtension, @uncheck
 
     private static func makeResilientKeychain() -> any KeychainStoring {
         let shared = SharedKeychain()
+        #if DEBUG
         do {
             _ = try shared.data(forKey: "__probe__")
             return shared
@@ -296,6 +396,9 @@ public final class NotificationService: UNNotificationServiceExtension, @uncheck
         } catch {
             return shared
         }
+        #else
+        return shared
+        #endif
     }
 }
 
@@ -327,6 +430,7 @@ private enum NSERFC8291Error: Error, Sendable {
     case invalidAuthSecret
     case invalidBase64
     case payloadTooShort
+    case payloadTooLarge
     case invalidRecordSize
     case invalidKeyIDLength
     case decryptionFailed
@@ -338,6 +442,8 @@ private enum NSERFC8291Crypto: Sendable {
     private static let privateKeyKeychainKey = "push.rfc8291.privateKey"
     private static let authSecretKeychainKey = "push.rfc8291.authSecret"
 
+    private static let maxPayloadBytes = 4200
+    private static let maxEncodedPayloadLength = ((maxPayloadBytes + 2) / 3) * 4 + 4
     private static let saltLength = 16
     private static let recordSizeOffset = 16
     private static let keyIDLengthOffset = 20
@@ -360,7 +466,11 @@ private enum NSERFC8291Crypto: Sendable {
     }
 
     static func decrypt(encodedPayload: String, keyPair: NSERFC8291KeyPair) throws -> Data {
-        guard let rawPayload = decodeBase64Flexible(encodedPayload) else {
+        let trimmed = encodedPayload.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count <= maxEncodedPayloadLength else {
+            throw NSERFC8291Error.payloadTooLarge
+        }
+        guard let rawPayload = decodeBase64Flexible(trimmed) else {
             throw NSERFC8291Error.invalidBase64
         }
         return try decrypt(
@@ -378,6 +488,9 @@ private enum NSERFC8291Crypto: Sendable {
         guard authSecret.count == 16 else { throw NSERFC8291Error.invalidAuthSecret }
         guard let uaPrivateKey = try? P256.KeyAgreement.PrivateKey(rawRepresentation: privateKeyData) else {
             throw NSERFC8291Error.invalidPrivateKey
+        }
+        guard payload.count <= maxPayloadBytes else {
+            throw NSERFC8291Error.payloadTooLarge
         }
         guard payload.count >= keyIDOffset else {
             throw NSERFC8291Error.payloadTooShort
@@ -538,7 +651,7 @@ private enum NSERFC8291Crypto: Sendable {
 
 private enum NSEVerificationOutcome: Equatable, Sendable {
     case verifiedStateChange(accountIds: Set<String>)
-    case truncatedFallback
+    case unauthenticatedTruncated
     case pushVerification
     case forgeryOrInvalid
 }
@@ -553,7 +666,7 @@ private enum NSEPayloadProcessor: Sendable {
         let fm = userInfo["fm"] as? [AnyHashable: Any]
 
         if let truncated = fm?["truncated"] as? Bool, truncated {
-            return .truncatedFallback
+            return .unauthenticatedTruncated
         }
 
         let ciphertext =
@@ -575,7 +688,9 @@ private enum NSEPayloadProcessor: Sendable {
         case "PushVerification":
             return .pushVerification
         case "StateChange":
-            let changed = json["changed"] as? [String: Any] ?? [:]
+            guard let changed = json["changed"] as? [String: Any], !changed.isEmpty else {
+                return .forgeryOrInvalid
+            }
             return .verifiedStateChange(accountIds: Set(changed.keys))
         default:
             return .forgeryOrInvalid
@@ -586,14 +701,16 @@ private enum NSEPayloadProcessor: Sendable {
         _ content: UNMutableNotificationContent,
         neutralBody: String
     ) -> UNMutableNotificationContent {
-        content.title = "Fastermail"
-        content.subtitle = ""
-        content.body = neutralBody
-        content.sound = nil
-        content.categoryIdentifier = ""
-        content.interruptionLevel = .passive
-        content.relevanceScore = 0
-        return content
+        let copy = (content.mutableCopy() as? UNMutableNotificationContent) ?? UNMutableNotificationContent()
+        copy.title = "Fastermail"
+        copy.subtitle = ""
+        copy.body = neutralBody
+        copy.sound = nil
+        copy.categoryIdentifier = ""
+        copy.interruptionLevel = .passive
+        copy.relevanceScore = 0
+        copy.userInfo = sanitizedBaseUserInfo(from: copy.userInfo)
+        return copy
     }
 
     static func populateEmailNotification(
@@ -602,34 +719,43 @@ private enum NSEPayloadProcessor: Sendable {
         accountId: String,
         inboxUnreadCount: Int?
     ) -> UNMutableNotificationContent {
+        let copy = (content.mutableCopy() as? UNMutableNotificationContent) ?? UNMutableNotificationContent()
         let sender = email.parsedFrom.first?.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-        content.title = (sender?.isEmpty == false) ? sender! : "New Message"
+        copy.title = (sender?.isEmpty == false) ? sender! : "New Message"
 
         let trimmedSubject = email.subject.trimmingCharacters(in: .whitespacesAndNewlines)
-        content.subtitle = trimmedSubject.isEmpty ? "(No Subject)" : trimmedSubject
+        copy.subtitle = trimmedSubject.isEmpty ? "(No Subject)" : trimmedSubject
 
         let preview = email.preview.trimmingCharacters(in: .whitespacesAndNewlines)
         if !preview.isEmpty {
-            content.body = preview
+            copy.body = preview
         } else if let text = email.textBody?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
-            content.body = String(text.prefix(200))
+            copy.body = String(text.prefix(200))
         } else {
-            content.body = "New message"
+            copy.body = "New message"
         }
 
-        content.threadIdentifier = email.threadId
-        content.categoryIdentifier = emailCategoryIdentifier
-        content.interruptionLevel = .active
+        copy.threadIdentifier = email.threadId
+        copy.categoryIdentifier = emailCategoryIdentifier
+        copy.interruptionLevel = .active
         if let inboxUnreadCount {
-            content.badge = NSNumber(value: max(0, inboxUnreadCount))
+            copy.badge = NSNumber(value: max(0, inboxUnreadCount))
         }
 
-        var updatedUserInfo = content.userInfo
+        var updatedUserInfo = sanitizedBaseUserInfo(from: copy.userInfo)
         updatedUserInfo["threadId"] = email.threadId
         updatedUserInfo["emailId"] = email.id
         updatedUserInfo["accountId"] = accountId
-        content.userInfo = updatedUserInfo
-        return content
+        copy.userInfo = updatedUserInfo
+        return copy
+    }
+
+    private static func sanitizedBaseUserInfo(from userInfo: [AnyHashable: Any]) -> [AnyHashable: Any] {
+        var clean: [AnyHashable: Any] = [:]
+        if let aps = userInfo["aps"] {
+            clean["aps"] = aps
+        }
+        return clean
     }
 
     static func handleNoNewInboxEmail(
@@ -643,10 +769,19 @@ private enum NSEPayloadProcessor: Sendable {
     }
 
     static func detectFilteringEntitlement(bundle: Bundle = .main) -> Bool {
-        if let plistFlag = bundle.object(forInfoDictionaryKey: "FMNotificationFilteringEnabled") as? Bool,
-           plistFlag
-        {
-            return true
+        if let rawFlag = bundle.object(forInfoDictionaryKey: "FMNotificationFilteringEnabled") {
+            if let boolFlag = rawFlag as? Bool {
+                return boolFlag
+            }
+            if let stringFlag = rawFlag as? String {
+                let normalized = stringFlag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if normalized == "yes" || normalized == "true" || normalized == "1" {
+                    return true
+                }
+                if normalized == "no" || normalized == "false" || normalized == "0" {
+                    return false
+                }
+            }
         }
         guard let profileURL = bundle.url(forResource: "embedded", withExtension: "mobileprovision"),
               let data = try? Data(contentsOf: profileURL),
@@ -671,7 +806,8 @@ private enum NSEPayloadProcessor: Sendable {
         accountId: String,
         client: JMAPClient,
         limit: Int = 5,
-        maxBodyValueBytes: Int = 4096
+        maxBodyValueBytes: Int = 4096,
+        now: Date = Date()
     ) async throws -> (emails: [EmailRecord], inboxUnreadCount: Int?) {
         let mailboxResp = try await client.getMailboxes(
             accountId: accountId,
@@ -683,10 +819,17 @@ private enum NSEPayloadProcessor: Sendable {
 
         try Task.checkCancellation()
 
+        let recentCutoff = now.addingTimeInterval(-300)
         var builder = JMAPRequestBuilder(using: [JMAPCapability.core, JMAPCapability.mail])
         let queryReq = EmailQueryRequest(
             accountId: accountId,
-            filter: .condition(EmailFilterCondition(inMailbox: inbox.id)),
+            filter: .condition(
+                EmailFilterCondition(
+                    inMailbox: inbox.id,
+                    after: recentCutoff,
+                    notKeyword: "$seen"
+                )
+            ),
             sort: [Comparator(property: "receivedAt", isAscending: false)],
             position: 0,
             limit: max(1, limit)
@@ -714,10 +857,14 @@ private enum NSEPayloadProcessor: Sendable {
             expectedMethod: "Email/get"
         )
 
-        let records = getResp.list.map { email in
+        let cutoffEpoch = recentCutoff.timeIntervalSince1970
+        let records = getResp.list.compactMap { email -> EmailRecord? in
             var record = SyncRecordMapper.emailRecord(from: email, accountId: accountId, bodyFetched: false)
             record.bodyFetched = false
             record.needsFtsIndex = true
+            guard record.isUnread, record.receivedAt >= cutoffEpoch else {
+                return nil
+            }
             return record
         }
         return (records, inbox.unreadThreads ?? inbox.unreadEmails)

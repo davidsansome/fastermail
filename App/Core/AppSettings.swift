@@ -42,6 +42,7 @@ public enum SwipeAction: String, CaseIterable, Codable, Identifiable, Hashable, 
 public final class AppSettings {
     public enum Keys {
         public static let mailboxMode = "settings.mailboxMode"
+        public static let hasManualMailboxModeOverride = "settings.mailboxMode.manualOverride"
         public static let leadingSwipeAction = "settings.leadingSwipeAction"
         public static let trailingSwipeAction = "settings.trailingSwipeAction"
         public static let trailingSecondarySwipeAction = "settings.trailingSecondarySwipeAction"
@@ -51,6 +52,7 @@ public final class AppSettings {
         public static let loadRemoteImagesAutomatically = "settings.loadRemoteImagesAutomatically"
         public static let attachmentCacheLimitMB = "settings.attachmentCacheLimitMB"
         public static let workerBaseURL = "settings.workerBaseURL"
+        /// Legacy UserDefaults key purged on init/reset; the HMAC secret lives strictly in Keychain (`PushKeychainKey.workerDeviceKey`).
         public static let deviceProxyKey = "settings.deviceProxyKey"
         public static let notificationsEnabled = "settings.notificationsEnabled"
         public static let confirmBeforeDelete = "settings.confirmBeforeDelete"
@@ -58,14 +60,23 @@ public final class AppSettings {
     }
 
     public static let undoSendDelayRange: ClosedRange<Int> = 5...20
-    public static let attachmentCacheLimitRangeMB: ClosedRange<Int> = 50...5000
+    public static let attachmentCacheLimitRangeMB: ClosedRange<Int> = 50...2048
     public static let defaultUndoSendDelaySeconds = 10
     public static let defaultAttachmentCacheLimitMB = 500
 
     private let defaults: UserDefaults
+    private var isApplyingDetectedMailboxMode = false
+
+    public private(set) var hasManualMailboxModeOverride: Bool
 
     public var mailboxMode: MailboxMode {
-        didSet { defaults.set(mailboxMode.rawValue, forKey: Keys.mailboxMode) }
+        didSet {
+            defaults.set(mailboxMode.rawValue, forKey: Keys.mailboxMode)
+            if !isApplyingDetectedMailboxMode {
+                hasManualMailboxModeOverride = true
+                defaults.set(true, forKey: Keys.hasManualMailboxModeOverride)
+            }
+        }
     }
 
     public var leadingSwipeAction: SwipeAction {
@@ -118,9 +129,9 @@ public final class AppSettings {
         didSet { defaults.set(workerBaseURLString, forKey: Keys.workerBaseURL) }
     }
 
-    public var deviceProxyKey: String {
-        didSet { defaults.set(deviceProxyKey, forKey: Keys.deviceProxyKey) }
-    }
+    /// In-memory-only mirror for the Worker-derived image proxy HMAC key (or `#if DEBUG` launch arg).
+    /// NEVER persisted to `UserDefaults`; the canonical secret lives in Keychain (`PushKeychainKey.workerDeviceKey`).
+    public var deviceProxyKey: String = ""
 
     public var notificationsEnabled: Bool {
         didSet { defaults.set(notificationsEnabled, forKey: Keys.notificationsEnabled) }
@@ -140,6 +151,7 @@ public final class AppSettings {
             ?? .standard
         self.defaults = resolvedDefaults
 
+        self.hasManualMailboxModeOverride = resolvedDefaults.bool(forKey: Keys.hasManualMailboxModeOverride)
         self.mailboxMode = resolvedDefaults.string(forKey: Keys.mailboxMode)
             .flatMap(MailboxMode.init(rawValue:)) ?? .labels
         self.leadingSwipeAction = resolvedDefaults.string(forKey: Keys.leadingSwipeAction)
@@ -162,7 +174,9 @@ public final class AppSettings {
         self.attachmentCacheLimitMB = Self.clamp(storedCacheMB, to: Self.attachmentCacheLimitRangeMB)
 
         self.workerBaseURLString = resolvedDefaults.string(forKey: Keys.workerBaseURL) ?? ""
-        self.deviceProxyKey = resolvedDefaults.string(forKey: Keys.deviceProxyKey) ?? ""
+        // Purge any legacy plaintext secret from UserDefaults; keep strictly in Keychain.
+        resolvedDefaults.removeObject(forKey: Keys.deviceProxyKey)
+        self.deviceProxyKey = ""
         self.notificationsEnabled = resolvedDefaults.object(forKey: Keys.notificationsEnabled) as? Bool ?? true
         self.confirmBeforeDelete = resolvedDefaults.object(forKey: Keys.confirmBeforeDelete) as? Bool ?? false
         self.preferPlainTextCompose = resolvedDefaults.object(forKey: Keys.preferPlainTextCompose) as? Bool ?? false
@@ -172,14 +186,56 @@ public final class AppSettings {
         Int64(attachmentCacheLimitMB) * 1024 * 1024
     }
 
+    /// Applies a server-detected `MailboxMode` from JMAP capabilities without overwriting
+    /// a user's manual `mailboxMode` override on reconnect.
+    public func applyDetectedMailboxMode(_ detected: MailboxMode) {
+        guard !hasManualMailboxModeOverride else { return }
+        isApplyingDetectedMailboxMode = true
+        mailboxMode = detected
+        isApplyingDetectedMailboxMode = false
+    }
+
     public var workerBaseURL: URL? {
         let trimmed = workerBaseURLString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        return URL(string: trimmed)
+        // Reject embedded whitespace or control characters.
+        guard !trimmed.unicodeScalars.contains(where: {
+            CharacterSet.whitespacesAndNewlines.contains($0) || $0.value < 0x20 || $0.value == 0x7F
+        }) else {
+            return nil
+        }
+        guard let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host?.lowercased(),
+              !host.isEmpty,
+              components.user == nil,
+              components.password == nil,
+              components.query == nil,
+              components.percentEncodedQuery == nil,
+              components.fragment == nil,
+              components.percentEncodedFragment == nil
+        else {
+            return nil
+        }
+
+        if scheme == "https" {
+            return components.url
+        }
+        #if DEBUG
+        if scheme == "http" && (host == "127.0.0.1" || host == "localhost" || host == "::1") {
+            return components.url
+        }
+        #endif
+        return nil
     }
 
     public func resetToDefaults() {
+        isApplyingDetectedMailboxMode = true
         mailboxMode = .labels
+        isApplyingDetectedMailboxMode = false
+        hasManualMailboxModeOverride = false
+        defaults.removeObject(forKey: Keys.hasManualMailboxModeOverride)
+
         leadingSwipeAction = .toggleRead
         trailingSwipeAction = .archive
         trailingSecondarySwipeAction = .delete
@@ -190,6 +246,7 @@ public final class AppSettings {
         attachmentCacheLimitMB = Self.defaultAttachmentCacheLimitMB
         workerBaseURLString = ""
         deviceProxyKey = ""
+        defaults.removeObject(forKey: Keys.deviceProxyKey)
         notificationsEnabled = true
         confirmBeforeDelete = false
         preferPlainTextCompose = false

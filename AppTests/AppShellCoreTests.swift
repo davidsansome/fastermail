@@ -101,4 +101,95 @@ struct AppShellCoreTests {
         #expect(reloaded.trailingSwipeAction == .delete)
         #expect(reloaded.trackerBlockingEnabled == false)
     }
+
+    @Test("mailto URL sanitizes control chars, supports quoted commas, caps lengths, and protects active drafts")
+    @MainActor
+    func mailtoSanitizationAndDraftProtection() throws {
+        let router = AppRouter()
+
+        // 1. Quote-aware splitting + CR/LF header injection rejection + duplicate key protection
+        let complexURL = try #require(
+            URL(string: "mailto:%22Doe,%20Jane%22%20%3Cjane@example.com%3E,a@b.com%0D%0ABcc:evil@x.com,bob@example.com?subject=First%0D%0ASubject&subject=Second&body=Line1%00%0D%0ALine2&body=Ignored")
+        )
+        #expect(router.handleURL(complexURL, isAuthenticated: true) == true)
+
+        let compose = try #require(router.composeContext)
+        #expect(compose.to == ["\"Doe, Jane\" <jane@example.com>", "bob@example.com"])
+        #expect(!compose.to.contains(where: { $0.contains("evil@x.com") }))
+        #expect(compose.subject == "FirstSubject")
+        #expect(compose.body == "Line1\nLine2")
+
+        // 2. Active compose sheet is NEVER clobbered by a new mailto URL
+        let secondURL = try #require(URL(string: "mailto:carol@example.com?subject=Second"))
+        #expect(router.handleURL(secondURL, isAuthenticated: true) == true)
+        #expect(router.composeContext?.id == compose.id)
+        #expect(router.pendingMailtoContext?.to == ["carol@example.com"])
+
+        // 3. Unauthenticated mailto is queued rather than presented immediately
+        let unauthRouter = AppRouter()
+        #expect(unauthRouter.handleURL(secondURL, isAuthenticated: false) == true)
+        #expect(unauthRouter.composeContext == nil)
+        #expect(unauthRouter.pendingMailtoContext?.to == ["carol@example.com"])
+
+        unauthRouter.promotePendingMailtoIfPossible(isAuthenticated: true)
+        #expect(unauthRouter.composeContext?.to == ["carol@example.com"])
+        #expect(unauthRouter.pendingMailtoContext == nil)
+    }
+
+    @Test("AppSettings enforces HTTPS workerBaseURL, keeps deviceProxyKey out of UserDefaults, aligns cache cap, and preserves mailboxMode override")
+    @MainActor
+    func appSettingsSecurityAndConsistency() throws {
+        let suiteName = "com.davidsansome.fastermail.tests.sec.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Seed legacy plaintext secret in UserDefaults -> must be purged on init
+        defaults.set("legacy-plaintext-secret", forKey: AppSettings.Keys.deviceProxyKey)
+
+        let settings = AppSettings(defaults: defaults)
+        #expect(settings.deviceProxyKey.isEmpty)
+        #expect(defaults.object(forKey: AppSettings.Keys.deviceProxyKey) == nil)
+
+        settings.deviceProxyKey = "in-memory-secret-only"
+        #expect(settings.deviceProxyKey == "in-memory-secret-only")
+        #expect(defaults.object(forKey: AppSettings.Keys.deviceProxyKey) == nil)
+
+        // Worker URL validation
+        settings.workerBaseURLString = "  https://push.fastermail.app  "
+        #expect(settings.workerBaseURL?.absoluteString == "https://push.fastermail.app")
+
+        settings.workerBaseURLString = "http://push.fastermail.app"
+        #expect(settings.workerBaseURL == nil)
+
+        settings.workerBaseURLString = "https://user:pass@push.fastermail.app"
+        #expect(settings.workerBaseURL == nil)
+
+        settings.workerBaseURLString = "https://push.fastermail.app?foo=bar"
+        #expect(settings.workerBaseURL == nil)
+
+        settings.workerBaseURLString = "https://push.fastermail.app#frag"
+        #expect(settings.workerBaseURL == nil)
+
+        #if DEBUG
+        settings.workerBaseURLString = "http://127.0.0.1:8787"
+        #expect(settings.workerBaseURL?.absoluteString == "http://127.0.0.1:8787")
+        #endif
+
+        // Attachment cache cap range aligned to 50...2048 MB
+        settings.attachmentCacheLimitMB = 5000
+        #expect(settings.attachmentCacheLimitMB == 2048)
+        settings.attachmentCacheLimitMB = 10
+        #expect(settings.attachmentCacheLimitMB == 50)
+
+        // Detected mailboxMode applies when not manually overridden, but never overwrites user override
+        settings.applyDetectedMailboxMode(.folders)
+        #expect(settings.mailboxMode == .folders)
+        #expect(settings.hasManualMailboxModeOverride == false)
+
+        settings.mailboxMode = .labels
+        #expect(settings.hasManualMailboxModeOverride == true)
+
+        settings.applyDetectedMailboxMode(.folders)
+        #expect(settings.mailboxMode == .labels)
+    }
 }

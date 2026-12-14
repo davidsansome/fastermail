@@ -213,6 +213,8 @@ public final class AppRouter {
     public var columnVisibility: NavigationSplitViewVisibility = .all
 
     public var composeContext: ComposeContext?
+    /// Queued `mailto:` compose context received while unauthenticated or while another compose sheet is active.
+    public var pendingMailtoContext: ComposeContext?
     public var presentedAttachment: AttachmentPresentation?
     public var isSearchPresented: Bool = false
     public var isSettingsPresented: Bool = false
@@ -250,10 +252,23 @@ public final class AppRouter {
         activeUndoBanner = nil
     }
 
+    /// Promotes any queued `mailto:` context once the user is authenticated and no compose sheet is active.
+    public func promotePendingMailtoIfPossible(isAuthenticated: Bool) {
+        guard isAuthenticated, composeContext == nil, let pending = pendingMailtoContext else {
+            return
+        }
+        pendingMailtoContext = nil
+        composeContext = pending
+    }
+
     /// Parses incoming `mailto:` URLs (RFC 6068) into `composeContext`.
-    /// Supports comma-separated recipients in both the path and `to` query item, plus `cc`, `bcc`, `subject`, and `body`.
+    /// - Strips CR/LF/NUL and ASCII control characters to prevent header injection.
+    /// - Performs quote-aware recipient splitting and validates mailbox syntax.
+    /// - Caps recipient counts and field lengths.
+    /// - Queues into `pendingMailtoContext` instead of clobbering an active `composeContext`
+    ///   or presenting while unauthenticated.
     @discardableResult
-    public func handleURL(_ url: URL) -> Bool {
+    public func handleURL(_ url: URL, isAuthenticated: Bool = true) -> Bool {
         guard let scheme = url.scheme?.lowercased(), scheme == "mailto" else {
             return false
         }
@@ -262,47 +277,195 @@ public final class AppRouter {
             return false
         }
 
-        var toList = Self.splitAddresses(components.path)
+        var toList = Self.parseAndValidateAddresses(components.path)
         var ccList: [String] = []
         var bccList: [String] = []
-        var subject = ""
-        var body = ""
+        var subject: String?
+        var body: String?
 
         if let queryItems = components.queryItems {
             for item in queryItems {
                 guard let value = item.value else { continue }
                 switch item.name.lowercased() {
                 case "to":
-                    toList.append(contentsOf: Self.splitAddresses(value))
+                    toList.append(contentsOf: Self.parseAndValidateAddresses(value))
                 case "cc":
-                    ccList.append(contentsOf: Self.splitAddresses(value))
+                    ccList.append(contentsOf: Self.parseAndValidateAddresses(value))
                 case "bcc":
-                    bccList.append(contentsOf: Self.splitAddresses(value))
+                    bccList.append(contentsOf: Self.parseAndValidateAddresses(value))
                 case "subject":
-                    subject = value
+                    if subject == nil {
+                        subject = Self.sanitizeHeaderField(value, maxLength: Self.maxSubjectLength)
+                    }
                 case "body":
-                    body = value
+                    if body == nil {
+                        body = Self.sanitizeBodyField(value, maxLength: Self.maxBodyLength)
+                    }
                 default:
                     break
                 }
             }
         }
 
-        composeContext = ComposeContext.mailto(
-            to: Self.deduplicatePreservingOrder(toList),
-            cc: Self.deduplicatePreservingOrder(ccList),
-            bcc: Self.deduplicatePreservingOrder(bccList),
-            subject: subject,
-            body: body
+        let parsedContext = ComposeContext.mailto(
+            to: Array(Self.deduplicatePreservingOrder(toList).prefix(Self.maxRecipientsPerField)),
+            cc: Array(Self.deduplicatePreservingOrder(ccList).prefix(Self.maxRecipientsPerField)),
+            bcc: Array(Self.deduplicatePreservingOrder(bccList).prefix(Self.maxRecipientsPerField)),
+            subject: subject ?? "",
+            body: body ?? ""
         )
+
+        guard isAuthenticated else {
+            pendingMailtoContext = parsedContext
+            return true
+        }
+
+        if composeContext != nil {
+            // Never silently clobber an active draft; queue the incoming mailto safely.
+            pendingMailtoContext = parsedContext
+            showUndoBanner(
+                message: "New mailto link queued",
+                systemImage: "envelope.badge",
+                undoTitle: "Open",
+                duration: 6.0,
+                onUndo: { [weak self] in
+                    guard let self, let pending = self.pendingMailtoContext else { return }
+                    self.pendingMailtoContext = nil
+                    self.composeContext = pending
+                }
+            )
+            return true
+        }
+
+        composeContext = parsedContext
         return true
     }
 
-    private static func splitAddresses(_ raw: String) -> [String] {
-        raw
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+    private static let maxRecipientsPerField = 50
+    private static let maxAddressLength = 320
+    private static let maxSubjectLength = 998
+    private static let maxBodyLength = 65_536
+
+    private static func sanitizeHeaderField(_ raw: String, maxLength: Int) -> String {
+        var scalars = String.UnicodeScalarView()
+        scalars.reserveCapacity(min(raw.unicodeScalars.count, maxLength))
+        for scalar in raw.unicodeScalars {
+            // Strip CR, LF, NUL, and all ASCII C0/DEL control characters.
+            if scalar.value < 0x20 || scalar.value == 0x7F {
+                continue
+            }
+            scalars.append(scalar)
+        }
+        let cleaned = String(scalars).trimmingCharacters(in: .whitespaces)
+        if cleaned.count > maxLength {
+            return String(cleaned.prefix(maxLength))
+        }
+        return cleaned
+    }
+
+    private static func sanitizeBodyField(_ raw: String, maxLength: Int) -> String {
+        let normalized = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        var scalars = String.UnicodeScalarView()
+        scalars.reserveCapacity(min(normalized.unicodeScalars.count, maxLength))
+        for scalar in normalized.unicodeScalars {
+            // Allow LF and TAB in message bodies; strip NUL and all other C0/DEL control characters.
+            if scalar == "\n" || scalar == "\t" || (scalar.value >= 0x20 && scalar.value != 0x7F) {
+                scalars.append(scalar)
+            }
+        }
+        let cleaned = String(scalars)
+        if cleaned.count > maxLength {
+            return String(cleaned.prefix(maxLength))
+        }
+        return cleaned
+    }
+
+    /// Quote-aware comma splitting that preserves commas inside quoted display names
+    /// (e.g. `"Doe, Jane" <jane@example.com>, bob@example.com`), strips control chars,
+    /// and validates mailbox address syntax.
+    private static func parseAndValidateAddresses(_ raw: String) -> [String] {
+        var parts: [String] = []
+        var current = ""
+        var inQuotes = false
+        var escaped = false
+
+        for ch in raw {
+            if escaped {
+                current.append(ch)
+                escaped = false
+                continue
+            }
+            if ch == "\\" && inQuotes {
+                current.append(ch)
+                escaped = true
+                continue
+            }
+            if ch == "\"" {
+                inQuotes.toggle()
+                current.append(ch)
+                continue
+            }
+            if ch == "," && !inQuotes {
+                parts.append(current)
+                current = ""
+                continue
+            }
+            current.append(ch)
+        }
+        if !current.isEmpty {
+            parts.append(current)
+        }
+
+        return parts.compactMap { candidate -> String? in
+            // Reject header-injection payloads containing CR/LF/NUL inside a recipient before sanitization.
+            if candidate.unicodeScalars.contains(where: { $0 == "\r" || $0 == "\n" || $0 == "\0" }) {
+                return nil
+            }
+            let cleaned = sanitizeHeaderField(candidate, maxLength: maxAddressLength)
+            guard !cleaned.isEmpty, isValidRecipient(cleaned) else {
+                return nil
+            }
+            return cleaned
+        }
+    }
+
+    private static func isValidRecipient(_ value: String) -> Bool {
+        guard !value.isEmpty, value.count <= maxAddressLength else { return false }
+
+        let addrSpec: String
+        if let openIdx = value.lastIndex(of: "<"), value.hasSuffix(">") {
+            let start = value.index(after: openIdx)
+            let end = value.index(before: value.endIndex)
+            guard start < end else { return false }
+            addrSpec = String(value[start..<end]).trimmingCharacters(in: .whitespaces)
+        } else {
+            addrSpec = value
+        }
+
+        // Bare email address must have no whitespace, no colons, no angle brackets, and exactly one '@'.
+        guard !addrSpec.isEmpty,
+              !addrSpec.contains(":"),
+              !addrSpec.contains("<"),
+              !addrSpec.contains(">"),
+              !addrSpec.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) })
+        else {
+            return false
+        }
+
+        let pieces = addrSpec.split(separator: "@", omittingEmptySubsequences: false)
+        guard pieces.count == 2 else { return false }
+        let local = pieces[0]
+        let domain = pieces[1]
+        guard !local.isEmpty, local.count <= 64,
+              !domain.isEmpty, domain.count <= 255,
+              !domain.hasPrefix("."), !domain.hasSuffix("."),
+              !domain.contains("..")
+        else {
+            return false
+        }
+        return true
     }
 
     private static func deduplicatePreservingOrder(_ items: [String]) -> [String] {

@@ -125,7 +125,8 @@ async function invalidateSingletonApnsJwt(
  * Builds the strict alert APNs JSON payload containing mutable-content + generic
  * placeholder alert + opaque RFC 8291 ciphertext in userInfo (`fm`).
  * Uses a non-secret `channelHint` (never the raw bearer `channelId`).
- * Enforces APNs' 4096-byte payload limit safely by falling back to `truncated: true`.
+ * Enforces APNs' 4096-byte payload limit by returning `null` if oversized so
+ * callers reject with HTTP 413 instead of stripping ciphertext (`truncated: true`).
  */
 export async function buildAlertApnsPayload(params: {
   channelId: string;
@@ -133,7 +134,7 @@ export async function buildAlertApnsPayload(params: {
   contentEncoding?: string;
   encryption?: string;
   cryptoKey?: string;
-}): Promise<string> {
+}): Promise<string | null> {
   const channelHint = await deriveChannelHint(params.channelId);
   const fm: Record<string, unknown> = {
     v: 1,
@@ -160,21 +161,7 @@ export async function buildAlertApnsPayload(params: {
     return fullPayload;
   }
 
-  return JSON.stringify({
-    aps: {
-      "mutable-content": 1,
-      alert: {
-        title: "Fastermail",
-        body: "New message received",
-      },
-    },
-    fm: {
-      v: 1,
-      channelHint,
-      kind: "alert",
-      truncated: true,
-    },
-  });
+  return null;
 }
 
 /**
@@ -364,6 +351,13 @@ export async function sendAlertPush(
     encryption: input.encryption,
     cryptoKey: input.cryptoKey,
   });
+  if (payloadJson === null) {
+    return {
+      ok: false,
+      status: 413,
+      reason: "PayloadTooLarge",
+    };
+  }
   const collapseId = await makeAlertCollapseId(
     input.ciphertextBase64,
     input.collapseId,

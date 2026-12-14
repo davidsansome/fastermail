@@ -33,6 +33,8 @@ public final class PushAndBackgroundCoordinator {
     private var notificationDelegateProxy: NotificationCenterDelegateProxy?
     private var didRegisterNotificationCenter = false
     private var lastBackgroundRenewalCheckAt: Date?
+    private var activeSyncOrRegisterTask: Task<Void, Never>?
+    private var pendingForceRegistration = false
     private var devBypassSecretProvider: () -> String?
 
     public init() {
@@ -176,11 +178,15 @@ public final class PushAndBackgroundCoordinator {
     public func didRegisterForRemoteNotifications(deviceTokenHex hex: String) {
         let normalized = hex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !normalized.isEmpty else { return }
+        let storedLastRegistered = try? environment?.keychain.string(forKey: PushKeychainKey.lastRegisteredApnsToken)
         let rotated = (self.deviceTokenHex != nil && self.deviceTokenHex != normalized)
+            || (storedLastRegistered != nil && storedLastRegistered != normalized)
         self.deviceTokenHex = normalized
         self.healthStatus.hasDeviceToken = true
 
         if let env = environment {
+            // Store latest iOS-delivered APNs token separately from `lastRegisteredApnsToken`
+            // (which `PushSubscriptionManager` writes ONLY after registration succeeds).
             try? env.keychain.setString(normalized, forKey: PushKeychainKey.apnsDeviceToken)
         }
 
@@ -206,12 +212,13 @@ public final class PushAndBackgroundCoordinator {
             return .noData
         }
 
-        let isBackground = UIApplication.shared.applicationState == .background
-        if isBackground {
+        let startedInBackground = UIApplication.shared.applicationState == .background
+        if startedInBackground {
             env.database.resume()
         }
         defer {
-            if isBackground {
+            // Re-check applicationState at exit: NEVER suspend the DB if the user foregrounded the app mid-sync!
+            if UIApplication.shared.applicationState == .background {
                 env.database.suspend()
             }
         }
@@ -233,47 +240,16 @@ public final class PushAndBackgroundCoordinator {
 
     // MARK: - Two-Step Registration, Renewal & Live Push Health API (for Settings)
 
+    private enum PushGateAction {
+        case register(force: Bool)
+        case renew(refreshHealthOnSuccess: Bool, surfaceErrors: Bool)
+    }
+
     /// Runs two-step zero-knowledge push registration (or proactive renewal if already active).
-    /// Also propagates the Worker-derived `deviceKey` into `AppSettings.deviceProxyKey` for `ImageProxyRewriter`.
+    /// Serialized through one gated coordinator path with a pending `force` flag so token
+    /// rotations arriving mid-flight are never dropped.
     public func ensurePushRegisteredAndRenewed(force: Bool = false) async {
-        guard let env = environment,
-              env.isAuthenticated,
-              env.settings.notificationsEnabled,
-              let jmapClient = env.jmapClient,
-              let workerBaseURL = env.settings.workerBaseURL,
-              let manager = subscriptionManager
-        else {
-            return
-        }
-
-        let token = deviceTokenHex ?? (try? env.keychain.string(forKey: PushKeychainKey.apnsDeviceToken))
-        guard let token, !token.isEmpty else {
-            healthStatus.hasDeviceToken = false
-            return
-        }
-
-        guard !isRegistering else { return }
-        isRegistering = true
-        healthStatus.state = .registering
-        healthStatus.lastError = nil
-        defer { isRegistering = false }
-
-        do {
-            let result = try await manager.registerPush(
-                deviceTokenHex: token,
-                workerBaseURL: workerBaseURL,
-                jmapClient: jmapClient,
-                apnsEnvironment: APNsEnvironment.detectCurrent(),
-                force: force
-            )
-            // Keep AppSettings.deviceProxyKey in sync with Keychain for ImageProxyRewriter.
-            env.settings.deviceProxyKey = result.deviceKey
-            healthStatus = result.healthStatus
-        } catch {
-            healthStatus.state = .failed
-            healthStatus.lastError = error.localizedDescription
-            healthStatus.lastCheckedAt = Date()
-        }
+        await runGatedPushAction(.register(force: force))
     }
 
     /// Fetches fresh live push health from `GET /push/status/:channelId` and JMAP `PushSubscription/get`.
@@ -291,10 +267,18 @@ public final class PushAndBackgroundCoordinator {
         return status
     }
 
-    /// Cleans up JMAP subscriptions and deletes the Worker channel when signing out.
+    /// Cleans up JMAP subscriptions and deletes the Worker channel when signing out or disabling push.
     public func unregisterPushOnSignOut() async {
+        pendingForceRegistration = false
+        if let activeTask = activeSyncOrRegisterTask {
+            activeTask.cancel()
+            await activeTask.value
+        }
+        lastBackgroundRenewalCheckAt = nil
+
         guard let env = environment, let manager = subscriptionManager else { return }
         await manager.unregister(workerBaseURL: env.settings.workerBaseURL, jmapClient: env.jmapClient)
+        env.settings.deviceProxyKey = ""
         healthStatus = PushHealthStatus(
             state: .unregistered,
             apnsEnvironment: APNsEnvironment.detectCurrent(),
@@ -315,9 +299,37 @@ public final class PushAndBackgroundCoordinator {
         )
     }
 
-    // MARK: - Private Renewal Helpers
+    // MARK: - Private Gated Registration & Renewal Helpers
 
-    private func checkAndRenewOnLaunchIfAuthenticated() async {
+    private func runGatedPushAction(_ action: PushGateAction) async {
+        if let existingTask = activeSyncOrRegisterTask {
+            if case .register(let force) = action, force {
+                pendingForceRegistration = true
+            }
+            await existingTask.value
+            return
+        }
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.isRegistering = true
+            defer {
+                self.isRegistering = false
+                self.activeSyncOrRegisterTask = nil
+            }
+
+            await self.executePushAction(action)
+
+            while self.pendingForceRegistration && !Task.isCancelled {
+                self.pendingForceRegistration = false
+                await self.executePushAction(.register(force: true))
+            }
+        }
+        activeSyncOrRegisterTask = task
+        await task.value
+    }
+
+    private func executePushAction(_ action: PushGateAction) async {
         guard let env = environment,
               env.isAuthenticated,
               env.settings.notificationsEnabled,
@@ -328,22 +340,58 @@ public final class PushAndBackgroundCoordinator {
             return
         }
 
-        do {
-            let outcome = try await manager.checkAndRenewSubscriptionsIfNeeded(
-                workerBaseURL: workerBaseURL,
-                jmapClient: jmapClient,
-                apnsEnvironment: APNsEnvironment.detectCurrent()
-            )
-            if case .reRegistered(let result) = outcome {
+        switch action {
+        case .register(let force):
+            let token = deviceTokenHex ?? (try? env.keychain.string(forKey: PushKeychainKey.apnsDeviceToken))
+            guard let token, !token.isEmpty else {
+                healthStatus.hasDeviceToken = false
+                return
+            }
+
+            healthStatus.state = .registering
+            healthStatus.lastError = nil
+
+            do {
+                let result = try await manager.registerPush(
+                    deviceTokenHex: token,
+                    workerBaseURL: workerBaseURL,
+                    jmapClient: jmapClient,
+                    apnsEnvironment: APNsEnvironment.detectCurrent(),
+                    force: force
+                )
+                // Keep in-memory settings mirror synced with Keychain without persisting to UserDefaults.
                 env.settings.deviceProxyKey = result.deviceKey
                 healthStatus = result.healthStatus
-            } else {
-                _ = await refreshPushHealth()
+            } catch {
+                healthStatus.state = .failed
+                healthStatus.lastError = error.localizedDescription
+                healthStatus.lastCheckedAt = Date()
             }
-        } catch {
-            healthStatus.lastError = error.localizedDescription
-            healthStatus.lastCheckedAt = Date()
+
+        case .renew(let refreshHealthOnSuccess, let surfaceErrors):
+            do {
+                let outcome = try await manager.checkAndRenewSubscriptionsIfNeeded(
+                    workerBaseURL: workerBaseURL,
+                    jmapClient: jmapClient,
+                    apnsEnvironment: APNsEnvironment.detectCurrent()
+                )
+                if case .reRegistered(let result) = outcome {
+                    env.settings.deviceProxyKey = result.deviceKey
+                    healthStatus = result.healthStatus
+                } else if refreshHealthOnSuccess {
+                    _ = await refreshPushHealth()
+                }
+            } catch {
+                if surfaceErrors {
+                    healthStatus.lastError = error.localizedDescription
+                    healthStatus.lastCheckedAt = Date()
+                }
+            }
         }
+    }
+
+    private func checkAndRenewOnLaunchIfAuthenticated() async {
+        await runGatedPushAction(.renew(refreshHealthOnSuccess: true, surfaceErrors: true))
     }
 
     private func renewSubscriptionsInBackgroundIfDue() async {
@@ -354,30 +402,7 @@ public final class PushAndBackgroundCoordinator {
             return
         }
         lastBackgroundRenewalCheckAt = now
-
-        guard let env = environment,
-              env.isAuthenticated,
-              env.settings.notificationsEnabled,
-              let jmapClient = env.jmapClient,
-              let workerBaseURL = env.settings.workerBaseURL,
-              let manager = subscriptionManager
-        else {
-            return
-        }
-
-        do {
-            let outcome = try await manager.checkAndRenewSubscriptionsIfNeeded(
-                workerBaseURL: workerBaseURL,
-                jmapClient: jmapClient,
-                apnsEnvironment: APNsEnvironment.detectCurrent()
-            )
-            if case .reRegistered(let result) = outcome {
-                env.settings.deviceProxyKey = result.deviceKey
-                healthStatus = result.healthStatus
-            }
-        } catch {
-            // Non-fatal in background maintenance task; do not fail sync.
-        }
+        await runGatedPushAction(.renew(refreshHealthOnSuccess: false, surfaceErrors: false))
     }
 }
 

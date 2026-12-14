@@ -2,7 +2,7 @@ import {
   verifyAppAttestAssertion,
   verifyAppAttestAttestation,
 } from "./appAttest.js";
-import { sendAlertPush, sendSyncPush } from "./apnsSender.js";
+import { buildAlertApnsPayload, sendAlertPush, sendSyncPush } from "./apnsSender.js";
 import { base64Decode, base64Encode, base64UrlEncode } from "./crypto.js";
 import { jsonResponse, readBoundedBytes } from "./http.js";
 import {
@@ -511,7 +511,12 @@ export class PushChannelDO {
       return jsonResponse({ error: "Webhook payload too large" }, 413);
     }
 
-    // Phase 1 (serialized): check state, buffer if pending, or reserve rate-limit slot before APNs I/O
+    const ciphertextBase64 = base64Encode(rawBody);
+    const contentEncoding = request.headers.get("content-encoding") ?? undefined;
+    const encryption = request.headers.get("encryption") ?? undefined;
+    const cryptoKey = request.headers.get("crypto-key") ?? undefined;
+
+    // Phase 1 (serialized): check state, buffer if pending, validate APNs payload budget, or reserve rate-limit slot before APNs I/O
     const prep = await this.runSerialized(async () => {
       const record = await this.state.storage.get<ChannelRecord>(CHANNEL_KEY);
       if (!record) {
@@ -528,6 +533,24 @@ export class PushChannelDO {
       if (record.state === "pendingVerification") {
         return {
           earlyResponse: await this.bufferVerificationUnsafe("alert", request, rawBody),
+        };
+      }
+
+      // Reject oversized alert payloads before consuming rate-limit budget so attackers cannot
+      // force unauthenticated truncated pushes or burn the alert quota with padded bodies.
+      const checkedPayload = await buildAlertApnsPayload({
+        channelId: record.channelId,
+        ciphertextBase64,
+        contentEncoding,
+        encryption,
+        cryptoKey,
+      });
+      if (checkedPayload === null) {
+        return {
+          earlyResponse: jsonResponse(
+            { error: "Alert webhook payload exceeds APNs 4096-byte budget" },
+            413,
+          ),
         };
       }
 
@@ -600,10 +623,10 @@ export class PushChannelDO {
         channelId: send.channelId,
         deviceToken: send.deviceToken,
         apnsEnvironment: send.apnsEnvironment,
-        ciphertextBase64: base64Encode(rawBody),
-        contentEncoding: request.headers.get("content-encoding") ?? undefined,
-        encryption: request.headers.get("encryption") ?? undefined,
-        cryptoKey: request.headers.get("crypto-key") ?? undefined,
+        ciphertextBase64,
+        contentEncoding,
+        encryption,
+        cryptoKey,
         collapseId: request.headers.get("x-collapse-id") ?? undefined,
         nowSeconds: Math.floor(send.now / 1000),
       },

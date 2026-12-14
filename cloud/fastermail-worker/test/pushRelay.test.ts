@@ -792,4 +792,68 @@ describe("Zero-Knowledge Push Relay & PushChannelDO", () => {
     expect(rBad.status).toBe(410);
     expect(pushChannels.getInstance(ch2)!.state.storage.data.size).toBe(0);
   });
+
+  it("returns HTTP 413 for alert webhooks exceeding the APNs 4096-byte payload budget without calling APNs or consuming rate limit", async () => {
+    const apnsFetch = vi.fn<typeof fetch>(async () => {
+      return new Response(null, { status: 200, headers: { "apns-id": "ok" } });
+    });
+
+    const { env } = createTestEnv({
+      apnsPrivateKeyPem: apnsKey.pkcs8Pem,
+      fetchFn: apnsFetch,
+    });
+
+    const reg = await handleRequest(
+      new Request("https://push.fastermail.test/push/register", {
+        method: "POST",
+        headers: DEV_HEADERS,
+        body: JSON.stringify({
+          deviceId: "dev-oversize-1",
+          deviceToken: "77".repeat(32),
+          apnsEnvironment: "production",
+        }),
+      }),
+      env,
+      undefined,
+      { registerRateLimiter: new SlidingWindowRateLimiter() },
+    );
+    expect(reg.status).toBe(201);
+    const { channelId } = (await reg.json()) as { channelId: string };
+
+    const act = await handleRequest(
+      new Request("https://push.fastermail.test/push/activate", {
+        method: "POST",
+        headers: DEV_HEADERS,
+        body: JSON.stringify({ channelId, deviceId: "dev-oversize-1" }),
+      }),
+      env,
+    );
+    expect(act.status).toBe(200);
+
+    // 4000 raw bytes -> ~5336 base64 chars -> under MAX_WEBHOOK_BODY_BYTES (16 KB)
+    // but exceeds APNs 4096-byte JSON payload budget!
+    const oversizedBody = new Uint8Array(4000).fill(0x41);
+    const res413 = await handleRequest(
+      new Request(`https://push.fastermail.test/push/alert/${channelId}`, {
+        method: "POST",
+        headers: { "content-encoding": "aes128gcm" },
+        body: oversizedBody,
+      }),
+      env,
+    );
+    expect(res413.status).toBe(413);
+    expect(apnsFetch).not.toHaveBeenCalled();
+
+    // A normal-sized alert right afterward still succeeds cleanly.
+    const normalRes = await handleRequest(
+      new Request(`https://push.fastermail.test/push/alert/${channelId}`, {
+        method: "POST",
+        headers: { "content-encoding": "aes128gcm" },
+        body: utf8Encode("valid-small-ciphertext"),
+      }),
+      env,
+    );
+    expect(normalRes.status).toBe(200);
+    expect(apnsFetch).toHaveBeenCalledTimes(1);
+  });
 });

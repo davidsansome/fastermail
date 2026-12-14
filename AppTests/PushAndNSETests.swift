@@ -206,14 +206,37 @@ struct PushAndNSETests {
             Issue.record("Expected .forgeryOrInvalid for tampered ciphertext, got \(forgedResult)")
         }
 
-        // Truncated >4KB Worker payload falls back cleanly.
+        // Truncated >4KB Worker payload is treated as UNAUTHENTICATED (never skips forgery checks).
         let truncatedUserInfo: [AnyHashable: Any] = [
             "fm": ["v": 1, "kind": "alert", "truncated": true]
         ]
         #expect(
             NSEPushContentFormatter.verifyAlertPayload(userInfo: truncatedUserInfo, keyPair: keyPair)
-                == .truncatedFallback
+                == .unauthenticatedTruncated
         )
+
+        // StateChange with empty `changed` map is rejected as invalid/forgery.
+        let emptyChangedPlaintext = Data(#"{"@type":"StateChange","changed":{}}"#.utf8)
+        let emptyChangedEnc = try RFC8291Crypto.encrypt(
+            plaintext: emptyChangedPlaintext,
+            recipientPublicKeyData: keyPair.publicKeyData,
+            authSecret: keyPair.authSecret
+        )
+        let emptyChangedResult = NSEPushContentFormatter.verifyAlertPayload(
+            userInfo: ["fm": ["ciphertext": emptyChangedEnc.base64EncodedString()]],
+            keyPair: keyPair
+        )
+        if case .forgeryOrInvalid = emptyChangedResult {
+            // expected
+        } else {
+            Issue.record("Expected .forgeryOrInvalid for empty StateChange changed map, got \(emptyChangedResult)")
+        }
+
+        // Oversized RFC 8291 payloads (> 4200 bytes) are rejected before decryption.
+        let hugePayload = Data(repeating: 0xAA, count: RFC8291Crypto.maxPayloadBytes + 1)
+        #expect(throws: RFC8291CryptoError.payloadTooLarge) {
+            _ = try RFC8291Crypto.decrypt(payload: hugePayload, keyPair: keyPair)
+        }
     }
 
     @Test("NSE rich notification formatting and non-Inbox downgrade vs filtering entitlement suppression")
@@ -230,12 +253,23 @@ struct PushAndNSETests {
             mailboxIdsJson: #"{"mb-inbox":true}"#
         )
 
+        let original = UNMutableNotificationContent()
+        original.title = "Generic"
+        original.userInfo = [
+            "aps": ["mutable-content": 1],
+            "emailId": "attacker-spoofed-email",
+            "threadId": "attacker-spoofed-thread",
+            "evilKey": "should-be-stripped",
+        ]
+
         let rich = NSEPushContentFormatter.populateEmailNotification(
-            UNMutableNotificationContent(),
+            original,
             email: email,
             accountId: "acc-1",
             inboxUnreadCount: 7
         )
+        // Original fallback content must NEVER be mutated in place.
+        #expect(original.title == "Generic")
         #expect(rich.title == "Alice Rivera")
         #expect(rich.subtitle == "Quarterly Roadmap")
         #expect(rich.body == "Attached is the Q3 roadmap summary.")
@@ -244,17 +278,24 @@ struct PushAndNSETests {
         #expect(rich.badge == NSNumber(value: 7))
         #expect(rich.userInfo["threadId"] as? String == "th-501")
         #expect(rich.userInfo["emailId"] as? String == "em-501")
+        #expect(rich.userInfo["accountId"] as? String == "acc-1")
+        #expect(rich.userInfo["evilKey"] == nil)
+        #expect(rich.userInfo["aps"] != nil)
         #expect(rich.interruptionLevel == .active)
 
-        // Without Apple filtering entitlement -> passive downgrade
+        // Downgrade also strips untrusted attacker userInfo keys without mutating original.
         let downgraded = NSEPushContentFormatter.handleNoNewInboxEmail(
-            bestAttempt: UNMutableNotificationContent(),
+            bestAttempt: original,
             hasFilteringEntitlement: false
         )
+        #expect(original.title == "Generic")
         #expect(downgraded.interruptionLevel == .passive)
         #expect(downgraded.relevanceScore == 0)
         #expect(downgraded.body == "Mailbox updated")
         #expect(downgraded.sound == nil)
+        #expect(downgraded.userInfo["emailId"] == nil)
+        #expect(downgraded.userInfo["threadId"] == nil)
+        #expect(downgraded.userInfo["evilKey"] == nil)
 
         // With Apple filtering entitlement -> empty content suppresses delivery
         let suppressed = NSEPushContentFormatter.handleNoNewInboxEmail(
@@ -784,25 +825,38 @@ struct PushAndNSETests {
         env.pushCoordinator.configure(environment: env)
         env.start()
 
-        // Default tap opens the thread in AppRouter
+        // Default tap with missing or mismatched accountId MUST be ignored!
         await env.pushCoordinator.handleNotificationResponse(
             actionIdentifier: UNNotificationDefaultActionIdentifier,
             userInfo: ["threadId": "th-em-1", "emailId": "em-1"]
         )
+        #expect(env.router.selectedThreadID == nil)
+
+        await env.pushCoordinator.handleNotificationResponse(
+            actionIdentifier: EmailNotificationCategory.deleteActionIdentifier,
+            userInfo: ["threadId": "th-em-3", "emailId": "em-3", "accountId": "wrong-account"]
+        )
+        #expect(try await db.reader.read { try EmailRecord.fetchOne(accountId: "acc-act", id: "em-3", in: $0)?.parsedMailboxIds } == ["mb-inbox"])
+
+        // Default tap with matching verified accountId opens the thread in AppRouter
+        await env.pushCoordinator.handleNotificationResponse(
+            actionIdentifier: UNNotificationDefaultActionIdentifier,
+            userInfo: ["threadId": "th-em-1", "emailId": "em-1", "accountId": "acc-act"]
+        )
         #expect(env.router.selectedThreadID == "th-em-1")
 
-        // Archive, Mark Read, and Delete actions enqueue local optimistic mutations in SQLite
+        // Archive, Mark Read, and Delete actions with matching accountId enqueue local optimistic mutations in SQLite
         await env.pushCoordinator.handleNotificationResponse(
             actionIdentifier: EmailNotificationCategory.archiveActionIdentifier,
-            userInfo: ["threadId": "th-em-1", "emailId": "em-1"]
+            userInfo: ["threadId": "th-em-1", "emailId": "em-1", "accountId": "acc-act"]
         )
         await env.pushCoordinator.handleNotificationResponse(
             actionIdentifier: EmailNotificationCategory.markReadActionIdentifier,
-            userInfo: ["threadId": "th-em-2", "emailId": "em-2"]
+            userInfo: ["threadId": "th-em-2", "emailId": "em-2", "accountId": "acc-act"]
         )
         await env.pushCoordinator.handleNotificationResponse(
             actionIdentifier: EmailNotificationCategory.deleteActionIdentifier,
-            userInfo: ["threadId": "th-em-3", "emailId": "em-3"]
+            userInfo: ["threadId": "th-em-3", "emailId": "em-3", "accountId": "acc-act"]
         )
 
         let (em1, em2, em3, pendingCount) = try await db.reader.read { grdb in
@@ -1032,14 +1086,24 @@ struct PushAndNSETests {
         }
         #expect(sawMismatch == true)
 
-        // 2. DB-free fallback fetches the notification cleanly WITHOUT touching SQLite
+        // 2. DB-free fallback fetches recent unseen Inbox mail cleanly WITHOUT touching SQLite
+        let emailReceivedAt = try #require(ISO8601DateFormatter().date(from: "2026-03-15T12:00:00Z"))
         let fallback = try await NSEPushContentFormatter.fetchLatestInboxWithoutDatabase(
             accountId: "acc-mm",
-            client: client
+            client: client,
+            now: emailReceivedAt.addingTimeInterval(60)
         )
         let latest = try #require(fallback.emails.first)
         #expect(latest.id == "em-fallback-1")
         #expect(fallback.inboxUnreadCount == 3)
+
+        // Stale Inbox mail (> 5 min old) MUST be filtered out so old mail is never loudly announced
+        let staleFallback = try await NSEPushContentFormatter.fetchLatestInboxWithoutDatabase(
+            accountId: "acc-mm",
+            client: client,
+            now: emailReceivedAt.addingTimeInterval(600)
+        )
+        #expect(staleFallback.emails.isEmpty)
 
         let notif = NSEPushContentFormatter.populateEmailNotification(
             UNMutableNotificationContent(),
@@ -1059,5 +1123,513 @@ struct PushAndNSETests {
             try Int.fetchOne(db, sql: "PRAGMA user_version")
         }
         #expect(finalVersion == 999)
+    }
+
+    // MARK: 5. Registration Rollback, Path Validation, Token Rotation, Undecryptable Skip & Sign-Out Teardown
+
+    @Test("PushSubscriptionManager validates worker identifiers and rolls back subscriptions/channel on failure without clobbering Keychain")
+    func pushRegistrationRollbackAndIdentifierValidation() async throws {
+        #expect(PushSubscriptionManager.isValidWorkerIdentifier("ch_0123456789abcdef-XYZ") == true)
+        #expect(PushSubscriptionManager.isValidWorkerIdentifier("../admin") == false)
+        #expect(PushSubscriptionManager.isValidWorkerIdentifier("ch/evil") == false)
+        #expect(PushSubscriptionManager.isValidWorkerIdentifier("") == false)
+        #expect(PushSubscriptionManager.isValidWorkerIdentifier(String(repeating: "a", count: 129)) == false)
+
+        let host = "push-rollback-\(UUID().uuidString.lowercased()).local"
+        defer { PushTestURLProtocol.unregister(host: host) }
+
+        let session = PushTestURLProtocol.makeSession()
+        let workerBaseURL = URL(string: "https://\(host)")!
+        let jmapSessionURL = URL(string: "https://\(host)/.well-known/jmap")!
+
+        struct RollbackServer: Sendable {
+            var destroyedSubIds: [String] = []
+            var deletedChannels: [String] = []
+        }
+        let state = Mutex(RollbackServer())
+
+        PushTestURLProtocol.register(host: host) { request in
+            let url = request.url!
+            let path = url.path
+            let method = request.httpMethod ?? "GET"
+
+            func jsonResp(_ obj: Any, status: Int = 200) throws -> (HTTPURLResponse, Data) {
+                let data = try JSONSerialization.data(withJSONObject: obj)
+                return (HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!, data)
+            }
+
+            if path == "/.well-known/jmap" {
+                return try jsonResp([
+                    "capabilities": [JMAPCapability.core: [:], JMAPCapability.mail: [:]],
+                    "accounts": ["acc-rb": ["name": "rb@example.com", "isPersonal": true, "isReadOnly": false, "accountCapabilities": [JMAPCapability.mail: [:]]]],
+                    "primaryAccounts": [JMAPCapability.mail: "acc-rb"],
+                    "username": "rb@example.com",
+                    "apiUrl": "https://\(host)/jmap/api",
+                    "downloadUrl": "https://\(host)/dl/{accountId}/{blobId}/{name}",
+                    "uploadUrl": "https://\(host)/ul/{accountId}/",
+                    "eventSourceUrl": "https://\(host)/es",
+                    "state": "s1",
+                ])
+            }
+
+            if path == "/jmap/api" {
+                let bodyObj = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as! [String: Any]
+                let calls = bodyObj["methodCalls"] as! [[Any]]
+                var responses: [[Any]] = []
+                for call in calls {
+                    let name = call[0] as! String
+                    let args = call[1] as! [String: Any]
+                    let callId = call[2] as! String
+                    if name == "PushSubscription/set" {
+                        var created: [String: Any] = [:]
+                        if args["create"] != nil {
+                            created["alert"] = ["id": "ps-new-alert"]
+                            created["sync"] = ["id": "ps-new-sync"]
+                        }
+                        var destroyed: [String] = []
+                        if let destroyList = args["destroy"] as? [String] {
+                            state.withLock { $0.destroyedSubIds.append(contentsOf: destroyList) }
+                            destroyed = destroyList
+                        }
+                        responses.append([
+                            "PushSubscription/set",
+                            [
+                                "created": created.isEmpty ? (NSNull() as Any) : created,
+                                "destroyed": destroyed.isEmpty ? (NSNull() as Any) : destroyed,
+                            ],
+                            callId,
+                        ])
+                    }
+                }
+                return try jsonResp(["methodResponses": responses, "sessionState": "s1"])
+            }
+
+            if method == "POST" && path == "/push/register" {
+                return try jsonResp([
+                    "channelId": "ch_new_will_fail",
+                    "deviceId": "dev_rb_1",
+                    "deviceKey": "new-key-should-not-commit",
+                    "state": "pendingVerification",
+                    "channelType": "dual",
+                    "apnsEnvironment": "sandbox",
+                    "alertUrl": "https://\(host)/push/alert/ch_new_will_fail",
+                    "syncUrl": "https://\(host)/push/sync/ch_new_will_fail",
+                ], status: 201)
+            }
+
+            if method == "GET" && path.hasPrefix("/push/verification/") {
+                // Return ONLY an undecryptable bogus candidate -> must continue and time out cleanly!
+                return try jsonResp([
+                    "channelId": "ch_new_will_fail",
+                    "state": "pendingVerification",
+                    "verifications": [[
+                        "kind": "alert",
+                        "ciphertextBase64": Data("not-valid-rfc8291".utf8).base64EncodedString(),
+                        "receivedAt": 1_760_000_000_000.0,
+                    ]],
+                ])
+            }
+
+            if method == "DELETE" && path.hasPrefix("/push/channel/") {
+                let cid = String(path.dropFirst("/push/channel/".count))
+                state.withLock { $0.deletedChannels.append(cid) }
+                return try jsonResp(["ok": true, "deleted": true])
+            }
+
+            return try jsonResp(["error": "Not found"], status: 404)
+        }
+
+        let keychain = InMemoryKeychain()
+        // Pre-populate existing active registration state in Keychain
+        try keychain.setString("ch_previous_valid", forKey: PushKeychainKey.workerChannelId)
+        try keychain.setString("old-device-key", forKey: PushKeychainKey.workerDeviceKey)
+        try keychain.setString("ps-old-alert", forKey: PushKeychainKey.jmapAlertSubscriptionId)
+        try keychain.setString("ps-old-sync", forKey: PushKeychainKey.jmapSyncSubscriptionId)
+
+        let jmapClient = JMAPClient(sessionURL: jmapSessionURL, bearerToken: "tok", urlSession: session)
+        let manager = PushSubscriptionManager(
+            keychain: keychain,
+            urlSession: session,
+            authProvider: DevBypassWorkerAuthProvider(bypassSecret: "sec"),
+            configuration: PushSubscriptionManagerConfiguration(
+                verificationPollMaxAttempts: 2,
+                verificationPollInterval: .milliseconds(5)
+            )
+        )
+
+        var sawTimeout = false
+        do {
+            _ = try await manager.registerPush(
+                deviceTokenHex: String(repeating: "c3", count: 32),
+                workerBaseURL: workerBaseURL,
+                jmapClient: jmapClient,
+                apnsEnvironment: .sandbox,
+                force: true
+            )
+        } catch PushRegistrationError.verificationTimeout {
+            sawTimeout = true
+        }
+        #expect(sawTimeout == true)
+
+        // Newly created JMAP subscriptions and new Worker channel MUST be rolled back!
+        #expect(Set(state.withLock { $0.destroyedSubIds }) == Set(["ps-new-alert", "ps-new-sync"]))
+        #expect(state.withLock { $0.deletedChannels } == ["ch_new_will_fail"])
+
+        // Previous Keychain state MUST remain completely untouched!
+        #expect(try keychain.string(forKey: PushKeychainKey.workerChannelId) == "ch_previous_valid")
+        #expect(try keychain.string(forKey: PushKeychainKey.workerDeviceKey) == "old-device-key")
+        #expect(try keychain.string(forKey: PushKeychainKey.jmapAlertSubscriptionId) == "ps-old-alert")
+        #expect(try keychain.string(forKey: PushKeychainKey.jmapSyncSubscriptionId) == "ps-old-sync")
+    }
+
+    @Test("PushSubscriptionManager detects cold-launch APNs token rotation, skips undecryptable candidates, and retries auth once on 401")
+    func tokenRotationUndecryptableSkipAndAuthRetry() async throws {
+        let host = "push-rot-\(UUID().uuidString.lowercased()).local"
+        defer { PushTestURLProtocol.unregister(host: host) }
+
+        let session = PushTestURLProtocol.makeSession()
+        let workerBaseURL = URL(string: "https://\(host)")!
+        let jmapSessionURL = URL(string: "https://\(host)/.well-known/jmap")!
+
+        final class RetryingMockAuthProvider: PushWorkerAuthProviding, @unchecked Sendable {
+            private let state = Mutex<(calls: Int, failuresHandled: Int)>((0, 0))
+
+            var failuresHandled: Int { state.withLock { $0.failuresHandled } }
+
+            func authHeaders(
+                for method: String,
+                pathAndQuery: String,
+                rawBody: Data?,
+                workerBaseURL: URL,
+                urlSession: URLSession
+            ) async throws -> WorkerAuthHeaders {
+                let attempt = state.withLock { st -> Int in
+                    st.calls += 1
+                    return st.calls
+                }
+                return WorkerAuthHeaders(headers: ["X-Test-Attempt": "\(attempt)"])
+            }
+
+            func handleAuthFailure(statusCode: Int, message: String) async -> Bool {
+                state.withLock { $0.failuresHandled += 1 }
+                return statusCode == 401
+            }
+        }
+
+        struct ServerBox: Sendable {
+            var registerAttempts: Int = 0
+            var bufferedVerifications: [WorkerBufferedVerification] = []
+        }
+        let serverBox = Mutex(ServerBox())
+
+        PushTestURLProtocol.register(host: host) { request in
+            let url = request.url!
+            let path = url.path
+            let method = request.httpMethod ?? "GET"
+
+            func jsonResp(_ obj: Any, status: Int = 200) throws -> (HTTPURLResponse, Data) {
+                let data = try JSONSerialization.data(withJSONObject: obj)
+                return (HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!, data)
+            }
+
+            if path == "/.well-known/jmap" {
+                return try jsonResp([
+                    "capabilities": [JMAPCapability.core: [:], JMAPCapability.mail: [:]],
+                    "accounts": ["acc-rot": ["name": "rot@example.com", "isPersonal": true, "isReadOnly": false, "accountCapabilities": [JMAPCapability.mail: [:]]]],
+                    "primaryAccounts": [JMAPCapability.mail: "acc-rot"],
+                    "username": "rot@example.com",
+                    "apiUrl": "https://\(host)/jmap/api",
+                    "downloadUrl": "https://\(host)/dl/{accountId}/{blobId}/{name}",
+                    "uploadUrl": "https://\(host)/ul/{accountId}/",
+                    "eventSourceUrl": "https://\(host)/es",
+                    "state": "s1",
+                ])
+            }
+
+            if path == "/jmap/api" {
+                let bodyObj = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as! [String: Any]
+                let calls = bodyObj["methodCalls"] as! [[Any]]
+                var responses: [[Any]] = []
+                for call in calls {
+                    let name = call[0] as! String
+                    let args = call[1] as! [String: Any]
+                    let callId = call[2] as! String
+                    if name == "PushSubscription/set" {
+                        var created: [String: Any] = [:]
+                        if let createMap = args["create"] as? [String: [String: Any]] {
+                            // Inject an undecryptable bogus candidate BEFORE the valid verifications
+                            serverBox.withLock { st in
+                                st.bufferedVerifications.append(
+                                    WorkerBufferedVerification(
+                                        kind: "alert",
+                                        ciphertextBase64: Data("forged-garbage".utf8).base64EncodedString(),
+                                        contentEncoding: "aes128gcm",
+                                        encryption: nil,
+                                        cryptoKey: nil,
+                                        contentType: nil,
+                                        receivedAt: 1_760_000_000_000
+                                    )
+                                )
+                            }
+                            for (cid, spec) in createMap {
+                                let subId = "ps-rot-\(cid)"
+                                let keysObj = spec["keys"] as! [String: String]
+                                let uaPub = RFC8291Base64.decodeFlexible(keysObj["p256dh"]!)!
+                                let authSec = RFC8291Base64.decodeFlexible(keysObj["auth"]!)!
+                                let verifyJSON = try JSONSerialization.data(withJSONObject: [
+                                    "@type": "PushVerification",
+                                    "pushSubscriptionId": subId,
+                                    "verificationCode": "code-\(cid)",
+                                ])
+                                let ct = try RFC8291Crypto.encrypt(
+                                    plaintext: verifyJSON,
+                                    recipientPublicKeyData: uaPub,
+                                    authSecret: authSec
+                                )
+                                serverBox.withLock { st in
+                                    st.bufferedVerifications.append(
+                                        WorkerBufferedVerification(
+                                            kind: cid,
+                                            ciphertextBase64: ct.base64EncodedString(),
+                                            contentEncoding: "aes128gcm",
+                                            encryption: nil,
+                                            cryptoKey: nil,
+                                            contentType: nil,
+                                            receivedAt: 1_760_000_000_001
+                                        )
+                                    )
+                                }
+                                created[cid] = ["id": subId]
+                            }
+                        }
+                        var updated: [String: Any] = [:]
+                        if let updateMap = args["update"] as? [String: Any] {
+                            for k in updateMap.keys { updated[k] = NSNull() }
+                        }
+                        responses.append([
+                            "PushSubscription/set",
+                            [
+                                "created": created.isEmpty ? (NSNull() as Any) : created,
+                                "updated": updated.isEmpty ? (NSNull() as Any) : updated,
+                            ],
+                            callId,
+                        ])
+                    } else if name == "PushSubscription/get" {
+                        responses.append(["PushSubscription/get", ["list": [], "notFound": []], callId])
+                    }
+                }
+                return try jsonResp(["methodResponses": responses, "sessionState": "s1"])
+            }
+
+            if method == "POST" && path == "/push/register" {
+                let attempt = serverBox.withLock { st -> Int in
+                    st.registerAttempts += 1
+                    return st.registerAttempts
+                }
+                // First attempt returns 401 (stale App Attest key after reinstall); retry must succeed!
+                if attempt == 1 {
+                    return try jsonResp(["error": "App Attest key is not attested"], status: 401)
+                }
+                return try jsonResp([
+                    "channelId": "ch_rotated_2",
+                    "deviceId": "dev_rot_2",
+                    "deviceKey": "key_rot_2",
+                    "state": "pendingVerification",
+                    "channelType": "dual",
+                    "apnsEnvironment": "sandbox",
+                    "alertUrl": "https://\(host)/push/alert/ch_rotated_2",
+                    "syncUrl": "https://\(host)/push/sync/ch_rotated_2",
+                ], status: 201)
+            }
+
+            if method == "GET" && path.hasPrefix("/push/verification/") {
+                let buffered = serverBox.withLock { $0.bufferedVerifications }
+                let resp = WorkerVerificationPollResponse(
+                    channelId: "ch_rotated_2",
+                    state: "pendingVerification",
+                    verifications: buffered,
+                    alert: nil,
+                    sync: nil
+                )
+                let data = try JSONEncoder().encode(resp)
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!, data)
+            }
+
+            if method == "POST" && path == "/push/activate" {
+                return try jsonResp(["channelId": "ch_rotated_2", "state": "active"])
+            }
+
+            if method == "GET" && path.hasPrefix("/push/status/") {
+                return try jsonResp(["exists": true, "channelId": "ch_rotated_2", "state": "active"])
+            }
+
+            if method == "DELETE" && path.hasPrefix("/push/channel/") {
+                return try jsonResp(["ok": true, "deleted": true])
+            }
+
+            return try jsonResp(["error": "Not found"], status: 404)
+        }
+
+        let keychain = InMemoryKeychain()
+        let oldToken = String(repeating: "11", count: 32)
+        let newToken = String(repeating: "22", count: 32)
+        // Simulate coordinator having already stored `newToken` in `apnsDeviceToken`,
+        // while `lastRegisteredApnsToken` still holds `oldToken` (cold-launch rotation!).
+        try keychain.setString(newToken, forKey: PushKeychainKey.apnsDeviceToken)
+        try keychain.setString(oldToken, forKey: PushKeychainKey.lastRegisteredApnsToken)
+        try keychain.setString("sandbox", forKey: PushKeychainKey.apnsEnvironment)
+        try keychain.setString("ch_old_1", forKey: PushKeychainKey.workerChannelId)
+        try keychain.setString("dev_old_1", forKey: PushKeychainKey.workerDeviceId)
+        try keychain.setString("key_old_1", forKey: PushKeychainKey.workerDeviceKey)
+        try keychain.setString("ps-old-a", forKey: PushKeychainKey.jmapAlertSubscriptionId)
+        try keychain.setString("ps-old-s", forKey: PushKeychainKey.jmapSyncSubscriptionId)
+
+        let authProvider = RetryingMockAuthProvider()
+        let jmapClient = JMAPClient(sessionURL: jmapSessionURL, bearerToken: "tok", urlSession: session)
+        let manager = PushSubscriptionManager(
+            keychain: keychain,
+            urlSession: session,
+            authProvider: authProvider,
+            configuration: PushSubscriptionManagerConfiguration(
+                verificationPollMaxAttempts: 3,
+                verificationPollInterval: .milliseconds(5)
+            )
+        )
+
+        // Even with force: false, cold-launch token rotation MUST be detected!
+        let result = try await manager.registerPush(
+            deviceTokenHex: newToken,
+            workerBaseURL: workerBaseURL,
+            jmapClient: jmapClient,
+            apnsEnvironment: .sandbox,
+            force: false
+        )
+        #expect(result.channelId == "ch_rotated_2")
+        #expect(authProvider.failuresHandled == 1)
+        #expect(try keychain.string(forKey: PushKeychainKey.lastRegisteredApnsToken) == newToken)
+    }
+
+    @Test("AppEnvironment.signOut unregisters push subscriptions and Worker channel BEFORE wiping Keychain")
+    @MainActor
+    func signOutUnregistersPushBeforeWipingKeychain() async throws {
+        let host = "push-signout-\(UUID().uuidString.lowercased()).local"
+        defer { PushTestURLProtocol.unregister(host: host) }
+
+        struct TeardownLog: Sendable {
+            var destroyedSubIds: [String] = []
+            var deletedChannelIds: [String] = []
+        }
+        let log = Mutex(TeardownLog())
+
+        PushTestURLProtocol.register(host: host) { request in
+            let url = request.url!
+            let path = url.path
+            let method = request.httpMethod ?? "GET"
+
+            func jsonResp(_ obj: Any, status: Int = 200) throws -> (HTTPURLResponse, Data) {
+                let data = try JSONSerialization.data(withJSONObject: obj)
+                return (HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!, data)
+            }
+
+            if path == "/.well-known/jmap" {
+                return try jsonResp([
+                    "capabilities": [JMAPCapability.core: [:], JMAPCapability.mail: [:]],
+                    "accounts": ["acc-so": ["name": "so@example.com", "isPersonal": true, "isReadOnly": false, "accountCapabilities": [JMAPCapability.mail: [:]]]],
+                    "primaryAccounts": [JMAPCapability.mail: "acc-so"],
+                    "username": "so@example.com",
+                    "apiUrl": "https://\(host)/jmap/api",
+                    "downloadUrl": "https://\(host)/dl/{accountId}/{blobId}/{name}",
+                    "uploadUrl": "https://\(host)/ul/{accountId}/",
+                    "eventSourceUrl": "https://\(host)/es",
+                    "state": "s1",
+                ])
+            }
+            if path == "/jmap/api" {
+                let bodyObj = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as! [String: Any]
+                let calls = bodyObj["methodCalls"] as! [[Any]]
+                var responses: [[Any]] = []
+                for call in calls {
+                    let name = call[0] as! String
+                    let args = call[1] as! [String: Any]
+                    let callId = call[2] as! String
+                    if name == "PushSubscription/set", let destroy = args["destroy"] as? [String] {
+                        log.withLock { $0.destroyedSubIds.append(contentsOf: destroy) }
+                        responses.append(["PushSubscription/set", ["destroyed": destroy], callId])
+                    }
+                }
+                return try jsonResp(["methodResponses": responses, "sessionState": "s1"])
+            }
+            if method == "DELETE" && path.hasPrefix("/push/channel/") {
+                let cid = String(path.dropFirst("/push/channel/".count))
+                log.withLock { $0.deletedChannelIds.append(cid) }
+                return try jsonResp(["ok": true, "deleted": true])
+            }
+            return try jsonResp(["error": "Not found"], status: 404)
+        }
+
+        let db = try AppGroupDatabase.openInMemory()
+        let keychain = InMemoryKeychain()
+        let cacheDir = FileManager.default.temporaryDirectory.appendingPathComponent("push-so-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: cacheDir) }
+        let cache = try AttachmentDiskCache(rootDirectory: cacheDir, maxBytes: 10 * 1024 * 1024)
+        let suiteName = "push-so-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = AppSettings(defaults: defaults)
+        settings.workerBaseURLString = "https://\(host)"
+        settings.deviceProxyKey = "in-memory-proxy-key"
+
+        try keychain.setString("tok-so", forKey: AppEnvironment.CredentialKey.apiToken)
+        try keychain.setString("acc-so", forKey: AppEnvironment.CredentialKey.accountId)
+        try keychain.setString("http://127.0.0.1:1/.well-known/jmap", forKey: AppEnvironment.CredentialKey.sessionURL)
+        try keychain.setString("ch_signout_1", forKey: PushKeychainKey.workerChannelId)
+        try keychain.setString("ps-so-alert", forKey: PushKeychainKey.jmapAlertSubscriptionId)
+        try keychain.setString("ps-so-sync", forKey: PushKeychainKey.jmapSyncSubscriptionId)
+
+        let session = PushTestURLProtocol.makeSession()
+        let env = AppEnvironment(
+            database: db,
+            keychain: keychain,
+            attachmentCache: cache,
+            settings: settings,
+            router: AppRouter()
+        )
+        env.pushCoordinator.configure(environment: env)
+        env.pushCoordinator.setSubscriptionManager(
+            PushSubscriptionManager(
+                keychain: keychain,
+                urlSession: session,
+                authProvider: DevBypassWorkerAuthProvider(bypassSecret: "sec")
+            )
+        )
+        env.start()
+        #expect(env.isAuthenticated == true)
+
+        await env.signOut()
+
+        #expect(log.withLock { $0.deletedChannelIds } == ["ch_signout_1"])
+        #expect(env.isAuthenticated == false)
+        #expect(env.settings.deviceProxyKey.isEmpty)
+        #expect(try keychain.string(forKey: PushKeychainKey.workerChannelId) == nil)
+        #expect(try keychain.string(forKey: AppEnvironment.CredentialKey.apiToken) == nil)
+
+        // Also verify direct unregister tears down both JMAP subscriptions and Worker channel via mock JMAPClient
+        try keychain.setString("ch_signout_2", forKey: PushKeychainKey.workerChannelId)
+        try keychain.setString("ps-so-alert-2", forKey: PushKeychainKey.jmapAlertSubscriptionId)
+        try keychain.setString("ps-so-sync-2", forKey: PushKeychainKey.jmapSyncSubscriptionId)
+        let jmapClient = JMAPClient(
+            sessionURL: URL(string: "https://\(host)/.well-known/jmap")!,
+            bearerToken: "tok-so",
+            urlSession: session
+        )
+        let manager = PushSubscriptionManager(
+            keychain: keychain,
+            urlSession: session,
+            authProvider: DevBypassWorkerAuthProvider(bypassSecret: "sec")
+        )
+        await manager.unregister(workerBaseURL: URL(string: "https://\(host)")!, jmapClient: jmapClient)
+        #expect(Set(log.withLock { $0.destroyedSubIds }) == Set(["ps-so-alert-2", "ps-so-sync-2"]))
+        #expect(log.withLock { $0.deletedChannelIds }.contains("ch_signout_2"))
     }
 }

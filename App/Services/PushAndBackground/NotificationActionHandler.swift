@@ -95,8 +95,9 @@ public final class NotificationActionHandler {
         }
     }
 
-    /// Handles a `UNNotificationResponse` end-to-end: opens the thread on tap, or enqueues
-    /// Archive / Mark Read / Delete into `MutationOutbox` and flushes inside a background task.
+    /// Handles a `UNNotificationResponse` end-to-end: validates `accountId` against the active
+    /// account, opens the thread on tap, or enqueues Archive / Mark Read / Delete into
+    /// `MutationOutbox` and flushes inside a background task with `0xdead10cc`-safe DB suspension.
     public func handle(
         actionIdentifier: String,
         userInfo: [AnyHashable: Any],
@@ -105,21 +106,47 @@ public final class NotificationActionHandler {
         let action = Self.parseAction(actionIdentifier: actionIdentifier, userInfo: userInfo)
 
         switch action {
-        case .openThread(let threadId):
-            environment.router.selectedThreadID = threadId
-            return
         case .dismissed, .unknown:
             return
-        case .archive, .markRead, .delete:
+        case .openThread, .archive, .markRead, .delete:
             break
+        }
+
+        // Security check: require verified `accountId` in `userInfo` to match the currently signed-in account.
+        guard let activeAccountId = environment.accountId,
+              !activeAccountId.isEmpty,
+              let payloadAccountId = userInfo["accountId"] as? String,
+              !payloadAccountId.isEmpty,
+              payloadAccountId == activeAccountId
+        else {
+            return
+        }
+
+        if case .openThread(let threadId) = action {
+            environment.router.selectedThreadID = threadId
+            return
         }
 
         guard let engine = environment.syncEngine else { return }
 
         await runWithBackgroundTask(name: "FastermailNotificationAction") {
-            // Ensure SQLite is resumed while executing the background action.
+            #if canImport(UIKit)
+            let startedInBackground = UIApplication.shared.applicationState == .background
+            if startedInBackground {
+                environment.database.resume()
+            }
+            defer {
+                // Only suspend if still in background so foregrounding mid-action never leaves DB suspended.
+                if UIApplication.shared.applicationState == .background {
+                    environment.database.suspend()
+                }
+            }
+            #else
             environment.database.resume()
+            #endif
+
             do {
+                try Task.checkCancellation()
                 switch action {
                 case .archive(let emailId, let threadId):
                     if let emailId {
@@ -143,33 +170,49 @@ public final class NotificationActionHandler {
                     break
                 }
 
+                try Task.checkCancellation()
                 _ = try? await engine.flushOutbox()
                 environment.refreshLocalMetrics()
             } catch {
-                // Local optimistic enqueue failed (e.g. email not yet synced); ignore cleanly.
+                // Local optimistic enqueue failed or background task expired; ignore cleanly.
             }
         }
     }
+
+    #if canImport(UIKit)
+    @MainActor
+    private final class BackgroundTaskHolder {
+        var taskId: UIBackgroundTaskIdentifier = .invalid
+        var workTask: Task<Void, Never>?
+
+        func endIfNeeded() {
+            guard taskId != .invalid else { return }
+            let idToEnd = taskId
+            taskId = .invalid
+            UIApplication.shared.endBackgroundTask(idToEnd)
+        }
+    }
+    #endif
 
     private func runWithBackgroundTask(
         name: String,
         operation: @escaping @MainActor () async -> Void
     ) async {
         #if canImport(UIKit)
-        var taskId: UIBackgroundTaskIdentifier = .invalid
-        taskId = UIApplication.shared.beginBackgroundTask(withName: name) {
-            if taskId != .invalid {
-                UIApplication.shared.endBackgroundTask(taskId)
-                taskId = .invalid
+        let holder = BackgroundTaskHolder()
+        holder.taskId = UIApplication.shared.beginBackgroundTask(withName: name) {
+            Task { @MainActor in
+                holder.workTask?.cancel()
+                holder.endIfNeeded()
             }
         }
-        defer {
-            if taskId != .invalid {
-                UIApplication.shared.endBackgroundTask(taskId)
-                taskId = .invalid
-            }
+
+        let task = Task { @MainActor in
+            await operation()
         }
-        await operation()
+        holder.workTask = task
+        await task.value
+        holder.endIfNeeded()
         #else
         await operation()
         #endif

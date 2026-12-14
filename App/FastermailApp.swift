@@ -14,7 +14,13 @@ struct FastermailApp: App {
     var body: some Scene {
         WindowGroup {
             Group {
-                if environment.isAuthenticated {
+                if let fatalError = environment.fatalStorageErrorMessage {
+                    ContentUnavailableView(
+                        "Storage Unavailable",
+                        systemImage: "exclamationmark.triangle",
+                        description: Text(fatalError)
+                    )
+                } else if environment.isAuthenticated {
                     RootNavigationView()
                 } else {
                     OnboardingView()
@@ -25,13 +31,19 @@ struct FastermailApp: App {
             .environment(environment.settings)
             .tint(ThemePalette.accent)
             .onAppear {
-                environment.start()
+                if environment.fatalStorageErrorMessage == nil {
+                    environment.start()
+                }
             }
             .onChange(of: scenePhase) { _, newPhase in
-                environment.handleScenePhaseChange(newPhase)
+                if environment.fatalStorageErrorMessage == nil {
+                    environment.handleScenePhaseChange(newPhase)
+                }
             }
             .onOpenURL { url in
-                _ = environment.router.handleURL(url)
+                if environment.fatalStorageErrorMessage == nil {
+                    _ = environment.handleIncomingURL(url)
+                }
             }
         }
     }

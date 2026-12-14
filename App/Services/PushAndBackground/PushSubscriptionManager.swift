@@ -12,6 +12,9 @@ public enum PushRegistrationError: Error, Equatable, Sendable, LocalizedError {
     case verificationTimeout
     case verificationDecryptionFailed(String)
     case jmapVerificationUpdateFailed(String)
+    case renewalFailed(String)
+    case invalidWorkerIdentifier(String)
+    case insecureWorkerURL
     case channelNotFound
 
     public var errorDescription: String? {
@@ -32,6 +35,12 @@ public enum PushRegistrationError: Error, Equatable, Sendable, LocalizedError {
             return "Failed to decrypt JMAP PushVerification payload: \(reason)"
         case .jmapVerificationUpdateFailed(let reason):
             return "JMAP PushSubscription verification failed: \(reason)"
+        case .renewalFailed(let reason):
+            return "JMAP PushSubscription renewal failed: \(reason)"
+        case .invalidWorkerIdentifier(let name):
+            return "Push worker returned an invalid \(name)."
+        case .insecureWorkerURL:
+            return "Push worker URL must use HTTPS."
         case .channelNotFound:
             return "No registered push channel exists on this device."
         }
@@ -104,6 +113,21 @@ public actor PushSubscriptionManager {
     private let decoder = JSONDecoder()
     private let encoder = JSONEncoder()
 
+    private struct InFlightRegistration {
+        let id: UUID
+        let token: String
+        let forced: Bool
+        let task: Task<PushRegistrationResult, Error>
+    }
+
+    private var inFlightRegistration: InFlightRegistration?
+    private var pendingForceRegistration: (
+        token: String,
+        workerBaseURL: URL,
+        jmapClient: JMAPClient,
+        apnsEnvironment: APNsEnvironment
+    )?
+
     public init(
         keychain: any KeychainStoring,
         urlSession: URLSession = .shared,
@@ -155,6 +179,8 @@ public actor PushSubscriptionManager {
     /// 5. Activates the Worker channel (`POST /push/activate`) and fetches `GET /push/status/:channelId`.
     ///
     /// Automatically cleans up any superseded channel/subscriptions on APNs token rotation or `force == true`.
+    /// Serialized inside the actor so concurrent callers share one in-flight registration (or queue
+    /// a single pending `force: true` run if a token rotation arrives mid-flight).
     public func registerPush(
         deviceTokenHex rawToken: String,
         workerBaseURL: URL,
@@ -166,8 +192,75 @@ public actor PushSubscriptionManager {
         guard Self.isValidHexDeviceToken(token) else {
             throw PushRegistrationError.invalidDeviceToken
         }
+        guard Self.isAllowedWorkerURL(workerBaseURL) else {
+            throw PushRegistrationError.insecureWorkerURL
+        }
 
-        let previousToken = try? keychain.string(forKey: PushKeychainKey.apnsDeviceToken)
+        if let existing = inFlightRegistration {
+            if !force && existing.token == token {
+                return try await existing.task.value
+            }
+            if force && existing.forced && existing.token == token {
+                return try await existing.task.value
+            }
+            // Queue the latest forced / rotated-token request behind the active registration.
+            pendingForceRegistration = (token, workerBaseURL, jmapClient, apnsEnvironment)
+            _ = try? await existing.task.value
+
+            // After awaiting, if another caller already picked up our pending work, join it;
+            // otherwise consume the pending request and execute serially.
+            if let next = pendingForceRegistration {
+                pendingForceRegistration = nil
+                return try await registerPush(
+                    deviceTokenHex: next.token,
+                    workerBaseURL: next.workerBaseURL,
+                    jmapClient: next.jmapClient,
+                    apnsEnvironment: next.apnsEnvironment,
+                    force: true
+                )
+            }
+            if let running = inFlightRegistration {
+                return try await running.task.value
+            }
+            return try await registerPush(
+                deviceTokenHex: token,
+                workerBaseURL: workerBaseURL,
+                jmapClient: jmapClient,
+                apnsEnvironment: apnsEnvironment,
+                force: true
+            )
+        }
+
+        let regId = UUID()
+        let task = Task<PushRegistrationResult, Error> {
+            try await self.performRegisterPush(
+                token: token,
+                workerBaseURL: workerBaseURL,
+                jmapClient: jmapClient,
+                apnsEnvironment: apnsEnvironment,
+                force: force
+            )
+        }
+        inFlightRegistration = InFlightRegistration(id: regId, token: token, forced: force, task: task)
+        defer {
+            if inFlightRegistration?.id == regId {
+                inFlightRegistration = nil
+            }
+        }
+        return try await task.value
+    }
+
+    private func performRegisterPush(
+        token: String,
+        workerBaseURL: URL,
+        jmapClient: JMAPClient,
+        apnsEnvironment: APNsEnvironment,
+        force: Bool
+    ) async throws -> PushRegistrationResult {
+        // Compare against `lastRegisteredApnsToken` (written ONLY after successful registration),
+        // never `apnsDeviceToken` (which the coordinator updates immediately on iOS token delivery),
+        // so cold-launch token rotation is always detected even after a prior failed attempt.
+        let previousRegisteredToken = try? keychain.string(forKey: PushKeychainKey.lastRegisteredApnsToken)
         let previousEnv = try? keychain.string(forKey: PushKeychainKey.apnsEnvironment)
         let previousChannelId = try? keychain.string(forKey: PushKeychainKey.workerChannelId)
         let previousAlertSubId = try? keychain.string(forKey: PushKeychainKey.jmapAlertSubscriptionId)
@@ -175,10 +268,11 @@ public actor PushSubscriptionManager {
 
         // If already registered with the exact same APNs token + environment and not forced, check health/renewal instead.
         if !force,
-           previousToken == token,
+           previousRegisteredToken == token,
            previousEnv == apnsEnvironment.rawValue,
-           let existingChannelId = previousChannelId, !existingChannelId.isEmpty,
-           let existingDeviceId = try? keychain.string(forKey: PushKeychainKey.workerDeviceId), !existingDeviceId.isEmpty,
+           let existingChannelId = previousChannelId, Self.isValidWorkerIdentifier(existingChannelId),
+           let existingDeviceId = try? keychain.string(forKey: PushKeychainKey.workerDeviceId),
+           Self.isValidWorkerIdentifier(existingDeviceId),
            let existingDeviceKey = try? keychain.string(forKey: PushKeychainKey.workerDeviceKey), !existingDeviceKey.isEmpty,
            let existingAlertSubId = previousAlertSubId, !existingAlertSubId.isEmpty,
            let existingSyncSubId = previousSyncSubId, !existingSyncSubId.isEmpty
@@ -211,6 +305,7 @@ public actor PushSubscriptionManager {
 
         // Step 2: Register dual channel with Worker (`POST /push/register`).
         // Notice: strictly zero-knowledge — only deviceId, APNs token, environment, and channelType.
+        // Keep ALL new channel & subscription state in locals until `postWorkerActivate` succeeds!
         let preferredDeviceId = (try? keychain.string(forKey: PushKeychainKey.workerDeviceId)) ?? clientId
         let registerResp = try await postWorkerRegister(
             workerBaseURL: workerBaseURL,
@@ -219,92 +314,119 @@ public actor PushSubscriptionManager {
             apnsEnvironment: apnsEnvironment
         )
 
+        guard Self.isValidWorkerIdentifier(registerResp.channelId) else {
+            throw PushRegistrationError.invalidWorkerIdentifier("channelId")
+        }
+        guard Self.isValidWorkerIdentifier(registerResp.deviceId) else {
+            throw PushRegistrationError.invalidWorkerIdentifier("deviceId")
+        }
         guard let alertUrl = registerResp.alertUrl, !alertUrl.isEmpty,
               let syncUrl = registerResp.syncUrl, !syncUrl.isEmpty
         else {
+            try? await deleteWorkerChannel(workerBaseURL: workerBaseURL, channelId: registerResp.channelId)
             throw PushRegistrationError.missingChannelURLs
         }
 
-        // Persist deviceKey immediately for ImageProxyRewriter and save new channel metadata.
+        var createdSubIds: [String] = []
+        let alertSubId: String
+        let syncSubId: String
+        let alertExpiresAt: Date?
+        let syncExpiresAt: Date?
+
+        do {
+            // Step 3: Create both JMAP PushSubscriptions (alert = EmailDelivery, sync = Email + Mailbox).
+            let requestedExpires = configuration.now().addingTimeInterval(configuration.subscriptionLifetimeSeconds)
+            let createPayloads: [String: PushSubscriptionCreate] = [
+                "alert": PushSubscriptionCreate(
+                    deviceClientId: clientId,
+                    url: alertUrl,
+                    keys: keyPair.pushKeys,
+                    expires: requestedExpires,
+                    types: ["EmailDelivery"]
+                ),
+                "sync": PushSubscriptionCreate(
+                    deviceClientId: clientId,
+                    url: syncUrl,
+                    keys: keyPair.pushKeys,
+                    expires: requestedExpires,
+                    types: ["Email", "Mailbox"]
+                ),
+            ]
+
+            let setResp = try await jmapClient.setPushSubscriptions(create: createPayloads)
+            if let created = setResp.created {
+                createdSubIds = created.values.map(\.id)
+            }
+            if let notCreated = setResp.notCreated, !notCreated.isEmpty {
+                let reason = notCreated.map { "\($0.key): \($0.value.type)" }.sorted().joined(separator: ", ")
+                throw PushRegistrationError.jmapSubscriptionCreateFailed(reason)
+            }
+            guard let alertCreated = setResp.created?["alert"],
+                  let syncCreated = setResp.created?["sync"]
+            else {
+                throw PushRegistrationError.jmapSubscriptionCreateFailed("Missing created alert or sync subscription")
+            }
+
+            alertSubId = alertCreated.id
+            syncSubId = syncCreated.id
+            alertExpiresAt = alertCreated.expires ?? requestedExpires
+            syncExpiresAt = syncCreated.expires ?? requestedExpires
+
+            // Step 4: Poll GET /push/verification/:channelId and decrypt both PushVerification challenges locally.
+            let verificationCodes = try await pollAndDecryptVerifications(
+                workerBaseURL: workerBaseURL,
+                channelId: registerResp.channelId,
+                deviceId: registerResp.deviceId,
+                expectedSubscriptionIds: Set([alertSubId, syncSubId]),
+                keyPair: keyPair
+            )
+
+            guard let alertCode = verificationCodes[alertSubId],
+                  let syncCode = verificationCodes[syncSubId]
+            else {
+                throw PushRegistrationError.verificationTimeout
+            }
+
+            // Step 5: Complete JMAP PushSubscription/set { verificationCode } for both subscriptions.
+            let verifySetResp = try await jmapClient.setPushSubscriptions(
+                update: [
+                    alertSubId: .pushSubscriptionUpdate(verificationCode: alertCode),
+                    syncSubId: .pushSubscriptionUpdate(verificationCode: syncCode),
+                ]
+            )
+            if let notUpdated = verifySetResp.notUpdated, !notUpdated.isEmpty {
+                let reason = notUpdated.map { "\($0.key): \($0.value.type)" }.sorted().joined(separator: ", ")
+                throw PushRegistrationError.jmapVerificationUpdateFailed(reason)
+            }
+
+            // Step 6: Activate the Worker channel (POST /push/activate) so real pushes now flow to APNs.
+            _ = try await postWorkerActivate(
+                workerBaseURL: workerBaseURL,
+                channelId: registerResp.channelId,
+                deviceId: registerResp.deviceId
+            )
+        } catch {
+            // Roll back any newly created JMAP subscriptions and new Worker channel so nothing leaks
+            // and the previous Keychain state remains intact for retry.
+            if !createdSubIds.isEmpty {
+                _ = try? await jmapClient.setPushSubscriptions(destroy: createdSubIds)
+            }
+            try? await deleteWorkerChannel(workerBaseURL: workerBaseURL, channelId: registerResp.channelId)
+            throw error
+        }
+
+        // Commit all new channel/subscription metadata to Keychain ONLY after activation succeeds,
+        // writing `lastRegisteredApnsToken` last.
         try keychain.setString(registerResp.deviceKey, forKey: PushKeychainKey.workerDeviceKey)
         try keychain.setString(registerResp.deviceId, forKey: PushKeychainKey.workerDeviceId)
         try keychain.setString(registerResp.channelId, forKey: PushKeychainKey.workerChannelId)
         try keychain.setString(alertUrl, forKey: PushKeychainKey.workerAlertURL)
         try keychain.setString(syncUrl, forKey: PushKeychainKey.workerSyncURL)
-        try keychain.setString(token, forKey: PushKeychainKey.apnsDeviceToken)
-        try keychain.setString(apnsEnvironment.rawValue, forKey: PushKeychainKey.apnsEnvironment)
-
-        // Step 3: Create both JMAP PushSubscriptions (alert = EmailDelivery, sync = Email + Mailbox).
-        let requestedExpires = configuration.now().addingTimeInterval(configuration.subscriptionLifetimeSeconds)
-        let createPayloads: [String: PushSubscriptionCreate] = [
-            "alert": PushSubscriptionCreate(
-                deviceClientId: clientId,
-                url: alertUrl,
-                keys: keyPair.pushKeys,
-                expires: requestedExpires,
-                types: ["EmailDelivery"]
-            ),
-            "sync": PushSubscriptionCreate(
-                deviceClientId: clientId,
-                url: syncUrl,
-                keys: keyPair.pushKeys,
-                expires: requestedExpires,
-                types: ["Email", "Mailbox"]
-            ),
-        ]
-
-        let setResp = try await jmapClient.setPushSubscriptions(create: createPayloads)
-        if let notCreated = setResp.notCreated, !notCreated.isEmpty {
-            let reason = notCreated.map { "\($0.key): \($0.value.type)" }.sorted().joined(separator: ", ")
-            throw PushRegistrationError.jmapSubscriptionCreateFailed(reason)
-        }
-        guard let alertCreated = setResp.created?["alert"],
-              let syncCreated = setResp.created?["sync"]
-        else {
-            throw PushRegistrationError.jmapSubscriptionCreateFailed("Missing created alert or sync subscription")
-        }
-
-        let alertSubId = alertCreated.id
-        let syncSubId = syncCreated.id
-        let alertExpiresAt = alertCreated.expires ?? requestedExpires
-        let syncExpiresAt = syncCreated.expires ?? requestedExpires
-
-        // Step 4: Poll GET /push/verification/:channelId and decrypt both PushVerification challenges locally.
-        let verificationCodes = try await pollAndDecryptVerifications(
-            workerBaseURL: workerBaseURL,
-            channelId: registerResp.channelId,
-            deviceId: registerResp.deviceId,
-            expectedSubscriptionIds: Set([alertSubId, syncSubId]),
-            keyPair: keyPair
-        )
-
-        guard let alertCode = verificationCodes[alertSubId],
-              let syncCode = verificationCodes[syncSubId]
-        else {
-            throw PushRegistrationError.verificationTimeout
-        }
-
-        // Step 5: Complete JMAP PushSubscription/set { verificationCode } for both subscriptions.
-        let verifySetResp = try await jmapClient.setPushSubscriptions(
-            update: [
-                alertSubId: .pushSubscriptionUpdate(verificationCode: alertCode),
-                syncSubId: .pushSubscriptionUpdate(verificationCode: syncCode),
-            ]
-        )
-        if let notUpdated = verifySetResp.notUpdated, !notUpdated.isEmpty {
-            let reason = notUpdated.map { "\($0.key): \($0.value.type)" }.sorted().joined(separator: ", ")
-            throw PushRegistrationError.jmapVerificationUpdateFailed(reason)
-        }
-
-        // Step 6: Activate the Worker channel (POST /push/activate) so real pushes now flow to APNs.
-        _ = try await postWorkerActivate(
-            workerBaseURL: workerBaseURL,
-            channelId: registerResp.channelId,
-            deviceId: registerResp.deviceId
-        )
-
         try keychain.setString(alertSubId, forKey: PushKeychainKey.jmapAlertSubscriptionId)
         try keychain.setString(syncSubId, forKey: PushKeychainKey.jmapSyncSubscriptionId)
+        try keychain.setString(apnsEnvironment.rawValue, forKey: PushKeychainKey.apnsEnvironment)
+        try keychain.setString(token, forKey: PushKeychainKey.apnsDeviceToken)
+        try keychain.setString(token, forKey: PushKeychainKey.lastRegisteredApnsToken)
 
         // Best-effort cleanup of superseded JMAP subscriptions & old Worker channel after rotation.
         let obsoleteSubIds = [previousAlertSubId, previousSyncSubId]
@@ -313,7 +435,10 @@ public actor PushSubscriptionManager {
         if !obsoleteSubIds.isEmpty {
             _ = try? await jmapClient.setPushSubscriptions(destroy: obsoleteSubIds)
         }
-        if let previousChannelId, !previousChannelId.isEmpty, previousChannelId != registerResp.channelId {
+        if let previousChannelId,
+           Self.isValidWorkerIdentifier(previousChannelId),
+           previousChannelId != registerResp.channelId
+        {
             try? await deleteWorkerChannel(workerBaseURL: workerBaseURL, channelId: previousChannelId)
         }
 
@@ -345,12 +470,36 @@ public actor PushSubscriptionManager {
         jmapClient: JMAPClient,
         apnsEnvironment: APNsEnvironment = .detectCurrent()
     ) async throws -> PushRenewalOutcome {
+        guard Self.isAllowedWorkerURL(workerBaseURL) else {
+            throw PushRegistrationError.insecureWorkerURL
+        }
+
+        // Wait for any in-flight registration to settle so launch/background renewal never races it.
+        if let existing = inFlightRegistration {
+            let result = try await existing.task.value
+            return .reRegistered(result)
+        }
+
+        // If the APNs token rotated since last successful registration, re-register immediately.
+        let currentToken = try? keychain.string(forKey: PushKeychainKey.apnsDeviceToken)
+        let lastRegisteredToken = try? keychain.string(forKey: PushKeychainKey.lastRegisteredApnsToken)
+        if let currentToken, !currentToken.isEmpty, currentToken != lastRegisteredToken {
+            let result = try await registerPush(
+                deviceTokenHex: currentToken,
+                workerBaseURL: workerBaseURL,
+                jmapClient: jmapClient,
+                apnsEnvironment: apnsEnvironment,
+                force: true
+            )
+            return .reRegistered(result)
+        }
+
         guard let alertSubId = try? keychain.string(forKey: PushKeychainKey.jmapAlertSubscriptionId),
               let syncSubId = try? keychain.string(forKey: PushKeychainKey.jmapSyncSubscriptionId),
               !alertSubId.isEmpty,
               !syncSubId.isEmpty
         else {
-            if let token = try? keychain.string(forKey: PushKeychainKey.apnsDeviceToken), !token.isEmpty {
+            if let token = currentToken, !token.isEmpty {
                 let result = try await registerPush(
                     deviceTokenHex: token,
                     workerBaseURL: workerBaseURL,
@@ -364,7 +513,7 @@ public actor PushSubscriptionManager {
         }
 
         let getResp = try await jmapClient.getPushSubscriptions(ids: [alertSubId, syncSubId])
-        let byId = Dictionary(uniqueKeysWithValues: getResp.list.map { ($0.id, $0) })
+        let byId = Dictionary(getResp.list.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
 
         guard let alertSub = byId[alertSubId], let syncSub = byId[syncSubId] else {
             // One or both subscriptions expired/disappeared on the JMAP server — re-register cleanly.
@@ -409,6 +558,8 @@ public actor PushSubscriptionManager {
                 )
                 return .reRegistered(result)
             }
+            let reason = notUpdated.map { "\($0.key): \($0.value.type)" }.sorted().joined(separator: ", ")
+            throw PushRegistrationError.renewalFailed(reason)
         }
 
         let finalAlertExp = updates[alertSubId] != nil ? newExpires : alertSub.expires
@@ -443,7 +594,11 @@ public actor PushSubscriptionManager {
             lastCheckedAt: now
         )
 
-        guard let workerBaseURL, let channelId, !channelId.isEmpty else {
+        guard let workerBaseURL,
+              Self.isAllowedWorkerURL(workerBaseURL),
+              let channelId,
+              Self.isValidWorkerIdentifier(channelId)
+        else {
             return health
         }
 
@@ -453,7 +608,7 @@ public actor PushSubscriptionManager {
            let syncSubId, !syncSubId.isEmpty
         {
             if let subResp = try? await jmapClient.getPushSubscriptions(ids: [alertSubId, syncSubId]) {
-                let byId = Dictionary(uniqueKeysWithValues: subResp.list.map { ($0.id, $0) })
+                let byId = Dictionary(subResp.list.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                 health.alertExpiresAt = byId[alertSubId]?.expires
                 health.syncExpiresAt = byId[syncSubId]?.expires
                 if byId[alertSubId] == nil { health.alertSubscriptionId = nil }
@@ -524,8 +679,9 @@ public actor PushSubscriptionManager {
             _ = try? await jmapClient.setPushSubscriptions(destroy: subIds)
         }
         if let workerBaseURL,
+           Self.isAllowedWorkerURL(workerBaseURL),
            let channelId = try? keychain.string(forKey: PushKeychainKey.workerChannelId),
-           !channelId.isEmpty
+           Self.isValidWorkerIdentifier(channelId)
         {
             try? await deleteWorkerChannel(workerBaseURL: workerBaseURL, channelId: channelId)
         }
@@ -536,6 +692,7 @@ public actor PushSubscriptionManager {
             PushKeychainKey.workerSyncURL,
             PushKeychainKey.jmapAlertSubscriptionId,
             PushKeychainKey.jmapSyncSubscriptionId,
+            PushKeychainKey.lastRegisteredApnsToken,
         ] {
             try? keychain.delete(forKey: key)
         }
@@ -543,64 +700,82 @@ public actor PushSubscriptionManager {
 
     // MARK: - Worker HTTP Primitives
 
+    private func executeWithAuthRetry<T>(
+        _ operation: () async throws -> T
+    ) async throws -> T {
+        do {
+            return try await operation()
+        } catch PushRegistrationError.workerHTTPFailure(let code, let message)
+            where code == 401 || code == 403
+        {
+            let shouldRetry = await authProvider.handleAuthFailure(statusCode: code, message: message)
+            guard shouldRetry else {
+                throw PushRegistrationError.workerHTTPFailure(statusCode: code, message: message)
+            }
+            return try await operation()
+        }
+    }
+
     private func postWorkerRegister(
         workerBaseURL: URL,
         preferredDeviceId: String,
         deviceTokenHex: String,
         apnsEnvironment: APNsEnvironment
     ) async throws -> WorkerRegisterResponse {
-        let path = "/push/register"
-        let url = Self.endpointURL(base: workerBaseURL, path: path)
+        try await executeWithAuthRetry {
+            let path = "/push/register"
+            let url = Self.endpointURL(base: workerBaseURL, path: path)
 
-        // Note: In App Attest mode, authProvider may supply the server-bound attested deviceId.
-        // We compute auth headers against the exact JSON bytes we transmit.
-        let initialBody = try encoder.encode(
-            WorkerRegisterRequest(
-                deviceId: preferredDeviceId,
-                deviceToken: deviceTokenHex,
-                apnsEnvironment: apnsEnvironment,
-                channelType: "dual"
-            )
-        )
-        var auth = try await authProvider.authHeaders(
-            for: "POST",
-            pathAndQuery: path,
-            rawBody: initialBody,
-            workerBaseURL: workerBaseURL,
-            urlSession: urlSession
-        )
-
-        var bodyToSend = initialBody
-        if let attestedDeviceId = auth.attestedDeviceId, attestedDeviceId != preferredDeviceId {
-            // Re-encode with the server-assigned attested deviceId and re-sign assertion for exact body hash.
-            bodyToSend = try encoder.encode(
+            // Note: In App Attest mode, authProvider may supply the server-bound attested deviceId.
+            // We compute auth headers against the exact JSON bytes we transmit.
+            let initialBody = try encoder.encode(
                 WorkerRegisterRequest(
-                    deviceId: attestedDeviceId,
+                    deviceId: preferredDeviceId,
                     deviceToken: deviceTokenHex,
                     apnsEnvironment: apnsEnvironment,
                     channelType: "dual"
                 )
             )
-            auth = try await authProvider.authHeaders(
+            var auth = try await authProvider.authHeaders(
                 for: "POST",
                 pathAndQuery: path,
-                rawBody: bodyToSend,
+                rawBody: initialBody,
                 workerBaseURL: workerBaseURL,
                 urlSession: urlSession
             )
-        }
 
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        for (header, value) in auth.headers {
-            request.setValue(value, forHTTPHeaderField: header)
-        }
-        request.httpBody = bodyToSend
+            var bodyToSend = initialBody
+            if let attestedDeviceId = auth.attestedDeviceId, attestedDeviceId != preferredDeviceId {
+                // Re-encode with the server-assigned attested deviceId and re-sign assertion for exact body hash.
+                bodyToSend = try encoder.encode(
+                    WorkerRegisterRequest(
+                        deviceId: attestedDeviceId,
+                        deviceToken: deviceTokenHex,
+                        apnsEnvironment: apnsEnvironment,
+                        channelType: "dual"
+                    )
+                )
+                auth = try await authProvider.authHeaders(
+                    for: "POST",
+                    pathAndQuery: path,
+                    rawBody: bodyToSend,
+                    workerBaseURL: workerBaseURL,
+                    urlSession: urlSession
+                )
+            }
 
-        let (data, response) = try await urlSession.data(for: request)
-        try Self.validateHTTP(response: response, data: data)
-        return try decoder.decode(WorkerRegisterResponse.self, from: data)
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            for (header, value) in auth.headers {
+                request.setValue(value, forHTTPHeaderField: header)
+            }
+            request.httpBody = bodyToSend
+
+            let (data, response) = try await urlSession.data(for: request)
+            try Self.validateHTTP(response: response, data: data)
+            return try decoder.decode(WorkerRegisterResponse.self, from: data)
+        }
     }
 
     private func pollAndDecryptVerifications(
@@ -610,6 +785,13 @@ public actor PushSubscriptionManager {
         expectedSubscriptionIds: Set<String>,
         keyPair: RFC8291KeyPair
     ) async throws -> [String: String] {
+        guard Self.isValidWorkerIdentifier(channelId) else {
+            throw PushRegistrationError.invalidWorkerIdentifier("channelId")
+        }
+        guard Self.isValidWorkerIdentifier(deviceId) else {
+            throw PushRegistrationError.invalidWorkerIdentifier("deviceId")
+        }
+
         var resolvedCodes: [String: String] = [:]
         let path = "/push/verification/\(channelId)"
         let url = Self.endpointURL(base: workerBaseURL, path: path)
@@ -617,43 +799,44 @@ public actor PushSubscriptionManager {
         for attempt in 0..<configuration.verificationPollMaxAttempts {
             try Task.checkCancellation()
 
-            let auth = try await authProvider.authHeaders(
-                for: "GET",
-                pathAndQuery: path,
-                rawBody: nil,
-                workerBaseURL: workerBaseURL,
-                urlSession: urlSession
-            )
+            let pollResp: WorkerVerificationPollResponse = try await executeWithAuthRetry {
+                let auth = try await authProvider.authHeaders(
+                    for: "GET",
+                    pathAndQuery: path,
+                    rawBody: nil,
+                    workerBaseURL: workerBaseURL,
+                    urlSession: urlSession
+                )
 
-            var request = URLRequest(url: url)
-            request.httpMethod = "GET"
-            request.setValue(deviceId, forHTTPHeaderField: "X-Device-Id")
-            for (header, value) in auth.headers {
-                request.setValue(value, forHTTPHeaderField: header)
+                var request = URLRequest(url: url)
+                request.httpMethod = "GET"
+                request.setValue(deviceId, forHTTPHeaderField: "X-Device-Id")
+                for (header, value) in auth.headers {
+                    request.setValue(value, forHTTPHeaderField: header)
+                }
+
+                let (data, response) = try await urlSession.data(for: request)
+                try Self.validateHTTP(response: response, data: data)
+                return try decoder.decode(WorkerVerificationPollResponse.self, from: data)
             }
-
-            let (data, response) = try await urlSession.data(for: request)
-            try Self.validateHTTP(response: response, data: data)
-            let pollResp = try decoder.decode(WorkerVerificationPollResponse.self, from: data)
 
             var candidates = pollResp.verifications
             if let alert = pollResp.alert { candidates.append(alert) }
             if let sync = pollResp.sync { candidates.append(sync) }
 
             for item in candidates {
-                let decrypted: Data
-                do {
-                    decrypted = try RFC8291Crypto.decrypt(
-                        encodedPayload: item.ciphertextBase64,
-                        keyPair: keyPair
-                    )
-                } catch {
-                    throw PushRegistrationError.verificationDecryptionFailed(error.localizedDescription)
+                // Skip undecryptable stale/forged buffered candidates instead of aborting registration.
+                guard let decrypted = try? RFC8291Crypto.decrypt(
+                    encodedPayload: item.ciphertextBase64,
+                    keyPair: keyPair
+                ) else {
+                    continue
                 }
 
                 guard let verification = try? decoder.decode(JMAPPushVerificationPayload.self, from: decrypted),
                       verification.type == "PushVerification",
                       expectedSubscriptionIds.contains(verification.pushSubscriptionId),
+                      resolvedCodes[verification.pushSubscriptionId] == nil,
                       !verification.verificationCode.isEmpty
                 else {
                     continue
@@ -678,28 +861,37 @@ public actor PushSubscriptionManager {
         channelId: String,
         deviceId: String
     ) async throws -> WorkerActivateResponse {
-        let path = "/push/activate"
-        let url = Self.endpointURL(base: workerBaseURL, path: path)
-        let body = try encoder.encode(WorkerActivateRequest(channelId: channelId, deviceId: deviceId))
-        let auth = try await authProvider.authHeaders(
-            for: "POST",
-            pathAndQuery: path,
-            rawBody: body,
-            workerBaseURL: workerBaseURL,
-            urlSession: urlSession
-        )
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        for (header, value) in auth.headers {
-            request.setValue(value, forHTTPHeaderField: header)
+        guard Self.isValidWorkerIdentifier(channelId) else {
+            throw PushRegistrationError.invalidWorkerIdentifier("channelId")
         }
-        request.httpBody = body
+        guard Self.isValidWorkerIdentifier(deviceId) else {
+            throw PushRegistrationError.invalidWorkerIdentifier("deviceId")
+        }
 
-        let (data, response) = try await urlSession.data(for: request)
-        try Self.validateHTTP(response: response, data: data)
-        return try decoder.decode(WorkerActivateResponse.self, from: data)
+        return try await executeWithAuthRetry {
+            let path = "/push/activate"
+            let url = Self.endpointURL(base: workerBaseURL, path: path)
+            let body = try encoder.encode(WorkerActivateRequest(channelId: channelId, deviceId: deviceId))
+            let auth = try await authProvider.authHeaders(
+                for: "POST",
+                pathAndQuery: path,
+                rawBody: body,
+                workerBaseURL: workerBaseURL,
+                urlSession: urlSession
+            )
+
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            for (header, value) in auth.headers {
+                request.setValue(value, forHTTPHeaderField: header)
+            }
+            request.httpBody = body
+
+            let (data, response) = try await urlSession.data(for: request)
+            try Self.validateHTTP(response: response, data: data)
+            return try decoder.decode(WorkerActivateResponse.self, from: data)
+        }
     }
 
     private func getWorkerStatus(
@@ -707,69 +899,84 @@ public actor PushSubscriptionManager {
         channelId: String,
         deviceId: String?
     ) async throws -> WorkerChannelStatusResponse {
-        let path = "/push/status/\(channelId)"
-        let url = Self.endpointURL(base: workerBaseURL, path: path)
-        let auth = try await authProvider.authHeaders(
-            for: "GET",
-            pathAndQuery: path,
-            rawBody: nil,
-            workerBaseURL: workerBaseURL,
-            urlSession: urlSession
-        )
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        if let deviceId, !deviceId.isEmpty {
-            request.setValue(deviceId, forHTTPHeaderField: "X-Device-Id")
+        guard Self.isValidWorkerIdentifier(channelId) else {
+            throw PushRegistrationError.invalidWorkerIdentifier("channelId")
         }
-        for (header, value) in auth.headers {
-            request.setValue(value, forHTTPHeaderField: header)
+        if let deviceId, !deviceId.isEmpty, !Self.isValidWorkerIdentifier(deviceId) {
+            throw PushRegistrationError.invalidWorkerIdentifier("deviceId")
         }
 
-        let (data, response) = try await urlSession.data(for: request)
-        if let http = response as? HTTPURLResponse, http.statusCode == 404 {
-            return WorkerChannelStatusResponse(
-                exists: false,
-                channelId: channelId,
-                state: nil,
-                channelType: nil,
-                apnsEnvironment: nil,
-                createdAt: nil,
-                activatedAt: nil,
-                sentAlertCount: nil,
-                sentSyncCount: nil,
-                lastAlertAt: nil,
-                lastSyncAt: nil,
-                pendingSyncCount: nil,
-                bufferedVerificationCount: nil,
-                lastApnsStatus: nil,
-                lastApnsReason: nil,
-                backoffUntil: nil
+        return try await executeWithAuthRetry {
+            let path = "/push/status/\(channelId)"
+            let url = Self.endpointURL(base: workerBaseURL, path: path)
+            let auth = try await authProvider.authHeaders(
+                for: "GET",
+                pathAndQuery: path,
+                rawBody: nil,
+                workerBaseURL: workerBaseURL,
+                urlSession: urlSession
             )
+
+            var request = URLRequest(url: url)
+            request.httpMethod = "GET"
+            if let deviceId, !deviceId.isEmpty {
+                request.setValue(deviceId, forHTTPHeaderField: "X-Device-Id")
+            }
+            for (header, value) in auth.headers {
+                request.setValue(value, forHTTPHeaderField: header)
+            }
+
+            let (data, response) = try await urlSession.data(for: request)
+            if let http = response as? HTTPURLResponse, http.statusCode == 404 {
+                return WorkerChannelStatusResponse(
+                    exists: false,
+                    channelId: channelId,
+                    state: nil,
+                    channelType: nil,
+                    apnsEnvironment: nil,
+                    createdAt: nil,
+                    activatedAt: nil,
+                    sentAlertCount: nil,
+                    sentSyncCount: nil,
+                    lastAlertAt: nil,
+                    lastSyncAt: nil,
+                    pendingSyncCount: nil,
+                    bufferedVerificationCount: nil,
+                    lastApnsStatus: nil,
+                    lastApnsReason: nil,
+                    backoffUntil: nil
+                )
+            }
+            try Self.validateHTTP(response: response, data: data)
+            return try decoder.decode(WorkerChannelStatusResponse.self, from: data)
         }
-        try Self.validateHTTP(response: response, data: data)
-        return try decoder.decode(WorkerChannelStatusResponse.self, from: data)
     }
 
     private func deleteWorkerChannel(workerBaseURL: URL, channelId: String) async throws {
-        let path = "/push/channel/\(channelId)"
-        let url = Self.endpointURL(base: workerBaseURL, path: path)
-        let auth = try await authProvider.authHeaders(
-            for: "DELETE",
-            pathAndQuery: path,
-            rawBody: nil,
-            workerBaseURL: workerBaseURL,
-            urlSession: urlSession
-        )
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "DELETE"
-        for (header, value) in auth.headers {
-            request.setValue(value, forHTTPHeaderField: header)
+        guard Self.isValidWorkerIdentifier(channelId) else {
+            throw PushRegistrationError.invalidWorkerIdentifier("channelId")
         }
 
-        let (data, response) = try await urlSession.data(for: request)
-        try Self.validateHTTP(response: response, data: data)
+        try await executeWithAuthRetry {
+            let path = "/push/channel/\(channelId)"
+            let url = Self.endpointURL(base: workerBaseURL, path: path)
+            let auth = try await authProvider.authHeaders(
+                for: "DELETE",
+                pathAndQuery: path,
+                rawBody: nil,
+                workerBaseURL: workerBaseURL,
+                urlSession: urlSession
+            )
+
+            var request = URLRequest(url: url)
+            request.httpMethod = "DELETE"
+            for (header, value) in auth.headers {
+                request.setValue(value, forHTTPHeaderField: header)
+            }
+
+            let (data, response) = try await urlSession.data(for: request)
+            try Self.validateHTTP(response: response, data: data)
+        }
     }
 
     private static func endpointURL(base: URL, path: String) -> URL {
@@ -797,6 +1004,38 @@ public actor PushSubscriptionManager {
             }
             throw PushRegistrationError.workerHTTPFailure(statusCode: http.statusCode, message: bodyMessage)
         }
+    }
+
+    /// Validates Worker `channelId` / `deviceId` strictly against `^[A-Za-z0-9_-]{1,128}$`
+    /// to prevent path traversal (`../`) or URL manipulation before interpolation or persistence.
+    public static func isValidWorkerIdentifier(_ value: String) -> Bool {
+        let count = value.unicodeScalars.count
+        guard count >= 1 && count <= 128 else { return false }
+        return value.unicodeScalars.allSatisfy { scalar in
+            (scalar >= "A" && scalar <= "Z") ||
+            (scalar >= "a" && scalar <= "z") ||
+            (scalar >= "0" && scalar <= "9") ||
+            scalar == "_" ||
+            scalar == "-"
+        }
+    }
+
+    private static func isAllowedWorkerURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(),
+              let host = url.host?.lowercased(),
+              !host.isEmpty
+        else {
+            return false
+        }
+        if scheme == "https" {
+            return true
+        }
+        #if DEBUG
+        if scheme == "http" && (host == "127.0.0.1" || host == "localhost" || host == "::1") {
+            return true
+        }
+        #endif
+        return false
     }
 
     private static func isValidHexDeviceToken(_ token: String) -> Bool {

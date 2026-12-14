@@ -4,6 +4,7 @@ import HTMLRendering
 import JMAPClient
 import Network
 import Observation
+import OSLog
 import Storage
 import SwiftUI
 import SyncEngine
@@ -63,6 +64,10 @@ public final class AppEnvironment {
     public private(set) var isAuthenticated: Bool = false
     public private(set) var isConnecting: Bool = false
     public private(set) var authErrorMessage: String?
+    /// Non-nil in Release builds if opening the shared App Group database failed (surfaces fatal error UI instead of silent in-memory fallback).
+    public private(set) var fatalStorageErrorMessage: String?
+    /// Non-nil if compiling the WebKit default-deny content rule list failed.
+    public private(set) var contentRuleErrorMessage: String?
 
     public private(set) var isOffline: Bool = false
     public private(set) var queuedOutboxCount: Int = 0
@@ -71,10 +76,16 @@ public final class AppEnvironment {
     public private(set) var lastSuccessfulNSEWriteAt: Date?
     public private(set) var dbChangeRevision: Int = 0
 
+    private static let logger = Logger(subsystem: "com.davidsansome.fastermail", category: "AppEnvironment")
+
     private var hasStarted = false
+    private var isInBackground = false
     private var darwinToken: DarwinNotificationToken?
     private var metricsObservationCancellable: AnyDatabaseCancellable?
     private var backgroundSyncTask: Task<Void, Never>?
+    private var lifecycleTask: Task<Void, Never>?
+    private var contentRuleTask: Task<Void, Never>?
+    private var contentRuleGeneration: UInt64 = 0
     private var pathMonitor: NWPathMonitor?
     private let pathMonitorQueue = DispatchQueue(
         label: "com.davidsansome.fastermail.network-monitor",
@@ -89,7 +100,8 @@ public final class AppEnvironment {
         settings: AppSettings? = nil,
         router: AppRouter? = nil,
         launchConfiguration: LaunchConfiguration = .fromProcessInfo(),
-        pushCoordinator: PushAndBackgroundCoordinator? = nil
+        pushCoordinator: PushAndBackgroundCoordinator? = nil,
+        fatalStorageErrorMessage: String? = nil
     ) {
         self.database = database
         self.keychain = keychain
@@ -99,6 +111,7 @@ public final class AppEnvironment {
         self.router = router ?? AppRouter()
         self.launchConfiguration = launchConfiguration
         self.pushCoordinator = pushCoordinator ?? PushAndBackgroundCoordinator()
+        self.fatalStorageErrorMessage = fatalStorageErrorMessage
     }
 
     /// Creates the default production/simulator environment backed by the App Group container.
@@ -114,7 +127,7 @@ public final class AppEnvironment {
         }
         #endif
 
-        let database = Self.openDefaultDatabase()
+        let (database, storageError) = Self.openDefaultDatabase()
         let keychain = Self.makeResilientKeychain()
         let cache = Self.openDefaultAttachmentCache(maxBytes: settings.attachmentCacheLimitBytes)
 
@@ -124,7 +137,8 @@ public final class AppEnvironment {
             attachmentCache: cache,
             settings: settings,
             router: AppRouter(),
-            launchConfiguration: launchConfiguration
+            launchConfiguration: launchConfiguration,
+            fatalStorageErrorMessage: storageError
         )
         env.pushCoordinator.configure(environment: env)
         return env
@@ -220,10 +234,18 @@ public final class AppEnvironment {
         }
     }
 
-    /// Signs out of the current account, stops live SSE, and clears stored Keychain credentials.
+    /// Signs out of the current account, unregisters Push subscriptions & Worker channel BEFORE
+    /// stopping live SSE and wiping Keychain credentials.
     public func signOut() async {
-        backgroundSyncTask?.cancel()
+        // 1. Tear down JMAP PushSubscriptions and Worker channel BEFORE wiping Keychain / JMAP client.
+        await pushCoordinator.unregisterPushOnSignOut()
+
+        // 2. Cancel and await any in-flight sync so it cannot race sign-out teardown.
+        let activeSync = backgroundSyncTask
         backgroundSyncTask = nil
+        activeSync?.cancel()
+        await activeSync?.value
+
         metricsObservationCancellable?.cancel()
         metricsObservationCancellable = nil
 
@@ -231,7 +253,9 @@ public final class AppEnvironment {
             await engine.stopListening()
         }
 
+        // 3. Wipe Keychain credentials and clear cached proxy key.
         try? keychain.deleteAll()
+        settings.deviceProxyKey = ""
 
         jmapClient = nil
         syncEngine = nil
@@ -247,26 +271,89 @@ public final class AppEnvironment {
         router.selectedDestination = nil
         router.selectedThreadID = nil
         router.composeContext = nil
+        router.pendingMailtoContext = nil
         router.presentedAttachment = nil
         router.activeUndoBanner = nil
     }
 
+    /// Handles incoming deep-link URLs (`mailto:`) while respecting authentication state.
+    @discardableResult
+    public func handleIncomingURL(_ url: URL) -> Bool {
+        router.handleURL(url, isAuthenticated: isAuthenticated)
+    }
+
+    #if canImport(UIKit)
+    @MainActor
+    private final class SceneBackgroundTaskHolder {
+        var taskId: UIBackgroundTaskIdentifier = .invalid
+
+        func endIfNeeded() {
+            guard taskId != .invalid else { return }
+            let idToEnd = taskId
+            taskId = .invalid
+            UIApplication.shared.endBackgroundTask(idToEnd)
+        }
+    }
+    #endif
+
     /// Handles SwiftUI `scenePhase` transitions so SQLite WAL/SHM locks are released cleanly in background
-    /// (preventing `0xdead10cc` termination) and resumed immediately on foreground return.
+    /// (preventing `0xdead10cc` termination) and resumed immediately on foreground return without racing
+    /// in-flight `stopListening()` or background sync writes.
     public func handleScenePhaseChange(_ phase: ScenePhase) {
         switch phase {
         case .background:
-            Task { [weak self] in
-                await self?.syncEngine?.stopListening()
+            isInBackground = true
+            let previousTask = lifecycleTask
+
+            #if canImport(UIKit)
+            let bgHolder = SceneBackgroundTaskHolder()
+            bgHolder.taskId = UIApplication.shared.beginBackgroundTask(withName: "FastermailSceneBackground") { [weak self] in
+                Task { @MainActor in
+                    self?.backgroundSyncTask?.cancel()
+                    if self?.isInBackground == true {
+                        self?.database.suspend()
+                    }
+                    bgHolder.endIfNeeded()
+                }
             }
-            database.suspend()
-            pushCoordinator.scheduleBackgroundWork()
+            #endif
+
+            lifecycleTask = Task { @MainActor [weak self] in
+                #if canImport(UIKit)
+                defer { bgHolder.endIfNeeded() }
+                #endif
+                await previousTask?.value
+                guard let self else { return }
+
+                // Cancel and await in-flight sync + SSE before suspending SQLite.
+                let syncTask = self.backgroundSyncTask
+                self.backgroundSyncTask = nil
+                syncTask?.cancel()
+                await syncTask?.value
+
+                await self.syncEngine?.stopListening()
+
+                // Only suspend if we are STILL in background (user didn't foreground mid-teardown).
+                guard self.isInBackground else { return }
+                self.database.suspend()
+                self.pushCoordinator.scheduleBackgroundWork()
+            }
+
         case .active:
-            database.resume()
-            if isAuthenticated {
-                refreshLocalMetrics()
-                kickOffBackgroundSync(runBootstrap: false)
+            isInBackground = false
+            let previousTask = lifecycleTask
+            lifecycleTask = Task { @MainActor [weak self] in
+                // Wait for any in-flight `.background` teardown to finish cleanly before resuming DB/SSE.
+                await previousTask?.value
+                guard let self, !self.isInBackground else { return }
+
+                self.database.resume()
+                if self.isAuthenticated {
+                    self.refreshLocalMetrics()
+                    self.kickOffBackgroundSync(runBootstrap: false)
+                }
             }
+
         case .inactive:
             break
         @unknown default:
@@ -288,14 +375,40 @@ public final class AppEnvironment {
     }
 
     /// Rebuilds and applies the default-deny `WKContentRuleList` to `webViewPool`.
+    /// Serialized via a single owned `contentRuleTask` + monotonic generation counter so latest-wins
+    /// even when multiple rapid edits/toggles trigger concurrent compiles.
     public func reconfigureContentRuleList() async {
+        contentRuleGeneration &+= 1
+        let generation = contentRuleGeneration
+        contentRuleTask?.cancel()
+
+        let proxyURL = settings.imageProxyEnabled ? settings.workerBaseURL : nil
+        let allowProxiedImages = settings.loadRemoteImagesAutomatically && settings.imageProxyEnabled
         let builder = ContentRuleListBuilder(
-            proxyBaseURL: settings.imageProxyEnabled ? settings.workerBaseURL : nil,
-            allowProxiedImages: settings.loadRemoteImagesAutomatically && settings.imageProxyEnabled
+            proxyBaseURL: proxyURL,
+            allowProxiedImages: allowProxiedImages
         )
-        if let ruleList = try? await builder.compile() {
-            webViewPool.updateContentRuleList(ruleList)
+
+        let task = Task { @MainActor [weak self] in
+            do {
+                let ruleList = try await builder.compile()
+                guard let self, !Task.isCancelled, self.contentRuleGeneration == generation else {
+                    return
+                }
+                self.webViewPool.updateContentRuleList(ruleList)
+                self.contentRuleErrorMessage = nil
+            } catch is CancellationError {
+                return
+            } catch {
+                guard let self, !Task.isCancelled, self.contentRuleGeneration == generation else {
+                    return
+                }
+                Self.logger.error("Failed to compile WKContentRuleList: \(error.localizedDescription, privacy: .public)")
+                self.contentRuleErrorMessage = error.localizedDescription
+            }
         }
+        contentRuleTask = task
+        await task.value
     }
 
     /// Refreshes Inbox unread count, pending outbox count, NSE timestamp, and default destination from SQLite.
@@ -462,6 +575,7 @@ public final class AppEnvironment {
         self.isAuthenticated = true
         refreshLocalMetrics()
         startMetricsObservation(for: accountId)
+        router.promotePendingMailtoIfPossible(isAuthenticated: true)
     }
 
     private func persistAccountAndCredentials(
@@ -479,10 +593,12 @@ public final class AppEnvironment {
         try keychain.setString(displayName, forKey: CredentialKey.accountDisplayName)
 
         let now = Date().timeIntervalSince1970
-        let mode: MailboxMode = (session.mailCapability(for: accountId)?.maxMailboxesPerEmail == 1)
+        let detectedMode: MailboxMode = (session.mailCapability(for: accountId)?.maxMailboxesPerEmail == 1)
             ? .folders
             : .labels
-        settings.mailboxMode = mode
+        // Respect any manual user override of mailboxMode on reconnect.
+        settings.applyDetectedMailboxMode(detectedMode)
+        let effectiveMode = settings.mailboxMode
 
         let record = AccountRecord(
             accountId: accountId,
@@ -496,7 +612,7 @@ public final class AppEnvironment {
             eventSourceUrl: session.eventSourceUrl,
             capabilitiesJson: StorageJSON.encode(session.capabilities),
             limitsJson: StorageJSON.encode(session.coreCapability),
-            mailboxMode: mode.rawValue,
+            mailboxMode: effectiveMode.rawValue,
             createdAt: now,
             updatedAt: now
         )
@@ -533,6 +649,7 @@ public final class AppEnvironment {
         } catch is CancellationError {
             return
         } catch {
+            guard !Task.isCancelled else { return }
             syncStatus = isOffline ? .offline : .failed(error.localizedDescription)
         }
     }
@@ -548,6 +665,7 @@ public final class AppEnvironment {
         } catch is CancellationError {
             return
         } catch {
+            guard !Task.isCancelled else { return }
             syncStatus = isOffline ? .offline : .failed(error.localizedDescription)
         }
     }
@@ -635,20 +753,28 @@ public final class AppEnvironment {
 
     // MARK: - Resilient Storage Helpers
 
-    private static func openDefaultDatabase() -> AppGroupDatabase {
-        if let db = try? AppGroupDatabase.openMainApp() {
-            return db
+    private static func openDefaultDatabase() -> (AppGroupDatabase, String?) {
+        do {
+            return (try AppGroupDatabase.openMainApp(), nil)
+        } catch {
+            #if DEBUG
+            logger.warning("App Group DB open failed in DEBUG (\(error.localizedDescription, privacy: .public)); falling back to Application Support / in-memory.")
+            let fallbackDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? FileManager.default.temporaryDirectory
+            let fallbackURL = fallbackDir
+                .appendingPathComponent("Fastermail", isDirectory: true)
+                .appendingPathComponent(StorageConstants.databaseFileName)
+            if let db = try? AppGroupDatabase.openMainApp(at: fallbackURL) {
+                return (db, nil)
+            }
+            return (try! AppGroupDatabase.openInMemory(), nil)
+            #else
+            logger.fault("Failed to open shared App Group database in Release: \(error.localizedDescription, privacy: .public)")
+            let message = "Unable to open the shared mail database (\(error.localizedDescription)). Please restart the app or verify available storage."
+            // Surface fatal error screen in FastermailApp rather than silently presenting an empty in-memory mailbox.
+            return (try! AppGroupDatabase.openInMemory(), message)
+            #endif
         }
-        let fallbackDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let fallbackURL = fallbackDir
-            .appendingPathComponent("Fastermail", isDirectory: true)
-            .appendingPathComponent(StorageConstants.databaseFileName)
-        if let db = try? AppGroupDatabase.openMainApp(at: fallbackURL) {
-            return db
-        }
-        // Final fail-safe for sandboxless previews/tests.
-        return try! AppGroupDatabase.openInMemory()
     }
 
     private static func openDefaultAttachmentCache(maxBytes: Int64) -> AttachmentDiskCache {
@@ -670,15 +796,20 @@ public final class AppEnvironment {
 
     private static func makeResilientKeychain() -> any KeychainStoring {
         let shared = SharedKeychain()
+        #if DEBUG
         // Probe shared access group; unsigned simulator runs may return errSecMissingEntitlement (-34018).
         do {
             _ = try shared.data(forKey: "__probe__")
             return shared
         } catch StorageError.keychainError(status: -34018) {
+            logger.warning("Shared Keychain access group unavailable (-34018) in DEBUG; falling back to app-private Keychain.")
             return SharedKeychain(accessGroup: nil)
         } catch {
             return shared
         }
+        #else
+        return shared
+        #endif
     }
 
     #if DEBUG

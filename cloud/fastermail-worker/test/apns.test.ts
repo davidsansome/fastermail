@@ -262,20 +262,41 @@ describe("ApnsTokenDO & APNs Sender", () => {
     expect(seenAuths[0]).not.toBe(seenAuths[1]);
   });
 
-  it("truncates oversized ciphertext in alert payload to stay within APNs 4096-byte limit", async () => {
+  it("rejects oversized ciphertext exceeding APNs 4096-byte limit instead of emitting truncated flag", async () => {
     const hugeCiphertext = "A".repeat(6000);
     const payloadStr = await buildAlertApnsPayload({
       channelId: "chan_1234567890abcdef123456",
       ciphertextBase64: hugeCiphertext,
     });
-    expect(utf8Encode(payloadStr).byteLength).toBeLessThanOrEqual(
+    expect(payloadStr).toBeNull();
+
+    const mockFetch = vi.fn<typeof fetch>();
+    const { env } = createTestEnv({ apnsPrivateKeyPem: keyPair.pkcs8Pem });
+    const res = await sendAlertPush(
+      env,
+      {
+        channelId: "chan_1234567890abcdef123456",
+        deviceToken: "a".repeat(64),
+        apnsEnvironment: "production",
+        ciphertextBase64: hugeCiphertext,
+      },
+      mockFetch,
+    );
+    expect(res).toEqual({
+      ok: false,
+      status: 413,
+      reason: "PayloadTooLarge",
+    });
+    expect(mockFetch).not.toHaveBeenCalled();
+
+    const normalPayload = await buildAlertApnsPayload({
+      channelId: "chan_1234567890abcdef123456",
+      ciphertextBase64: "ZW5jcnlwdGVkLXBheWxvYWQtMQ==",
+    });
+    expect(normalPayload).not.toBeNull();
+    expect(utf8Encode(normalPayload!).byteLength).toBeLessThanOrEqual(
       MAX_APNS_PAYLOAD_BYTES,
     );
-    const parsed = JSON.parse(payloadStr) as {
-      fm: { truncated?: boolean; ciphertext?: string };
-    };
-    expect(parsed.fm.truncated).toBe(true);
-    expect(parsed.fm.ciphertext).toBeUndefined();
 
     const syncPayload = JSON.parse(await buildSyncApnsPayload("chan_1")) as {
       aps: Record<string, unknown>;

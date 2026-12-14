@@ -17,6 +17,7 @@ public enum PushKeychainKey: Sendable {
     public static let jmapAlertSubscriptionId = "push.jmap.alertSubscriptionId"
     public static let jmapSyncSubscriptionId = "push.jmap.syncSubscriptionId"
     public static let apnsDeviceToken = "push.apns.deviceToken"
+    public static let lastRegisteredApnsToken = "push.apns.lastRegisteredToken"
     public static let apnsEnvironment = "push.apns.environment"
     public static let appAttestKeyId = "push.appAttest.keyId"
     public static let appAttestVerified = "push.appAttest.verified"
@@ -29,6 +30,7 @@ public enum RFC8291CryptoError: Error, Equatable, Sendable, LocalizedError {
     case invalidAuthSecret
     case invalidBase64
     case payloadTooShort
+    case payloadTooLarge
     case invalidRecordSize(UInt32)
     case invalidKeyIDLength(Int)
     case decryptionFailed
@@ -47,6 +49,8 @@ public enum RFC8291CryptoError: Error, Equatable, Sendable, LocalizedError {
             return "Invalid base64 or base64url encoded payload."
         case .payloadTooShort:
             return "RFC 8291 payload is truncated."
+        case .payloadTooLarge:
+            return "RFC 8291 payload exceeds the 4200-byte maximum."
         case .invalidRecordSize(let rs):
             return "Invalid RFC 8188 record size (\(rs); minimum is 18)."
         case .invalidKeyIDLength(let len):
@@ -112,6 +116,12 @@ public struct RFC8291KeyPair: Equatable, Sendable {
         self.authSecret = authSecret
     }
 
+    fileprivate init(validatedPrivateKeyData: Data, publicKeyData: Data, authSecret: Data) {
+        self.privateKeyData = validatedPrivateKeyData
+        self.publicKeyData = publicKeyData
+        self.authSecret = authSecret
+    }
+
     /// Unpadded base64url-encoded 65-byte uncompressed P-256 public key for JMAP `PushSubscription.keys.p256dh`.
     public var p256dhBase64URL: String {
         RFC8291Base64.encodeURL(publicKeyData)
@@ -137,6 +147,10 @@ public struct RFC8291KeyPair: Equatable, Sendable {
 /// - `NONCE = HKDF-SHA256(salt: header_salt, ikm: IKM, info: "Content-Encoding: nonce\0", L: 12)`
 /// - AES-128-GCM with RFC 8188 record framing (`0x01` intermediate, `0x02` final + optional `0x00` padding).
 public enum RFC8291Crypto: Sendable {
+    public static let maxPayloadBytes = 4200
+    /// Maximum Base64/Base64URL character length corresponding to `maxPayloadBytes` (+ padding).
+    private static let maxEncodedPayloadLength = ((maxPayloadBytes + 2) / 3) * 4 + 4
+
     private static let saltLength = 16
     private static let recordSizeOffset = 16
     private static let keyIDLengthOffset = 20
@@ -151,12 +165,15 @@ public enum RFC8291Crypto: Sendable {
 
     // MARK: - Key Generation & Shared Keychain Persistence
 
-    /// Generates a fresh P-256 ECDH keypair and 16-byte random auth secret.
+    /// Generates a fresh P-256 ECDH keypair and 16-byte CSPRNG auth secret via `SymmetricKey(size: .bits128)`.
     public static func generateKeyPair() -> RFC8291KeyPair {
         let privateKey = P256.KeyAgreement.PrivateKey()
-        let authSecret = randomBytes(count: 16)
-        // Freshly generated P-256 raw key and 16-byte auth secret always satisfy invariants.
-        return try! RFC8291KeyPair(privateKeyData: privateKey.rawRepresentation, authSecret: authSecret)
+        let authSecret = SymmetricKey(size: .bits128).withUnsafeBytes { Data($0) }
+        return RFC8291KeyPair(
+            validatedPrivateKeyData: privateKey.rawRepresentation,
+            publicKeyData: privateKey.publicKey.x963Representation,
+            authSecret: authSecret
+        )
     }
 
     /// Loads an existing RFC 8291 keypair from the shared Keychain, or generates and persists a new one.
@@ -189,7 +206,11 @@ public enum RFC8291Crypto: Sendable {
 
     /// Decrypts a Base64 or Base64URL encoded RFC 8291 (`aes128gcm`) payload.
     public static func decrypt(encodedPayload: String, keyPair: RFC8291KeyPair) throws -> Data {
-        guard let rawPayload = RFC8291Base64.decodeFlexible(encodedPayload) else {
+        let trimmed = encodedPayload.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count <= maxEncodedPayloadLength else {
+            throw RFC8291CryptoError.payloadTooLarge
+        }
+        guard let rawPayload = RFC8291Base64.decodeFlexible(trimmed) else {
             throw RFC8291CryptoError.invalidBase64
         }
         return try decrypt(payload: rawPayload, keyPair: keyPair)
@@ -215,6 +236,11 @@ public enum RFC8291Crypto: Sendable {
         }
         guard let uaPrivateKey = try? P256.KeyAgreement.PrivateKey(rawRepresentation: privateKeyData) else {
             throw RFC8291CryptoError.invalidPrivateKey
+        }
+
+        // Bound memory/CPU in the 24 MB NSE budget (RFC 8030 Web Push payloads <= 4 KB + framing).
+        guard payload.count <= maxPayloadBytes else {
+            throw RFC8291CryptoError.payloadTooLarge
         }
 
         // Minimum header: 16 (salt) + 4 (rs) + 1 (idlen) = 21 bytes
@@ -448,9 +474,13 @@ public enum RFC8291Crypto: Sendable {
     }
 
     private static func randomBytes(count: Int) -> Data {
+        if count == 16 {
+            return SymmetricKey(size: .bits128).withUnsafeBytes { Data($0) }
+        }
+        var rng = SystemRandomNumberGenerator()
         var bytes = [UInt8](repeating: 0, count: count)
         for i in 0..<count {
-            bytes[i] = UInt8.random(in: UInt8.min...UInt8.max)
+            bytes[i] = UInt8.random(in: UInt8.min...UInt8.max, using: &rng)
         }
         return Data(bytes)
     }
