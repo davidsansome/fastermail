@@ -267,8 +267,16 @@ public enum CIDURLUtility: Sendable {
 public final class CIDSchemeHandler: NSObject, WKURLSchemeHandler {
     public static let scheme = CIDURLUtility.scheme
 
+    private struct ActiveSchemeTask {
+        let loadTask: Task<Void, Never>
+        let taskBox: MainActorTaskBox
+    }
+
     private var provider: (any CIDBlobProvider)?
-    private var activeTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
+    private var activeTasks: [ObjectIdentifier: ActiveSchemeTask] = [:]
+
+    /// Number of in-flight `WKURLSchemeTask`s currently tracked by this handler (exposed for testing).
+    internal var activeTaskCount: Int { activeTasks.count }
 
     /// MIME types disallowed from being served inline as executable/scriptable documents.
     private nonisolated static let blockedInlineMIMETypes: Set<String> = [
@@ -285,17 +293,32 @@ public final class CIDSchemeHandler: NSObject, WKURLSchemeHandler {
     }
 
     /// Updates the blob provider backing this handler (e.g. when a pooled `WKWebView` switches messages).
+    /// No-ops without cancelling in-flight loads when the provider reference identity is unchanged (`===`).
     public func setProvider(_ provider: (any CIDBlobProvider)?) {
+        if self.provider == nil && provider == nil {
+            return
+        }
+        if let existing = self.provider, let incoming = provider,
+           type(of: existing) is AnyClass,
+           type(of: incoming) is AnyClass,
+           (existing as AnyObject) === (incoming as AnyObject) {
+            // Same reference-type provider (e.g. actor / class); preserve in-flight CID loads.
+            return
+        }
         cancelAllTasks()
         self.provider = provider
     }
 
-    /// Cancels all in-flight scheme tasks (safe to call on `WKWebView` recycle).
+    /// Cancels all in-flight scheme tasks and fails each active `WKURLSchemeTask` cleanly
+    /// so WebKit never leaves cancelled inline-image requests hanging open.
     public func cancelAllTasks() {
-        for task in activeTasks.values {
-            task.cancel()
-        }
+        let pending = activeTasks
         activeTasks.removeAll()
+        let cancelError = CancellationError()
+        for entry in pending.values {
+            entry.loadTask.cancel()
+            entry.taskBox.task.didFailWithError(cancelError)
+        }
     }
 
     public func webView(_ webView: WKWebView, start urlSchemeTask: any WKURLSchemeTask) {
@@ -314,12 +337,9 @@ public final class CIDSchemeHandler: NSObject, WKURLSchemeHandler {
         // Capture a non-Sendable reference safely on @MainActor; all callbacks execute on @MainActor.
         let taskBox = MainActorTaskBox(task: urlSchemeTask)
         let loadTask = Task { @MainActor [weak self] in
-            defer {
-                self?.activeTasks.removeValue(forKey: taskKey)
-            }
             do {
                 let maybeBlob = try await provider.blob(forContentID: cid)
-                guard !Task.isCancelled, self?.activeTasks[taskKey] != nil else {
+                guard !Task.isCancelled, self?.activeTasks.removeValue(forKey: taskKey) != nil else {
                     return
                 }
                 guard let blob = maybeBlob else {
@@ -338,19 +358,19 @@ public final class CIDSchemeHandler: NSObject, WKURLSchemeHandler {
                 taskBox.task.didReceive(blob.data)
                 taskBox.task.didFinish()
             } catch {
-                guard !Task.isCancelled, self?.activeTasks[taskKey] != nil else {
+                guard !Task.isCancelled, self?.activeTasks.removeValue(forKey: taskKey) != nil else {
                     return
                 }
                 taskBox.task.didFailWithError(error)
             }
         }
-        activeTasks[taskKey] = loadTask
+        activeTasks[taskKey] = ActiveSchemeTask(loadTask: loadTask, taskBox: taskBox)
     }
 
     public func webView(_ webView: WKWebView, stop urlSchemeTask: any WKURLSchemeTask) {
         let taskKey = ObjectIdentifier(urlSchemeTask)
-        if let task = activeTasks.removeValue(forKey: taskKey) {
-            task.cancel()
+        if let entry = activeTasks.removeValue(forKey: taskKey) {
+            entry.loadTask.cancel()
         }
     }
 

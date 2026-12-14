@@ -92,21 +92,42 @@ public struct ImageProxyRewriter: Sendable, Equatable {
 
     /// Rewrites a single remote `http://` or `https://` image URL to a signed proxy URL.
     ///
-    /// Returns `nil` if `targetURL` is not an `http://` or `https://` URL (e.g. `fastermail-cid:` or `data:`),
-    /// or returns `targetURL` unchanged if it already points to `proxyBaseURL`.
-    public func proxiedURL(for targetURL: URL, now: Date = Date()) -> URL? {
+    /// Security invariants:
+    /// - Returns `nil` if `targetURL` is not an `http://` or `https://` URL (e.g. `fastermail-cid:` or `data:`).
+    /// - Never blindly passes through inbound URLs already pointing at `proxyBaseURL/img`: decodes `u`,
+    ///   rejects malformed/nested proxy URLs, runs tracker detection on the inner URL, and re-signs with
+    ///   THIS device's `deviceId` and `deviceKey`.
+    /// - Refuses to proxy any URL flagged by `trackerStripper.isTrackerURL(_:)`.
+    public func proxiedURL(
+        for targetURL: URL,
+        now: Date = Date(),
+        trackerStripper: TrackerStripper? = TrackerStripper()
+    ) -> URL? {
         guard let scheme = targetURL.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
               let host = targetURL.host, !host.isEmpty else {
             return nil
         }
 
-        // Avoid double-proxying URLs that already point to our proxy origin + /img
+        // Never blindly trust inbound URLs pointing at our proxy's `/img` endpoint:
+        // decode `u`, verify it's a safe non-proxy http(s) URL, run tracker checks, and re-sign with this device's key.
+        let effectiveTargetURL: URL
         if isAlreadyProxied(targetURL) {
-            return targetURL
+            guard let decodedInner = decodeInnerTargetURL(fromProxyURL: targetURL),
+                  !isAlreadyProxied(decodedInner) else {
+                return nil
+            }
+            effectiveTargetURL = decodedInner
+        } else {
+            effectiveTargetURL = targetURL
         }
 
-        let u = Base64URL.encode(Data(targetURL.absoluteString.utf8))
+        // Skip proxying any tracker URL (direct or unwrapped from an inbound proxy URL).
+        if let trackerStripper, trackerStripper.isTrackerURL(effectiveTargetURL) {
+            return nil
+        }
+
+        let u = Base64URL.encode(Data(effectiveTargetURL.absoluteString.utf8))
         let exp = Self.nextWeekBucketEnd(for: now)
         let sig = computeSignature(encodedURL: u, expires: exp)
 
@@ -127,9 +148,15 @@ public struct ImageProxyRewriter: Sendable, Equatable {
         return buildProxyEndpointURL(pathSuffix: "/unsub", u: u, exp: exp, sig: sig)
     }
 
-    /// Rewrites all remaining safe `http://`/`https://` `<img src>`, `srcset` (`<img>`/`<source>`),
-    /// `background`, and `poster` attributes in the HTML to signed proxy URLs.
-    public func rewriteHTML(_ html: String, now: Date = Date()) -> String {
+    /// Rewrites all remaining safe `http://`/`https://` `<img src>`, `<input src>`, `<source src>`,
+    /// `srcset` (`<img>`/`<source>`), `background`, and `poster` attributes in the HTML to signed proxy URLs.
+    ///
+    /// Tracker URLs and malformed/tracker inbound `/img` URLs are stripped instead of proxied or passed through.
+    public func rewriteHTML(
+        _ html: String,
+        now: Date = Date(),
+        trackerStripper: TrackerStripper? = TrackerStripper()
+    ) -> String {
         let tokens = HTMLTokenizer.tokenize(html)
         var rewritten: [HTMLToken] = []
         rewritten.reserveCapacity(tokens.count)
@@ -137,7 +164,12 @@ public struct ImageProxyRewriter: Sendable, Equatable {
         for token in tokens {
             switch token {
             case .startTag(let name, let attributes, let selfClosing):
-                let newAttrs = rewriteAttributes(attributes, tagName: name, now: now)
+                let newAttrs = rewriteAttributes(
+                    attributes,
+                    tagName: name,
+                    now: now,
+                    trackerStripper: trackerStripper
+                )
                 rewritten.append(.startTag(name: name, attributes: newAttrs, selfClosing: selfClosing))
             default:
                 rewritten.append(token)
@@ -149,10 +181,17 @@ public struct ImageProxyRewriter: Sendable, Equatable {
 
     // MARK: - Helpers
 
+    private enum URLRewriteOutcome {
+        case rewritten(String)
+        case strip
+        case keepOriginal
+    }
+
     private func rewriteAttributes(
         _ attributes: [HTMLAttribute],
         tagName: String,
-        now: Date
+        now: Date,
+        trackerStripper: TrackerStripper?
     ) -> [HTMLAttribute] {
         var result: [HTMLAttribute] = []
         result.reserveCapacity(attributes.count)
@@ -160,30 +199,59 @@ public struct ImageProxyRewriter: Sendable, Equatable {
         for attr in attributes {
             switch attr.name {
             case "src" where tagName == "img" || tagName == "input" || tagName == "source":
-                if let raw = attr.value, let proxied = rewriteSingleURLString(raw, now: now) {
-                    result.append(HTMLAttribute(name: attr.name, value: proxied))
-                } else {
+                guard let raw = attr.value else {
                     result.append(attr)
+                    continue
+                }
+                switch rewriteSingleURLString(raw, now: now, trackerStripper: trackerStripper) {
+                case .rewritten(let proxied):
+                    result.append(HTMLAttribute(name: attr.name, value: proxied))
+                case .keepOriginal:
+                    result.append(attr)
+                case .strip:
+                    continue
                 }
 
             case "background", "poster":
-                if let raw = attr.value, let proxied = rewriteSingleURLString(raw, now: now) {
-                    result.append(HTMLAttribute(name: attr.name, value: proxied))
-                } else {
+                guard let raw = attr.value else {
                     result.append(attr)
+                    continue
+                }
+                switch rewriteSingleURLString(raw, now: now, trackerStripper: trackerStripper) {
+                case .rewritten(let proxied):
+                    result.append(HTMLAttribute(name: attr.name, value: proxied))
+                case .keepOriginal:
+                    result.append(attr)
+                case .strip:
+                    continue
                 }
 
             case "srcset":
                 if let raw = attr.value {
                     let candidates = HTMLSanitizer.parseSrcset(raw)
-                    let mapped = candidates.map { candidate -> String in
-                        let urlStr = rewriteSingleURLString(candidate.url, now: now) ?? candidate.url
-                        if let desc = candidate.descriptor, !desc.isEmpty {
-                            return "\(urlStr) \(desc)"
+                    var mapped: [String] = []
+                    mapped.reserveCapacity(candidates.count)
+                    for candidate in candidates {
+                        let resolvedURL: String?
+                        switch rewriteSingleURLString(candidate.url, now: now, trackerStripper: trackerStripper) {
+                        case .rewritten(let proxied):
+                            resolvedURL = proxied
+                        case .keepOriginal:
+                            resolvedURL = candidate.url
+                        case .strip:
+                            resolvedURL = nil
                         }
-                        return urlStr
+                        if let urlStr = resolvedURL {
+                            if let desc = candidate.descriptor, !desc.isEmpty {
+                                mapped.append("\(urlStr) \(desc)")
+                            } else {
+                                mapped.append(urlStr)
+                            }
+                        }
                     }
-                    result.append(HTMLAttribute(name: "srcset", value: mapped.joined(separator: ", ")))
+                    if !mapped.isEmpty {
+                        result.append(HTMLAttribute(name: "srcset", value: mapped.joined(separator: ", ")))
+                    }
                 } else {
                     result.append(attr)
                 }
@@ -196,15 +264,40 @@ public struct ImageProxyRewriter: Sendable, Equatable {
         return result
     }
 
-    private func rewriteSingleURLString(_ raw: String, now: Date) -> String? {
+    private func rewriteSingleURLString(
+        _ raw: String,
+        now: Date,
+        trackerStripper: TrackerStripper?
+    ) -> URLRewriteOutcome {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
+        guard !trimmed.isEmpty else { return .keepOriginal }
         let normalized = trimmed.hasPrefix("//") ? "https:\(trimmed)" : trimmed
         guard let url = URL(string: normalized),
-              let proxied = proxiedURL(for: url, now: now) else {
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return .keepOriginal
+        }
+        guard let proxied = proxiedURL(for: url, now: now, trackerStripper: trackerStripper) else {
+            return .strip
+        }
+        return .rewritten(proxied.absoluteString)
+    }
+
+    private func decodeInnerTargetURL(fromProxyURL url: URL) -> URL? {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let encodedU = components.queryItems?.first(where: { $0.name == "u" })?.value,
+              let decodedData = Base64URL.decode(encodedU),
+              let decodedString = String(data: decodedData, encoding: .utf8) else {
             return nil
         }
-        return proxied.absoluteString
+        let trimmed = decodedString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let innerURL = URL(string: trimmed),
+              let scheme = innerURL.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = innerURL.host, !host.isEmpty else {
+            return nil
+        }
+        return innerURL
     }
 
     private func isAlreadyProxied(_ url: URL) -> Bool {

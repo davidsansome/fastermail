@@ -11,6 +11,8 @@ import UIKit
 /// images (`fastermail-cid://`), and an embedded attachments strip that opens nested `.pdf`,
 /// Office, image, or recursive `.eml` attachments in a nested `AttachmentViewerSheet`.
 public struct EMLPopupView: View {
+    private static let maxBodyInputBytes: Int = 5 * 1024 * 1024
+
     @Environment(AppEnvironment.self) private var environment
     @Environment(AppRouter.self) private var router
     @Environment(\.colorScheme) private var colorScheme
@@ -27,12 +29,37 @@ public struct EMLPopupView: View {
     @State private var attachmentOpenError: String?
     @State private var tempStore = ScopedTempAttachmentStore()
     @State private var cidProvider: InMemoryCIDBlobProvider
+    @State private var renderedBody: RenderedEmailHTML?
+    @State private var anchorTexts: [String: [String]] = [:]
+    @State private var isRenderingBody: Bool = false
+    @State private var bodyLoadError: String?
+    @State private var renderFailureMessage: String?
+    @State private var suspiciousLinkWarning: SuspiciousLinkWarning?
+    @State private var webViewReloadGeneration: Int = 0
 
     public init(parsedEmail: ParsedEmail, filename: String, fileURL: URL? = nil) {
         self.parsedEmail = parsedEmail
         self.filename = AttachmentChipView.sanitizedFilename(filename)
         self.fileURL = fileURL
         _cidProvider = State(initialValue: Self.makeCIDProvider(from: parsedEmail))
+    }
+
+    private struct RenderTaskKey: Equatable {
+        let isDarkMode: Bool
+        let forceLightMode: Bool
+        let htmlByteCount: Int
+        let textByteCount: Int
+        let filename: String
+    }
+
+    private var renderTaskKey: RenderTaskKey {
+        RenderTaskKey(
+            isDarkMode: colorScheme == .dark,
+            forceLightMode: forceLightMode,
+            htmlByteCount: parsedEmail.htmlBody?.utf8.count ?? 0,
+            textByteCount: parsedEmail.textBody?.utf8.count ?? 0,
+            filename: filename
+        )
     }
 
     private var displaySubject: String {
@@ -52,27 +79,6 @@ public struct EMLPopupView: View {
         let html = parsedEmail.htmlBody?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let text = parsedEmail.textBody?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return !html.isEmpty || !text.isEmpty
-    }
-
-    /// Runs Fastermail's full defense-in-depth HTML pipeline 100% offline (`loadRemoteImages: false`).
-    private var renderedBody: RenderedEmailHTML? {
-        guard hasRenderableBody else { return nil }
-        let pipeline = HTMLRenderingPipeline(imageProxyRewriter: nil)
-        let options = HTMLRenderOptions(
-            isDarkMode: colorScheme == .dark,
-            forceLightMode: forceLightMode,
-            loadRemoteImages: false,
-            injectViewportMeta: true
-        )
-        if let html = parsedEmail.htmlBody,
-           !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return pipeline.render(html, options: options)
-        }
-        if let text = parsedEmail.textBody,
-           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return pipeline.renderPlainText(text, options: options)
-        }
-        return nil
     }
 
     public var body: some View {
@@ -138,6 +144,33 @@ public struct EMLPopupView: View {
             } message: {
                 Text(attachmentOpenError ?? "")
             }
+            .alert(
+                "Check Link Destination",
+                isPresented: Binding(
+                    get: { suspiciousLinkWarning != nil },
+                    set: { if !$0 { suspiciousLinkWarning = nil } }
+                )
+            ) {
+                Button("Open in Safari", role: .destructive) {
+                    if let url = suspiciousLinkWarning?.destinationURL {
+                        UIApplication.shared.open(url)
+                    }
+                    suspiciousLinkWarning = nil
+                }
+                .accessibilityIdentifier("emlViewer.phishingAlert.openAnyway")
+
+                Button("Cancel", role: .cancel) {
+                    suspiciousLinkWarning = nil
+                }
+                .accessibilityIdentifier("emlViewer.phishingAlert.cancel")
+            } message: {
+                if let warning = suspiciousLinkWarning {
+                    Text("\(warning.reason)\n\nFull URL:\n\(warning.destinationURL.absoluteString)")
+                }
+            }
+        }
+        .task(id: renderTaskKey) {
+            await renderBodyOffMainActor()
         }
         .onDisappear {
             tempStore.cleanup()
@@ -352,7 +385,26 @@ public struct EMLPopupView: View {
 
     @ViewBuilder
     private func bodySection(rendered: RenderedEmailHTML?) -> some View {
-        if let rendered {
+        if let renderFailureMessage {
+            EmptyMailboxView(
+                systemImage: "exclamationmark.triangle",
+                title: "Unable to Display Email",
+                message: renderFailureMessage,
+                actionTitle: "Reload",
+                accessibilityIdentifier: "emlViewer.renderError",
+                onAction: {
+                    self.renderFailureMessage = nil
+                    self.webViewReloadGeneration += 1
+                }
+            )
+        } else if let bodyLoadError {
+            EmptyMailboxView(
+                systemImage: "doc.text.magnifyingglass",
+                title: "Message Body Too Large",
+                message: bodyLoadError,
+                accessibilityIdentifier: "emlViewer.bodyTooLarge"
+            )
+        } else if let rendered {
             SandboxedHTMLWebView(
                 html: rendered.html,
                 webViewPool: environment.webViewPool,
@@ -360,10 +412,18 @@ public struct EMLPopupView: View {
                 forceLightCanvas: forceLightMode,
                 onLinkActivated: { url in
                     handleActivatedLink(url)
+                },
+                onRenderFailed: { message in
+                    renderFailureMessage = message
                 }
             )
+            .id(webViewReloadGeneration)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .accessibilityIdentifier("emlViewer.bodyWebView")
+        } else if isRenderingBody {
+            ProgressView("Preparing message…")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(ThemePalette.backgroundPrimary)
         } else {
             EmptyMailboxView(
                 systemImage: "doc.text",
@@ -448,13 +508,81 @@ public struct EMLPopupView: View {
         }
     }
 
+    private func renderBodyOffMainActor() async {
+        guard hasRenderableBody else {
+            renderedBody = nil
+            anchorTexts = [:]
+            bodyLoadError = nil
+            isRenderingBody = false
+            return
+        }
+
+        let htmlBody = parsedEmail.htmlBody
+        let textBody = parsedEmail.textBody
+        let isDark = colorScheme == .dark
+        let forceLight = forceLightMode
+        let maxBytes = Self.maxBodyInputBytes
+
+        let selectedIsHTML = htmlBody.map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
+        let inputByteCount = selectedIsHTML ? (htmlBody?.utf8.count ?? 0) : (textBody?.utf8.count ?? 0)
+        if inputByteCount > maxBytes {
+            renderedBody = nil
+            anchorTexts = [:]
+            isRenderingBody = false
+            bodyLoadError = "This attached email body exceeds the 5 MB safety limit for inline rendering."
+            return
+        }
+
+        isRenderingBody = true
+        bodyLoadError = nil
+
+        let result = await Task.detached(priority: .userInitiated) { () -> (RenderedEmailHTML?, [String: [String]]) in
+            let pipeline = HTMLRenderingPipeline(imageProxyRewriter: nil)
+            let options = HTMLRenderOptions(
+                isDarkMode: isDark,
+                forceLightMode: forceLight,
+                loadRemoteImages: false,
+                injectViewportMeta: true
+            )
+            let rendered: RenderedEmailHTML?
+            if let html = htmlBody,
+               !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                rendered = pipeline.render(html, options: options)
+            } else if let text = textBody,
+                      !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                rendered = pipeline.renderPlainText(text, options: options)
+            } else {
+                rendered = nil
+            }
+            let anchors = rendered.map { LinkPhishingInspector.extractAnchorTexts(from: $0.html) } ?? [:]
+            return (rendered, anchors)
+        }.value
+
+        guard !Task.isCancelled else { return }
+        renderedBody = result.0
+        anchorTexts = result.1
+        isRenderingBody = false
+        renderFailureMessage = nil
+    }
+
     private func handleActivatedLink(_ url: URL) {
-        if url.scheme?.lowercased() == "mailto" {
+        guard let scheme = url.scheme?.lowercased() else { return }
+        if scheme == "mailto" {
             dismiss()
             _ = router.handleURL(url)
             return
         }
-        UIApplication.shared.open(url)
+        if scheme == "tel" {
+            UIApplication.shared.open(url)
+            return
+        }
+        if scheme == "http" || scheme == "https" {
+            if let warning = LinkPhishingInspector.inspect(url: url, anchorTextMap: anchorTexts) {
+                suspiciousLinkWarning = warning
+            } else {
+                UIApplication.shared.open(url)
+            }
+        }
     }
 
     private static func makeCIDProvider(from parsedEmail: ParsedEmail) -> InMemoryCIDBlobProvider {

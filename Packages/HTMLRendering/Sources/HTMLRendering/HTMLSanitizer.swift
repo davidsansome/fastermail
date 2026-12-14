@@ -58,10 +58,13 @@ public struct HTMLSanitizer: Sendable, Equatable {
     }
 
     // Elements dropped along with their entire inner subtree.
+    // Includes <svg> and <math> to eliminate foreign-content mXSS, and non-<style> rawText/RCDATA
+    // elements (<title>, <textarea>) that are unnecessary in sanitized email bodies.
     private static let dropSubtreeElements: Set<String> = [
         "script", "iframe", "frame", "frameset", "object", "applet",
         "noembed", "noframes", "noscript", "xmp", "plaintext",
-        "foreignobject", "animate", "set", "animatetransform"
+        "foreignobject", "animate", "set", "animatetransform",
+        "svg", "math", "title", "textarea"
     ]
 
     // Void/wrapper elements whose tags are stripped without dropping subsequent body text.
@@ -133,16 +136,13 @@ public struct HTMLSanitizer: Sendable, Equatable {
                 cleaned.append(.text(text))
 
             case .rawTextElement(let name, let attributes, let content):
-                if Self.dropSubtreeElements.contains(name) {
+                // Only <style> is permitted among rawText/RCDATA elements; drop <title>, <textarea>, <script>, etc.
+                guard name == "style" else {
                     continue
                 }
-                if name == "style" {
-                    let safeAttrs = sanitizeAttributes(attributes, tagName: name)
-                    let safeCSS = Self.sanitizeCSS(content)
+                let safeAttrs = sanitizeAttributes(attributes, tagName: name)
+                if let safeCSS = Self.sanitizeStyleElementCSS(content) {
                     cleaned.append(.rawTextElement(name: "style", attributes: safeAttrs, content: safeCSS))
-                } else {
-                    let safeAttrs = sanitizeAttributes(attributes, tagName: name)
-                    cleaned.append(.rawTextElement(name: name, attributes: safeAttrs, content: content))
                 }
 
             case .startTag(let name, let attributes, let selfClosing):
@@ -371,17 +371,89 @@ public struct HTMLSanitizer: Sendable, Equatable {
     /// Sanitizes CSS from `<style>` blocks and inline `style` attributes:
     /// removes CSS comments, `@import` rules, IE `expression()`, `-moz-binding`, `behavior`,
     /// and dangerous `url()` schemes (`javascript:`, `vbscript:`, `data:text/html`, `data:image/svg+xml`).
+    ///
+    /// Security invariant: CSS escapes are decoded ONLY into a temporary scratch copy for detection
+    /// and are NEVER written back out, preventing `\3c /style\3e` breakout attacks.
     public static func sanitizeCSS(_ rawCSS: String) -> String {
         // 1. Strip CSS comments (`/* ... */`) so `@/**/import` or `expr/**/ession` cannot hide.
         let noComments = stripCSSComments(rawCSS)
-        // 2. Decode CSS escapes (`\69 ` -> `i` and `\i` -> `i`) so `@\69 mport`, `@\import`, or `j\avascript:` cannot bypass checks.
-        let decoded = decodeCSSEscapes(noComments)
-        // 3. Strip all `@import` statements.
-        let noImports = stripCSSAtImports(decoded)
-        // 4. Neutralize dangerous `url(...)` values.
+        // 2. Strip all `@import` statements (detecting escaped forms via scratch copy, editing original).
+        let noImports = stripCSSAtImports(noComments)
+        // 3. Neutralize dangerous `url(...)` values (detecting escaped forms via scratch copy, editing original).
         let safeURLs = sanitizeCSSURLs(noImports)
-        // 5. Strip legacy script-execution CSS features (`expression(...)`, `-moz-binding`, `behavior`).
+        // 4. Strip legacy script-execution CSS features (`expression(...)`, `-moz-binding`, `behavior`).
         return stripLegacyCSSExec(safeURLs)
+    }
+
+    /// Sanitizes raw text for a `<style>` element, enforcing the raw-text HTML breakout barrier.
+    /// Returns `nil` if the `<style>` block must be dropped entirely.
+    private static func sanitizeStyleElementCSS(_ rawCSS: String) -> String? {
+        let sanitized = sanitizeCSS(rawCSS)
+        let lower = sanitized.lowercased()
+        if lower.contains("</style") || sanitized.contains("<!--") {
+            return nil
+        }
+        // Also inspect escape-decoded scratch copy so obfuscated `</style` or `<!--` payloads are dropped.
+        let decodedScratch = decodeCSSEscapesWithMap(sanitized).decodedString
+        let decodedLower = decodedScratch.lowercased()
+        if decodedLower.contains("</style") || decodedScratch.contains("<!--") {
+            return nil
+        }
+        // Neutralize any remaining literal `<` so HTML parsing can never break out of `<style>`.
+        if sanitized.contains("<") {
+            return sanitized.replacingOccurrences(of: "<", with: "\\3c ")
+        }
+        return sanitized
+    }
+
+    private struct DecodedCSSScratch {
+        let sourceScalars: [UnicodeScalar]
+        let decodedScalars: [UnicodeScalar]
+        /// Maps each index in `decodedScalars` to its exact range in `sourceScalars`.
+        let sourceRanges: [Range<Int>]
+
+        var decodedString: String {
+            String(String.UnicodeScalarView(decodedScalars))
+        }
+    }
+
+    private static func applySourceEdits(
+        to sourceScalars: [UnicodeScalar],
+        edits: [(range: Range<Int>, replacement: String)]
+    ) -> String {
+        guard !edits.isEmpty else {
+            return String(String.UnicodeScalarView(sourceScalars))
+        }
+        let sorted = edits.sorted { lhs, rhs in
+            if lhs.range.lowerBound != rhs.range.lowerBound {
+                return lhs.range.lowerBound < rhs.range.lowerBound
+            }
+            return lhs.range.upperBound > rhs.range.upperBound
+        }
+
+        var out = String()
+        out.reserveCapacity(sourceScalars.count)
+        var cursor = 0
+
+        for edit in sorted {
+            let start = max(edit.range.lowerBound, cursor)
+            let end = min(edit.range.upperBound, sourceScalars.count)
+            guard start <= end else { continue }
+            // Skip edits completely covered by an earlier removal/replacement
+            if edit.range.lowerBound < cursor && edit.range.upperBound <= cursor {
+                continue
+            }
+            if start > cursor {
+                out.unicodeScalars.append(contentsOf: sourceScalars[cursor..<start])
+            }
+            out.append(edit.replacement)
+            cursor = max(cursor, end)
+        }
+
+        if cursor < sourceScalars.count {
+            out.unicodeScalars.append(contentsOf: sourceScalars[cursor..<sourceScalars.count])
+        }
+        return out
     }
 
     private static func stripCSSComments(_ css: String) -> String {
@@ -433,20 +505,22 @@ public struct HTMLSanitizer: Sendable, Equatable {
         return out
     }
 
-    private static func decodeCSSEscapes(_ css: String) -> String {
-        guard css.contains("\\") else { return css }
+    /// Decodes CSS escapes into a scratch copy with a scalar-to-source-range map for detection only.
+    private static func decodeCSSEscapesWithMap(_ css: String) -> DecodedCSSScratch {
         let scalars = Array(css.unicodeScalars)
         let count = scalars.count
-        var out = String()
-        out.reserveCapacity(count)
+        var decoded: [UnicodeScalar] = []
+        var ranges: [Range<Int>] = []
+        decoded.reserveCapacity(count)
+        ranges.reserveCapacity(count)
         var i = 0
 
         func isHex(_ s: UnicodeScalar) -> Bool {
             (s >= "0" && s <= "9") || (s >= "a" && s <= "f") || (s >= "A" && s <= "F")
         }
 
-        func isASCIIAlpha(_ s: UnicodeScalar) -> Bool {
-            (s >= "a" && s <= "z") || (s >= "A" && s <= "Z")
+        func isNewline(_ s: UnicodeScalar) -> Bool {
+            s == "\n" || s == "\r" || s == "\u{0C}"
         }
 
         while i < count {
@@ -458,47 +532,68 @@ public struct HTMLSanitizer: Sendable, Equatable {
                 }
                 if j > hexStart {
                     let hexStr = String(String.UnicodeScalarView(scalars[hexStart..<j]))
-                    if let cp = UInt32(hexStr, radix: 16), let scalar = UnicodeScalar(cp) {
-                        out.unicodeScalars.append(scalar)
-                        // CSS consumes a single optional whitespace after a hex escape.
-                        if j < count && (scalars[j] == " " || scalars[j] == "\t" || scalars[j] == "\n" || scalars[j] == "\r") {
+                    let scalar: UnicodeScalar
+                    if let cp = UInt32(hexStr, radix: 16), cp != 0, let valid = UnicodeScalar(cp) {
+                        scalar = valid
+                    } else {
+                        scalar = "\u{FFFD}"
+                    }
+                    // CSS Syntax §4.3.7 consumes a single optional whitespace (including CRLF) after a hex escape.
+                    if j < count {
+                        if scalars[j] == "\r" && j + 1 < count && scalars[j + 1] == "\n" {
+                            j += 2
+                        } else if scalars[j] == " " || scalars[j] == "\t" || scalars[j] == "\n" || scalars[j] == "\r" || scalars[j] == "\u{0C}" {
                             j += 1
                         }
-                        i = j
-                        continue
                     }
-                } else if isASCIIAlpha(scalars[i + 1]) {
-                    // CSS Syntax §4.3.7: `\g`..`\z` (non-hex ASCII letter escape) decodes to the literal letter.
-                    out.unicodeScalars.append(scalars[i + 1])
+                    decoded.append(scalar)
+                    ranges.append(i..<j)
+                    i = j
+                    continue
+                } else if !isNewline(scalars[i + 1]) {
+                    // CSS Syntax §4.3.7: backslash followed by any non-hex, non-newline scalar decodes to that literal scalar.
+                    decoded.append(scalars[i + 1])
+                    ranges.append(i..<(i + 2))
                     i += 2
                     continue
                 }
             }
-            out.unicodeScalars.append(scalars[i])
+            decoded.append(scalars[i])
+            ranges.append(i..<(i + 1))
             i += 1
         }
-        return out
+        return DecodedCSSScratch(sourceScalars: scalars, decodedScalars: decoded, sourceRanges: ranges)
+    }
+
+    private static func isCSSIdentScalar(_ s: UnicodeScalar) -> Bool {
+        (s >= "a" && s <= "z") || (s >= "A" && s <= "Z") || (s >= "0" && s <= "9") || s == "_" || s == "-"
+    }
+
+    private static func isCSSWhitespaceScalar(_ s: UnicodeScalar) -> Bool {
+        s == " " || s == "\t" || s == "\n" || s == "\r" || s == "\u{0C}"
     }
 
     private static func stripCSSAtImports(_ css: String) -> String {
-        let chars = Array(css)
-        let count = chars.count
-        var out = String()
-        out.reserveCapacity(count)
+        let scratch = decodeCSSEscapesWithMap(css)
+        let scalars = scratch.decodedScalars
+        let count = scalars.count
+        var edits: [(range: Range<Int>, replacement: String)] = []
         var i = 0
 
+        func lowerASCII(_ s: UnicodeScalar) -> UnicodeScalar {
+            (s >= "A" && s <= "Z") ? UnicodeScalar(s.value + 32)! : s
+        }
+
         func matchesAtImport(at idx: Int) -> Bool {
-            let target: [Character] = ["@", "i", "m", "p", "o", "r", "t"]
+            let target: [UnicodeScalar] = ["@", "i", "m", "p", "o", "r", "t"]
             guard idx + target.count <= count else { return false }
             for offset in 0..<target.count {
-                if chars[idx + offset].lowercased() != String(target[offset]) {
+                if lowerASCII(scalars[idx + offset]) != target[offset] {
                     return false
                 }
             }
             if idx + target.count < count {
-                let next = chars[idx + target.count]
-                // Must not be a longer identifier like `@importfoo`
-                if next.isLetter || next.isNumber || next == "_" || next == "-" {
+                if isCSSIdentScalar(scalars[idx + target.count]) {
                     return false
                 }
             }
@@ -506,17 +601,14 @@ public struct HTMLSanitizer: Sendable, Equatable {
         }
 
         while i < count {
-            if chars[i] == "@" && matchesAtImport(at: i) {
+            if scalars[i] == "@" && matchesAtImport(at: i) {
+                let startIdx = i
                 i += 7
-                var quote: Character? = nil
+                var quote: UnicodeScalar? = nil
                 var parenDepth = 0
                 while i < count {
-                    let c = chars[i]
+                    let c = scalars[i]
                     if let q = quote {
-                        if c == "\\" && i + 1 < count {
-                            i += 2
-                            continue
-                        }
                         if c == q {
                             quote = nil
                         }
@@ -547,58 +639,53 @@ public struct HTMLSanitizer: Sendable, Equatable {
                     }
                     i += 1
                 }
+                let srcStart = scratch.sourceRanges[startIdx].lowerBound
+                let srcEnd = scratch.sourceRanges[i - 1].upperBound
+                edits.append((range: srcStart..<srcEnd, replacement: ""))
                 continue
             }
 
-            out.append(chars[i])
             i += 1
         }
 
-        return out
+        return applySourceEdits(to: scratch.sourceScalars, edits: edits)
     }
 
     private static func sanitizeCSSURLs(_ css: String) -> String {
-        let chars = Array(css)
-        let count = chars.count
-        var out = String()
-        out.reserveCapacity(count)
+        let scratch = decodeCSSEscapesWithMap(css)
+        let scalars = scratch.decodedScalars
+        let count = scalars.count
+        var edits: [(range: Range<Int>, replacement: String)] = []
         var i = 0
 
         func matchesURLOpen(at idx: Int) -> Bool {
             guard idx + 4 <= count else { return false }
-            let ok = (chars[idx] == "u" || chars[idx] == "U")
-                && (chars[idx + 1] == "r" || chars[idx + 1] == "R")
-                && (chars[idx + 2] == "l" || chars[idx + 2] == "L")
+            let ok = (scalars[idx] == "u" || scalars[idx] == "U")
+                && (scalars[idx + 1] == "r" || scalars[idx + 1] == "R")
+                && (scalars[idx + 2] == "l" || scalars[idx + 2] == "L")
             guard ok else { return false }
-            // Ensure not preceded by an identifier character (e.g. `curl(`)
-            if idx > 0 {
-                let prev = chars[idx - 1]
-                if prev.isLetter || prev.isNumber || prev == "_" || prev == "-" {
-                    return false
-                }
+            if idx > 0 && isCSSIdentScalar(scalars[idx - 1]) {
+                return false
             }
             var j = idx + 3
-            while j < count && chars[j].isWhitespace {
+            while j < count && isCSSWhitespaceScalar(scalars[j]) {
                 j += 1
             }
-            return j < count && chars[j] == "("
+            return j < count && scalars[j] == "("
         }
 
         while i < count {
             if matchesURLOpen(at: i) {
+                let startIdx = i
                 var openParen = i + 3
-                while openParen < count && chars[openParen].isWhitespace {
+                while openParen < count && isCSSWhitespaceScalar(scalars[openParen]) {
                     openParen += 1
                 }
                 var j = openParen + 1
-                var quote: Character? = nil
+                var quote: UnicodeScalar? = nil
                 while j < count {
-                    let c = chars[j]
+                    let c = scalars[j]
                     if let q = quote {
-                        if c == "\\" && j + 1 < count {
-                            j += 2
-                            continue
-                        }
                         if c == q {
                             quote = nil
                         }
@@ -616,43 +703,82 @@ public struct HTMLSanitizer: Sendable, Equatable {
                     j += 1
                 }
 
-                let inner = String(chars[(openParen + 1)..<min(j, count)])
+                let inner = String(String.UnicodeScalarView(scalars[(openParen + 1)..<min(j, count)]))
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                     .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
 
-                if isAllowedURL(inner, allowRasterData: true) {
-                    out.append(String(chars[i..<min(j + 1, count)]))
-                } else {
-                    out.append("none")
+                let endIdx = min(j + 1, count)
+                if !isAllowedURL(inner, allowRasterData: true) {
+                    let srcStart = scratch.sourceRanges[startIdx].lowerBound
+                    let srcEnd = scratch.sourceRanges[endIdx - 1].upperBound
+                    edits.append((range: srcStart..<srcEnd, replacement: "none"))
                 }
-                i = min(j + 1, count)
+                i = endIdx
                 continue
             }
 
-            out.append(chars[i])
             i += 1
         }
 
-        return out
+        return applySourceEdits(to: scratch.sourceScalars, edits: edits)
     }
 
     private static func stripLegacyCSSExec(_ css: String) -> String {
-        var result = css
+        let scratch = decodeCSSEscapesWithMap(css)
+        let decoded = scratch.decodedString
+        guard !decoded.isEmpty else { return css }
+
+        // Map UTF-16 offsets in `decoded` back to scalar indices in `scratch.decodedScalars`.
+        var utf16ToScalar: [Int] = []
+        utf16ToScalar.reserveCapacity(decoded.utf16.count + 1)
+        for (scalarIdx, scalar) in scratch.decodedScalars.enumerated() {
+            for _ in 0..<scalar.utf16.count {
+                utf16ToScalar.append(scalarIdx)
+            }
+        }
+        utf16ToScalar.append(scratch.decodedScalars.count)
+
         let patterns = [
             #"(?i)expression\s*\([^)]*\)"#,
             #"(?i)-moz-binding\s*:[^;}\n]*;?"#,
             #"(?i)\bbehavior\s*:[^;}\n]*;?"#,
         ]
+
+        let fullNSRange = NSRange(location: 0, length: decoded.utf16.count)
+        var edits: [(range: Range<Int>, replacement: String)] = []
+
         for pattern in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern) {
-                let range = NSRange(result.startIndex..<result.endIndex, in: result)
-                result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "")
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+            for match in regex.matches(in: decoded, range: fullNSRange) {
+                let utf16Start = match.range.location
+                let utf16End = match.range.location + match.range.length
+                guard utf16Start >= 0, utf16End <= decoded.utf16.count, utf16End > utf16Start else { continue }
+                let scalarStart = utf16ToScalar[utf16Start]
+                let scalarEnd = utf16ToScalar[utf16End]
+                guard scalarStart < scalarEnd, scalarEnd <= scratch.sourceRanges.count else { continue }
+                let srcStart = scratch.sourceRanges[scalarStart].lowerBound
+                let srcEnd = scratch.sourceRanges[scalarEnd - 1].upperBound
+                edits.append((range: srcStart..<srcEnd, replacement: ""))
             }
         }
-        return result
+
+        return applySourceEdits(to: scratch.sourceScalars, edits: edits)
     }
 
     // MARK: - CSP Injection
+
+    private static func isValidPreHeadToken(_ token: HTMLToken) -> Bool {
+        switch token {
+        case .doctype:
+            return true
+        case .text(let s):
+            return s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .startTag(let name, _, let selfClosing):
+            return name == "html" && !selfClosing
+        default:
+            return false
+        }
+    }
 
     private func injectCSPAsFirstHeadElement(tokens: [HTMLToken]) -> [HTMLToken] {
         let cspToken = HTMLToken.startTag(
@@ -664,62 +790,89 @@ public struct HTMLSanitizer: Sendable, Equatable {
             selfClosing: false
         )
 
-        // Case 1: Existing <head> tag -> insert CSP immediately after <head>.
+        // Case 1: A `<head>` tag appears strictly BEFORE any body content or stray tags.
+        // Always emit `<!DOCTYPE html>` first to prevent quirks mode, keep `<html>`,
+        // and place `<meta http-equiv="Content-Security-Policy" ...>` as the very first child of `<head>`.
         if let headIndex = tokens.firstIndex(where: {
-            if case .startTag(let name, _, _) = $0 { return name == "head" }
+            if case .startTag(let name, _, let selfClosing) = $0 {
+                return name == "head" && !selfClosing
+            }
             return false
-        }) {
-            var updated = tokens
-            updated.insert(cspToken, at: headIndex + 1)
-            return updated
-        }
+        }), tokens[..<headIndex].allSatisfy(Self.isValidPreHeadToken) {
+            var htmlAttrs: [HTMLAttribute] = []
+            for token in tokens[..<headIndex] {
+                if case .startTag(let name, let attrs, _) = token, name == "html" {
+                    htmlAttrs = attrs
+                    break
+                }
+            }
 
-        // Case 2: Existing <html> tag without <head> -> insert <head><meta CSP></head> right after <html>.
-        if let htmlIndex = tokens.firstIndex(where: {
-            if case .startTag(let name, _, _) = $0 { return name == "html" }
-            return false
-        }) {
-            var updated = tokens
-            let headBlock: [HTMLToken] = [
-                .startTag(name: "head", attributes: [], selfClosing: false),
+            var updated: [HTMLToken] = [
+                .doctype("<!DOCTYPE html>"),
+                .startTag(name: "html", attributes: htmlAttrs, selfClosing: false),
+                tokens[headIndex],
                 cspToken,
-                .endTag(name: "head"),
             ]
-            updated.insert(contentsOf: headBlock, at: htmlIndex + 1)
+            for token in tokens[(headIndex + 1)...] {
+                if case .doctype = token { continue }
+                updated.append(token)
+            }
             return updated
         }
 
-        // Case 3: Fragment with <body> but no <html>/<head>.
-        let hasBody = tokens.contains {
-            if case .startTag(let name, _, _) = $0 { return name == "body" }
-            return false
-        }
-        let hasDoctype = tokens.contains {
-            if case .doctype = $0 { return true }
-            return false
+        // Case 2: No `<head>` before body content (e.g., fragment, `x<head>`, `<img ...><head>`, `<body>...</body><head>`).
+        // Strip stray document-structure tags so the browser cannot push `<meta CSP>` into `<body>`,
+        // and wrap in a canonical `<!DOCTYPE html><html><head><meta CSP></head><body>...</body></html>`.
+        var htmlAttrs: [HTMLAttribute] = []
+        var bodyAttrs: [HTMLAttribute] = []
+        var foundHTML = false
+        var foundBody = false
+        var bodyTokens: [HTMLToken] = []
+        bodyTokens.reserveCapacity(tokens.count)
+
+        for token in tokens {
+            switch token {
+            case .doctype:
+                continue
+            case .startTag(let name, let attrs, _):
+                if name == "html" {
+                    if !foundHTML {
+                        htmlAttrs = attrs
+                        foundHTML = true
+                    }
+                    continue
+                }
+                if name == "head" {
+                    continue
+                }
+                if name == "body" {
+                    if !foundBody {
+                        bodyAttrs = attrs
+                        foundBody = true
+                    }
+                    continue
+                }
+                bodyTokens.append(token)
+            case .endTag(let name):
+                if name == "html" || name == "head" || name == "body" {
+                    continue
+                }
+                bodyTokens.append(token)
+            default:
+                bodyTokens.append(token)
+            }
         }
 
-        var wrapped: [HTMLToken] = []
-        if !hasDoctype {
-            wrapped.append(.doctype("<!DOCTYPE html>"))
-        }
-        wrapped.append(.startTag(name: "html", attributes: [], selfClosing: false))
-        wrapped.append(.startTag(name: "head", attributes: [], selfClosing: false))
-        wrapped.append(cspToken)
-        wrapped.append(.endTag(name: "head"))
-        if hasBody {
-            wrapped.append(contentsOf: tokens.filter {
-                if case .doctype = $0 { return false }
-                return true
-            })
-        } else {
-            wrapped.append(.startTag(name: "body", attributes: [], selfClosing: false))
-            wrapped.append(contentsOf: tokens.filter {
-                if case .doctype = $0 { return false }
-                return true
-            })
-            wrapped.append(.endTag(name: "body"))
-        }
+        var wrapped: [HTMLToken] = [
+            .doctype("<!DOCTYPE html>"),
+            .startTag(name: "html", attributes: htmlAttrs, selfClosing: false),
+            .startTag(name: "head", attributes: [], selfClosing: false),
+            cspToken,
+            .endTag(name: "head"),
+            .startTag(name: "body", attributes: bodyAttrs, selfClosing: false),
+        ]
+        wrapped.append(contentsOf: bodyTokens)
+        wrapped.append(.endTag(name: "body"))
         wrapped.append(.endTag(name: "html"))
         return wrapped
     }

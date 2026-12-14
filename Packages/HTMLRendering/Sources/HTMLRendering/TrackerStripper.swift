@@ -35,12 +35,15 @@ public struct TrackerStripResult: Sendable, Equatable {
 ///    - Tiny dimensions (`width <= 2 && height <= 2` via attributes or inline CSS)
 ///    - Hidden styling (`display: none`, `visibility: hidden`, `opacity: 0`, or HTML `hidden` attribute)
 ///    - Tracking URL paths (`/open`, `/pixel`, `/track`, `/beacon`, etc.)
-public struct TrackerStripper: Sendable {
+public struct TrackerStripper: Sendable, Equatable {
     /// Additional user-configured tracker domains (matched by exact host or subdomain).
     public let extraTrackerDomains: Set<String>
+    /// Optional image proxy base URL so inbound `/img?u=...` URLs are unwrapped and checked for trackers.
+    public let proxyBaseURL: URL?
 
-    public init(extraTrackerDomains: Set<String> = []) {
+    public init(extraTrackerDomains: Set<String> = [], proxyBaseURL: URL? = nil) {
         self.extraTrackerDomains = Set(extraTrackerDomains.map { $0.lowercased() })
+        self.proxyBaseURL = proxyBaseURL
     }
 
     /// Built-in curated tracker domain suffixes (exact host or subdomain match).
@@ -159,7 +162,8 @@ public struct TrackerStripper: Sendable {
         ("salesforce.com", "/servlet/servlet.imageserver"),
     ]
 
-    /// Strips tracking `<img>` (and `<source>` with tracker `srcset`) elements from the given HTML.
+    /// Strips tracking elements and attributes (`<img src/srcset>`, `<source src/srcset>`,
+    /// `<input src>`, `background`, and `poster`) from the given HTML.
     public func strip(_ html: String) -> TrackerStripResult {
         let tokens = HTMLTokenizer.tokenize(html)
         var output: [HTMLToken] = []
@@ -180,44 +184,144 @@ public struct TrackerStripper: Sendable {
             }
         }
 
+        /// Unwraps an inbound proxy `/img?u=...` URL when `proxyBaseURL` is configured.
+        /// Returns `(shouldBlock, effectiveURL)` — malformed/nested inbound proxy URLs are blocked.
+        func inspectRemoteURL(_ remoteURL: URL, attributes: [HTMLAttribute], useElementHeuristics: Bool) -> (blocked: Bool, reportedURL: URL) {
+            if let unwrapped = unwrapInboundProxyURL(remoteURL) {
+                guard let innerURL = unwrapped else {
+                    return (true, remoteURL)
+                }
+                let isTracker = useElementHeuristics
+                    ? isTrackerImage(url: innerURL, attributes: attributes)
+                    : isTrackerURL(innerURL)
+                return (isTracker, innerURL)
+            }
+            let isTracker = useElementHeuristics
+                ? isTrackerImage(url: remoteURL, attributes: attributes)
+                : isTrackerURL(remoteURL)
+            return (isTracker, remoteURL)
+        }
+
+        func filterSrcset(
+            _ rawSrcset: String,
+            attributes: [HTMLAttribute],
+            useElementHeuristics: Bool
+        ) -> (remaining: String?, blockedAny: Bool, allRemoteBlocked: Bool, hadRemote: Bool) {
+            let candidates = HTMLSanitizer.parseSrcset(rawSrcset)
+            var kept: [String] = []
+            var blockedAny = false
+            var hadRemote = false
+            var keptRemote = false
+
+            for candidate in candidates {
+                if let remoteURL = parseRemoteHTTPURL(candidate.url) {
+                    hadRemote = true
+                    let check = inspectRemoteURL(
+                        remoteURL,
+                        attributes: attributes,
+                        useElementHeuristics: useElementHeuristics
+                    )
+                    if check.blocked {
+                        recordBlocked(url: check.reportedURL, rawURL: candidate.url)
+                        blockedAny = true
+                        continue
+                    }
+                    keptRemote = true
+                }
+                if let desc = candidate.descriptor, !desc.isEmpty {
+                    kept.append("\(candidate.url) \(desc)")
+                } else {
+                    kept.append(candidate.url)
+                }
+            }
+
+            let remaining = kept.isEmpty ? nil : kept.joined(separator: ", ")
+            return (remaining, blockedAny, hadRemote && !keptRemote, hadRemote)
+        }
+
         for token in tokens {
-            switch token {
-            case .startTag(let name, let attributes, _) where name == "img":
+            guard case .startTag(let name, let attributes, let selfClosing) = token else {
+                output.append(token)
+                continue
+            }
+
+            // 1. Check primary element-level drop conditions for <img>, <source>, and <input type="image">.
+            if name == "img" {
                 if let rawSrc = attributeValue("src", in: attributes),
                    let remoteURL = parseRemoteHTTPURL(rawSrc) {
-                    if isTrackerImage(url: remoteURL, attributes: attributes) {
-                        recordBlocked(url: remoteURL, rawURL: rawSrc)
-                        continue
-                    }
-                } else if let rawSrcset = attributeValue("srcset", in: attributes) {
-                    let candidates = HTMLSanitizer.parseSrcset(rawSrcset)
-                    let remoteCandidates = candidates.compactMap { candidate -> (String, URL)? in
-                        guard let url = parseRemoteHTTPURL(candidate.url) else { return nil }
-                        return (candidate.url, url)
-                    }
-                    if !remoteCandidates.isEmpty && remoteCandidates.allSatisfy({ isTrackerImage(url: $0.1, attributes: attributes) }) {
-                        recordBlocked(url: remoteCandidates.first?.1, rawURL: remoteCandidates.first?.0 ?? rawSrcset)
+                    let check = inspectRemoteURL(remoteURL, attributes: attributes, useElementHeuristics: true)
+                    if check.blocked {
+                        recordBlocked(url: check.reportedURL, rawURL: rawSrc)
                         continue
                     }
                 }
-                output.append(token)
-
-            case .startTag(let name, let attributes, _) where name == "source":
-                if let rawSrcset = attributeValue("srcset", in: attributes) {
-                    let candidates = HTMLSanitizer.parseSrcset(rawSrcset)
-                    let remoteCandidates = candidates.compactMap { candidate -> (String, URL)? in
-                        guard let url = parseRemoteHTTPURL(candidate.url) else { return nil }
-                        return (candidate.url, url)
-                    }
-                    if !remoteCandidates.isEmpty && remoteCandidates.allSatisfy({ isTrackerURL($0.1) }) {
-                        recordBlocked(url: remoteCandidates.first?.1, rawURL: remoteCandidates.first?.0 ?? rawSrcset)
+            } else if name == "source" {
+                if let rawSrc = attributeValue("src", in: attributes),
+                   let remoteURL = parseRemoteHTTPURL(rawSrc) {
+                    let check = inspectRemoteURL(remoteURL, attributes: attributes, useElementHeuristics: false)
+                    if check.blocked {
+                        recordBlocked(url: check.reportedURL, rawURL: rawSrc)
                         continue
                     }
                 }
-                output.append(token)
+            }
 
-            default:
-                output.append(token)
+            // 2. Inspect and filter ALL image-loading attributes (src on <input>, srcset, background, poster).
+            var updatedAttrs: [HTMLAttribute] = []
+            updatedAttrs.reserveCapacity(attributes.count)
+            var dropElement = false
+            let hasSafeSrc = attributeValue("src", in: attributes)
+                .map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
+
+            for attr in attributes {
+                switch attr.name {
+                case "src" where name == "input":
+                    if let raw = attr.value, let remoteURL = parseRemoteHTTPURL(raw) {
+                        let check = inspectRemoteURL(remoteURL, attributes: attributes, useElementHeuristics: true)
+                        if check.blocked {
+                            recordBlocked(url: check.reportedURL, rawURL: raw)
+                            if attributeValue("type", in: attributes)?.lowercased() == "image" {
+                                dropElement = true
+                            }
+                            continue
+                        }
+                    }
+                    updatedAttrs.append(attr)
+
+                case "srcset":
+                    if let rawSrcset = attr.value {
+                        let useHeuristics = (name == "img")
+                        let filtered = filterSrcset(
+                            rawSrcset,
+                            attributes: attributes,
+                            useElementHeuristics: useHeuristics
+                        )
+                        if let remaining = filtered.remaining {
+                            updatedAttrs.append(HTMLAttribute(name: "srcset", value: remaining))
+                        } else if filtered.allRemoteBlocked && ((name == "img" && !hasSafeSrc) || name == "source") {
+                            dropElement = true
+                        }
+                    } else {
+                        updatedAttrs.append(attr)
+                    }
+
+                case "background", "poster":
+                    if let raw = attr.value, let remoteURL = parseRemoteHTTPURL(raw) {
+                        let check = inspectRemoteURL(remoteURL, attributes: attributes, useElementHeuristics: false)
+                        if check.blocked {
+                            recordBlocked(url: check.reportedURL, rawURL: raw)
+                            continue
+                        }
+                    }
+                    updatedAttrs.append(attr)
+
+                default:
+                    updatedAttrs.append(attr)
+                }
+            }
+
+            if !dropElement {
+                output.append(.startTag(name: name, attributes: updatedAttrs, selfClosing: selfClosing))
             }
         }
 
@@ -227,6 +331,35 @@ public struct TrackerStripper: Sendable {
             blockedDomains: blockedDomains,
             blockedURLs: blockedURLs
         )
+    }
+
+    /// If `url` points at the configured `proxyBaseURL` + `/img`, returns `Optional(decodedInnerURL)`
+    /// (with `.some(nil)` if the `u` query parameter is missing, malformed, or recursively proxied).
+    /// Returns `nil` when `url` is not an inbound proxy URL.
+    private func unwrapInboundProxyURL(_ url: URL) -> URL?? {
+        guard let proxyBaseURL, isProxyImageEndpoint(url, proxyBaseURL: proxyBaseURL) else {
+            return nil
+        }
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let encodedU = components.queryItems?.first(where: { $0.name == "u" })?.value,
+              let decodedData = Base64URL.decode(encodedU),
+              let decodedString = String(data: decodedData, encoding: .utf8),
+              let innerURL = parseRemoteHTTPURL(decodedString),
+              !isProxyImageEndpoint(innerURL, proxyBaseURL: proxyBaseURL) else {
+            return .some(nil)
+        }
+        return .some(innerURL)
+    }
+
+    private func isProxyImageEndpoint(_ url: URL, proxyBaseURL: URL) -> Bool {
+        guard url.scheme?.lowercased() == proxyBaseURL.scheme?.lowercased(),
+              url.host?.lowercased() == proxyBaseURL.host?.lowercased(),
+              url.port == proxyBaseURL.port else {
+            return false
+        }
+        let basePath = proxyBaseURL.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let expectedPrefix = basePath.isEmpty ? "/img" : "/\(basePath)/img"
+        return url.path == expectedPrefix || url.path.hasPrefix(expectedPrefix + "/")
     }
 
     /// Returns `true` if the given remote image URL matches a known tracker domain or tracking path pattern.

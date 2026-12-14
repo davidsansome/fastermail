@@ -28,6 +28,8 @@ struct MessageCardView: View {
     @State private var showTrackerPopover = false
     @State private var renderedPayload: RenderedMessagePayload?
     @State private var webViewHeight: CGFloat = 88
+    @State private var renderFailureMessage: String?
+    @State private var webViewReloadGeneration: Int = 0
 
     private var senderColor: LabelColorToken {
         ThemePalette.labelColor(for: email.senderDisplayName)
@@ -66,7 +68,7 @@ struct MessageCardView: View {
         let imageProxyEnabled: Bool
         let loadRemoteImagesAutomatically: Bool
         let workerBaseURL: String
-        let deviceProxyKey: String
+        let proxyKeyFingerprint: String
     }
 
     private var renderKey: RenderTriggerKey {
@@ -82,7 +84,7 @@ struct MessageCardView: View {
             imageProxyEnabled: environment.settings.imageProxyEnabled,
             loadRemoteImagesAutomatically: environment.settings.loadRemoteImagesAutomatically,
             workerBaseURL: environment.settings.workerBaseURLString,
-            deviceProxyKey: environment.settings.deviceProxyKey
+            proxyKeyFingerprint: ThreadProxyFactory.proxyKeyFingerprint(environment: environment)
         )
     }
 
@@ -350,8 +352,8 @@ struct MessageCardView: View {
             detailRow(label: "Date", value: ThreadFormatting.fullTimestamp(for: email.receivedAt))
             if let dkimPass = email.dkimPass {
                 detailRow(
-                    label: "Security",
-                    value: dkimPass ? "DKIM Verified" : "Standard delivery"
+                    label: "Unsubscribe",
+                    value: dkimPass ? "DKIM-verified one-click" : "Standard unsubscribe"
                 )
             }
         }
@@ -443,7 +445,33 @@ struct MessageCardView: View {
 
     private var bodySection: some View {
         VStack(alignment: .leading, spacing: DesignMetrics.spacingSM) {
-            if let payload = renderedPayload {
+            if let renderFailureMessage {
+                VStack(alignment: .leading, spacing: DesignMetrics.spacingSM) {
+                    HStack(spacing: DesignMetrics.spacingSM) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(ThemePalette.warning)
+                        Text("Message couldn’t be displayed")
+                            .font(Typography.messageHeaderTitle)
+                            .foregroundStyle(ThemePalette.textPrimary)
+                    }
+                    Text(renderFailureMessage)
+                        .font(Typography.messageHeaderValue)
+                        .foregroundStyle(ThemePalette.textSecondary)
+                    Button("Reload Message") {
+                        self.renderFailureMessage = nil
+                        self.webViewReloadGeneration += 1
+                    }
+                    .font(Typography.labelPill)
+                    .foregroundStyle(ThemePalette.accent)
+                }
+                .padding(DesignMetrics.spacingMD)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: DesignMetrics.radiusSM, style: .continuous)
+                        .fill(ThemePalette.backgroundSecondary)
+                )
+                .accessibilityIdentifier("threadDetail.webViewFallback.\(email.id)")
+            } else if let payload = renderedPayload {
                 let webView = MessageBodyWebView(
                     emailId: email.id,
                     html: payload.rendered.html,
@@ -455,8 +483,12 @@ struct MessageCardView: View {
                     dynamicHeight: $webViewHeight,
                     onLinkActivated: { url in
                         handleLinkTap(url, anchorTexts: payload.anchorTexts)
+                    },
+                    onRenderFailed: { message in
+                        renderFailureMessage = message
                     }
                 )
+                .id(webViewReloadGeneration)
                 .frame(height: webViewHeight)
                 .accessibilityIdentifier("threadDetail.webView.\(email.id)")
 
@@ -669,6 +701,7 @@ struct MessageCardView: View {
         }.value
 
         guard !Task.isCancelled else { return }
+        renderFailureMessage = nil
         renderedPayload = payload
     }
 

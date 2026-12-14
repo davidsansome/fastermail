@@ -27,14 +27,35 @@ private final class FitWidthPDFView: PDFView {
     }
 }
 
+/// One-shot transfer container for moving a freshly parsed `PDFDocument` from a background task to `@MainActor`.
+private final class UncheckedPDFDocumentBox: @unchecked Sendable {
+    let document: PDFDocument
+    init(_ document: PDFDocument) {
+        self.document = document
+    }
+}
+
+/// Intercepts untrusted PDF link clicks so PDFKit never opens external URLs without user confirmation.
+@MainActor
+private final class PDFLinkDelegate: NSObject, PDFViewDelegate {
+    var onLinkClick: (@MainActor (URL) -> Void)?
+
+    nonisolated func pdfViewWillClick(onLink sender: PDFView, with url: URL) {
+        Task { @MainActor in
+            self.onLinkClick?(url)
+        }
+    }
+}
+
 /// Read-only `PDFKit` document controller owning the single shared `PDFView` instance so
 /// `PDFThumbnailView`, in-document text search highlighting, and page tracking stay synchronized.
 @Observable
 @MainActor
 private final class PDFViewerController {
     let pdfView: PDFView
-    let document: PDFDocument?
+    let document: PDFDocument
 
+    var isLocked: Bool
     var currentPageIndex: Int = 0
     var pageCount: Int = 0
 
@@ -43,9 +64,10 @@ private final class PDFViewerController {
     var searchMatches: [PDFSelection] = []
     var currentMatchIndex: Int = 0
 
+    private let linkDelegate = PDFLinkDelegate()
     private var pageObserver: NSObjectProtocol?
 
-    init(fileURL: URL) {
+    init(document: PDFDocument, onLinkClick: @escaping @MainActor (URL) -> Void) {
         let view = FitWidthPDFView()
         view.displayMode = .singlePageContinuous
         view.displayDirection = .vertical
@@ -57,34 +79,78 @@ private final class PDFViewerController {
         // Strict read-only mode: never expose PDFKit markup/annotation editing tools.
         view.isInMarkupMode = false
 
-        let doc = PDFDocument(url: fileURL)
-        view.document = doc
+        linkDelegate.onLinkClick = onLinkClick
+        view.delegate = linkDelegate
 
         self.pdfView = view
-        self.document = doc
-        self.pageCount = doc?.pageCount ?? 0
+        self.document = document
+        self.isLocked = document.isLocked
 
-        if let doc, let currentPage = view.currentPage {
-            self.currentPageIndex = doc.index(for: currentPage)
+        if !document.isLocked {
+            view.document = document
+            self.pageCount = document.pageCount
+            if let currentPage = view.currentPage {
+                self.currentPageIndex = document.index(for: currentPage)
+            } else {
+                self.currentPageIndex = 0
+            }
         } else {
+            self.pageCount = 0
             self.currentPageIndex = 0
         }
+    }
 
+    /// Idempotently attaches `.PDFViewPageChanged` observation (call in `onAppear` / after creation).
+    func attachObserver() {
+        guard pageObserver == nil else { return }
         pageObserver = NotificationCenter.default.addObserver(
             forName: .PDFViewPageChanged,
-            object: view,
+            object: pdfView,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.syncCurrentPageFromView()
             }
         }
+        syncCurrentPageFromView()
     }
 
     func tearDown() {
         if let pageObserver {
             NotificationCenter.default.removeObserver(pageObserver)
             self.pageObserver = nil
+        }
+    }
+
+    /// Attempts to unlock a password-protected PDF, disables all form widget annotations,
+    /// and binds the unlocked document to `pdfView`.
+    func unlock(withPassword password: String) -> Bool {
+        guard document.unlock(withPassword: password), !document.isLocked else {
+            return false
+        }
+        Self.disableFormWidgets(in: document)
+        isLocked = false
+        pdfView.document = document
+        pageCount = document.pageCount
+        if let currentPage = pdfView.currentPage {
+            currentPageIndex = document.index(for: currentPage)
+        } else {
+            currentPageIndex = 0
+        }
+        return true
+    }
+
+    /// Makes all interactive PDF form widget annotations strictly read-only and clears widget actions.
+    nonisolated static func disableFormWidgets(in document: PDFDocument) {
+        let count = document.pageCount
+        for pageIndex in 0..<count {
+            guard let page = document.page(at: pageIndex) else { continue }
+            for annotation in page.annotations {
+                if annotation.type == PDFAnnotationSubtype.widget.rawValue {
+                    annotation.isReadOnly = true
+                    annotation.action = nil
+                }
+            }
         }
     }
 
@@ -111,7 +177,7 @@ private final class PDFViewerController {
     func performSearch(_ query: String) {
         searchQuery = query
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let document else {
+        guard !trimmed.isEmpty, !isLocked else {
             clearHighlightsOnly()
             return
         }
@@ -178,7 +244,7 @@ private final class PDFViewerController {
     }
 
     private func syncCurrentPageFromView() {
-        guard let document, let page = pdfView.currentPage else { return }
+        guard !isLocked, let page = pdfView.currentPage else { return }
         let idx = document.index(for: page)
         if idx != NSNotFound && idx != currentPageIndex {
             currentPageIndex = idx
@@ -188,34 +254,50 @@ private final class PDFViewerController {
 
 /// Native read-only `PDFKit` attachment viewer with continuous vertical scrolling, pinch-to-zoom,
 /// in-document text search highlighting (`"X of Y"` + Next/Previous), floating `"Page X of Y"`
-/// pill, and bottom `PDFThumbnailView` scrubber bar.
+/// pill, bottom `PDFThumbnailView` scrubber bar, password-protected PDF unlock flow, read-only form
+/// widgets, and explicit link-confirmation guard.
 public struct PDFAttachmentView: View {
+    @Environment(AppRouter.self) private var router
     @Environment(\.dismiss) private var dismiss
 
     public let fileURL: URL
     public let filename: String
 
-    @State private var controller: PDFViewerController
+    @State private var controller: PDFViewerController?
+    @State private var isLoadingDocument: Bool = true
+    @State private var loadFailed: Bool = false
+    @State private var passwordInput: String = ""
+    @State private var unlockError: String?
+    @State private var pendingExternalLink: URL?
+    @State private var pendingLinkWarningReason: String?
     @FocusState private var isSearchFieldFocused: Bool
 
     public init(fileURL: URL, filename: String) {
         self.fileURL = fileURL
         self.filename = AttachmentChipView.sanitizedFilename(filename)
-        _controller = State(initialValue: PDFViewerController(fileURL: fileURL))
     }
 
     public var body: some View {
         NavigationStack {
             Group {
-                if controller.document != nil {
-                    pdfContentBody
-                } else {
+                if let controller {
+                    if controller.isLocked {
+                        lockedPDFView(controller: controller)
+                    } else {
+                        pdfContentBody(controller: controller)
+                    }
+                } else if loadFailed {
                     EmptyMailboxView(
                         systemImage: "doc.richtext",
                         title: "Unable to Open PDF",
                         message: "“\(filename)” appears to be damaged or is not a valid PDF document.",
                         accessibilityIdentifier: "pdfViewer.invalidDocument"
                     )
+                } else {
+                    ProgressView("Opening PDF…")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(ThemePalette.backgroundSecondary)
+                        .accessibilityIdentifier("pdfViewer.loading")
                 }
             }
             .navigationTitle(filename)
@@ -229,16 +311,12 @@ public struct PDFAttachmentView: View {
                 }
 
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    if controller.document != nil {
+                    if let controller, !controller.isLocked {
                         Button {
                             withAnimation(.easeInOut(duration: 0.2)) {
                                 controller.toggleSearch()
                             }
-                            if controller.isSearchVisible {
-                                isSearchFieldFocused = true
-                            } else {
-                                isSearchFieldFocused = false
-                            }
+                            isSearchFieldFocused = controller.isSearchVisible
                         } label: {
                             Image(systemName: controller.isSearchVisible ? "magnifyingglass.circle.fill" : "magnifyingglass")
                         }
@@ -253,18 +331,171 @@ public struct PDFAttachmentView: View {
                     .accessibilityIdentifier("pdfViewer.shareButton")
                 }
             }
+            .alert(
+                "Open Link from PDF?",
+                isPresented: Binding(
+                    get: { pendingExternalLink != nil },
+                    set: { if !$0 { pendingExternalLink = nil; pendingLinkWarningReason = nil } }
+                )
+            ) {
+                Button("Open Link", role: .destructive) {
+                    if let url = pendingExternalLink {
+                        if url.scheme?.lowercased() == "mailto" {
+                            dismiss()
+                            _ = router.handleURL(url)
+                        } else {
+                            UIApplication.shared.open(url)
+                        }
+                    }
+                    pendingExternalLink = nil
+                    pendingLinkWarningReason = nil
+                }
+                .accessibilityIdentifier("pdfViewer.linkAlert.open")
+
+                Button("Cancel", role: .cancel) {
+                    pendingExternalLink = nil
+                    pendingLinkWarningReason = nil
+                }
+                .accessibilityIdentifier("pdfViewer.linkAlert.cancel")
+            } message: {
+                if let url = pendingExternalLink {
+                    if let warning = pendingLinkWarningReason {
+                        Text("\(warning)\n\nFull URL:\n\(url.absoluteString)")
+                    } else if let host = url.host, !host.isEmpty {
+                        Text("This PDF link opens “\(host)”.\n\nFull URL:\n\(url.absoluteString)")
+                    } else {
+                        Text("Open this link from the PDF?\n\n\(url.absoluteString)")
+                    }
+                }
+            }
+        }
+        .task(id: fileURL) {
+            await loadPDFOffMainActor()
+        }
+        .onAppear {
+            controller?.attachObserver()
         }
         .onDisappear {
-            controller.tearDown()
+            controller?.tearDown()
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("pdfViewer.root")
     }
 
-    private var pdfContentBody: some View {
+    private func loadPDFOffMainActor() async {
+        controller?.tearDown()
+        controller = nil
+        isLoadingDocument = true
+        loadFailed = false
+        passwordInput = ""
+        unlockError = nil
+
+        let url = fileURL
+        let loadedBox: UncheckedPDFDocumentBox? = await Task.detached(priority: .userInitiated) {
+            guard let doc = PDFDocument(url: url) else { return nil }
+            if !doc.isLocked {
+                PDFViewerController.disableFormWidgets(in: doc)
+            }
+            return UncheckedPDFDocumentBox(doc)
+        }.value
+
+        guard !Task.isCancelled else { return }
+        isLoadingDocument = false
+
+        guard let loadedDocument = loadedBox?.document else {
+            loadFailed = true
+            return
+        }
+
+        let created = PDFViewerController(document: loadedDocument) { url in
+            handlePDFLinkClick(url)
+        }
+        created.attachObserver()
+        controller = created
+    }
+
+    private func handlePDFLinkClick(_ url: URL) {
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http" || scheme == "mailto" || scheme == "tel" else {
+            return
+        }
+        if let phishing = LinkPhishingInspector.inspect(url: url, anchorTextMap: [:]) {
+            pendingLinkWarningReason = phishing.reason
+        } else {
+            pendingLinkWarningReason = nil
+        }
+        pendingExternalLink = url
+    }
+
+    private func lockedPDFView(controller: PDFViewerController) -> some View {
+        VStack(spacing: DesignMetrics.spacingLG) {
+            Spacer()
+
+            ZStack {
+                Circle()
+                    .fill(ThemePalette.accentSubtle)
+                    .frame(width: 68, height: 68)
+                Image(systemName: "lock.doc")
+                    .font(.title.weight(.semibold))
+                    .foregroundStyle(ThemePalette.accent)
+            }
+            .accessibilityHidden(true)
+
+            VStack(spacing: DesignMetrics.spacingXS) {
+                Text("Password-Protected PDF")
+                    .font(Typography.emptyStateTitle)
+                    .foregroundStyle(ThemePalette.textPrimary)
+                Text("Enter the password to view “\(filename)”.")
+                    .font(Typography.emptyStateBody)
+                    .foregroundStyle(ThemePalette.textSecondary)
+                    .multilineTextAlignment(.center)
+            }
+
+            VStack(spacing: DesignMetrics.spacingSM) {
+                SecureField("Password", text: $passwordInput)
+                    .textFieldStyle(.roundedBorder)
+                    .submitLabel(.done)
+                    .onSubmit {
+                        attemptUnlock(controller: controller)
+                    }
+                    .frame(maxWidth: 300)
+                    .accessibilityIdentifier("pdfViewer.passwordField")
+
+                if let unlockError {
+                    Text(unlockError)
+                        .font(Typography.messageHeaderValue)
+                        .foregroundStyle(ThemePalette.destructive)
+                }
+
+                Button("Unlock PDF") {
+                    attemptUnlock(controller: controller)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(passwordInput.isEmpty)
+                .accessibilityIdentifier("pdfViewer.unlockButton")
+            }
+
+            Spacer()
+        }
+        .padding(DesignMetrics.spacingXL)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(ThemePalette.backgroundSecondary)
+        .accessibilityIdentifier("pdfViewer.locked")
+    }
+
+    private func attemptUnlock(controller: PDFViewerController) {
+        if controller.unlock(withPassword: passwordInput) {
+            unlockError = nil
+            passwordInput = ""
+        } else {
+            unlockError = "Incorrect password. Please try again."
+        }
+    }
+
+    private func pdfContentBody(controller: PDFViewerController) -> some View {
         VStack(spacing: 0) {
             if controller.isSearchVisible {
-                pdfSearchBar
+                pdfSearchBar(controller: controller)
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
 
@@ -274,20 +505,20 @@ public struct PDFAttachmentView: View {
                     .accessibilityIdentifier("pdfViewer.canvas")
 
                 if controller.pageCount > 0 {
-                    pageIndicatorPill
+                    pageIndicatorPill(controller: controller)
                         .padding(.top, DesignMetrics.spacingMD)
                         .padding(.trailing, DesignMetrics.spacingMD)
                 }
             }
 
             if controller.pageCount > 0 {
-                thumbnailScrubberBar
+                thumbnailScrubberBar(controller: controller)
             }
         }
         .background(ThemePalette.backgroundSecondary)
     }
 
-    private var pdfSearchBar: some View {
+    private func pdfSearchBar(controller: PDFViewerController) -> some View {
         HStack(spacing: DesignMetrics.spacingSM) {
             HStack(spacing: DesignMetrics.spacingXS) {
                 Image(systemName: "magnifyingglass")
@@ -391,7 +622,7 @@ public struct PDFAttachmentView: View {
         .accessibilityIdentifier("pdfViewer.searchBar")
     }
 
-    private var pageIndicatorPill: some View {
+    private func pageIndicatorPill(controller: PDFViewerController) -> some View {
         Text(controller.pageIndicatorText)
             .font(Typography.badge)
             .foregroundStyle(ThemePalette.textPrimary)
@@ -410,7 +641,7 @@ public struct PDFAttachmentView: View {
             .accessibilityIdentifier("pdfViewer.pageIndicator")
     }
 
-    private var thumbnailScrubberBar: some View {
+    private func thumbnailScrubberBar(controller: PDFViewerController) -> some View {
         VStack(spacing: 0) {
             Rectangle()
                 .fill(ThemePalette.separator)

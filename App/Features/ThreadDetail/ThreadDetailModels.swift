@@ -2,6 +2,7 @@ import CryptoKit
 import DesignSystem
 import Foundation
 import HTMLRendering
+import OSLog
 import Storage
 import SwiftUI
 
@@ -169,11 +170,12 @@ enum ThreadFormatting {
 // MARK: - Proxy & Device Key Factory
 
 enum ThreadProxyFactory {
+    private static let logger = Logger(subsystem: "com.davidsansome.fastermail", category: "ThreadProxyFactory")
     private static let deviceIdDefaultsKey = "fastermail.proxy.deviceId"
 
     @MainActor
     static func resolveDeviceId(environment: AppEnvironment) -> String {
-        if let stored = try? environment.keychain.string(forKey: "push.deviceClientId"),
+        if let stored = try? environment.keychain.string(forKey: PushKeychainKey.deviceClientId),
            !stored.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return stored.trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -189,6 +191,39 @@ enum ThreadProxyFactory {
         return generated
     }
 
+    /// Reads the per-device image proxy key strictly from Keychain (`PushKeychainKey.workerDeviceKey`),
+    /// with a `#if DEBUG`-only fallback to launch-argument / in-memory debug configuration.
+    @MainActor
+    static func readDeviceProxyKey(environment: AppEnvironment) -> (rawKey: String, isDebugFallback: Bool)? {
+        if let keychainKey = try? environment.keychain.string(forKey: PushKeychainKey.workerDeviceKey) {
+            let trimmed = keychainKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return (trimmed, false)
+            }
+        }
+        #if DEBUG
+        if let launchKey = environment.launchConfiguration.deviceProxyKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !launchKey.isEmpty {
+            return (launchKey, true)
+        }
+        let inMemoryDebugKey = environment.settings.deviceProxyKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !inMemoryDebugKey.isEmpty {
+            return (inMemoryDebugKey, true)
+        }
+        #endif
+        return nil
+    }
+
+    /// Non-secret fingerprint for SwiftUI `.task(id:)` change detection without exposing key material.
+    @MainActor
+    static func proxyKeyFingerprint(environment: AppEnvironment) -> String {
+        guard let resolved = readDeviceProxyKey(environment: environment) else {
+            return ""
+        }
+        let digest = SHA256.hash(data: Data(resolved.rawKey.utf8))
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
     @MainActor
     static func makeRewriter(environment: AppEnvironment) -> ImageProxyRewriter? {
         let settings = environment.settings
@@ -197,32 +232,48 @@ enum ThreadProxyFactory {
             return nil
         }
 
-        let rawKey = settings.deviceProxyKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !rawKey.isEmpty else {
+        guard let resolvedKey = readDeviceProxyKey(environment: environment) else {
             return nil
         }
 
         let deviceId = resolveDeviceId(environment: environment)
-        let keyData = resolveDeviceKeyData(rawKey: rawKey, deviceId: deviceId)
-        guard !keyData.isEmpty else { return nil }
+        guard let keyData = resolveDeviceKeyData(
+            rawKey: resolvedKey.rawKey,
+            deviceId: deviceId,
+            allowDebugMasterKeyDerivation: resolvedKey.isDebugFallback
+        ) else {
+            logger.error("Malformed image proxy device key (expected 32-byte base64url or 64-char hex); refusing to sign proxy requests.")
+            return nil
+        }
 
         return ImageProxyRewriter(proxyBaseURL: baseURL, deviceId: deviceId, deviceKey: keyData)
     }
 
-    /// Resolves a configured `deviceProxyKey` into raw 32-byte HMAC key material:
+    /// Resolves a configured device proxy key into raw 32-byte HMAC key material:
     /// - 32-byte base64url key (production Worker `/push/register` format)
     /// - 64-char hex key
-    /// - Otherwise derives `HMAC-SHA256(rawKey, deviceId)` so local FakeJMAPServer master secrets work cleanly.
-    static func resolveDeviceKeyData(rawKey: String, deviceId: String) -> Data {
+    /// - Returns `nil` explicitly on malformed keys instead of silently hashing them in production.
+    ///   Only under `#if DEBUG` with `allowDebugMasterKeyDerivation == true` (launch-arg local FakeJMAPServer)
+    ///   does it derive `HMAC-SHA256(rawKey, deviceId)`.
+    static func resolveDeviceKeyData(
+        rawKey: String,
+        deviceId: String,
+        allowDebugMasterKeyDerivation: Bool = false
+    ) -> Data? {
         if let decoded = Base64URL.decode(rawKey), decoded.count == 32 {
             return decoded
         }
-        if rawKey.count == 64, let hexData = decodeHex(rawKey) {
+        if rawKey.count == 64, let hexData = decodeHex(rawKey), hexData.count == 32 {
             return hexData
         }
-        let masterKey = SymmetricKey(data: Data(rawKey.utf8))
-        let derived = HMAC<SHA256>.authenticationCode(for: Data(deviceId.utf8), using: masterKey)
-        return Data(derived)
+        #if DEBUG
+        if allowDebugMasterKeyDerivation && !rawKey.isEmpty {
+            let masterKey = SymmetricKey(data: Data(rawKey.utf8))
+            let derived = HMAC<SHA256>.authenticationCode(for: Data(deviceId.utf8), using: masterKey)
+            return Data(derived)
+        }
+        #endif
+        return nil
     }
 
     private static func decodeHex(_ hex: String) -> Data? {
@@ -270,20 +321,18 @@ enum ThreadUnsubscribeEvaluator {
         let httpsURL = parsedURLs.first { $0.scheme?.lowercased() == "https" }
         let httpURL = parsedURLs.first { $0.scheme?.lowercased() == "http" }
         let mailtoURL = parsedURLs.first { $0.scheme?.lowercased() == "mailto" }
-        let senderDomain = email.primarySender.email
-            .split(separator: "@")
-            .last
-            .map { String($0).lowercased() }
 
-        // Production path: SyncRecordMapper already validated Authentication-Results + DKIM-Signature
+        // Production path: SyncRecordMapper validated Authentication-Results + DKIM-Signature
         // with DKIMUnsubscribeValidator and persisted `dkimPass == true`.
+        // Never substitute the unverified From-header domain as `verifiedDomain` — pass `nil`
+        // unless the matched DKIM `d=` domain itself was persisted and aligned.
         if email.dkimPass == true,
            DKIMUnsubscribeValidator.isOneClickPostHeader(email.listUnsubscribePost),
            let httpsURL {
             return .oneClickPost(
                 url: httpsURL,
                 fallbackMailto: mailtoURL,
-                verifiedDomain: senderDomain
+                verifiedDomain: nil
             )
         }
 
@@ -301,7 +350,7 @@ enum ThreadUnsubscribeEvaluator {
             return .oneClickPost(
                 url: target,
                 fallbackMailto: mailtoURL,
-                verifiedDomain: senderDomain
+                verifiedDomain: nil
             )
         }
         #endif

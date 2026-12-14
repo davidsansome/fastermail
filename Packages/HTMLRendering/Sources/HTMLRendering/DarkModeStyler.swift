@@ -258,13 +258,13 @@ public struct DarkModeStyler: Sendable, Equatable {
             )
         }
 
-        // Insert into <head>:
+        // Insert into <head> ONLY when `<head>` appears strictly before any body content:
         // - <meta name="color-scheme"> right after CSP <meta> (if present) or start of <head>
         // - <style id="fastermail-dark-mode"> at the end of <head> so it cascades after author styles
         if let headStart = tokens.firstIndex(where: {
-            if case .startTag(let name, _, _) = $0 { return name == "head" }
+            if case .startTag(let name, _, let selfClosing) = $0 { return name == "head" && !selfClosing }
             return false
-        }) {
+        }), tokens[..<headStart].allSatisfy(Self.isValidPreHeadToken) {
             var metaInsertIndex = headStart + 1
             // Skip leading whitespace inside <head> to check if CSP <meta> is the first element.
             var firstNonWhitespace = metaInsertIndex
@@ -280,7 +280,7 @@ public struct DarkModeStyler: Sendable, Equatable {
             tokens.insert(toInsert[0], at: metaInsertIndex)
 
             if toInsert.count > 1 {
-                if let headEnd = tokens.firstIndex(where: {
+                if let headEnd = tokens[headStart...].firstIndex(where: {
                     if case .endTag(let name) = $0 { return name == "head" }
                     return false
                 }) {
@@ -292,14 +292,43 @@ public struct DarkModeStyler: Sendable, Equatable {
             return HTMLTokenizer.serialize(tokens)
         }
 
-        // No <head> present: wrap cleanly
+        // No valid <head> before body content: wrap in a canonical document head preserving DOCTYPE.
         var wrapped: [HTMLToken] = [
+            .doctype("<!DOCTYPE html>"),
+            .startTag(name: "html", attributes: [], selfClosing: false),
             .startTag(name: "head", attributes: [], selfClosing: false),
         ]
         wrapped.append(contentsOf: toInsert)
         wrapped.append(.endTag(name: "head"))
-        wrapped.append(contentsOf: tokens)
+        wrapped.append(.startTag(name: "body", attributes: [], selfClosing: false))
+        for token in tokens {
+            switch token {
+            case .doctype:
+                continue
+            case .startTag(let name, _, _) where name == "html" || name == "head" || name == "body":
+                continue
+            case .endTag(let name) where name == "html" || name == "head" || name == "body":
+                continue
+            default:
+                wrapped.append(token)
+            }
+        }
+        wrapped.append(.endTag(name: "body"))
+        wrapped.append(.endTag(name: "html"))
         return HTMLTokenizer.serialize(wrapped)
+    }
+
+    private static func isValidPreHeadToken(_ token: HTMLToken) -> Bool {
+        switch token {
+        case .doctype:
+            return true
+        case .text(let s):
+            return s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .startTag(let name, _, let selfClosing):
+            return name == "html" && !selfClosing
+        default:
+            return false
+        }
     }
 
     private func isCSPMeta(_ token: HTMLToken) -> Bool {

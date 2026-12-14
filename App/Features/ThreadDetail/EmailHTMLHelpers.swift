@@ -123,7 +123,7 @@ enum QuotedTextProcessor {
     private static func hasMeaningfulVisibleContent(inHTML html: String) -> Bool {
         // Strip <style> and <head> blocks and tags to inspect whether readable content or images remain.
         let withoutHead = html.replacingOccurrences(
-            of: #"(?is)<(?:head|style)[^>]*>[\s\S]*?</(?:head|style)>"#,
+            of: #"(?is)<(?:head|style)(?:\s[^>]*)?>[\s\S]*?</(?:head|style)>"#,
             with: "",
             options: .regularExpression
         )
@@ -150,7 +150,11 @@ struct SuspiciousLinkWarning: Identifiable, Sendable, Equatable {
 }
 
 enum LinkPhishingInspector {
-    /// Extracts a lookup table mapping normalized `href` strings to visible anchor texts from sanitized HTML.
+    /// Prefix used for host-only conservative fallback keys in `anchorTextMap`.
+    private static let hostFallbackPrefix = "__host__:"
+
+    /// Extracts a lookup table mapping canonicalized `href` strings (plus host-only fallback keys)
+    /// to visible anchor texts from sanitized HTML.
     static func extractAnchorTexts(from sanitizedHTML: String) -> [String: [String]] {
         guard let regex = try? NSRegularExpression(
             pattern: #"(?is)<a\b[^>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*>([\s\S]*?)</a>"#
@@ -184,8 +188,14 @@ enum LinkPhishingInspector {
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
             guard !rawHref.isEmpty, !visibleText.isEmpty else { continue }
-            let key = normalizeURLKey(rawHref)
-            map[key, default: []].append(visibleText)
+            if let canonical = canonicalizeURLString(rawHref) {
+                map[canonical.key, default: []].append(visibleText)
+                if let host = canonical.host, !host.isEmpty {
+                    map[hostFallbackPrefix + host, default: []].append(visibleText)
+                }
+            } else {
+                map[rawHref, default: []].append(visibleText)
+            }
         }
 
         return map
@@ -201,8 +211,11 @@ enum LinkPhishingInspector {
             return nil
         }
 
-        let key = normalizeURLKey(url.absoluteString)
-        let texts = anchorTextMap[key] ?? []
+        let canonicalKey = canonicalizeURL(url)?.key ?? url.absoluteString
+        let exactTexts = anchorTextMap[canonicalKey] ?? []
+        // Conservative fallback: if canonical URL didn't match an entry (e.g. WebKit normalized query/spaces differently),
+        // also inspect anchor texts extracted for links targeting the same host.
+        let texts = exactTexts.isEmpty ? (anchorTextMap[hostFallbackPrefix + actualHost] ?? []) : exactTexts
 
         for text in texts {
             if let displayedHost = extractHostLookalike(from: text) {
@@ -230,15 +243,53 @@ enum LinkPhishingInspector {
         return nil
     }
 
-    private static func normalizeURLKey(_ raw: String) -> String {
-        if let url = URL(string: raw) {
-            var str = url.absoluteString
-            while str.hasSuffix("/") && url.path == "/" {
-                str.removeLast()
-            }
-            return str
+    /// Canonicalizes both author `href` values and WebKit's `request.url` identically:
+    /// lowercased scheme & host, stripped default port (`:80`/`:443`), stripped fragment,
+    /// normalized percent-encoding on path & query, and normalized empty/root path.
+    private static func canonicalizeURLString(_ raw: String) -> (key: String, host: String?)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let url = URL(string: trimmed) {
+            return canonicalizeURL(url)
         }
-        return raw
+        if let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed),
+           let url = URL(string: encoded) {
+            return canonicalizeURL(url)
+        }
+        return nil
+    }
+
+    private static func canonicalizeURL(_ url: URL) -> (key: String, host: String?)? {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        let scheme = components.scheme?.lowercased()
+        components.scheme = scheme
+        let host = components.host?.lowercased()
+        components.host = host
+
+        // Strip default ports
+        if (scheme == "http" && components.port == 80) || (scheme == "https" && components.port == 443) {
+            components.port = nil
+        }
+
+        // Strip fragment
+        components.fragment = nil
+
+        // Normalize percent-encoding by round-tripping decoded path/query through URLComponents
+        if let decodedPath = components.percentEncodedPath.removingPercentEncoding {
+            components.path = decodedPath == "/" ? "" : decodedPath
+        } else if components.path == "/" {
+            components.path = ""
+        }
+        if let items = components.queryItems {
+            components.queryItems = items
+        }
+
+        guard let normalizedString = components.url?.absoluteString else {
+            return nil
+        }
+        return (key: normalizedString, host: host)
     }
 
     /// Detects whether visible anchor text looks like a URL or domain name (e.g. `https://fastmail.com` or `paypal.com/login`).
@@ -275,15 +326,13 @@ enum LinkPhishingInspector {
         return nil
     }
 
+    /// Compares displayed and actual hostnames by organizational domain (eTLD+1) so bare public suffixes
+    /// like `co.uk` never match `evil.co.uk` and distinct `github.io` tenants never match each other.
     private static func hostsMatchSafely(displayed: String, actual: String) -> Bool {
         let d = stripWWW(displayed.lowercased())
         let a = stripWWW(actual.lowercased())
         if d == a { return true }
-        // Allow actual to be a subdomain of displayed (e.g. displayed `fastmail.com`, actual `app.fastmail.com`)
-        if a.hasSuffix("." + d) { return true }
-        // Allow displayed to be a subdomain of actual (e.g. displayed `www.fastmail.com`, actual `fastmail.com`)
-        if d.hasSuffix("." + a) { return true }
-        return false
+        return DKIMUnsubscribeValidator.areOrganizationallyAligned(d, a)
     }
 
     private static func stripWWW(_ host: String) -> String {
@@ -346,6 +395,8 @@ enum EmailBodyDocumentBuilder {
           html, body {
             margin: 0;
             padding: 0;
+            height: auto !important;
+            min-height: 0 !important;
             font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
             font-size: 15px;
             line-height: 1.5;
@@ -538,10 +589,18 @@ enum EmailBodyDocumentBuilder {
     }
 
     private static func injectBaseCSS(_ baseCSS: String, into html: String) -> String {
-        if let headRange = html.range(of: #"(?i)<head[^>]*>"#, options: .regularExpression) {
-            var copy = html
-            copy.insert(contentsOf: baseCSS, at: headRange.upperBound)
-            return copy
+        if let headRange = html.range(of: #"(?i)<head(?:\s[^>]*)?>"#, options: .regularExpression) {
+            let prefix = String(html[..<headRange.lowerBound])
+            let strippedPrefix = prefix
+                .replacingOccurrences(of: #"(?is)<!--[\s\S]*?-->"#, with: "", options: .regularExpression)
+                .replacingOccurrences(of: #"(?i)<!doctype[^>]*>"#, with: "", options: .regularExpression)
+                .replacingOccurrences(of: #"(?i)<html(?:\s[^>]*)?>"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if strippedPrefix.isEmpty {
+                var copy = html
+                copy.insert(contentsOf: baseCSS, at: headRange.upperBound)
+                return copy
+            }
         }
         return "<!DOCTYPE html><html><head><meta charset=\"utf-8\">\(baseCSS)</head><body>\(html)</body></html>"
     }

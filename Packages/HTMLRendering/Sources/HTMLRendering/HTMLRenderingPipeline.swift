@@ -109,8 +109,12 @@ public struct HTMLRenderingPipeline: Sendable {
         // Stage 2: Rewrite `cid:` inline references to `fastermail-cid://`.
         let withCIDs = CIDURLUtility.rewriteCIDReferences(in: sanitized)
 
-        // Stage 3: Strip known email trackers & spy pixels.
-        let trackerResult = trackerStripper.strip(withCIDs)
+        // Stage 3: Strip known email trackers & spy pixels (including inbound `/img` proxy-wrapped trackers).
+        let effectiveStripper = TrackerStripper(
+            extraTrackerDomains: trackerStripper.extraTrackerDomains,
+            proxyBaseURL: imageProxyRewriter?.proxyBaseURL ?? trackerStripper.proxyBaseURL
+        )
+        let trackerResult = effectiveStripper.strip(withCIDs)
 
         // Detect whether safe remote images remain after tracker stripping.
         let hasRemoteImages = Self.containsRemoteImageURLs(trackerResult.html)
@@ -118,7 +122,11 @@ public struct HTMLRenderingPipeline: Sendable {
         // Stage 4: Rewrite remaining safe remote images through the signed image proxy (when enabled).
         let afterProxy: String
         if allowRemoteProxy, let rewriter = imageProxyRewriter {
-            afterProxy = rewriter.rewriteHTML(trackerResult.html, now: options.now)
+            afterProxy = rewriter.rewriteHTML(
+                trackerResult.html,
+                now: options.now,
+                trackerStripper: effectiveStripper
+            )
         } else {
             afterProxy = trackerResult.html
         }
@@ -171,7 +179,7 @@ public struct HTMLRenderingPipeline: Sendable {
             for attr in attrs {
                 guard let val = attr.value?.trimmingCharacters(in: .whitespacesAndNewlines) else { continue }
                 let lower = val.lowercased()
-                if (name == "img" || name == "source") && attr.name == "src" {
+                if (name == "img" || name == "source" || name == "input") && attr.name == "src" {
                     if lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("//") {
                         return true
                     }
@@ -204,8 +212,19 @@ public struct HTMLRenderingPipeline: Sendable {
         guard !hasViewport else { return html }
 
         guard let headIndex = tokens.firstIndex(where: {
-            if case .startTag(let name, _, _) = $0 { return name == "head" }
+            if case .startTag(let name, _, let selfClosing) = $0 { return name == "head" && !selfClosing }
             return false
+        }), tokens[..<headIndex].allSatisfy({ token in
+            switch token {
+            case .doctype:
+                return true
+            case .text(let s):
+                return s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            case .startTag(let name, _, let selfClosing):
+                return name == "html" && !selfClosing
+            default:
+                return false
+            }
         }) else {
             return html
         }

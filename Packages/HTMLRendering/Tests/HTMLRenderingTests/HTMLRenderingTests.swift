@@ -153,22 +153,123 @@ struct HTMLSanitizerTests {
         let sanitizer = HTMLSanitizer(proxyHost: "proxy.fastermail.app")
         let expectedCSP = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src fastermail-cid: https://proxy.fastermail.app data:; style-src 'unsafe-inline';\">"
 
-        // Full HTML document with existing <head>
+        // Full HTML document with existing <head> (<title> dropped as non-<style> rawText element)
         let fullDoc = "<html><head><title>Email</title><style>p{color:black}</style></head><body><p>Hi</p></body></html>"
         let sanitizedFull = sanitizer.sanitize(fullDoc)
-        #expect(sanitizedFull.contains("<head>\(expectedCSP)<title>Email</title>"))
+        #expect(sanitizedFull.hasPrefix("<!DOCTYPE html><html><head>\(expectedCSP)<style>p{color:black}</style>"))
+        #expect(!sanitizedFull.lowercased().contains("<title"))
 
         // Ensure author-supplied CSP was stripped (only our CSP exists)
         let spoofedDoc = "<html><head><meta http-equiv=\"Content-Security-Policy\" content=\"default-src *\"><title>T</title></head><body>Hi</body></html>"
         let sanitizedSpoofed = sanitizer.sanitize(spoofedDoc)
-        #expect(sanitizedSpoofed.contains("<head>\(expectedCSP)<title>T</title>"))
+        #expect(sanitizedSpoofed.hasPrefix("<!DOCTYPE html><html><head>\(expectedCSP)</head>"))
         #expect(!sanitizedSpoofed.contains("default-src *"))
 
         // Bare HTML fragment without <head>
         let fragment = "<p>Just a paragraph</p>"
         let sanitizedFragment = sanitizer.sanitize(fragment)
-        #expect(sanitizedFragment.contains("<head>\(expectedCSP)</head>"))
+        #expect(sanitizedFragment.hasPrefix("<!DOCTYPE html><html><head>\(expectedCSP)</head><body>"))
         #expect(sanitizedFragment.contains("<p>Just a paragraph</p>"))
+    }
+
+    @Test("Blocks CSS escape breakout into </style> and neutralizes < / <!-- inside <style> raw text")
+    func blocksCSSEscapeBreakout() {
+        let sanitizer = HTMLSanitizer(proxyHost: "proxy.fastermail.app")
+
+        // 1. Hex-escaped </style><iframe ...> MUST NEVER be decoded back into <style> raw text.
+        let escapeBreakout = #"<style>\3c /style\3e \3c iframe srcdoc="<script>alert(1)</script>"\3e</style><p>Safe</p>"#
+        let sanitizedBreakout = sanitizer.sanitize(escapeBreakout)
+        #expect(!sanitizedBreakout.lowercased().contains("<iframe"))
+        #expect(!sanitizedBreakout.lowercased().contains("srcdoc"))
+        #expect(!sanitizedBreakout.lowercased().contains("<script"))
+        #expect(sanitizedBreakout.contains("<p>Safe</p>"))
+
+        // Direct sanitizeCSS call must also never emit decoded `<` or `</style>`.
+        let directCSS = HTMLSanitizer.sanitizeCSS(#"\3c /style\3e body { color: red; }"#)
+        #expect(!directCSS.lowercased().contains("</style"))
+        #expect(!directCSS.contains("<"))
+
+        // 2. Escaped @import / url(javascript:) / expression() still stripped while preserving original safe CSS.
+        let escapedAttacks = #"@\69 mport url("https://evil.example/x.css"); body { background: u\72 l(j\61 vascript:alert(1)); width: expr\65 ssion(alert(1)); color: #123; }"#
+        let sanitizedEscaped = HTMLSanitizer.sanitizeCSS(escapedAttacks)
+        #expect(!sanitizedEscaped.lowercased().contains("evil.example"))
+        #expect(!sanitizedEscaped.lowercased().contains("javascript"))
+        #expect(!sanitizedEscaped.lowercased().contains("expression"))
+        #expect(sanitizedEscaped.contains("color: #123"))
+
+        // 3. Literal `<!--` inside <style> drops the <style> block; stray `<` is neutralized to `\3c `.
+        let commentBreakout = #"<style>body { content: "<!--"; }</style><p>Ok</p>"#
+        let sanitizedComment = sanitizer.sanitize(commentBreakout)
+        #expect(!sanitizedComment.contains("<!--"))
+        #expect(!sanitizedComment.lowercased().contains("<style"))
+
+        let literalLT = #"<style>body { content: "<"; color: blue; }</style><p>Ok</p>"#
+        let sanitizedLT = sanitizer.sanitize(literalLT)
+        if let openStyle = sanitizedLT.range(of: "<style>"),
+           let closeStyle = sanitizedLT.range(of: "</style>") {
+            let styleInner = String(sanitizedLT[openStyle.upperBound..<closeStyle.lowerBound])
+            #expect(!styleInner.contains("<"))
+            #expect(styleInner.contains("\\3c "))
+        }
+    }
+
+    @Test("Blocks foreign-content mXSS (<svg>/<math>) and drops non-<style> rawText elements (<title>/<textarea>)")
+    func blocksForeignContentMXSSAndRawTextElements() {
+        let sanitizer = HTMLSanitizer(proxyHost: "proxy.fastermail.app")
+
+        // Classic DOMPurify foreign-content mXSS: <svg><style><img ... onerror=...><form ...></style></svg>
+        let svgMXSS = #"<svg><style><p><img src="https://evil.example/t.gif" onerror="alert(1)"><form action="https://evil.example"></form></style></svg><p>After SVG</p>"#
+        let resSVG = sanitizer.sanitize(svgMXSS)
+        let lowerSVG = resSVG.lowercased()
+        #expect(!lowerSVG.contains("<svg"))
+        #expect(!lowerSVG.contains("onerror"))
+        #expect(!lowerSVG.contains("<form"))
+        #expect(!lowerSVG.contains("evil.example"))
+        #expect(resSVG.contains("<p>After SVG</p>"))
+
+        // Unclosed <style> inside <svg> must NOT swallow subsequent markup or bypass sanitization after </svg>.
+        let unclosedStyleInSVG = #"<svg><style></svg><img src="https://cdn.example.com/pic.png" onerror="alert(2)"><p>Still visible</p>"#
+        let resUnclosed = sanitizer.sanitize(unclosedStyleInSVG)
+        #expect(!resUnclosed.lowercased().contains("<svg"))
+        #expect(!resUnclosed.lowercased().contains("onerror"))
+        #expect(resUnclosed.contains("https://cdn.example.com/pic.png"))
+        #expect(resUnclosed.contains("<p>Still visible</p>"))
+
+        // <math> subtree stripped entirely.
+        let mathMXSS = #"<math><style><img src=x onerror=alert(3)></style></math><p>After Math</p>"#
+        let resMath = sanitizer.sanitize(mathMXSS)
+        #expect(!resMath.lowercased().contains("<math"))
+        #expect(!resMath.lowercased().contains("onerror"))
+        #expect(resMath.contains("<p>After Math</p>"))
+
+        // Non-<style> rawText elements (<title>, <textarea>) dropped.
+        let rawTextHTML = #"<title>Spoof</title><textarea><img src=x onerror=alert(4)></textarea><p>Body</p>"#
+        let resRaw = sanitizer.sanitize(rawTextHTML)
+        #expect(!resRaw.lowercased().contains("<title"))
+        #expect(!resRaw.lowercased().contains("<textarea"))
+        #expect(!resRaw.lowercased().contains("onerror"))
+        #expect(resRaw.contains("<p>Body</p>"))
+    }
+
+    @Test("Always emits <!DOCTYPE html> and canonical <head> CSP first even when author puts content before <head>")
+    func enforcesCanonicalHeadCSPBeforeBodyContent() throws {
+        let sanitizer = HTMLSanitizer(proxyHost: "proxy.fastermail.app")
+        let expectedPrefix = "<!DOCTYPE html><html><head>\(sanitizer.cspMetaTag)</head><body>"
+
+        let cases = [
+            #"x<head><style>p{color:red}</style></head><img src="https://evil.example/x">"#,
+            #"<img src="https://evil.example/x"><head></head>"#,
+            #"<body><p>First</p></body><head></head>"#,
+            #"<div>Lead</div><html><head><style>p{color:blue}</style></head><body><p>Body</p></body></html>"#,
+        ]
+
+        for malicious in cases {
+            let result = sanitizer.sanitize(malicious)
+            #expect(result.hasPrefix(expectedPrefix))
+            let cspRange = try #require(result.range(of: sanitizer.cspMetaTag))
+            let bodyRange = try #require(result.range(of: "<body>"))
+            #expect(cspRange.upperBound < bodyRange.lowerBound)
+        }
     }
 }
 
@@ -315,6 +416,38 @@ struct TrackerStripperTests {
         #expect(result.html.contains("fastermail-cid://inline-spacer"))
         #expect(result.html.contains("data:image/png;base64,iVBORw0KGgo="))
     }
+
+    @Test("Strips trackers across background, poster, <input src>, mixed <img srcset>, and inbound /img proxy URLs")
+    func stripsTrackersAcrossAllAttributesAndInboundProxyURLs() throws {
+        let proxyBase = try #require(URL(string: "https://proxy.fastermail.app"))
+        let stripper = TrackerStripper(proxyBaseURL: proxyBase)
+
+        let wrappedTrackerU = Base64URL.encode(Data("https://u99.ct.sendgrid.net/wf/open?upn=secret".utf8))
+        let attackerProxiedTracker = "https://proxy.fastermail.app/img?did=attacker&u=\(wrappedTrackerU)&exp=9999999999&sig=forged"
+
+        let html = """
+        <table background="https://u1.ct.sendgrid.net/wf/open">
+          <tr><td>
+            <video poster="https://t.mailtrack.io/trace/mail/vid.png"></video>
+            <input type="image" src="https://r.superhuman.com/open123">
+            <img src="https://cdn.example.com/hero.jpg" srcset="https://cdn.example.com/hero.jpg 1x, https://t.hubspotemail.net/e3t/Ctc/abc 2x">
+            <img src="\(attackerProxiedTracker)">
+          </td></tr>
+        </table>
+        """
+
+        let result = stripper.strip(html)
+        #expect(result.blockedTrackerCount == 5)
+        #expect(!result.html.contains("sendgrid.net"))
+        #expect(!result.html.contains("mailtrack.io"))
+        #expect(!result.html.contains("superhuman.com"))
+        #expect(!result.html.contains("hubspotemail.net"))
+        #expect(!result.html.contains("did=attacker"))
+        #expect(result.blockedDomains.contains("u99.ct.sendgrid.net"))
+        // Safe hero image and safe 1x srcset candidate preserved
+        #expect(result.html.contains("src=\"https://cdn.example.com/hero.jpg\""))
+        #expect(result.html.contains("srcset=\"https://cdn.example.com/hero.jpg 1x\""))
+    }
 }
 
 // MARK: - 4. ImageProxyRewriter Tests
@@ -452,6 +585,54 @@ struct ImageProxyRewriterTests {
         let existingEscaped = HTMLTokenizer.escapeAttributeValue(existingProxied.absoluteString)
         #expect(rewritten.contains("src=\"\(existingEscaped)\""))
     }
+
+    @Test("Never passes through attacker-signed /img URLs: strips wrapped trackers, re-signs safe images, and skips trackers")
+    func hardensInboundProxyURLsAndSkipsTrackers() throws {
+        let proxyBase = try #require(URL(string: "https://proxy.fastermail.app"))
+        let myRewriter = ImageProxyRewriter(proxyBaseURL: proxyBase, deviceId: "my-device", deviceKey: Data(repeating: 0x11, count: 32))
+        let attackerRewriter = ImageProxyRewriter(proxyBaseURL: proxyBase, deviceId: "attacker-dev", deviceKey: Data(repeating: 0x99, count: 32))
+        let now = Date(timeIntervalSince1970: 1_797_249_600)
+
+        // 1. Direct tracker URL refused by proxiedURL and stripped in rewriteHTML across all attributes
+        let directTracker = try #require(URL(string: "https://u1.ct.sendgrid.net/wf/open"))
+        #expect(myRewriter.proxiedURL(for: directTracker, now: now) == nil)
+
+        // 2. Inbound /img URL wrapping a tracker signed by attacker -> refused & stripped
+        let wrappedTrackerU = Base64URL.encode(Data("https://u1.ct.sendgrid.net/wf/open".utf8))
+        let attackerTrackerURL = try #require(URL(string: "https://proxy.fastermail.app/img?did=attacker-dev&u=\(wrappedTrackerU)&exp=9999999999&sig=abc"))
+        #expect(myRewriter.proxiedURL(for: attackerTrackerURL, now: now) == nil)
+
+        // 3. Inbound /img URL wrapping a SAFE image signed by attacker -> decoded and RE-SIGNED with my-device key
+        let safeTarget = try #require(URL(string: "https://cdn.example.com/photo.png"))
+        let attackerSafeProxy = try #require(attackerRewriter.proxiedURL(for: safeTarget, now: now))
+        let resigned = try #require(myRewriter.proxiedURL(for: attackerSafeProxy, now: now))
+        #expect(resigned == myRewriter.proxiedURL(for: safeTarget, now: now))
+        #expect(resigned.absoluteString.contains("did=my-device"))
+        #expect(!resigned.absoluteString.contains("did=attacker-dev"))
+
+        // 4. Malformed inbound /img URL (missing `u` or nested proxy) -> rejected & stripped
+        let malformedProxy = try #require(URL(string: "https://proxy.fastermail.app/img?did=attacker-dev&sig=abc"))
+        #expect(myRewriter.proxiedURL(for: malformedProxy, now: now) == nil)
+        let nestedU = Base64URL.encode(Data(attackerSafeProxy.absoluteString.utf8))
+        let nestedProxy = try #require(URL(string: "https://proxy.fastermail.app/img?did=attacker-dev&u=\(nestedU)&exp=1&sig=x"))
+        #expect(myRewriter.proxiedURL(for: nestedProxy, now: now) == nil)
+
+        // 5. HTML rewrite strips tracker attributes & attacker proxy-tracker URLs, re-signs safe inbound proxy URL
+        let html = """
+        <td background="https://t.mailtrack.io/trace/bg.png">
+          <img src="\(attackerTrackerURL.absoluteString)">
+          <img src="\(attackerSafeProxy.absoluteString)">
+          <input type="image" src="https://r.superhuman.com/px">
+          <video poster="https://u1.ct.sendgrid.net/wf/open"></video>
+        </td>
+        """
+        let rewritten = myRewriter.rewriteHTML(html, now: now)
+        #expect(!rewritten.contains("mailtrack.io"))
+        #expect(!rewritten.contains("superhuman.com"))
+        #expect(!rewritten.contains("sendgrid.net"))
+        #expect(!rewritten.contains("did=attacker-dev"))
+        #expect(rewritten.contains("did=my-device"))
+    }
 }
 
 // MARK: - 5. CIDSchemeHandler & Utility Tests
@@ -517,6 +698,64 @@ struct CIDSchemeHandlerTests {
         #expect(CIDSchemeHandler.sanitizedMIMEType("image/svg+xml") == "application/octet-stream")
         #endif
     }
+
+    #if canImport(WebKit)
+    @Test("CIDSchemeHandler preserves in-flight tasks on identical provider identity and fails active tasks on cancelAllTasks")
+    @MainActor
+    func cidSchemeHandlerIdentityAndCancellation() async throws {
+        final class MockURLSchemeTask: NSObject, WKURLSchemeTask {
+            let request: URLRequest
+            var failedError: Error?
+            var finished = false
+
+            init(url: URL) {
+                self.request = URLRequest(url: url)
+                super.init()
+            }
+
+            func didReceive(_ response: URLResponse) {}
+            func didReceive(_ data: Data) {}
+            func didFinish() { finished = true }
+            func didFailWithError(_ error: any Error) { failedError = error }
+        }
+
+        final class HangingCIDProvider: CIDBlobProvider, @unchecked Sendable {
+            func blob(forContentID contentID: String) async throws -> CIDBlob? {
+                try await Task.sleep(for: .seconds(30))
+                return nil
+            }
+        }
+
+        let providerA = HangingCIDProvider()
+        let providerB = HangingCIDProvider()
+        let handler = CIDSchemeHandler(provider: providerA)
+        let dummyWebView = WKWebView(frame: .zero)
+
+        let task1 = MockURLSchemeTask(url: try #require(URL(string: "fastermail-cid://img1@example.com")))
+        let task2 = MockURLSchemeTask(url: try #require(URL(string: "fastermail-cid://img2@example.com")))
+
+        handler.webView(dummyWebView, start: task1)
+        handler.webView(dummyWebView, start: task2)
+        #expect(handler.activeTaskCount == 2)
+
+        // Setting the exact same reference-type provider MUST NOT cancel active tasks.
+        handler.setProvider(providerA)
+        #expect(handler.activeTaskCount == 2)
+        #expect(task1.failedError == nil)
+        #expect(task2.failedError == nil)
+
+        // WebKit stopping task2 removes it without calling didFailWithError.
+        handler.webView(dummyWebView, stop: task2)
+        #expect(handler.activeTaskCount == 1)
+        #expect(task2.failedError == nil)
+
+        // Switching to a different provider calls cancelAllTasks(), which MUST fail active task1 with error.
+        handler.setProvider(providerB)
+        #expect(handler.activeTaskCount == 0)
+        #expect(task1.failedError != nil)
+        #expect(task2.failedError == nil) // already stopped by WebKit, never double-failed
+    }
+    #endif
 }
 
 // MARK: - 6. DarkModeStyler Tests
@@ -637,6 +876,57 @@ struct WebViewPoolTests {
         pool.release(recycled)
         pool.drain()
         #expect(pool.availableCount == 0)
+    }
+
+    @Test("WebViewPool fails closed when contentRuleList is nil and flushes queued HTML only after rule list installs")
+    @MainActor
+    func failsClosedWithoutContentRuleList() async throws {
+        enum StubCompileError: Error { case compileFailed }
+
+        // 1. Failing compiler keeps hasContentRuleList == false, never renders HTML, and surfaces error.
+        let failingPool = WebViewPool(
+            maxPoolSize: 2,
+            contentRuleList: nil,
+            fallbackRuleListCompiler: {
+                throw StubCompileError.compileFailed
+            }
+        )
+        var observedError = false
+        let pooled = failingPool.acquire()
+        pooled.onContentRuleListError = { _ in observedError = true }
+        pooled.loadSanitizedHTML("<html><body>Untrusted</body></html>")
+
+        #expect(pooled.hasContentRuleList == false)
+        #expect(pooled.pendingHTML == "<html><body>Untrusted</body></html>")
+
+        await #expect(throws: StubCompileError.self) {
+            try await pooled.loadSanitizedHTMLWhenReady("<html><body>Untrusted2</body></html>")
+        }
+        #expect(pooled.hasContentRuleList == false)
+        #expect(observedError == true)
+
+        // 2. Installing a real compiled rule list flips hasContentRuleList -> true and flushes pendingHTML.
+        let builder = ContentRuleListBuilder(proxyHost: "proxy.fastermail.app")
+        let uniqueId = "com.davidsansome.fastermail.pooltest.\(UUID().uuidString)"
+        let compiled = try await builder.compile(identifier: uniqueId)
+        defer {
+            if let store = WKContentRuleListStore.default() {
+                store.removeContentRuleList(forIdentifier: uniqueId) { _ in }
+            }
+        }
+
+        failingPool.updateContentRuleList(compiled)
+        #expect(failingPool.hasContentRuleList == true)
+        #expect(pooled.hasContentRuleList == true)
+        #expect(pooled.pendingHTML == nil)
+
+        // 3. Releasing resets callbacks, pendingHTML, and superview cleanly.
+        pooled.onLinkActivated = { _ in }
+        failingPool.release(pooled)
+        #expect(pooled.onLinkActivated == nil)
+        #expect(pooled.onContentRuleListError == nil)
+        #expect(pooled.pendingHTML == nil)
+        #expect(pooled.webView.superview == nil)
     }
 }
 #endif
@@ -839,6 +1129,116 @@ struct DKIMUnsubscribeValidatorTests {
             listUnsubscribePost: nil
         )
         #expect(none == .unavailable)
+    }
+
+    @Test("Rejects forged DKIM-Signature prefix collision (ambiguity across ALL signatures)")
+    func rejectsForgedSignaturePrefixCollision() {
+        // Real passing signature does NOT cover List-Unsubscribe; attacker injects a forged signature
+        // with the exact same d=, s=, and 8-char b= prefix that DOES cover List-Unsubscribe.
+        let decision = validator.validate(
+            authenticationResults: [
+                "in1-smtp.messagingengine.com; dkim=pass header.d=news.example.com header.s=sel1 header.b=AbCd1234"
+            ],
+            dkimSignatures: [
+                "v=1; a=rsa-sha256; d=news.example.com; s=sel1; h=from:to:subject; b=AbCd1234REALSignature==",
+                "v=1; a=rsa-sha256; d=news.example.com; s=sel1; h=from:list-unsubscribe:list-unsubscribe-post; b=AbCd1234FORGEDSignature==",
+            ],
+            rawListUnsubscribe: "<https://attacker.example/unsub>, <mailto:unsub@news.example.com>",
+            listUnsubscribePost: "List-Unsubscribe=One-Click"
+        )
+
+        #expect(
+            decision == .mailtoFallback(
+                url: URL(string: "mailto:unsub@news.example.com")!,
+                webURL: URL(string: "https://attacker.example/unsub")!,
+                reason: .dkimSignatureMissingUnsubscribeHeaders
+            )
+        )
+    }
+
+    @Test("Requires header.d and non-empty header.b or header.s, and trusts ONLY topmost Fastmail Authentication-Results")
+    func requiresIdentifiersAndTopmostAuthResults() {
+        // Missing header.b AND header.s must be rejected
+        let missingSelectors = validator.validate(
+            authenticationResults: [
+                "in1-smtp.messagingengine.com; dkim=pass header.d=news.example.com"
+            ],
+            dkimSignatures: [
+                "v=1; a=rsa-sha256; d=news.example.com; s=sel1; h=from:list-unsubscribe:list-unsubscribe-post; b=AbCd1234=="
+            ],
+            rawListUnsubscribe: "<https://news.example.com/unsub>",
+            listUnsubscribePost: "List-Unsubscribe=One-Click"
+        )
+        #expect(
+            missingSelectors == .webLinkFallback(
+                url: URL(string: "https://news.example.com/unsub")!,
+                reason: .dkimSignatureMissingUnsubscribeHeaders
+            )
+        )
+
+        // Spoofed lower Authentication-Results claiming Fastmail authserv-id MUST be ignored
+        let spoofedLower = validator.validate(
+            authenticationResults: [
+                "in1-smtp.messagingengine.com; dkim=fail header.d=news.example.com header.s=sel1 header.b=AbCd1234",
+                "mx1.fastmail.com; dkim=pass header.d=news.example.com header.s=sel1 header.b=AbCd1234",
+            ],
+            dkimSignatures: [
+                "v=1; a=rsa-sha256; d=news.example.com; s=sel1; h=from:list-unsubscribe:list-unsubscribe-post; b=AbCd1234=="
+            ],
+            rawListUnsubscribe: "<https://news.example.com/unsub>",
+            listUnsubscribePost: "List-Unsubscribe=One-Click"
+        )
+        #expect(
+            spoofedLower == .webLinkFallback(
+                url: URL(string: "https://news.example.com/unsub")!,
+                reason: .missingTrustedDKIMPass
+            )
+        )
+
+        // Organizational domain alignment check for verifiedDomain
+        let aligned = validator.validate(
+            authenticationResults: [
+                "in1-smtp.messagingengine.com; dkim=pass header.d=mail.bank.co.uk header.s=s1 header.b=AbCd1234"
+            ],
+            dkimSignatures: [
+                "v=1; a=rsa-sha256; d=mail.bank.co.uk; s=s1; h=from:list-unsubscribe:list-unsubscribe-post; b=AbCd1234=="
+            ],
+            rawListUnsubscribe: "<https://bank.co.uk/unsub>",
+            listUnsubscribePost: "List-Unsubscribe=One-Click",
+            fromDomain: "bank.co.uk"
+        )
+        #expect(
+            aligned == .oneClickPost(
+                url: URL(string: "https://bank.co.uk/unsub")!,
+                fallbackMailto: nil,
+                verifiedDomain: "mail.bank.co.uk"
+            )
+        )
+
+        let unaligned = validator.validate(
+            authenticationResults: [
+                "in1-smtp.messagingengine.com; dkim=pass header.d=evil.example header.s=s1 header.b=AbCd1234"
+            ],
+            dkimSignatures: [
+                "v=1; a=rsa-sha256; d=evil.example; s=s1; h=from:list-unsubscribe:list-unsubscribe-post; b=AbCd1234=="
+            ],
+            rawListUnsubscribe: "<https://evil.example/unsub>",
+            listUnsubscribePost: "List-Unsubscribe=One-Click",
+            fromDomain: "bank.com"
+        )
+        #expect(
+            unaligned == .oneClickPost(
+                url: URL(string: "https://evil.example/unsub")!,
+                fallbackMailto: nil,
+                verifiedDomain: nil
+            )
+        )
+
+        // Public suffix eTLD+1 boundary checks
+        #expect(DKIMUnsubscribeValidator.areOrganizationallyAligned("mail.bank.co.uk", "bank.co.uk") == true)
+        #expect(DKIMUnsubscribeValidator.areOrganizationallyAligned("co.uk", "evil.co.uk") == false)
+        #expect(DKIMUnsubscribeValidator.areOrganizationallyAligned("alice.github.io", "evil.github.io") == false)
+        #expect(DKIMUnsubscribeValidator.areOrganizationallyAligned("sub.alice.github.io", "alice.github.io") == true)
     }
 }
 

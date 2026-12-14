@@ -1,3 +1,4 @@
+import Darwin
 import DesignSystem
 import HTMLRendering
 import Storage
@@ -194,10 +195,16 @@ struct UnsubscribeBannerView: View {
         }
         switch decision {
         case .oneClickPost(_, _, let domain):
-            if let domain, !domain.isEmpty {
+            let senderDomain = email.primarySender.email
+                .split(separator: "@")
+                .last
+                .map { String($0).lowercased() }
+            if let domain, !domain.isEmpty,
+               let senderDomain, !senderDomain.isEmpty,
+               DKIMUnsubscribeValidator.areOrganizationallyAligned(domain, senderDomain) {
                 return "DKIM-verified · \(domain)"
             }
-            return "DKIM-verified one-click"
+            return "One-click unsubscribe available"
         case .mailtoFallback:
             return "Opens an unsubscribe email draft"
         case .webLinkFallback(let url, _):
@@ -208,12 +215,12 @@ struct UnsubscribeBannerView: View {
     }
 
     private var oneClickConfirmationMessage: String {
-        if case .oneClickPost(let url, _, let domain) = decision {
-            let host = domain ?? url.host ?? "the sender"
+        if case .oneClickPost(let url, _, _) = decision {
+            let targetHost = url.host ?? "the unsubscribe endpoint"
             if ThreadProxyFactory.makeRewriter(environment: environment) != nil {
-                return "Fastermail will send a private RFC 8058 one-click unsubscribe request via your proxy to \(host)."
+                return "Fastermail will send a private RFC 8058 one-click unsubscribe request via your proxy to \(targetHost)."
             }
-            return "Fastermail will send a verified RFC 8058 one-click unsubscribe request to \(host)."
+            return "Fastermail will send an RFC 8058 one-click unsubscribe request directly to \(targetHost)."
         }
         return "Send a one-click unsubscribe request?"
     }
@@ -243,11 +250,18 @@ struct UnsubscribeBannerView: View {
                let proxied = rewriter.proxiedUnsubscribeURL(for: targetURL) {
                 requestURL = proxied
             } else if targetURL.scheme?.lowercased() == "https" {
+                guard let host = targetURL.host, !host.isEmpty else {
+                    errorMessage = "Invalid unsubscribe URL."
+                    return
+                }
+                if Self.isPrivateOrLoopbackHost(host) && !isAllowedDebugLoopback(targetURL) {
+                    errorMessage = "Blocked direct unsubscribe request to a private or loopback address."
+                    return
+                }
                 requestURL = targetURL
             } else {
                 #if DEBUG
-                if let host = targetURL.host?.lowercased(),
-                   host == "127.0.0.1" || host == "localhost" || host == "::1" {
+                if isAllowedDebugLoopback(targetURL) {
                     requestURL = targetURL
                 } else {
                     errorMessage = "One-click unsubscribe requires HTTPS or a configured proxy."
@@ -262,10 +276,24 @@ struct UnsubscribeBannerView: View {
             var request = URLRequest(url: requestURL)
             request.httpMethod = "POST"
             request.timeoutInterval = 15
+            request.httpShouldHandleCookies = false
+            request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
             request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
             request.httpBody = Data("List-Unsubscribe=One-Click".utf8)
 
-            let (_, response) = try await URLSession.shared.data(for: request)
+            // RFC 8058 §3.2: ephemeral stateless session — no cookies, no cache, no credentials, no redirects.
+            let config = URLSessionConfiguration.ephemeral
+            config.httpShouldSetCookies = false
+            config.httpCookieAcceptPolicy = .never
+            config.urlCache = nil
+            config.urlCredentialStorage = nil
+            config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+
+            let delegate = OneClickNoRedirectSessionDelegate()
+            let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+            defer { session.finishTasksAndInvalidate() }
+
+            let (_, response) = try await session.data(for: request)
             if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) {
                 onMarkUnsubscribed()
                 router.showUndoBanner(
@@ -280,5 +308,85 @@ struct UnsubscribeBannerView: View {
         } catch {
             errorMessage = "Could not reach unsubscribe endpoint: \(error.localizedDescription)"
         }
+    }
+
+    private func isAllowedDebugLoopback(_ targetURL: URL) -> Bool {
+        #if DEBUG
+        guard let sessionURL = environment.launchConfiguration.jmapSessionURL,
+              let sessionHost = sessionURL.host?.lowercased(),
+              (sessionHost == "127.0.0.1" || sessionHost == "localhost" || sessionHost == "::1"),
+              targetURL.host?.lowercased() == sessionHost,
+              targetURL.port == sessionURL.port else {
+            return false
+        }
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    /// Rejects loopback, RFC 1918 private, link-local, CGNAT, multicast, and IPv6 ULA/loopback/link-local hosts
+    /// for non-proxied one-click POST requests.
+    private static func isPrivateOrLoopbackHost(_ rawHost: String) -> Bool {
+        var host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if host.hasPrefix("[") && host.hasSuffix("]") {
+            host = String(host.dropFirst().dropLast())
+        }
+        while host.hasSuffix(".") {
+            host.removeLast()
+        }
+        if host.isEmpty || host == "localhost" || host.hasSuffix(".localhost")
+            || host.hasSuffix(".local") || host.hasSuffix(".internal") {
+            return true
+        }
+
+        // Check IPv4 literal
+        var ipv4 = in_addr()
+        if inet_pton(AF_INET, host, &ipv4) == 1 {
+            let addr = UInt32(bigEndian: ipv4.s_addr)
+            let b0 = (addr >> 24) & 0xFF
+            let b1 = (addr >> 16) & 0xFF
+            if b0 == 0 || b0 == 10 || b0 == 127 { return true }
+            if b0 == 100 && (b1 >= 64 && b1 <= 127) { return true } // CGNAT 100.64.0.0/10
+            if b0 == 169 && b1 == 254 { return true } // Link-local 169.254.0.0/16
+            if b0 == 172 && (b1 >= 16 && b1 <= 31) { return true } // RFC 1918 172.16.0.0/12
+            if b0 == 192 && b1 == 168 { return true } // RFC 1918 192.168.0.0/16
+            if b0 >= 224 { return true } // Multicast & reserved
+            return false
+        }
+
+        // Check IPv6 literal
+        var ipv6 = in6_addr()
+        if inet_pton(AF_INET6, host, &ipv6) == 1 {
+            let bytes = withUnsafeBytes(of: &ipv6) { Array($0) }
+            let isAllZero = bytes.allSatisfy { $0 == 0 }
+            let isLoopback = bytes[0..<15].allSatisfy { $0 == 0 } && bytes[15] == 1
+            if isAllZero || isLoopback { return true }
+            // IPv4-mapped IPv6 (::ffff:a.b.c.d)
+            let isV4Mapped = bytes[0..<10].allSatisfy { $0 == 0 } && bytes[10] == 0xFF && bytes[11] == 0xFF
+            if isV4Mapped {
+                let v4Str = "\(bytes[12]).\(bytes[13]).\(bytes[14]).\(bytes[15])"
+                return isPrivateOrLoopbackHost(v4Str)
+            }
+            if (bytes[0] & 0xFE) == 0xFC { return true } // ULA fc00::/7
+            if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 { return true } // Link-local fe80::/10
+            if bytes[0] == 0xFF { return true } // Multicast ff00::/8
+            return false
+        }
+
+        return false
+    }
+}
+
+/// Refuses all HTTP redirects during RFC 8058 one-click unsubscribe POSTs.
+private final class OneClickNoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
     }
 }

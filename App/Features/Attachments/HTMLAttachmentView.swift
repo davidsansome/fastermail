@@ -18,6 +18,7 @@ internal struct SandboxedHTMLWebView: UIViewRepresentable {
     let cidProvider: (any CIDBlobProvider)?
     let forceLightCanvas: Bool
     let onLinkActivated: @MainActor (URL) -> Void
+    var onRenderFailed: (@MainActor (String) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(webViewPool: webViewPool)
@@ -26,7 +27,8 @@ internal struct SandboxedHTMLWebView: UIViewRepresentable {
     func makeUIView(context: Context) -> WKWebView {
         let pooled = context.coordinator.acquire(
             cidProvider: cidProvider,
-            onLinkActivated: onLinkActivated
+            onLinkActivated: onLinkActivated,
+            onRenderFailed: onRenderFailed
         )
         applyCanvasStyle(to: pooled.webView)
         context.coordinator.loadIfNeeded(html: html)
@@ -36,7 +38,8 @@ internal struct SandboxedHTMLWebView: UIViewRepresentable {
     func updateUIView(_ uiView: WKWebView, context: Context) {
         context.coordinator.updateCallbacks(
             cidProvider: cidProvider,
-            onLinkActivated: onLinkActivated
+            onLinkActivated: onLinkActivated,
+            onRenderFailed: onRenderFailed
         )
         applyCanvasStyle(to: uiView)
         context.coordinator.loadIfNeeded(html: html)
@@ -60,9 +63,16 @@ internal struct SandboxedHTMLWebView: UIViewRepresentable {
 
     @MainActor
     final class Coordinator {
+        private static let maxTerminationRetries = 2
+
         private let webViewPool: WebViewPool
         private var pooled: PooledWebView?
         private var lastLoadedHTML: String?
+        private var lastCIDProviderObject: AnyObject?
+        private var hadCIDProvider: Bool = false
+        private var onRenderFailed: (@MainActor (String) -> Void)?
+        private var terminationRetryCount: Int = 0
+        private var reloadRetryTask: Task<Void, Never>?
 
         init(webViewPool: WebViewPool) {
             self.webViewPool = webViewPool
@@ -70,55 +80,127 @@ internal struct SandboxedHTMLWebView: UIViewRepresentable {
 
         func acquire(
             cidProvider: (any CIDBlobProvider)?,
-            onLinkActivated: @escaping @MainActor (URL) -> Void
+            onLinkActivated: @escaping @MainActor (URL) -> Void,
+            onRenderFailed: (@MainActor (String) -> Void)?
         ) -> PooledWebView {
+            self.onRenderFailed = onRenderFailed
             if let existing = pooled {
                 return existing
             }
             let acquired = webViewPool.acquire(
                 cidProvider: cidProvider,
                 onProcessTerminated: { [weak self] terminated in
-                    guard let self, let html = self.lastLoadedHTML else { return }
-                    terminated.loadSanitizedHTML(html)
+                    self?.handleWebContentTermination(for: terminated)
                 }
             )
             acquired.onLinkActivated = onLinkActivated
+            acquired.onContentRuleListError = { [weak self] _ in
+                self?.onRenderFailed?("This document couldn’t be displayed because content security rules failed to load.")
+            }
             acquired.webView.scrollView.isScrollEnabled = true
             self.pooled = acquired
+            recordProviderIdentity(cidProvider)
             return acquired
         }
 
         func updateCallbacks(
             cidProvider: (any CIDBlobProvider)?,
-            onLinkActivated: @escaping @MainActor (URL) -> Void
+            onLinkActivated: @escaping @MainActor (URL) -> Void,
+            onRenderFailed: (@MainActor (String) -> Void)?
         ) {
+            self.onRenderFailed = onRenderFailed
             pooled?.onLinkActivated = onLinkActivated
-            if let cidProvider {
+            pooled?.onContentRuleListError = { [weak self] _ in
+                self?.onRenderFailed?("This document couldn’t be displayed because content security rules failed to load.")
+            }
+
+            // Only replace CID provider when provider identity actually changes so SwiftUI state
+            // updates (light mode, popovers, recipient expansion) never cancel in-flight inline-image loads.
+            if providerIdentityChanged(cidProvider) {
+                recordProviderIdentity(cidProvider)
                 pooled?.cidSchemeHandler.setProvider(cidProvider)
             }
         }
 
         func loadIfNeeded(html: String) {
             guard lastLoadedHTML != html else { return }
+            reloadRetryTask?.cancel()
+            reloadRetryTask = nil
             lastLoadedHTML = html
+            terminationRetryCount = 0
             pooled?.loadSanitizedHTML(html)
         }
 
         func release() {
+            reloadRetryTask?.cancel()
+            reloadRetryTask = nil
             guard let pooled else { return }
             self.pooled = nil
             self.lastLoadedHTML = nil
+            self.lastCIDProviderObject = nil
+            self.hadCIDProvider = false
+            self.terminationRetryCount = 0
             webViewPool.release(pooled)
+        }
+
+        private func handleWebContentTermination(for terminated: PooledWebView) {
+            guard let html = lastLoadedHTML else { return }
+            guard terminationRetryCount < Self.maxTerminationRetries else {
+                reloadRetryTask?.cancel()
+                reloadRetryTask = nil
+                onRenderFailed?("This document couldn’t be displayed because the renderer stopped repeatedly.")
+                return
+            }
+            terminationRetryCount += 1
+            let delayMs = terminationRetryCount == 1 ? 250 : 750
+            reloadRetryTask?.cancel()
+            reloadRetryTask = Task { @MainActor [weak self, weak terminated] in
+                try? await Task.sleep(for: .milliseconds(delayMs))
+                guard !Task.isCancelled, let self, let terminated, self.lastLoadedHTML == html else { return }
+                terminated.loadSanitizedHTML(html)
+            }
+        }
+
+        private func recordProviderIdentity(_ provider: (any CIDBlobProvider)?) {
+            if let provider {
+                hadCIDProvider = true
+                if type(of: provider) is AnyClass {
+                    lastCIDProviderObject = provider as AnyObject
+                } else {
+                    lastCIDProviderObject = nil
+                }
+            } else {
+                hadCIDProvider = false
+                lastCIDProviderObject = nil
+            }
+        }
+
+        private func providerIdentityChanged(_ provider: (any CIDBlobProvider)?) -> Bool {
+            switch (hadCIDProvider, provider) {
+            case (false, nil):
+                return false
+            case (true, nil), (false, .some):
+                return true
+            case (true, .some(let incoming)):
+                if let previousObj = lastCIDProviderObject,
+                   type(of: incoming) is AnyClass {
+                    return previousObj !== (incoming as AnyObject)
+                }
+                return true
+            }
         }
     }
 }
 
 /// Sandboxed HTML attachment viewer for `.html` / `.htm` files.
 ///
-/// Security guard: HTML attachments NEVER go to `QLPreviewController`. They are sanitized through
-/// `HTMLRenderingPipeline` with `loadRemoteImages: false` and displayed inside a JavaScript-off
-/// sandboxed `WKWebView`.
+/// Security guard: HTML attachments NEVER go to `QLPreviewController`. They are sanitized off the
+/// main actor through `HTMLRenderingPipeline` (with a 5 MB input cap and `loadRemoteImages: false`),
+/// displayed inside a JavaScript-off sandboxed `WKWebView`, and all tapped links are routed through
+/// `LinkPhishingInspector`.
 public struct HTMLAttachmentView: View {
+    private static let maxHTMLInputBytes: Int64 = 5 * 1024 * 1024
+
     @Environment(AppEnvironment.self) private var environment
     @Environment(AppRouter.self) private var router
     @Environment(\.colorScheme) private var colorScheme
@@ -127,51 +209,56 @@ public struct HTMLAttachmentView: View {
     public let fileURL: URL
     public let filename: String
 
-    @State private var rawHTML: String?
+    @State private var renderedHTML: RenderedEmailHTML?
+    @State private var anchorTexts: [String: [String]] = [:]
     @State private var loadError: String?
+    @State private var renderFailureMessage: String?
     @State private var forceLightMode: Bool = false
+    @State private var suspiciousLinkWarning: SuspiciousLinkWarning?
+    @State private var webViewReloadGeneration: Int = 0
 
     public init(fileURL: URL, filename: String) {
         self.fileURL = fileURL
         self.filename = AttachmentChipView.sanitizedFilename(filename)
     }
 
-    private var renderedHTML: RenderedEmailHTML? {
-        guard let rawHTML else { return nil }
-        let pipeline = HTMLRenderingPipeline(imageProxyRewriter: nil)
-        return pipeline.render(
-            rawHTML,
-            options: HTMLRenderOptions(
-                isDarkMode: colorScheme == .dark,
-                forceLightMode: forceLightMode,
-                loadRemoteImages: false,
-                injectViewportMeta: true
-            )
-        )
+    private struct RenderTaskKey: Equatable {
+        let fileURL: URL
+        let isDarkMode: Bool
+        let forceLightMode: Bool
     }
 
     public var body: some View {
-        let rendered = renderedHTML
-
         NavigationStack {
             VStack(spacing: 0) {
-                sandboxNoticeBar(rendered: rendered)
+                sandboxNoticeBar(rendered: renderedHTML)
 
-                if let rendered {
+                if let renderFailureMessage {
+                    EmptyMailboxView(
+                        systemImage: "exclamationmark.triangle",
+                        title: "Unable to Display HTML",
+                        message: renderFailureMessage,
+                        actionTitle: "Reload",
+                        accessibilityIdentifier: "htmlViewer.renderError",
+                        onAction: {
+                            self.renderFailureMessage = nil
+                            self.webViewReloadGeneration += 1
+                        }
+                    )
+                } else if let rendered = renderedHTML {
                     SandboxedHTMLWebView(
                         html: rendered.html,
                         webViewPool: environment.webViewPool,
                         cidProvider: nil,
                         forceLightCanvas: forceLightMode,
                         onLinkActivated: { url in
-                            if url.scheme?.lowercased() == "mailto" {
-                                dismiss()
-                                _ = router.handleURL(url)
-                            } else {
-                                UIApplication.shared.open(url)
-                            }
+                            handleLinkTap(url)
+                        },
+                        onRenderFailed: { message in
+                            renderFailureMessage = message
                         }
                     )
+                    .id(webViewReloadGeneration)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .accessibilityIdentifier("htmlViewer.webView")
                 } else if let loadError {
@@ -199,7 +286,7 @@ public struct HTMLAttachmentView: View {
                 }
 
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    if colorScheme == .dark, rendered != nil {
+                    if colorScheme == .dark, renderedHTML != nil {
                         Button {
                             forceLightMode.toggle()
                         } label: {
@@ -216,12 +303,56 @@ public struct HTMLAttachmentView: View {
                     .accessibilityIdentifier("htmlViewer.shareButton")
                 }
             }
+            .alert(
+                "Check Link Destination",
+                isPresented: Binding(
+                    get: { suspiciousLinkWarning != nil },
+                    set: { if !$0 { suspiciousLinkWarning = nil } }
+                )
+            ) {
+                Button("Open in Safari", role: .destructive) {
+                    if let url = suspiciousLinkWarning?.destinationURL {
+                        UIApplication.shared.open(url)
+                    }
+                    suspiciousLinkWarning = nil
+                }
+                .accessibilityIdentifier("htmlViewer.phishingAlert.openAnyway")
+
+                Button("Cancel", role: .cancel) {
+                    suspiciousLinkWarning = nil
+                }
+                .accessibilityIdentifier("htmlViewer.phishingAlert.cancel")
+            } message: {
+                if let warning = suspiciousLinkWarning {
+                    Text("\(warning.reason)\n\nFull URL:\n\(warning.destinationURL.absoluteString)")
+                }
+            }
         }
-        .task(id: fileURL) {
-            await loadHTMLFile()
+        .task(id: RenderTaskKey(fileURL: fileURL, isDarkMode: colorScheme == .dark, forceLightMode: forceLightMode)) {
+            await loadAndRenderHTMLOffMainActor()
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("htmlViewer.root")
+    }
+
+    private func handleLinkTap(_ url: URL) {
+        guard let scheme = url.scheme?.lowercased() else { return }
+        if scheme == "mailto" {
+            dismiss()
+            _ = router.handleURL(url)
+            return
+        }
+        if scheme == "tel" {
+            UIApplication.shared.open(url)
+            return
+        }
+        if scheme == "http" || scheme == "https" {
+            if let warning = LinkPhishingInspector.inspect(url: url, anchorTextMap: anchorTexts) {
+                suspiciousLinkWarning = warning
+            } else {
+                UIApplication.shared.open(url)
+            }
+        }
     }
 
     private func sandboxNoticeBar(rendered: RenderedEmailHTML?) -> some View {
@@ -256,24 +387,72 @@ public struct HTMLAttachmentView: View {
         .accessibilityIdentifier("htmlViewer.sandboxBanner")
     }
 
-    private func loadHTMLFile() async {
+    private func loadAndRenderHTMLOffMainActor() async {
         let url = fileURL
+        let isDark = colorScheme == .dark
+        let forceLight = forceLightMode
+        let maxBytes = Self.maxHTMLInputBytes
+
         do {
-            let decoded = try await Task.detached(priority: .userInitiated) { () throws -> String in
+            let outcome = try await Task.detached(priority: .userInitiated) { () throws -> (RenderedEmailHTML, [String: [String]]) in
+                let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+                if let fileSize = (attrs[.size] as? NSNumber)?.int64Value, fileSize > maxBytes {
+                    throw HTMLAttachmentError.fileTooLarge(limitBytes: maxBytes)
+                }
                 let data = try Data(contentsOf: url, options: [.mappedIfSafe])
+                if Int64(data.count) > maxBytes {
+                    throw HTMLAttachmentError.fileTooLarge(limitBytes: maxBytes)
+                }
+                let raw: String
                 if let utf8 = String(data: data, encoding: .utf8) {
-                    return utf8
+                    raw = utf8
+                } else if let latin1 = String(data: data, encoding: .isoLatin1) {
+                    raw = latin1
+                } else {
+                    raw = String(decoding: data, as: UTF8.self)
                 }
-                if let latin1 = String(data: data, encoding: .isoLatin1) {
-                    return latin1
-                }
-                return String(decoding: data, as: UTF8.self)
+
+                let pipeline = HTMLRenderingPipeline(imageProxyRewriter: nil)
+                let rendered = pipeline.render(
+                    raw,
+                    options: HTMLRenderOptions(
+                        isDarkMode: isDark,
+                        forceLightMode: forceLight,
+                        loadRemoteImages: false,
+                        injectViewportMeta: true
+                    )
+                )
+                let anchors = LinkPhishingInspector.extractAnchorTexts(from: rendered.html)
+                return (rendered, anchors)
             }.value
-            rawHTML = decoded
+
+            guard !Task.isCancelled else { return }
+            renderedHTML = outcome.0
+            anchorTexts = outcome.1
             loadError = nil
+            renderFailureMessage = nil
+        } catch is CancellationError {
+            return
+        } catch let err as HTMLAttachmentError {
+            renderedHTML = nil
+            anchorTexts = [:]
+            loadError = err.localizedDescription
         } catch {
-            rawHTML = nil
+            renderedHTML = nil
+            anchorTexts = [:]
             loadError = "Couldn’t read “\(filename)”: \(error.localizedDescription)"
+        }
+    }
+}
+
+private enum HTMLAttachmentError: LocalizedError {
+    case fileTooLarge(limitBytes: Int64)
+
+    var errorDescription: String? {
+        switch self {
+        case .fileTooLarge(let limitBytes):
+            let mb = limitBytes / (1024 * 1024)
+            return "This HTML attachment exceeds the \(mb) MB safety limit for inline rendering. Use Share to export it."
         }
     }
 }

@@ -112,6 +112,18 @@ public struct AttachmentViewerSheet: View {
                 fileSize: attachment.size,
                 fileURL: resolved.localURL
             )
+
+        case .unsupportedShareOnly:
+            if let fileURL = resolved.localURL {
+                UnsupportedAttachmentShareView(
+                    fileURL: fileURL,
+                    filename: sanitizedFilename,
+                    mimeType: attachment.mimeType,
+                    fileSize: attachment.size
+                )
+            } else {
+                missingFileScaffold
+            }
         }
     }
 

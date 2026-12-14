@@ -95,6 +95,73 @@ public struct QuickLookAttachmentView: View {
     }
 }
 
+/// Safe share-only fallback view for file types excluded from the QuickLook allowlist
+/// (e.g. `.webarchive`, `.xml`, `.webloc`, `.mht`, `.rtfd`, and unknown file types).
+public struct UnsupportedAttachmentShareView: View {
+    @Environment(\.dismiss) private var dismiss
+
+    public let fileURL: URL
+    public let filename: String
+    public let mimeType: String
+    public let fileSize: Int64
+
+    public init(fileURL: URL, filename: String, mimeType: String, fileSize: Int64) {
+        self.fileURL = fileURL
+        self.filename = AttachmentChipView.sanitizedFilename(filename)
+        self.mimeType = mimeType
+        self.fileSize = fileSize
+    }
+
+    public var body: some View {
+        NavigationStack {
+            VStack(spacing: DesignMetrics.spacingLG) {
+                EmptyMailboxView(
+                    systemImage: AttachmentFileKind(filename: filename, mimeType: mimeType).systemImage,
+                    title: filename,
+                    message: "\(mimeType.isEmpty ? "Unknown file type" : mimeType) • \(AttachmentChipView.formatByteCount(fileSize))\nInline preview is disabled for this file type for security. Use Share to export or open it in another app.",
+                    accessibilityIdentifier: "unsupportedViewer.message"
+                )
+
+                ShareLink(item: fileURL) {
+                    Label("Share or Export…", systemImage: "square.and.arrow.up")
+                        .font(Typography.buttonLabel)
+                        .foregroundStyle(ThemePalette.onAccent)
+                        .padding(.horizontal, DesignMetrics.spacingXL)
+                        .frame(minHeight: DesignMetrics.minimumTapTarget)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(ThemePalette.accent)
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("unsupportedViewer.exportButton")
+                .padding(.bottom, DesignMetrics.spacingXL)
+            }
+            .background(ThemePalette.backgroundPrimary)
+            .navigationTitle(filename)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Done") {
+                        dismiss()
+                    }
+                    .accessibilityIdentifier("attachmentViewer.doneButton")
+                }
+
+                ToolbarItem(placement: .topBarTrailing) {
+                    ShareLink(item: fileURL) {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                    .accessibilityLabel("Share \(filename)")
+                    .accessibilityIdentifier("unsupportedViewer.shareButton")
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("unsupportedViewer.root")
+    }
+}
+
 // MARK: - UIKit QuickLook Navigation Host
 
 private final class ReadOnlyQuickLookItem: NSObject, QLPreviewItem {

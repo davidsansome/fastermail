@@ -103,12 +103,22 @@ public struct ImageAttachmentView: View {
         .accessibilityIdentifier("imageViewer.metadataPill")
     }
 
-    private func decodeImage() async {
-        let url = fileURL
-        let result = await Task.detached(priority: .userInitiated) { () -> (UIImage?, CGSize?) in
-            Self.loadUIImage(from: url)
-        }.value
+    private nonisolated static let maxStaticThumbnailPixelSize: Int = 4096
+    private nonisolated static let maxSingleFramePixelCount: Int = 100_000_000
+    private nonisolated static let maxAnimatedFrameCount: Int = 120
+    private nonisolated static let maxAnimatedFrameDimension: Int = 1024
+    /// Total decoded pixel budget across all frames of an animated GIF/WebP (~128 MB RGBA max).
+    private nonisolated static let maxTotalAnimatedPixels: Int = 32_000_000
 
+    private func decodeImage() async {
+        loadedImage = nil
+        pixelSize = nil
+        loadFailed = false
+
+        let url = fileURL
+        let result = await Self.loadUIImageOffMainActor(from: url)
+
+        guard !Task.isCancelled else { return }
         if let image = result.0 {
             loadedImage = image
             pixelSize = result.1
@@ -119,50 +129,104 @@ public struct ImageAttachmentView: View {
         }
     }
 
+    /// Runs bounded, downsampled ImageIO decoding off the main actor using a structured, cancellable task.
+    private nonisolated static func loadUIImageOffMainActor(from url: URL) async -> (UIImage?, CGSize?) {
+        let decodeTask = Task.detached(priority: .userInitiated) { () -> (UIImage?, CGSize?) in
+            Self.loadUIImage(from: url)
+        }
+        return await withTaskCancellationHandler {
+            await decodeTask.value
+        } onCancel: {
+            decodeTask.cancel()
+        }
+    }
+
     private nonisolated static func loadUIImage(from url: URL) -> (UIImage?, CGSize?) {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
-            let fallback = UIImage(contentsOfFile: url.path)
-            let size = fallback.map { CGSize(width: $0.size.width * $0.scale, height: $0.size.height * $0.scale) }
-            return (fallback, size)
+        guard !Task.isCancelled else { return (nil, nil) }
+
+        let sourceOptions: [CFString: Any] = [
+            kCGImageSourceShouldCache: false
+        ]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {
+            return (nil, nil)
         }
 
         let frameCount = CGImageSourceGetCount(source)
-        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
-        let width = (properties?[kCGImagePropertyPixelWidth] as? CGFloat) ?? 0
-        let height = (properties?[kCGImagePropertyPixelHeight] as? CGFloat) ?? 0
-        let pixelDimensions = (width > 0 && height > 0) ? CGSize(width: width, height: height) : nil
+        guard frameCount > 0 else { return (nil, nil) }
 
-        // Support animated GIF/WebP frames while capping frame count for memory safety.
+        // Check declared pixel dimensions BEFORE decoding any bitmap to stop decompression bombs.
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let rawWidth = (properties?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+        let rawHeight = (properties?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+        guard rawWidth > 0, rawHeight > 0 else { return (nil, nil) }
+
+        let (singleFramePixels, overflow) = rawWidth.multipliedReportingOverflow(by: rawHeight)
+        guard !overflow, singleFramePixels <= maxSingleFramePixelCount else {
+            return (nil, nil)
+        }
+
+        let pixelDimensions = CGSize(width: rawWidth, height: rawHeight)
+
+        // Animated GIF / APNG / WebP: downsample every frame and enforce a strict total-pixel budget.
         if frameCount > 1 {
-            let maxFrames = min(frameCount, 120)
+            let cappedFrames = min(frameCount, maxAnimatedFrameCount)
+            let targetPixelsPerFrame = max(maxTotalAnimatedPixels / max(cappedFrames, 1), 65_536)
+            let aspectRatio = max(Double(rawWidth), 1.0) / max(Double(rawHeight), 1.0)
+            let budgetLongEdge: Int
+            if aspectRatio >= 1.0 {
+                budgetLongEdge = Int(sqrt(Double(targetPixelsPerFrame) * aspectRatio))
+            } else {
+                budgetLongEdge = Int(sqrt(Double(targetPixelsPerFrame) / aspectRatio))
+            }
+            let maxDimension = max(
+                128,
+                min(max(rawWidth, rawHeight), min(maxAnimatedFrameDimension, budgetLongEdge))
+            )
+
+            let thumbOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxDimension,
+                kCGImageSourceShouldCacheImmediately: true,
+            ]
+
             var frames: [UIImage] = []
             var totalDuration: Double = 0
-            frames.reserveCapacity(maxFrames)
+            var decodedPixelsTotal: Int = 0
+            frames.reserveCapacity(cappedFrames)
 
-            for index in 0..<maxFrames {
-                guard let cgImage = CGImageSourceCreateImageAtIndex(source, index, nil) else { continue }
+            for index in 0..<cappedFrames {
+                if Task.isCancelled { return (nil, nil) }
+                guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, index, thumbOptions as CFDictionary) else {
+                    continue
+                }
+                let framePixels = cgImage.width * cgImage.height
+                if decodedPixelsTotal > 0 && decodedPixelsTotal + framePixels > maxTotalAnimatedPixels {
+                    break
+                }
+                decodedPixelsTotal += framePixels
                 frames.append(UIImage(cgImage: cgImage))
                 totalDuration += frameDuration(source: source, index: index)
             }
 
+            guard !Task.isCancelled else { return (nil, nil) }
             if !frames.isEmpty {
                 let animated = UIImage.animatedImage(with: frames, duration: max(totalDuration, 0.1))
                 return (animated, pixelDimensions)
             }
         }
 
-        if let image = UIImage(contentsOfFile: url.path) {
-            let resolvedSize = pixelDimensions ?? CGSize(
-                width: image.size.width * image.scale,
-                height: image.size.height * image.scale
-            )
-            return (image, resolvedSize)
-        }
+        // Static image: always decode through ImageIO thumbnail downsampling (never unbounded full decode).
+        let maxStaticDimension = min(max(rawWidth, rawHeight), maxStaticThumbnailPixelSize)
+        let staticOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(1, maxStaticDimension),
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
 
-        if let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) {
-            let image = UIImage(cgImage: cgImage)
-            let resolvedSize = pixelDimensions ?? CGSize(width: cgImage.width, height: cgImage.height)
-            return (image, resolvedSize)
+        if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, staticOptions as CFDictionary) {
+            return (UIImage(cgImage: cgImage), pixelDimensions)
         }
 
         return (nil, nil)

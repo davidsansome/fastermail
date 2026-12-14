@@ -4,13 +4,16 @@ import MIMEParser
 import Observation
 import Storage
 import SyncEngine
+import UniformTypeIdentifiers
 
 /// Categorized in-app viewer route for an attachment.
 ///
-/// Security invariant: `.html`/`.htm`/`.xhtml` and `.svg` files MUST NEVER be routed to
-/// QuickLook (`QLPreviewController`). HTML attachments route through `HTMLRenderingPipeline`
-/// inside a sandboxed JavaScript-disabled `WKWebView`, and SVG files display a safe blocked
-/// metadata notice without WebKit SVG execution.
+/// Security invariant: QuickLook (`QLPreviewController`) uses a strict **allowlist** of known-safe
+/// document extensions/UTTypes (`.doc`, `.docx`, `.xls`, `.xlsx`, `.ppt`, `.pptx`, `.rtf`, `.txt`,
+/// `.csv`, `.ics`, `.key`, `.pages`, `.numbers`). `.html`/`.htm`/`.xhtml` route through
+/// `HTMLRenderingPipeline` inside a sandboxed JavaScript-disabled `WKWebView`, `.svg` files display
+/// a safe blocked metadata notice, and `.webarchive`/`.xml`/`.webloc`/`.mht`/`.rtfd`/unknown types
+/// route to a safe share-only fallback without invoking QuickLook.
 public enum AttachmentViewerKind: Equatable, Sendable {
     case pdf
     case office
@@ -19,15 +22,15 @@ public enum AttachmentViewerKind: Equatable, Sendable {
     case html
     case blockedSVG
     case genericQuickLook
+    case unsupportedShareOnly
 
     private static let svgExtensions: Set<String> = ["svg", "svgz"]
     private static let svgMIMETypes: Set<String> = ["image/svg+xml", "image/svg"]
 
-    private static let htmlExtensions: Set<String> = ["html", "htm", "xhtml", "xht", "mhtml", "mht"]
+    private static let htmlExtensions: Set<String> = ["html", "htm", "xhtml", "xht"]
     private static let htmlMIMETypes: Set<String> = [
         "text/html",
         "application/xhtml+xml",
-        "multipart/related",
     ]
 
     private static let emlExtensions: Set<String> = ["eml"]
@@ -36,21 +39,89 @@ public enum AttachmentViewerKind: Equatable, Sendable {
     private static let pdfExtensions: Set<String> = ["pdf"]
     private static let pdfMIMETypes: Set<String> = ["application/pdf", "application/x-pdf"]
 
-    private static let officeExtensions: Set<String> = [
-        "doc", "docx", "docm", "dot", "dotx",
-        "xls", "xlsx", "xlsm", "xlt", "xltx",
-        "ppt", "pptx", "pptm",
-        "rtf", "csv", "tsv",
-        "pages", "numbers", "key",
+    /// Explicit QuickLook allowlist of safe document extensions (never includes `.webarchive`,
+    /// `.xml`, `.xsl`, `.webloc`, `.mht`, `.mhtml`, `.rtfd`, or unknown types).
+    private static let allowedQuickLookExtensions: Set<String> = [
+        "doc", "docx",
+        "xls", "xlsx",
+        "ppt", "pptx",
+        "rtf", "txt", "csv", "ics",
+        "key", "pages", "numbers",
+    ]
+
+    /// Explicit QuickLook allowlist of safe MIME types (used only when filename has no extension,
+    /// and validated alongside extension in `isBlockedFromQuickLook`).
+    private static let allowedQuickLookMIMETypes: Set<String> = [
+        "application/msword",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/vnd.ms-excel",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/vnd.ms-powerpoint",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "application/rtf",
+        "text/rtf",
+        "text/plain",
+        "text/csv",
+        "text/calendar",
+        "application/vnd.apple.keynote",
+        "application/vnd.apple.pages",
+        "application/vnd.apple.numbers",
+    ]
+
+    /// Explicit QuickLook allowlist of safe UTTypes.
+    private static let allowedQuickLookUTTypes: [UTType] = {
+        var types: [UTType] = [.plainText, .rtf, .commaSeparatedText, .calendarEvent]
+        let identifiers = [
+            "com.microsoft.word.doc",
+            "org.openxmlformats.wordprocessingml.document",
+            "com.microsoft.excel.xls",
+            "org.openxmlformats.spreadsheetml.sheet",
+            "com.microsoft.powerpoint.ppt",
+            "org.openxmlformats.presentationml.presentation",
+            "com.apple.iwork.keynote.sffkey",
+            "com.apple.iwork.keynote.key",
+            "com.apple.iwork.pages.sffpages",
+            "com.apple.iwork.pages.pages",
+            "com.apple.iwork.numbers.sffnumbers",
+            "com.apple.iwork.numbers.numbers",
+        ]
+        for id in identifiers {
+            if let ut = UTType(id) {
+                types.append(ut)
+            }
+        }
+        return types
+    }()
+
+    /// Explicit deny-list of WebKit-rendered or dangerous container MIME types that must never slip
+    /// into QuickLook even when a filename claims a safe extension.
+    private static let explicitlyDangerousMIMETypes: Set<String> = [
+        "text/html",
+        "application/xhtml+xml",
+        "image/svg+xml",
+        "image/svg",
+        "message/rfc822",
+        "message/global",
+        "application/x-webarchive",
+        "application/xml",
+        "text/xml",
+        "application/xslt+xml",
+        "multipart/related",
+        "message/rfc2557",
+        "application/x-mimearchive",
     ]
 
     private static let imageExtensions: Set<String> = [
         "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "bmp", "tif", "tiff",
     ]
 
+    private static let allowedImageMIMETypes: Set<String> = [
+        "image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp",
+        "image/heic", "image/heif", "image/bmp", "image/tiff", "image/avif",
+    ]
+
     /// Classifies an attachment using both filename extension and MIME type, applying security
-    /// blocks for SVG and HTML regardless of whether the danger signal appears in the filename
-    /// or the MIME header.
+    /// blocks for SVG and HTML and an explicit allowlist for QuickLook.
     public static func classify(
         filename: String,
         mimeType: String,
@@ -77,45 +148,73 @@ public enum AttachmentViewerKind: Equatable, Sendable {
             return .eml
         }
 
-        // 3. Extension-first routing for concrete file types (matches AttachmentFileKind security).
+        // 3. Explicit dangerous MIME check (e.g., webarchive, xml, mht masquerading under another extension).
+        if explicitlyDangerousMIMETypes.contains(normalizedMIME) {
+            return .unsupportedShareOnly
+        }
+
+        // 4. Extension-first routing against strict allowlists.
         if !ext.isEmpty {
             if pdfExtensions.contains(ext) {
                 return .pdf
             }
-            if officeExtensions.contains(ext) {
-                return .office
-            }
             if imageExtensions.contains(ext) {
                 return .image
             }
-            return .genericQuickLook
+            if allowedQuickLookExtensions.contains(ext) {
+                return .office
+            }
+            // Unknown or WebKit-backed extensions (.webarchive, .xml, .webloc, .mht, .rtfd, etc.)
+            // NEVER go to QuickLook — route to safe share-only fallback.
+            return .unsupportedShareOnly
         }
 
-        // 4. MIME-type fallback only when filename has no extension.
+        // 5. MIME-type fallback only when filename has no extension (strict allowlist).
         if pdfMIMETypes.contains(normalizedMIME) {
             return .pdf
         }
-        if isOfficeMIMEType(normalizedMIME) {
-            return .office
-        }
-        if normalizedMIME.hasPrefix("image/") {
+        if allowedImageMIMETypes.contains(normalizedMIME) {
             return .image
         }
+        if isAllowedQuickLookMIMEType(normalizedMIME) {
+            return .office
+        }
 
-        return .genericQuickLook
+        return .unsupportedShareOnly
     }
 
-    /// Defense-in-depth guard checked directly by `QuickLookAttachmentView` before instantiating
-    /// `QLPreviewController`.
+    /// Defense-in-depth **allowlist** guard checked directly by `QuickLookAttachmentView` before
+    /// instantiating `QLPreviewController`. Returns `true` (blocked) for anything NOT in the
+    /// explicit safe document allowlist.
     public static func isBlockedFromQuickLook(url: URL, mimeType: String) -> Bool {
         let ext = url.pathExtension.lowercased()
         let normalizedMIME = normalizeMIMEType(mimeType)
-        return svgExtensions.contains(ext)
-            || svgMIMETypes.contains(normalizedMIME)
-            || htmlExtensions.contains(ext)
-            || htmlMIMETypes.contains(normalizedMIME)
-            || emlExtensions.contains(ext)
-            || emlMIMETypes.contains(normalizedMIME)
+
+        // Never permit explicitly dangerous MIME types regardless of filename extension.
+        if explicitlyDangerousMIMETypes.contains(normalizedMIME) {
+            return true
+        }
+
+        // Reject directory packages like `.rtfd` even if somehow presented as a URL.
+        if ext == "rtfd" {
+            return true
+        }
+
+        if !ext.isEmpty {
+            guard allowedQuickLookExtensions.contains(ext) else {
+                return true
+            }
+            if let utType = UTType(filenameExtension: ext) {
+                let utAllowed = allowedQuickLookUTTypes.contains { utType.conforms(to: $0) }
+                if !utAllowed && !allowedQuickLookExtensions.contains(ext) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        // Extensionless file: require an explicitly allowlisted MIME type.
+        return !isAllowedQuickLookMIMEType(normalizedMIME)
     }
 
     private static func normalizeMIMEType(_ raw: String) -> String {
@@ -126,16 +225,14 @@ public enum AttachmentViewerKind: Equatable, Sendable {
             .lowercased() ?? ""
     }
 
-    private static func isOfficeMIMEType(_ mime: String) -> Bool {
-        mime == "application/msword"
-            || mime.contains("wordprocessingml")
-            || mime == "application/vnd.ms-excel"
-            || mime.contains("spreadsheetml")
-            || mime == "application/vnd.ms-powerpoint"
-            || mime.contains("presentationml")
-            || mime == "application/rtf"
-            || mime == "text/rtf"
-            || mime == "text/csv"
+    private static func isAllowedQuickLookMIMEType(_ mime: String) -> Bool {
+        if allowedQuickLookMIMETypes.contains(mime) {
+            return true
+        }
+        if let utType = UTType(mimeType: mime) {
+            return allowedQuickLookUTTypes.contains { utType.conforms(to: $0) }
+        }
+        return false
     }
 }
 
@@ -219,6 +316,7 @@ public final class AttachmentLoader {
             if !attachment.blobId.isEmpty, cache.contains(blobId: attachment.blobId) {
                 pinExistingBlobIfApplicable(blobId: attachment.blobId, cache: cache)
             }
+            guard activeLoadID == loadID else { return }
             state = .ready(
                 ResolvedAttachment(
                     localURL: attachment.localURL,
@@ -233,26 +331,40 @@ public final class AttachmentLoader {
         // even when the caller pre-resolved a cached `localURL`).
         if !attachment.blobId.isEmpty, let cachedURL = cache.pinnedURL(forBlobId: attachment.blobId) {
             // `pinnedURL(forBlobId:)` already incremented the pin count atomically.
-            replacePinToken(with: CachePinToken(cache: cache, blobId: attachment.blobId))
-            await finishResolving(localURL: cachedURL, kind: kind, loadID: loadID)
+            let localPinToken = CachePinToken(cache: cache, blobId: attachment.blobId)
+            replacePinToken(with: localPinToken)
+            await finishResolving(localURL: cachedURL, kind: kind, loadID: loadID, pinToken: localPinToken)
             return
         }
 
         // Fast path 3: Non-cached local URL already provided (e.g., temp file extracted from an `.eml`).
         if let providedURL = attachment.localURL,
            FileManager.default.fileExists(atPath: providedURL.path) {
-            await finishResolving(localURL: providedURL, kind: kind, loadID: loadID)
+            await finishResolving(localURL: providedURL, kind: kind, loadID: loadID, pinToken: nil)
             return
         }
 
         // Cache miss for blocked SVG: we can still display the safe blocked metadata notice offline.
-        if kind == .blockedSVG && (environment.isOffline || environment.syncEngine == nil) {
+        if kind == .blockedSVG && (environment.isOffline || environment.syncEngine == nil || attachment.blobId.isEmpty) {
+            guard activeLoadID == loadID else { return }
             state = .ready(ResolvedAttachment(localURL: nil, parsedEmail: nil, kind: .blockedSVG))
+            return
+        }
+
+        // Fail early when no local file exists and blobId is empty (never call downloadAttachment("")).
+        let trimmedBlobId = attachment.blobId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedBlobId.isEmpty else {
+            guard activeLoadID == loadID else { return }
+            state = .failed(
+                message: "This attachment cannot be downloaded because its file reference is missing.",
+                isOffline: false
+            )
             return
         }
 
         // Cache miss: verify connectivity before attempting network download.
         if environment.isOffline {
+            guard activeLoadID == loadID else { return }
             state = .failed(
                 message: "This attachment isn’t cached on your device yet. Reconnect to download “\(AttachmentChipView.sanitizedFilename(attachment.filename))”.",
                 isOffline: true
@@ -261,6 +373,7 @@ public final class AttachmentLoader {
         }
 
         guard let syncEngine = environment.syncEngine else {
+            guard activeLoadID == loadID else { return }
             state = .failed(
                 message: "Unable to download attachment because no mail account is active.",
                 isOffline: false
@@ -272,26 +385,27 @@ public final class AttachmentLoader {
 
         // Pin BEFORE storing the downloaded file so background eviction cannot race the moment
         // `downloadAttachment` commits the blob into `AttachmentDiskCache`.
-        if !attachment.blobId.isEmpty {
-            cache.pin(blobId: attachment.blobId)
-            replacePinToken(with: CachePinToken(cache: cache, blobId: attachment.blobId))
-        }
+        // Keep this load's token in a local variable so a superseded/cancelled load only releases
+        // its own token and NEVER unpins a newer load's open file.
+        cache.pin(blobId: trimmedBlobId)
+        let localPinToken = CachePinToken(cache: cache, blobId: trimmedBlobId)
+        replacePinToken(with: localPinToken)
 
         do {
             let localURL = try await syncEngine.downloadAttachment(
-                blobId: attachment.blobId,
+                blobId: trimmedBlobId,
                 filename: attachment.filename,
                 contentType: attachment.mimeType
             )
             guard activeLoadID == loadID, !Task.isCancelled else {
-                releasePin()
+                releaseLocalPin(localPinToken)
                 return
             }
-            await finishResolving(localURL: localURL, kind: kind, loadID: loadID)
+            await finishResolving(localURL: localURL, kind: kind, loadID: loadID, pinToken: localPinToken)
         } catch is CancellationError {
-            releasePin()
+            releaseLocalPin(localPinToken)
         } catch {
-            releasePin()
+            releaseLocalPin(localPinToken)
             guard activeLoadID == loadID else { return }
             let offlineError = environment.isOffline || Self.isNetworkOfflineError(error)
             let message = offlineError
@@ -321,7 +435,25 @@ public final class AttachmentLoader {
         pinToken = newToken
     }
 
-    private func finishResolving(localURL: URL, kind: AttachmentViewerKind, loadID: UUID) async {
+    private func releaseLocalPin(_ token: CachePinToken?) {
+        guard let token else { return }
+        token.release()
+        if pinToken === token {
+            pinToken = nil
+        }
+    }
+
+    private func finishResolving(
+        localURL: URL,
+        kind: AttachmentViewerKind,
+        loadID: UUID,
+        pinToken localPinToken: CachePinToken?
+    ) async {
+        guard activeLoadID == loadID, !Task.isCancelled else {
+            releaseLocalPin(localPinToken)
+            return
+        }
+
         guard kind == .eml else {
             state = .ready(ResolvedAttachment(localURL: localURL, parsedEmail: nil, kind: kind))
             return
@@ -330,11 +462,16 @@ public final class AttachmentLoader {
         state = .loading(statusMessage: "Opening attached email…")
         do {
             let parsed = try await Self.parseEMLOffMainThread(at: localURL)
-            guard activeLoadID == loadID, !Task.isCancelled else { return }
+            guard activeLoadID == loadID, !Task.isCancelled else {
+                releaseLocalPin(localPinToken)
+                return
+            }
             state = .ready(ResolvedAttachment(localURL: localURL, parsedEmail: parsed, kind: .eml))
         } catch is CancellationError {
+            releaseLocalPin(localPinToken)
             return
         } catch {
+            releaseLocalPin(localPinToken)
             guard activeLoadID == loadID else { return }
             state = .failed(
                 message: "Couldn’t parse attached email (.eml): \(error.localizedDescription)",
@@ -395,8 +532,14 @@ internal final class ScopedTempAttachmentStore: @unchecked Sendable {
 
         lock.lock()
         defer { lock.unlock() }
-        try fm.createDirectory(at: slotDir, withIntermediateDirectories: true, attributes: nil)
-        try data.write(to: fileURL, options: [.atomic])
+        // Reset cleanup flag so subsequent `cleanup()` / `deinit` always removes newly written files.
+        isCleanedUp = false
+        try fm.createDirectory(
+            at: slotDir,
+            withIntermediateDirectories: true,
+            attributes: [.protectionKey: FileProtectionType.complete]
+        )
+        try data.write(to: fileURL, options: [.atomic, .completeFileProtection])
         return fileURL
     }
 

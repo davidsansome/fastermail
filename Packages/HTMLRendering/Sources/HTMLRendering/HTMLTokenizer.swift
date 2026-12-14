@@ -35,6 +35,11 @@ internal enum HTMLTokenizer {
         "script", "style", "iframe", "xmp", "noembed", "noframes", "noscript", "textarea", "title"
     ]
 
+    /// Foreign-content namespace roots where HTML raw-text rules do NOT apply (HTML5 §13.2.6.5).
+    private static let foreignContentRoots: Set<String> = [
+        "svg", "math"
+    ]
+
     private static let voidElements: Set<String> = [
         "area", "base", "br", "col", "embed", "hr", "img", "input",
         "link", "meta", "param", "source", "track", "wbr"
@@ -45,6 +50,7 @@ internal enum HTMLTokenizer {
         let scalars = Array(html.unicodeScalars)
         let count = scalars.count
         var i = 0
+        var foreignStack: [String] = []
 
         func slice(_ start: Int, _ end: Int) -> String {
             String(String.UnicodeScalarView(scalars[start..<end]))
@@ -178,6 +184,10 @@ internal enum HTMLTokenizer {
                         j += 1
                     }
                     let endIdx = min(j + 1, count)
+                    if foreignContentRoots.contains(tagName),
+                       let idx = foreignStack.lastIndex(of: tagName) {
+                        foreignStack.removeSubrange(idx...)
+                    }
                     tokens.append(.endTag(name: tagName))
                     i = endIdx
                     textStart = i
@@ -291,8 +301,21 @@ internal enum HTMLTokenizer {
                     attributes.append(HTMLAttribute(name: attrName, value: attrValue))
                 }
 
-                // If this is a raw text element (and not self-closing), capture content until matching </tagName>
-                if rawTextElements.contains(tagName) && !selfClosing {
+                // Track foreign-content roots (<svg>, <math>). Inside foreign content, elements like
+                // <style>, <title>, and <textarea> are parsed as normal markup, NOT HTML raw text.
+                if foreignContentRoots.contains(tagName) {
+                    if !selfClosing {
+                        foreignStack.append(tagName)
+                    }
+                    tokens.append(.startTag(name: tagName, attributes: attributes, selfClosing: selfClosing))
+                    i = j
+                    textStart = i
+                    continue
+                }
+
+                // If this is a raw text element (not self-closing and NOT inside foreign content),
+                // capture content until matching </tagName>.
+                if foreignStack.isEmpty && rawTextElements.contains(tagName) && !selfClosing {
                     let contentStart = j
                     var k = j
                     var foundClose = false
