@@ -1,0 +1,242 @@
+import Foundation
+import JMAPClient
+import Storage
+
+/// Errors thrown by `SyncEngine` and its subcomponents.
+public enum SyncEngineError: Error, Sendable, Equatable {
+    case notBootstrapped
+    case mailboxNotFound(String)
+    case emailNotFound(String)
+    case draftNotFound(String)
+    case identityNotFound(String?)
+    case submissionNotFound(String)
+    case submissionAlreadySent
+    case delayedSendNotSupported
+    case missingRecipients
+    case emptyMailboxForbidden(String)
+    case offline
+    case invalidOperation(String)
+    case jmapError(JMAPError)
+}
+
+/// JMAP data type identifiers stored in `sync_states.dataType` and matched in `StateChange`.
+public enum SyncDataType: String, CaseIterable, Codable, Sendable, Hashable {
+    case mailbox = "Mailbox"
+    case thread = "Thread"
+    case email = "Email"
+    case emailSubmission = "EmailSubmission"
+    case identity = "Identity"
+    case contactCard = "ContactCard"
+}
+
+/// Lifecycle status of the sync engine.
+public enum SyncStatus: Sendable, Equatable {
+    case idle
+    case bootstrapping(completed: Int, total: Int)
+    case syncing
+    case listening
+    case offline
+    case failed(String)
+}
+
+/// Configuration for `SyncEngine`, `DeltaSyncCoordinator`, `MutationOutbox`, and compose managers.
+public struct SyncEngineConfiguration: Sendable {
+    /// Rolling eager sync window duration (default: 90 days).
+    public var rollingWindowSeconds: TimeInterval
+    /// Maximum email IDs fetched per `Email/query` page during bootstrap.
+    public var bootstrapQueryPageSize: Int
+    /// Maximum body bytes fetched during NSE lightweight sync.
+    public var nseMaxBodyValueBytes: Int
+    /// Maximum emails fetched per NSE wake.
+    public var nseFetchLimit: Int
+    /// Default FTS5 lazy indexing batch size.
+    public var ftsBatchSize: Int
+    /// Local draft auto-save debounce interval (default: 1.5s).
+    public var draftAutoSaveDebounce: TimeInterval
+    /// Lazy remote draft sync idle delay (default: 10s).
+    public var draftRemoteSyncIdleDelay: TimeInterval
+    /// Default Undo Send `HOLDFOR` duration in seconds (UI window = `defaultUndoSendDelaySeconds - undoWindowBufferSeconds`).
+    public var defaultUndoSendDelaySeconds: Int
+    /// Buffer subtracted from `HOLDFOR` for the UI cancel countdown so cancel requests arrive before release (default: 2s).
+    public var undoWindowBufferSeconds: Int
+    /// Base backoff delay in seconds for transient outbox errors.
+    public var outboxBaseRetryDelay: TimeInterval
+    /// Maximum backoff delay in seconds for transient outbox errors.
+    public var outboxMaxRetryDelay: TimeInterval
+    /// Maximum retries for a single mutation before marking it `.failed`.
+    public var outboxMaxRetryCount: Int
+    /// Clock provider for deterministic testing.
+    public var now: @Sendable () -> Date
+
+    public init(
+        rollingWindowSeconds: TimeInterval = 90 * 24 * 60 * 60,
+        bootstrapQueryPageSize: Int = 200,
+        nseMaxBodyValueBytes: Int = 4096,
+        nseFetchLimit: Int = 5,
+        ftsBatchSize: Int = 100,
+        draftAutoSaveDebounce: TimeInterval = 1.5,
+        draftRemoteSyncIdleDelay: TimeInterval = 10.0,
+        defaultUndoSendDelaySeconds: Int = 10,
+        undoWindowBufferSeconds: Int = 2,
+        outboxBaseRetryDelay: TimeInterval = 2.0,
+        outboxMaxRetryDelay: TimeInterval = 300.0,
+        outboxMaxRetryCount: Int = 8,
+        now: @escaping @Sendable () -> Date = Date.init
+    ) {
+        self.rollingWindowSeconds = max(60, rollingWindowSeconds)
+        self.bootstrapQueryPageSize = max(1, bootstrapQueryPageSize)
+        self.nseMaxBodyValueBytes = max(256, nseMaxBodyValueBytes)
+        self.nseFetchLimit = max(1, nseFetchLimit)
+        self.ftsBatchSize = max(1, ftsBatchSize)
+        self.draftAutoSaveDebounce = max(0, draftAutoSaveDebounce)
+        self.draftRemoteSyncIdleDelay = max(0, draftRemoteSyncIdleDelay)
+        self.defaultUndoSendDelaySeconds = max(3, defaultUndoSendDelaySeconds)
+        self.undoWindowBufferSeconds = max(0, undoWindowBufferSeconds)
+        self.outboxBaseRetryDelay = max(0.05, outboxBaseRetryDelay)
+        self.outboxMaxRetryDelay = max(outboxBaseRetryDelay, outboxMaxRetryDelay)
+        self.outboxMaxRetryCount = max(1, outboxMaxRetryCount)
+        self.now = now
+    }
+
+    public static let `default` = SyncEngineConfiguration()
+}
+
+/// Summary returned after initial 90-day bootstrap sync.
+public struct SyncBootstrapResult: Sendable, Equatable {
+    public let mailboxCount: Int
+    public let emailCount: Int
+    public let identityCount: Int
+    public let contactCount: Int
+    public let submissionCount: Int
+    public let oldestEagerSyncDate: Date
+
+    public init(
+        mailboxCount: Int,
+        emailCount: Int,
+        identityCount: Int,
+        contactCount: Int,
+        submissionCount: Int,
+        oldestEagerSyncDate: Date
+    ) {
+        self.mailboxCount = mailboxCount
+        self.emailCount = emailCount
+        self.identityCount = identityCount
+        self.contactCount = contactCount
+        self.submissionCount = submissionCount
+        self.oldestEagerSyncDate = oldestEagerSyncDate
+    }
+}
+
+/// Summary returned after an incremental delta sync pass.
+public struct DeltaSyncResult: Sendable, Equatable {
+    public let mailboxesUpdated: Int
+    public let mailboxesDestroyed: Int
+    public let emailsCreatedOrUpdated: Int
+    public let emailsDestroyed: Int
+    public let outOfWindowUpdatesIgnored: Int
+    public let submissionsUpdated: Int
+    public let scheduledSubmissionsFinalized: Int
+    public let identitiesUpdated: Int
+    public let contactsUpdated: Int
+    public let contactsSupported: Bool
+    public let recalculatedTypes: Set<SyncDataType>
+
+    public init(
+        mailboxesUpdated: Int = 0,
+        mailboxesDestroyed: Int = 0,
+        emailsCreatedOrUpdated: Int = 0,
+        emailsDestroyed: Int = 0,
+        outOfWindowUpdatesIgnored: Int = 0,
+        submissionsUpdated: Int = 0,
+        scheduledSubmissionsFinalized: Int = 0,
+        identitiesUpdated: Int = 0,
+        contactsUpdated: Int = 0,
+        contactsSupported: Bool = true,
+        recalculatedTypes: Set<SyncDataType> = []
+    ) {
+        self.mailboxesUpdated = mailboxesUpdated
+        self.mailboxesDestroyed = mailboxesDestroyed
+        self.emailsCreatedOrUpdated = emailsCreatedOrUpdated
+        self.emailsDestroyed = emailsDestroyed
+        self.outOfWindowUpdatesIgnored = outOfWindowUpdatesIgnored
+        self.submissionsUpdated = submissionsUpdated
+        self.scheduledSubmissionsFinalized = scheduledSubmissionsFinalized
+        self.identitiesUpdated = identitiesUpdated
+        self.contactsUpdated = contactsUpdated
+        self.contactsSupported = contactsSupported
+        self.recalculatedTypes = recalculatedTypes
+    }
+}
+
+/// Summary returned after on-demand older mail pagination.
+public struct PaginationResult: Sendable, Equatable {
+    public let fetchedCount: Int
+    public let hasMore: Bool
+    public let oldestReceivedAt: Date?
+
+    public init(fetchedCount: Int, hasMore: Bool, oldestReceivedAt: Date?) {
+        self.fetchedCount = fetchedCount
+        self.hasMore = hasMore
+        self.oldestReceivedAt = oldestReceivedAt
+    }
+}
+
+/// Standard JMAP `Email/get` property sets used across bootstrap, delta, body fetch, and NSE.
+public enum SyncEmailProperties: Sendable {
+    /// Metadata + security/unsubscribe headers fetched during bootstrap & delta sync.
+    public static let metadata: [String] = [
+        EmailProperty.id,
+        EmailProperty.blobId,
+        EmailProperty.threadId,
+        EmailProperty.mailboxIds,
+        EmailProperty.keywords,
+        EmailProperty.size,
+        EmailProperty.receivedAt,
+        EmailProperty.messageId,
+        EmailProperty.from,
+        EmailProperty.to,
+        EmailProperty.cc,
+        EmailProperty.bcc,
+        EmailProperty.replyTo,
+        EmailProperty.subject,
+        EmailProperty.sentAt,
+        EmailProperty.hasAttachment,
+        EmailProperty.preview,
+        EmailProperty.headerListUnsubscribeAsURLs,
+        EmailProperty.headerListUnsubscribePost,
+        EmailProperty.headerAuthenticationResultsAll,
+        EmailProperty.headerDKIMSignatureAll,
+    ]
+
+    /// Full message properties fetched on-demand when opening an email or thread.
+    public static let fullBody: [String] = metadata + [
+        EmailProperty.inReplyTo,
+        EmailProperty.references,
+        EmailProperty.bodyStructure,
+        EmailProperty.bodyValues,
+        EmailProperty.textBody,
+        EmailProperty.htmlBody,
+        EmailProperty.attachments,
+    ]
+
+    /// Lightweight properties used by the Notification Service Extension.
+    public static let nse: [String] = [
+        EmailProperty.id,
+        EmailProperty.blobId,
+        EmailProperty.threadId,
+        EmailProperty.mailboxIds,
+        EmailProperty.keywords,
+        EmailProperty.size,
+        EmailProperty.receivedAt,
+        EmailProperty.messageId,
+        EmailProperty.from,
+        EmailProperty.to,
+        EmailProperty.cc,
+        EmailProperty.subject,
+        EmailProperty.sentAt,
+        EmailProperty.hasAttachment,
+        EmailProperty.preview,
+        EmailProperty.bodyValues,
+        EmailProperty.textBody,
+    ]
+}

@@ -1,0 +1,1358 @@
+import Foundation
+import HTMLRendering
+import JMAPClient
+import Storage
+
+/// Coordinates initial 90-day rolling bootstrap, incremental JMAP `/changes` delta loops,
+/// out-of-window policy enforcement, atomic optimistic mutation rebasing, `cannotCalculateChanges`
+/// reconciliation, scheduled submission finalization, and lazy FTS5 indexing.
+public actor DeltaSyncCoordinator {
+    public let accountId: String
+    public let client: JMAPClient
+    public let database: AppGroupDatabase
+    public let outbox: MutationOutbox
+    public let configuration: SyncEngineConfiguration
+
+    private let projector = ThreadSummaryProjector()
+    private let ftsIndexer = FTS5Indexer()
+    private let dkimValidator = DKIMUnsubscribeValidator()
+
+    public init(
+        accountId: String,
+        client: JMAPClient,
+        database: AppGroupDatabase,
+        outbox: MutationOutbox,
+        configuration: SyncEngineConfiguration = .default
+    ) {
+        self.accountId = accountId
+        self.client = client
+        self.database = database
+        self.outbox = outbox
+        self.configuration = configuration
+    }
+
+    // MARK: - Initial 90-Day Rolling Bootstrap
+
+    /// Bootstraps local SQLite with mailboxes, identities, optional contacts, pending submissions,
+    /// and all emails received within the rolling 90-day window.
+    public func performInitialSync(
+        onProgress: (@Sendable (Int, Int) -> Void)? = nil
+    ) async throws -> SyncBootstrapResult {
+        let now = configuration.now()
+        let cutoffDate = now.addingTimeInterval(-configuration.rollingWindowSeconds)
+        let session = try await client.discoverSession()
+
+        // 1. Persist/update AccountRecord from session.
+        let sessionURL = await client.configuration.sessionURL
+        try await database.writer.write { db in
+            let existing = try AccountRecord.fetchOne(
+                db,
+                sql: "SELECT * FROM accounts WHERE accountId = ?",
+                arguments: [accountId]
+            )
+            let record = SyncRecordMapper.accountRecord(
+                from: session,
+                accountId: accountId,
+                sessionUrl: sessionURL,
+                existing: existing,
+                now: now
+            )
+            try record.save(db)
+        }
+
+        // 2. Fetch Mailboxes.
+        let mailboxResponse = try await client.getMailboxes(accountId: accountId)
+        try await database.writer.write { db in
+            for mb in mailboxResponse.list {
+                let existing = try MailboxRecord.fetchOne(
+                    db,
+                    sql: "SELECT * FROM mailboxes WHERE accountId = ? AND id = ?",
+                    arguments: [accountId, mb.id]
+                )
+                let record = SyncRecordMapper.mailboxRecord(from: mb, accountId: accountId, existing: existing)
+                try record.save(db)
+            }
+            try Self.saveSyncState(
+                accountId: accountId,
+                dataType: .mailbox,
+                stateToken: mailboxResponse.state,
+                oldestEagerSyncDate: nil,
+                now: now,
+                in: db
+            )
+            _ = try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db)
+        }
+
+        // 3. Fetch Identities.
+        let identityResponse = try await client.getIdentities(accountId: accountId)
+        try await database.writer.write { db in
+            for identity in identityResponse.list {
+                let record = SyncRecordMapper.identityRecord(from: identity, accountId: accountId)
+                try record.save(db)
+            }
+            try Self.saveSyncState(
+                accountId: accountId,
+                dataType: .identity,
+                stateToken: identityResponse.state,
+                oldestEagerSyncDate: nil,
+                now: now,
+                in: db
+            )
+        }
+
+        // 4. Fetch Contacts (gracefully skipping if unsupported).
+        var contactCount = 0
+        let contactsResult = try await client.getContactCards(accountId: accountId)
+        if case .available(let contactResponse) = contactsResult {
+            contactCount = try await database.writer.write { db in
+                var written = 0
+                for card in contactResponse.list {
+                    let records = SyncRecordMapper.contactRecords(from: card, accountId: accountId, now: now)
+                    for rec in records {
+                        try rec.save(db)
+                        written += 1
+                    }
+                }
+                try Self.saveSyncState(
+                    accountId: accountId,
+                    dataType: .contactCard,
+                    stateToken: contactResponse.state,
+                    oldestEagerSyncDate: nil,
+                    now: now,
+                    in: db
+                )
+                return written
+            }
+        }
+
+        // 5. Fetch EmailSubmissions.
+        let submissionResponse = try await fetchAllSubmissions()
+        try await database.writer.write { db in
+            for sub in submissionResponse.list {
+                let rec = SyncRecordMapper.submissionRecord(from: sub, accountId: accountId, now: now)
+                try rec.save(db)
+            }
+            if !submissionResponse.state.isEmpty {
+                try Self.saveSyncState(
+                    accountId: accountId,
+                    dataType: .emailSubmission,
+                    stateToken: submissionResponse.state,
+                    oldestEagerSyncDate: nil,
+                    now: now,
+                    in: db
+                )
+            }
+        }
+
+        // 6. Query all Email IDs in the 90-day rolling window (paginated).
+        var emailIds = try await queryEmailIdsInWindow(after: cutoffDate)
+
+        // Also include any emails in Drafts or Scheduled mailboxes regardless of age.
+        let specialMailboxIds = mailboxResponse.list
+            .filter { $0.role == .drafts || $0.role == .scheduled }
+            .map(\.id)
+        for specialId in specialMailboxIds {
+            let specialIds = try await queryEmailIds(
+                filter: .condition(EmailFilterCondition(inMailbox: specialId))
+            )
+            for id in specialIds where !emailIds.contains(id) {
+                emailIds.append(id)
+            }
+        }
+
+        // 7. Fetch Emails in chunks respecting session.maxObjectsInGet.
+        let totalEmails = emailIds.count
+        onProgress?(0, totalEmails)
+
+        let chunkSize = max(1, min(session.maxObjectsInGet, 100))
+        let idChunks = emailIds.isEmpty ? [] : JMAPRequestChunker.chunkIDs(emailIds, maxObjectsInGet: chunkSize)
+
+        var earliestEmailState: String?
+        var fetchedEmailsCount = 0
+        var sampleThreadId: String?
+
+        if idChunks.isEmpty {
+            // Capture current Email state even when the 90-day window has 0 emails.
+            let emptyGet = try await client.getEmails(accountId: accountId, ids: [], properties: [EmailProperty.id])
+            earliestEmailState = emptyGet.state
+        } else {
+            for chunk in idChunks {
+                try Task.checkCancellation()
+                let response = try await client.getEmails(
+                    accountId: accountId,
+                    ids: chunk,
+                    properties: SyncEmailProperties.metadata
+                )
+                if earliestEmailState == nil, !response.state.isEmpty {
+                    earliestEmailState = response.state
+                }
+                if sampleThreadId == nil {
+                    sampleThreadId = response.list.first?.threadId
+                }
+
+                let records = response.list.map {
+                    SyncRecordMapper.emailRecord(from: $0, accountId: accountId, bodyFetched: false, validator: dkimValidator)
+                }
+
+                try await database.writer.write { db in
+                    var affectedThreads = Set<String>()
+                    for record in records {
+                        try record.upsert(in: db, preserveFetchedBody: true, syncMailboxIndex: true)
+                        affectedThreads.insert(record.threadId)
+                    }
+                    let rebasedThreads = try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db)
+                    affectedThreads.formUnion(rebasedThreads)
+                    if !affectedThreads.isEmpty {
+                        try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
+                    }
+                }
+
+                fetchedEmailsCount += records.count
+                onProgress?(fetchedEmailsCount, totalEmails)
+            }
+        }
+
+        // 8. Capture initial Thread state token.
+        let threadStateResponse = try await client.getThreads(
+            accountId: accountId,
+            ids: sampleThreadId.map { [$0] } ?? []
+        )
+
+        // 9. Save Email & Thread sync states and mark lastFullSyncAt.
+        let finalEmailState = earliestEmailState
+        try await database.writer.write { db in
+            if let finalEmailState, !finalEmailState.isEmpty {
+                try Self.saveSyncState(
+                    accountId: accountId,
+                    dataType: .email,
+                    stateToken: finalEmailState,
+                    oldestEagerSyncDate: cutoffDate.timeIntervalSince1970,
+                    now: now,
+                    in: db
+                )
+            }
+            if !threadStateResponse.state.isEmpty {
+                try Self.saveSyncState(
+                    accountId: accountId,
+                    dataType: .thread,
+                    stateToken: threadStateResponse.state,
+                    oldestEagerSyncDate: nil,
+                    now: now,
+                    in: db
+                )
+            }
+            try db.execute(
+                sql: "UPDATE accounts SET lastFullSyncAt = ?, updatedAt = ? WHERE accountId = ?",
+                arguments: [now.timeIntervalSince1970, now.timeIntervalSince1970, accountId]
+            )
+        }
+
+        // 10. Kick off initial FTS5 indexing batch lazily.
+        _ = try? await indexPendingFTSBatch()
+
+        return SyncBootstrapResult(
+            mailboxCount: mailboxResponse.list.count,
+            emailCount: fetchedEmailsCount,
+            identityCount: identityResponse.list.count,
+            contactCount: contactCount,
+            submissionCount: submissionResponse.list.count,
+            oldestEagerSyncDate: cutoffDate
+        )
+    }
+
+    // MARK: - Incremental Delta Sync
+
+    /// Runs incremental `/changes` loops for Mailbox, Thread, Email, EmailSubmission, Identity,
+    /// and ContactCard (if supported), respecting `hasMoreChanges`, out-of-window policy,
+    /// atomic mutation rebasing, `cannotCalculateChanges` recovery, and scheduled submission finalization.
+    public func performDeltaSync() async throws -> DeltaSyncResult {
+        let syncStartedAt = configuration.now().timeIntervalSince1970
+        let session = try await client.discoverSession()
+
+        var mailboxesUpdated = 0
+        var mailboxesDestroyed = 0
+        var emailsCreatedOrUpdated = 0
+        var emailsDestroyed = 0
+        var outOfWindowUpdatesIgnored = 0
+        var submissionsUpdated = 0
+        var scheduledSubmissionsFinalized = 0
+        var identitiesUpdated = 0
+        var contactsUpdated = 0
+        var contactsSupported = session.supportsContacts(accountId: accountId)
+        var recalculatedTypes = Set<SyncDataType>()
+
+        // 1. Mailbox/changes
+        do {
+            let mbRes = try await syncMailboxChanges(syncStartedAt: syncStartedAt)
+            mailboxesUpdated = mbRes.updated
+            mailboxesDestroyed = mbRes.destroyed
+            if mbRes.recalculated { recalculatedTypes.insert(.mailbox) }
+        }
+
+        // 2. Thread/changes
+        let threadRes = try await syncThreadChanges()
+        if threadRes.recalculated { recalculatedTypes.insert(.thread) }
+
+        // 3. Email/changes (includes Thread/changes affected threads + rebase + ThreadSummaryProjector)
+        let emailRes = try await syncEmailChanges(
+            syncStartedAt: syncStartedAt,
+            extraAffectedThreads: threadRes.affectedThreads
+        )
+        emailsCreatedOrUpdated = emailRes.createdOrUpdated
+        emailsDestroyed = emailRes.destroyed
+        outOfWindowUpdatesIgnored = emailRes.outOfWindowIgnored
+        if emailRes.recalculated { recalculatedTypes.insert(.email) }
+
+        // 4. EmailSubmission/changes (detects scheduled submissions transitioning to `final`)
+        let subRes = try await syncSubmissionChanges(syncStartedAt: syncStartedAt)
+        submissionsUpdated = subRes.updated
+        scheduledSubmissionsFinalized = subRes.scheduledFinalized
+        if subRes.recalculated { recalculatedTypes.insert(.emailSubmission) }
+
+        // 5. Identity/changes
+        let idRes = try await syncIdentityChanges()
+        identitiesUpdated = idRes.updated
+        if idRes.recalculated { recalculatedTypes.insert(.identity) }
+
+        // 6. ContactCard/changes (gracefully skipped when unsupported)
+        let contactRes = try await syncContactCardChanges()
+        contactsUpdated = contactRes.updated
+        contactsSupported = contactRes.supported
+        if contactRes.recalculated { recalculatedTypes.insert(.contactCard) }
+
+        // 7. Enqueue / run lazy FTS5 batch indexing for newly synced emails.
+        if emailsCreatedOrUpdated > 0 {
+            _ = try? await indexPendingFTSBatch()
+        }
+
+        return DeltaSyncResult(
+            mailboxesUpdated: mailboxesUpdated,
+            mailboxesDestroyed: mailboxesDestroyed,
+            emailsCreatedOrUpdated: emailsCreatedOrUpdated,
+            emailsDestroyed: emailsDestroyed,
+            outOfWindowUpdatesIgnored: outOfWindowUpdatesIgnored,
+            submissionsUpdated: submissionsUpdated,
+            scheduledSubmissionsFinalized: scheduledSubmissionsFinalized,
+            identitiesUpdated: identitiesUpdated,
+            contactsUpdated: contactsUpdated,
+            contactsSupported: contactsSupported,
+            recalculatedTypes: recalculatedTypes
+        )
+    }
+
+    // MARK: - Per-Type Delta Sync Implementations
+
+    private func syncMailboxChanges(
+        syncStartedAt: Double
+    ) async throws -> (updated: Int, destroyed: Int, recalculated: Bool) {
+        guard var sinceState = try await readStateToken(for: .mailbox), !sinceState.isEmpty else {
+            let count = try await reconcileAllMailboxes(syncStartedAt: syncStartedAt)
+            return (count, 0, true)
+        }
+
+        var totalUpdated = 0
+        var totalDestroyed = 0
+
+        while true {
+            let changes: ChangesResponse
+            do {
+                changes = try await client.getMailboxChanges(accountId: accountId, sinceState: sinceState)
+            } catch let error as JMAPError where isCannotCalculateChanges(error) {
+                let count = try await reconcileAllMailboxes(syncStartedAt: syncStartedAt)
+                return (count, totalDestroyed, true)
+            }
+
+            let fetchIds = Array(Set(changes.created + changes.updated))
+            let fetchedMailboxes: [Mailbox]
+            if !fetchIds.isEmpty {
+                let getResp = try await client.getMailboxes(accountId: accountId, ids: fetchIds)
+                fetchedMailboxes = getResp.list
+            } else {
+                fetchedMailboxes = []
+            }
+
+            let now = configuration.now()
+            let previousState = sinceState
+
+            try await database.writer.write { db in
+                for mb in fetchedMailboxes {
+                    let existing = try MailboxRecord.fetchOne(
+                        db,
+                        sql: "SELECT * FROM mailboxes WHERE accountId = ? AND id = ?",
+                        arguments: [accountId, mb.id]
+                    )
+                    let record = SyncRecordMapper.mailboxRecord(from: mb, accountId: accountId, existing: existing)
+                    try record.save(db)
+                }
+
+                for destroyedId in changes.destroyed {
+                    try db.execute(
+                        sql: "DELETE FROM mailboxes WHERE accountId = ? AND id = ?",
+                        arguments: [accountId, destroyedId]
+                    )
+                }
+
+                try Self.saveSyncState(
+                    accountId: accountId,
+                    dataType: .mailbox,
+                    stateToken: changes.newState,
+                    oldestEagerSyncDate: nil,
+                    now: now,
+                    in: db
+                )
+
+                try MutationOutbox.pruneCaughtUpAckedMutations(
+                    accountId: accountId,
+                    dataType: .mailbox,
+                    previousSyncState: previousState,
+                    currentSyncState: changes.newState,
+                    deltaRequestStartedAt: syncStartedAt,
+                    in: db
+                )
+                let rebasedThreads = try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db)
+                if !rebasedThreads.isEmpty {
+                    try projector.recompute(accountId: accountId, threadIds: rebasedThreads, in: db)
+                }
+            }
+
+            totalUpdated += fetchedMailboxes.count
+            totalDestroyed += changes.destroyed.count
+
+            if !changes.hasMoreChanges || changes.newState == sinceState {
+                break
+            }
+            sinceState = changes.newState
+        }
+
+        return (totalUpdated, totalDestroyed, false)
+    }
+
+    private func reconcileAllMailboxes(syncStartedAt: Double) async throws -> Int {
+        let response = try await client.getMailboxes(accountId: accountId)
+        let now = configuration.now()
+        let serverIds = Set(response.list.map(\.id))
+
+        try await database.writer.write { db in
+            let existingRows = try MailboxRecord.fetchAll(
+                db,
+                sql: "SELECT * FROM mailboxes WHERE accountId = ?",
+                arguments: [accountId]
+            )
+            let existingById = Dictionary(uniqueKeysWithValues: existingRows.map { ($0.id, $0) })
+
+            for mb in response.list {
+                let rec = SyncRecordMapper.mailboxRecord(from: mb, accountId: accountId, existing: existingById[mb.id])
+                try rec.save(db)
+            }
+
+            for local in existingRows where !serverIds.contains(local.id) && !MutationOutbox.isClientGeneratedId(local.id) {
+                try db.execute(
+                    sql: "DELETE FROM mailboxes WHERE accountId = ? AND id = ?",
+                    arguments: [accountId, local.id]
+                )
+            }
+
+            try Self.saveSyncState(
+                accountId: accountId,
+                dataType: .mailbox,
+                stateToken: response.state,
+                oldestEagerSyncDate: nil,
+                now: now,
+                in: db
+            )
+            try MutationOutbox.pruneCaughtUpAckedMutations(
+                accountId: accountId,
+                dataType: .mailbox,
+                previousSyncState: nil,
+                currentSyncState: response.state,
+                deltaRequestStartedAt: syncStartedAt,
+                isFullReconcile: true,
+                in: db
+            )
+            _ = try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db)
+        }
+
+        return response.list.count
+    }
+
+    private func syncThreadChanges() async throws -> (affectedThreads: Set<String>, recalculated: Bool) {
+        guard var sinceState = try await readStateToken(for: .thread), !sinceState.isEmpty else {
+            let emptyResp = try await client.getThreads(accountId: accountId, ids: [])
+            if !emptyResp.state.isEmpty {
+                let now = configuration.now()
+                try await database.writer.write { db in
+                    try Self.saveSyncState(
+                        accountId: accountId,
+                        dataType: .thread,
+                        stateToken: emptyResp.state,
+                        oldestEagerSyncDate: nil,
+                        now: now,
+                        in: db
+                    )
+                }
+            }
+            return ([], false)
+        }
+
+        var affected = Set<String>()
+        while true {
+            let changes: ChangesResponse
+            do {
+                changes = try await client.getThreadChanges(accountId: accountId, sinceState: sinceState)
+            } catch let error as JMAPError where isCannotCalculateChanges(error) {
+                let emptyResp = try await client.getThreads(accountId: accountId, ids: [])
+                let now = configuration.now()
+                try await database.writer.write { db in
+                    if !emptyResp.state.isEmpty {
+                        try Self.saveSyncState(
+                            accountId: accountId,
+                            dataType: .thread,
+                            stateToken: emptyResp.state,
+                            oldestEagerSyncDate: nil,
+                            now: now,
+                            in: db
+                        )
+                    }
+                    try projector.recomputeAll(accountId: accountId, in: db)
+                }
+                return (affected, true)
+            }
+
+            affected.formUnion(changes.created)
+            affected.formUnion(changes.updated)
+            affected.formUnion(changes.destroyed)
+
+            let now = configuration.now()
+            try await database.writer.write { db in
+                try Self.saveSyncState(
+                    accountId: accountId,
+                    dataType: .thread,
+                    stateToken: changes.newState,
+                    oldestEagerSyncDate: nil,
+                    now: now,
+                    in: db
+                )
+            }
+
+            if !changes.hasMoreChanges || changes.newState == sinceState {
+                break
+            }
+            sinceState = changes.newState
+        }
+
+        return (affected, false)
+    }
+
+    private func syncEmailChanges(
+        syncStartedAt: Double,
+        extraAffectedThreads: Set<String>
+    ) async throws -> (createdOrUpdated: Int, destroyed: Int, outOfWindowIgnored: Int, recalculated: Bool) {
+        let syncStateRecord = try await readSyncStateRecord(for: .email)
+        let now = configuration.now()
+        let windowCutoff = syncStateRecord?.oldestEagerSyncDate
+            ?? now.addingTimeInterval(-configuration.rollingWindowSeconds).timeIntervalSince1970
+
+        guard var sinceState = syncStateRecord?.stateToken, !sinceState.isEmpty else {
+            let count = try await reconcileEmailWindow(
+                windowCutoff: windowCutoff,
+                syncStartedAt: syncStartedAt
+            )
+            return (count, 0, 0, true)
+        }
+
+        var totalCreatedOrUpdated = 0
+        var totalDestroyed = 0
+        var totalOutOfWindowIgnored = 0
+        var pendingExtraThreads = extraAffectedThreads
+
+        while true {
+            let changes: ChangesResponse
+            do {
+                changes = try await client.getEmailChanges(accountId: accountId, sinceState: sinceState)
+            } catch let error as JMAPError where isCannotCalculateChanges(error) {
+                let count = try await reconcileEmailWindow(
+                    windowCutoff: windowCutoff,
+                    syncStartedAt: syncStartedAt
+                )
+                return (count, totalDestroyed, totalOutOfWindowIgnored, true)
+            }
+
+            // Out-of-window policy:
+            // - For `updated` IDs: apply ONLY if already cached in local SQLite; ignore uncached out-of-window updates.
+            // - For `created` IDs: fetch and apply if within the 90-day rolling window, already cached locally,
+            //   or belonging to drafts/scheduled mailboxes.
+            let (cachedUpdatedIds, ignoredUpdatedCount, specialMailboxIds) = try await database.reader.read { db -> ([String], Int, Set<String>) in
+                let cached = try Self.filterCachedEmailIds(accountId: accountId, ids: changes.updated, in: db)
+                let ignored = max(0, changes.updated.count - cached.count)
+                let specials = try String.fetchAll(
+                    db,
+                    sql: """
+                        SELECT id FROM mailboxes
+                        WHERE accountId = ? AND LOWER(COALESCE(role, '')) IN (?, ?)
+                    """,
+                    arguments: [accountId, StorageConstants.MailboxRole.drafts, StorageConstants.MailboxRole.scheduled]
+                )
+                return (cached, ignored, Set(specials))
+            }
+            totalOutOfWindowIgnored += ignoredUpdatedCount
+
+            let createdSet = Set(changes.created)
+            let cachedUpdatedSet = Set(cachedUpdatedIds)
+            let fetchIds = Array(createdSet.union(cachedUpdatedSet))
+
+            var recordsToUpsert: [EmailRecord] = []
+            if !fetchIds.isEmpty {
+                let getResponse = try await client.getEmails(
+                    accountId: accountId,
+                    ids: fetchIds,
+                    properties: SyncEmailProperties.metadata
+                )
+                for email in getResponse.list {
+                    let record = SyncRecordMapper.emailRecord(
+                        from: email,
+                        accountId: accountId,
+                        bodyFetched: false,
+                        validator: dkimValidator
+                    )
+                    if cachedUpdatedSet.contains(record.id) {
+                        // Already cached in local SQLite (even if older than 90 days) -> always apply update!
+                        recordsToUpsert.append(record)
+                    } else if record.receivedAt >= windowCutoff || !record.parsedMailboxIds.isDisjoint(with: specialMailboxIds) {
+                        recordsToUpsert.append(record)
+                    } else {
+                        totalOutOfWindowIgnored += 1
+                    }
+                }
+            }
+
+            let previousState = sinceState
+            let applyNow = configuration.now()
+            let extraThreads = pendingExtraThreads
+            pendingExtraThreads = []
+            let immutableRecordsToUpsert = recordsToUpsert
+
+            // Apply server changes, advance sync_states, prune caught-up acks, rebase pending mutations,
+            // and recompute thread summaries ALL inside the SAME SQLite write transaction!
+            try await database.writer.write { db in
+                var affectedThreads = extraThreads
+
+                for record in immutableRecordsToUpsert {
+                    // Capture previous threadId if email moved threads (rare) + new threadId.
+                    if let existing = try EmailRecord.fetchOne(accountId: accountId, id: record.id, in: db) {
+                        affectedThreads.insert(existing.threadId)
+                    }
+                    try record.upsert(in: db, preserveFetchedBody: true, syncMailboxIndex: true)
+                    affectedThreads.insert(record.threadId)
+                }
+
+                if !changes.destroyed.isEmpty {
+                    let destroyedThreads = try EmailRecord.deleteEmails(
+                        accountId: accountId,
+                        ids: changes.destroyed,
+                        in: db
+                    )
+                    affectedThreads.formUnion(destroyedThreads)
+                }
+
+                try Self.saveSyncState(
+                    accountId: accountId,
+                    dataType: .email,
+                    stateToken: changes.newState,
+                    oldestEagerSyncDate: windowCutoff,
+                    now: applyNow,
+                    in: db
+                )
+
+                try MutationOutbox.pruneCaughtUpAckedMutations(
+                    accountId: accountId,
+                    dataType: .email,
+                    previousSyncState: previousState,
+                    currentSyncState: changes.newState,
+                    deltaRequestStartedAt: syncStartedAt,
+                    in: db
+                )
+
+                let rebasedThreads = try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db)
+                affectedThreads.formUnion(rebasedThreads)
+
+                if !affectedThreads.isEmpty {
+                    try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
+                }
+            }
+
+            totalCreatedOrUpdated += recordsToUpsert.count
+            totalDestroyed += changes.destroyed.count
+
+            if !changes.hasMoreChanges || changes.newState == sinceState {
+                break
+            }
+            sinceState = changes.newState
+        }
+
+        return (totalCreatedOrUpdated, totalDestroyed, totalOutOfWindowIgnored, false)
+    }
+
+    /// Reconciles the 90-day local window on `cannotCalculateChanges` WITHOUT discarding
+    /// `local_drafts` or `pending_mutations`.
+    private func reconcileEmailWindow(
+        windowCutoff: Double,
+        syncStartedAt: Double
+    ) async throws -> Int {
+        let cutoffDate = Date(timeIntervalSince1970: windowCutoff)
+        let serverWindowIds = try await queryEmailIdsInWindow(after: cutoffDate)
+        let serverWindowSet = Set(serverWindowIds)
+
+        let session = try await client.discoverSession()
+        let chunkSize = max(1, min(session.maxObjectsInGet, 100))
+
+        var fetchedRecords: [EmailRecord] = []
+        var latestState: String?
+
+        if serverWindowIds.isEmpty {
+            let emptyResp = try await client.getEmails(accountId: accountId, ids: [], properties: [EmailProperty.id])
+            latestState = emptyResp.state
+        } else {
+            for chunk in JMAPRequestChunker.chunkIDs(serverWindowIds, maxObjectsInGet: chunkSize) {
+                let getResp = try await client.getEmails(
+                    accountId: accountId,
+                    ids: chunk,
+                    properties: SyncEmailProperties.metadata
+                )
+                if latestState == nil, !getResp.state.isEmpty {
+                    latestState = getResp.state
+                }
+                fetchedRecords.append(contentsOf: getResp.list.map {
+                    SyncRecordMapper.emailRecord(from: $0, accountId: accountId, bodyFetched: false, validator: dkimValidator)
+                })
+            }
+        }
+
+        let now = configuration.now()
+        let immutableFetchedRecords = fetchedRecords
+        let finalLatestState = latestState
+
+        try await database.writer.write { db in
+            var affectedThreads = Set<String>()
+
+            // Upsert all current in-window server emails.
+            for record in immutableFetchedRecords {
+                try record.upsert(in: db, preserveFetchedBody: true, syncMailboxIndex: true)
+                affectedThreads.insert(record.threadId)
+            }
+
+            // Delete local emails strictly inside the 90-day window that no longer exist on the server.
+            let localWindowIds = try String.fetchAll(
+                db,
+                sql: "SELECT id FROM emails WHERE accountId = ? AND receivedAt >= ?",
+                arguments: [accountId, windowCutoff]
+            )
+            let missingIds = localWindowIds.filter { !serverWindowSet.contains($0) }
+            if !missingIds.isEmpty {
+                let deletedThreads = try EmailRecord.deleteEmails(accountId: accountId, ids: missingIds, in: db)
+                affectedThreads.formUnion(deletedThreads)
+            }
+
+            if let finalLatestState, !finalLatestState.isEmpty {
+                try Self.saveSyncState(
+                    accountId: accountId,
+                    dataType: .email,
+                    stateToken: finalLatestState,
+                    oldestEagerSyncDate: windowCutoff,
+                    now: now,
+                    in: db
+                )
+            }
+
+            // Note: `local_drafts` and `pending_mutations` are strictly preserved!
+            try MutationOutbox.pruneCaughtUpAckedMutations(
+                accountId: accountId,
+                dataType: .email,
+                previousSyncState: nil,
+                currentSyncState: finalLatestState,
+                deltaRequestStartedAt: syncStartedAt,
+                isFullReconcile: true,
+                in: db
+            )
+            let rebasedThreads = try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db)
+            affectedThreads.formUnion(rebasedThreads)
+
+            if !affectedThreads.isEmpty {
+                try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
+            }
+        }
+
+        return fetchedRecords.count
+    }
+
+    private func syncSubmissionChanges(
+        syncStartedAt: Double
+    ) async throws -> (updated: Int, scheduledFinalized: Int, recalculated: Bool) {
+        guard var sinceState = try await readStateToken(for: .emailSubmission), !sinceState.isEmpty else {
+            let all = try await fetchAllSubmissions()
+            let finalized = try await applySubmissions(
+                all.list,
+                destroyedIds: [],
+                previousState: nil,
+                newState: all.state,
+                syncStartedAt: syncStartedAt,
+                isFullReconcile: true
+            )
+            return (all.list.count, finalized, true)
+        }
+
+        var totalUpdated = 0
+        var totalFinalized = 0
+
+        while true {
+            let changes: ChangesResponse
+            do {
+                changes = try await client.getEmailSubmissionChanges(accountId: accountId, sinceState: sinceState)
+            } catch let error as JMAPError where isCannotCalculateChanges(error) {
+                let all = try await fetchAllSubmissions()
+                let finalized = try await applySubmissions(
+                    all.list,
+                    destroyedIds: [],
+                    previousState: nil,
+                    newState: all.state,
+                    syncStartedAt: syncStartedAt,
+                    isFullReconcile: true
+                )
+                return (all.list.count, totalFinalized + finalized, true)
+            }
+
+            let fetchIds = Array(Set(changes.created + changes.updated))
+            let fetched: [EmailSubmission]
+            if !fetchIds.isEmpty {
+                let resp = try await client.getEmailSubmissions(accountId: accountId, ids: fetchIds)
+                fetched = resp.list
+            } else {
+                fetched = []
+            }
+
+            let finalized = try await applySubmissions(
+                fetched,
+                destroyedIds: changes.destroyed,
+                previousState: sinceState,
+                newState: changes.newState,
+                syncStartedAt: syncStartedAt,
+                isFullReconcile: false
+            )
+            totalUpdated += fetched.count
+            totalFinalized += finalized
+
+            if !changes.hasMoreChanges || changes.newState == sinceState {
+                break
+            }
+            sinceState = changes.newState
+        }
+
+        return (totalUpdated, totalFinalized, false)
+    }
+
+    /// Applies fetched `EmailSubmission` updates and detects scheduled submissions that transitioned
+    /// to `undoStatus == .final`, enqueueing a patch moving the email out of `scheduled`, adding `sent`,
+    /// and clearing `$draft`.
+    private func applySubmissions(
+        _ submissions: [EmailSubmission],
+        destroyedIds: [String],
+        previousState: String?,
+        newState: String?,
+        syncStartedAt: Double,
+        isFullReconcile: Bool
+    ) async throws -> Int {
+        let now = configuration.now()
+
+        let emailsNeedingFinalizedMove: [(emailId: String, scheduledId: String?, draftsId: String?, sentId: String)] =
+            try await database.writer.write { db in
+                let scheduledId = try MutationOutbox.mailboxId(accountId: accountId, role: StorageConstants.MailboxRole.scheduled, in: db)
+                let draftsId = try MutationOutbox.mailboxId(accountId: accountId, role: StorageConstants.MailboxRole.drafts, in: db)
+                let sentId = try MutationOutbox.mailboxId(accountId: accountId, role: StorageConstants.MailboxRole.sent, in: db)
+
+                var toFinalize: [(String, String?, String?, String)] = []
+
+                for sub in submissions {
+                    let existing = try EmailSubmissionRecord.fetchOne(
+                        db,
+                        sql: "SELECT * FROM email_submissions WHERE accountId = ? AND id = ?",
+                        arguments: [accountId, sub.id]
+                    )
+
+                    let newRecord = SyncRecordMapper.submissionRecord(from: sub, accountId: accountId, now: now)
+                    try newRecord.save(db)
+
+                    // Check if a scheduled submission transitioned to `undoStatus == "final"`.
+                    if sub.undoStatus == .final, let emailId = sub.emailId, !emailId.isEmpty, let sentId {
+                        let wasPending = existing?.parsedUndoStatus == .pending
+                        let email = try EmailRecord.fetchOne(accountId: accountId, id: emailId, in: db)
+                        let inScheduled = scheduledId.map { email?.parsedMailboxIds.contains($0) == true } ?? false
+                        let inDrafts = draftsId.map { email?.parsedMailboxIds.contains($0) == true } ?? false
+                        let isDraftKeyword = email?.parsedKeywords[EmailKeyword.draft] == true
+                        let notYetSent = email?.parsedMailboxIds.contains(sentId) != true
+
+                        if wasPending || inScheduled || (inDrafts && isDraftKeyword && notYetSent) {
+                            // Only enqueue if email still needs moving out of scheduled/drafts into sent or clearing $draft.
+                            if inScheduled || inDrafts || isDraftKeyword || notYetSent {
+                                toFinalize.append((emailId, inScheduled ? scheduledId : nil, inDrafts ? draftsId : nil, sentId))
+                            }
+                        }
+                    }
+                }
+
+                for destroyedId in destroyedIds {
+                    try db.execute(
+                        sql: "DELETE FROM email_submissions WHERE accountId = ? AND id = ?",
+                        arguments: [accountId, destroyedId]
+                    )
+                }
+
+                if let newState, !newState.isEmpty {
+                    try Self.saveSyncState(
+                        accountId: accountId,
+                        dataType: .emailSubmission,
+                        stateToken: newState,
+                        oldestEagerSyncDate: nil,
+                        now: now,
+                        in: db
+                    )
+                }
+
+                try MutationOutbox.pruneCaughtUpAckedMutations(
+                    accountId: accountId,
+                    dataType: .emailSubmission,
+                    previousSyncState: previousState,
+                    currentSyncState: newState,
+                    deltaRequestStartedAt: syncStartedAt,
+                    isFullReconcile: isFullReconcile,
+                    in: db
+                )
+
+                return toFinalize
+            }
+
+        var finalizedCount = 0
+        for item in emailsNeedingFinalizedMove {
+            var patch = PatchObject()
+            if let scheduledId = item.scheduledId {
+                patch.setMailbox(scheduledId, included: false)
+            }
+            if let draftsId = item.draftsId {
+                patch.setMailbox(draftsId, included: false)
+            }
+            patch.setMailbox(item.sentId, included: true)
+            patch.setKeyword(EmailKeyword.draft, present: false)
+
+            _ = try await outbox.enqueueEmailPatch(emailIds: [item.emailId], patch: patch)
+            finalizedCount += 1
+        }
+
+        return finalizedCount
+    }
+
+    private func syncIdentityChanges() async throws -> (updated: Int, recalculated: Bool) {
+        guard var sinceState = try await readStateToken(for: .identity), !sinceState.isEmpty else {
+            let all = try await client.getIdentities(accountId: accountId)
+            try await saveAllIdentities(all.list, state: all.state)
+            return (all.list.count, true)
+        }
+
+        var totalUpdated = 0
+        while true {
+            let changes: ChangesResponse
+            do {
+                changes = try await client.getIdentityChanges(accountId: accountId, sinceState: sinceState)
+            } catch let error as JMAPError where isCannotCalculateChanges(error) {
+                let all = try await client.getIdentities(accountId: accountId)
+                try await saveAllIdentities(all.list, state: all.state)
+                return (all.list.count, true)
+            }
+
+            let fetchIds = Array(Set(changes.created + changes.updated))
+            let fetched: [Identity]
+            if !fetchIds.isEmpty {
+                let resp = try await client.getIdentities(accountId: accountId, ids: fetchIds)
+                fetched = resp.list
+            } else {
+                fetched = []
+            }
+
+            let now = configuration.now()
+            try await database.writer.write { db in
+                for identity in fetched {
+                    let rec = SyncRecordMapper.identityRecord(from: identity, accountId: accountId)
+                    try rec.save(db)
+                }
+                for destroyedId in changes.destroyed {
+                    try db.execute(
+                        sql: "DELETE FROM identities WHERE accountId = ? AND id = ?",
+                        arguments: [accountId, destroyedId]
+                    )
+                }
+                try Self.saveSyncState(
+                    accountId: accountId,
+                    dataType: .identity,
+                    stateToken: changes.newState,
+                    oldestEagerSyncDate: nil,
+                    now: now,
+                    in: db
+                )
+            }
+
+            totalUpdated += fetched.count
+            if !changes.hasMoreChanges || changes.newState == sinceState {
+                break
+            }
+            sinceState = changes.newState
+        }
+
+        return (totalUpdated, false)
+    }
+
+    private func saveAllIdentities(_ identities: [Identity], state: String) async throws {
+        let now = configuration.now()
+        let serverIds = Set(identities.map(\.id))
+        try await database.writer.write { db in
+            for identity in identities {
+                try SyncRecordMapper.identityRecord(from: identity, accountId: accountId).save(db)
+            }
+            let existingIds = try String.fetchAll(
+                db,
+                sql: "SELECT id FROM identities WHERE accountId = ?",
+                arguments: [accountId]
+            )
+            for id in existingIds where !serverIds.contains(id) {
+                try db.execute(
+                    sql: "DELETE FROM identities WHERE accountId = ? AND id = ?",
+                    arguments: [accountId, id]
+                )
+            }
+            if !state.isEmpty {
+                try Self.saveSyncState(
+                    accountId: accountId,
+                    dataType: .identity,
+                    stateToken: state,
+                    oldestEagerSyncDate: nil,
+                    now: now,
+                    in: db
+                )
+            }
+        }
+    }
+
+    private func syncContactCardChanges() async throws -> (updated: Int, supported: Bool, recalculated: Bool) {
+        let supported = try await client.supportsContacts(accountId: accountId)
+        guard supported else {
+            return (0, false, false)
+        }
+
+        guard var sinceState = try await readStateToken(for: .contactCard), !sinceState.isEmpty else {
+            let res = try await client.getContactCards(accountId: accountId)
+            switch res {
+            case .unsupported:
+                return (0, false, false)
+            case .available(let getResp):
+                let count = try await saveAllContacts(getResp.list, state: getResp.state)
+                return (count, true, true)
+            }
+        }
+
+        var totalUpdated = 0
+        while true {
+            let changesResult: ContactCardResult<ChangesResponse>
+            do {
+                changesResult = try await client.getContactCardChanges(accountId: accountId, sinceState: sinceState)
+            } catch let error as JMAPError where isCannotCalculateChanges(error) {
+                let res = try await client.getContactCards(accountId: accountId)
+                switch res {
+                case .unsupported:
+                    return (0, false, false)
+                case .available(let getResp):
+                    let count = try await saveAllContacts(getResp.list, state: getResp.state)
+                    return (count, true, true)
+                }
+            }
+
+            guard case .available(let changes) = changesResult else {
+                return (totalUpdated, false, false)
+            }
+
+            let fetchIds = Array(Set(changes.created + changes.updated))
+            var fetched: [ContactCard] = []
+            if !fetchIds.isEmpty {
+                let getRes = try await client.getContactCards(accountId: accountId, ids: fetchIds)
+                if case .available(let resp) = getRes {
+                    fetched = resp.list
+                }
+            }
+
+            let now = configuration.now()
+            let immutableFetched = fetched
+            try await database.writer.write { db in
+                for card in immutableFetched {
+                    // Remove any old secondary address rows for this card before saving updated addresses.
+                    try db.execute(
+                        sql: "DELETE FROM contacts_cache WHERE accountId = ? AND (id = ? OR id LIKE ?)",
+                        arguments: [accountId, card.id, "\(card.id)#%"]
+                    )
+                    let records = SyncRecordMapper.contactRecords(from: card, accountId: accountId, now: now)
+                    for rec in records {
+                        try rec.save(db)
+                    }
+                }
+                for destroyedId in changes.destroyed {
+                    try db.execute(
+                        sql: "DELETE FROM contacts_cache WHERE accountId = ? AND (id = ? OR id LIKE ?)",
+                        arguments: [accountId, destroyedId, "\(destroyedId)#%"]
+                    )
+                }
+                try Self.saveSyncState(
+                    accountId: accountId,
+                    dataType: .contactCard,
+                    stateToken: changes.newState,
+                    oldestEagerSyncDate: nil,
+                    now: now,
+                    in: db
+                )
+            }
+
+            totalUpdated += fetched.count
+            if !changes.hasMoreChanges || changes.newState == sinceState {
+                break
+            }
+            sinceState = changes.newState
+        }
+
+        return (totalUpdated, true, false)
+    }
+
+    private func saveAllContacts(_ cards: [ContactCard], state: String) async throws -> Int {
+        let now = configuration.now()
+        return try await database.writer.write { db in
+            try db.execute(
+                sql: "DELETE FROM contacts_cache WHERE accountId = ?",
+                arguments: [accountId]
+            )
+            var count = 0
+            for card in cards {
+                for rec in SyncRecordMapper.contactRecords(from: card, accountId: accountId, now: now) {
+                    try rec.save(db)
+                    count += 1
+                }
+            }
+            if !state.isEmpty {
+                try Self.saveSyncState(
+                    accountId: accountId,
+                    dataType: .contactCard,
+                    stateToken: state,
+                    oldestEagerSyncDate: nil,
+                    now: now,
+                    in: db
+                )
+            }
+            return count
+        }
+    }
+
+    // MARK: - On-Demand Older Mail Pagination & FTS5 Indexing
+
+    /// Fetches older emails in `mailboxId` prior to the oldest locally cached email in that mailbox.
+    public func loadOlderMail(
+        inMailbox mailboxId: String,
+        limit: Int = 50
+    ) async throws -> PaginationResult {
+        let clampedLimit = max(1, limit)
+        let oldestLocal = try await database.reader.read { db -> Double? in
+            try Double.fetchOne(
+                db,
+                sql: """
+                    SELECT MIN(receivedAt)
+                    FROM email_mailboxes
+                    WHERE accountId = ? AND mailboxId = ?
+                """,
+                arguments: [accountId, mailboxId]
+            )
+        }
+
+        let beforeDate = oldestLocal.map { Date(timeIntervalSince1970: $0) }
+        let filter = EmailFilter.condition(
+            EmailFilterCondition(inMailbox: mailboxId, before: beforeDate)
+        )
+        let queryResp = try await client.queryEmails(
+            accountId: accountId,
+            filter: filter,
+            sort: [Comparator(property: "receivedAt", isAscending: false)],
+            position: 0,
+            limit: clampedLimit + 1
+        )
+
+        let hasMore = queryResp.ids.count > clampedLimit
+        let pageIds = hasMore ? Array(queryResp.ids.prefix(clampedLimit)) : queryResp.ids
+        guard !pageIds.isEmpty else {
+            return PaginationResult(fetchedCount: 0, hasMore: false, oldestReceivedAt: beforeDate)
+        }
+
+        let getResp = try await client.getEmails(
+            accountId: accountId,
+            ids: pageIds,
+            properties: SyncEmailProperties.metadata
+        )
+        let records = getResp.list.map {
+            SyncRecordMapper.emailRecord(from: $0, accountId: accountId, bodyFetched: false, validator: dkimValidator)
+        }
+
+        try await database.writer.write { db in
+            var affectedThreads = Set<String>()
+            for record in records {
+                try record.upsert(in: db, preserveFetchedBody: true, syncMailboxIndex: true)
+                affectedThreads.insert(record.threadId)
+            }
+            let rebasedThreads = try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db)
+            affectedThreads.formUnion(rebasedThreads)
+            if !affectedThreads.isEmpty {
+                try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
+            }
+        }
+
+        _ = try? await indexPendingFTSBatch()
+
+        let minReceived = records.map(\.receivedAt).min().map { Date(timeIntervalSince1970: $0) } ?? beforeDate
+        return PaginationResult(
+            fetchedCount: records.count,
+            hasMore: hasMore,
+            oldestReceivedAt: minReceived
+        )
+    }
+
+    /// Runs a single FTS5 lazy indexing batch on pending emails (`needsFtsIndex = 1`).
+    @discardableResult
+    public func indexPendingFTSBatch(batchSize: Int? = nil) async throws -> Int {
+        let size = batchSize ?? configuration.ftsBatchSize
+        let now = configuration.now()
+        return try await database.writer.write { db in
+            try ftsIndexer.indexPending(accountId: accountId, batchSize: size, now: now, in: db)
+        }
+    }
+
+    // MARK: - Query & DB Helpers
+
+    private func queryEmailIdsInWindow(after cutoffDate: Date) async throws -> [String] {
+        try await queryEmailIds(filter: .condition(EmailFilterCondition(after: cutoffDate)))
+    }
+
+    private func queryEmailIds(filter: EmailFilter) async throws -> [String] {
+        var allIds: [String] = []
+        var seen = Set<String>()
+        var position = 0
+        let pageSize = configuration.bootstrapQueryPageSize
+
+        while true {
+            try Task.checkCancellation()
+            let resp = try await client.queryEmails(
+                accountId: accountId,
+                filter: filter,
+                sort: [Comparator(property: "receivedAt", isAscending: false)],
+                position: position,
+                limit: pageSize,
+                calculateTotal: true
+            )
+            for id in resp.ids where seen.insert(id).inserted {
+                allIds.append(id)
+            }
+            if resp.ids.count < pageSize {
+                break
+            }
+            if let total = resp.total, position + resp.ids.count >= total {
+                break
+            }
+            position += resp.ids.count
+        }
+        return allIds
+    }
+
+    private func fetchAllSubmissions() async throws -> GetResponse<EmailSubmission> {
+        do {
+            return try await client.getEmailSubmissions(accountId: accountId, ids: nil)
+        } catch let error as JMAPError {
+            // Some servers reject ids: null on EmailSubmission/get; fall back to query + get.
+            if case .methodError = error {
+                let query = try await client.queryEmailSubmissions(accountId: accountId, limit: 200)
+                guard !query.ids.isEmpty else {
+                    return GetResponse(accountId: accountId, state: "", list: [])
+                }
+                return try await client.getEmailSubmissions(accountId: accountId, ids: query.ids)
+            }
+            throw error
+        }
+    }
+
+    private func readSyncStateRecord(for dataType: SyncDataType) async throws -> SyncStateRecord? {
+        try await database.reader.read { db in
+            try SyncStateRecord.fetchOne(
+                db,
+                sql: "SELECT * FROM sync_states WHERE accountId = ? AND dataType = ?",
+                arguments: [accountId, dataType.rawValue]
+            )
+        }
+    }
+
+    private func readStateToken(for dataType: SyncDataType) async throws -> String? {
+        try await readSyncStateRecord(for: dataType)?.stateToken
+    }
+
+    private static func saveSyncState(
+        accountId: String,
+        dataType: SyncDataType,
+        stateToken: String,
+        oldestEagerSyncDate: Double?,
+        now: Date,
+        in db: Database
+    ) throws {
+        let existingOldest: Double?
+        if oldestEagerSyncDate == nil {
+            existingOldest = try Double.fetchOne(
+                db,
+                sql: "SELECT oldestEagerSyncDate FROM sync_states WHERE accountId = ? AND dataType = ?",
+                arguments: [accountId, dataType.rawValue]
+            )
+        } else {
+            existingOldest = oldestEagerSyncDate
+        }
+
+        let record = SyncStateRecord(
+            accountId: accountId,
+            dataType: dataType.rawValue,
+            stateToken: stateToken,
+            oldestEagerSyncDate: existingOldest,
+            updatedAt: now.timeIntervalSince1970
+        )
+        try record.save(db)
+    }
+
+    private static func filterCachedEmailIds(
+        accountId: String,
+        ids: [String],
+        in db: Database
+    ) throws -> [String] {
+        guard !ids.isEmpty else { return [] }
+        // Query in chunks to stay well under SQLite's bind parameter limit.
+        var cached = Set<String>()
+        for chunk in JMAPRequestChunker.chunkIDs(ids, maxObjectsInGet: 400) where !chunk.isEmpty {
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
+            var args: [any DatabaseValueConvertible] = [accountId]
+            args.append(contentsOf: chunk)
+            let found = try String.fetchAll(
+                db,
+                sql: "SELECT id FROM emails WHERE accountId = ? AND id IN (\(placeholders))",
+                arguments: StatementArguments(args)
+            )
+            cached.formUnion(found)
+        }
+        return ids.filter { cached.contains($0) }
+    }
+
+    private func isCannotCalculateChanges(_ error: JMAPError) -> Bool {
+        if case .methodError(let methodError) = error {
+            return methodError.type == .cannotCalculateChanges
+        }
+        return false
+    }
+}

@@ -1,0 +1,369 @@
+import Foundation
+import JMAPClient
+import Storage
+import Testing
+@testable import SyncEngine
+
+@Suite("Delta Sync & 90-Day Bootstrap")
+struct DeltaSyncAndBootstrapTests {
+    @Test("90-day rolling bootstrap syncs in-window emails and excludes older mail")
+    func ninetyDayBootstrap() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+
+        let recentEmail = Email(
+            id: "em-recent",
+            threadId: "th-1",
+            mailboxIds: ["mb-inbox": true],
+            keywords: [:],
+            receivedAt: now.addingTimeInterval(-10 * 86_400),
+            from: [EmailAddress(name: "Alice", email: "alice@example.com")],
+            subject: "Recent update",
+            preview: "Hello recent"
+        )
+        let oldEmail = Email(
+            id: "em-old",
+            threadId: "th-2",
+            mailboxIds: ["mb-inbox": true],
+            keywords: ["$seen": true],
+            receivedAt: now.addingTimeInterval(-120 * 86_400),
+            from: [EmailAddress(name: "Bob", email: "bob@example.com")],
+            subject: "Ancient history",
+            preview: "Too old for eager sync"
+        )
+        await backend.putEmail(recentEmail)
+        await backend.putEmail(oldEmail)
+
+        let db = try AppGroupDatabase.openInMemory()
+        let client = await backend.makeClient()
+        defer { Task { await backend.teardown() } }
+
+        let config = SyncEngineConfiguration(now: { now })
+        let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
+
+        let bootstrap = try await engine.bootstrap()
+        #expect(bootstrap?.emailCount == 1)
+        #expect(bootstrap?.mailboxCount == 8)
+        #expect(bootstrap?.identityCount == 1)
+
+        let storedIds = try await db.reader.read { db in
+            try String.fetchAll(db, sql: "SELECT id FROM emails ORDER BY id")
+        }
+        #expect(storedIds == ["em-recent"])
+
+        // Thread summary projected for Inbox + Smart Unread
+        let inboxPage = try ThreadSummaryProjector().fetchThreadPage(
+            accountId: "acc-test",
+            mailboxId: "mb-inbox",
+            from: db.reader
+        )
+        #expect(inboxPage.items.count == 1)
+        #expect(inboxPage.items.first?.threadId == "th-1")
+        #expect(inboxPage.items.first?.isUnread == true)
+
+        // On-demand pagination fetches the older email outside the 90-day window.
+        let older = try await engine.loadOlderMail(inMailbox: "mb-inbox", limit: 25)
+        #expect(older.fetchedCount == 1)
+        #expect(older.hasMore == false)
+
+        let allIds = try await db.reader.read { db in
+            try String.fetchAll(db, sql: "SELECT id FROM emails ORDER BY id")
+        }
+        #expect(allIds == ["em-old", "em-recent"])
+    }
+
+    @Test("hasMoreChanges delta loop iterates all pages and applies out-of-window policy")
+    func hasMoreChangesAndOutOfWindowPolicy() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+
+        let inWindowEmail = Email(
+            id: "em-in-1",
+            threadId: "th-in-1",
+            mailboxIds: ["mb-inbox": true],
+            keywords: [:],
+            receivedAt: now.addingTimeInterval(-5 * 86_400),
+            subject: "In window"
+        )
+        let cachedOldEmail = Email(
+            id: "em-old-cached",
+            threadId: "th-old-cached",
+            mailboxIds: ["mb-archive": true],
+            keywords: [:],
+            receivedAt: now.addingTimeInterval(-150 * 86_400),
+            subject: "Old but cached"
+        )
+        let uncachedOldEmail = Email(
+            id: "em-old-uncached",
+            threadId: "th-old-uncached",
+            mailboxIds: ["mb-archive": true],
+            keywords: ["$seen": true],
+            receivedAt: now.addingTimeInterval(-160 * 86_400),
+            subject: "Old and uncached"
+        )
+
+        await backend.putEmail(inWindowEmail)
+        await backend.putEmail(cachedOldEmail)
+        await backend.putEmail(uncachedOldEmail)
+
+        let db = try AppGroupDatabase.openInMemory()
+        let client = await backend.makeClient()
+        defer { Task { await backend.teardown() } }
+
+        let config = SyncEngineConfiguration(now: { now })
+        let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
+        _ = try await engine.bootstrap()
+
+        // Cache `em-old-cached` via on-demand pagination (or direct cache simulation).
+        _ = try await engine.loadOlderMail(inMailbox: "mb-archive", limit: 1)
+        // Ensure specifically `em-old-cached` is cached and `em-old-uncached` is NOT cached.
+        try await db.writer.write { db in
+            _ = try EmailRecord.deleteEmails(accountId: "acc-test", ids: ["em-old-uncached"], in: db)
+            try SyncRecordMapper.emailRecord(from: cachedOldEmail, accountId: "acc-test")
+                .upsert(in: db, preserveFetchedBody: true, syncMailboxIndex: true)
+        }
+
+        // Now simulate server changes across TWO hasMoreChanges pages:
+        // Page 1 (e1 -> e2, hasMoreChanges: true): creates em-in-2, updates em-old-cached (mark seen) & em-old-uncached (should be ignored!)
+        // Page 2 (e2 -> e3, hasMoreChanges: false): creates em-in-3
+        let newEmail2 = Email(
+            id: "em-in-2",
+            threadId: "th-in-2",
+            mailboxIds: ["mb-inbox": true],
+            keywords: [:],
+            receivedAt: now.addingTimeInterval(-1 * 86_400),
+            subject: "Page 1 new"
+        )
+        let newEmail3 = Email(
+            id: "em-in-3",
+            threadId: "th-in-3",
+            mailboxIds: ["mb-inbox": true],
+            keywords: [:],
+            receivedAt: now.addingTimeInterval(-60),
+            subject: "Page 2 new"
+        )
+        let updatedCachedOld = Email(
+            id: "em-old-cached",
+            threadId: "th-old-cached",
+            mailboxIds: ["mb-archive": true],
+            keywords: ["$seen": true, "$flagged": true],
+            receivedAt: now.addingTimeInterval(-150 * 86_400),
+            subject: "Old but cached"
+        )
+        await backend.putEmail(newEmail2)
+        await backend.putEmail(newEmail3)
+        await backend.putEmail(updatedCachedOld)
+        await backend.setEmailState("e3")
+
+        await backend.scriptChanges(
+            method: "Email/changes",
+            sinceState: "e1",
+            response: ChangesResponse(
+                accountId: "acc-test",
+                oldState: "e1",
+                newState: "e2",
+                hasMoreChanges: true,
+                created: ["em-in-2"],
+                updated: ["em-old-cached", "em-old-uncached"],
+                destroyed: []
+            )
+        )
+        await backend.scriptChanges(
+            method: "Email/changes",
+            sinceState: "e2",
+            response: ChangesResponse(
+                accountId: "acc-test",
+                oldState: "e2",
+                newState: "e3",
+                hasMoreChanges: false,
+                created: ["em-in-3"],
+                updated: [],
+                destroyed: []
+            )
+        )
+
+        let delta = try await engine.syncNow()
+        #expect(delta.emailsCreatedOrUpdated == 3) // em-in-2, em-old-cached, em-in-3
+        #expect(delta.outOfWindowUpdatesIgnored == 1) // em-old-uncached
+
+        let finalEmails = try await db.reader.read { db in
+            try EmailRecord.fetchAll(db, sql: "SELECT * FROM emails ORDER BY id")
+        }
+        let ids = finalEmails.map(\.id)
+        #expect(ids == ["em-in-1", "em-in-2", "em-in-3", "em-old-cached"])
+        #expect(!ids.contains("em-old-uncached"))
+
+        let cachedOldRow = finalEmails.first { $0.id == "em-old-cached" }
+        #expect(cachedOldRow?.isUnread == false)
+        #expect(cachedOldRow?.isPinned == true)
+
+        let emailSyncState = try await db.reader.read { db in
+            try String.fetchOne(db, sql: "SELECT stateToken FROM sync_states WHERE accountId = ? AND dataType = 'Email'", arguments: ["acc-test"])
+        }
+        #expect(emailSyncState == "e3")
+    }
+
+    @Test("cannotCalculateChanges reconciles 90-day window without discarding local_drafts or pending_mutations")
+    func cannotCalculateChangesPreservesDraftsAndOutbox() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+        await backend.putEmail(Email(
+            id: "em-1",
+            threadId: "th-1",
+            mailboxIds: ["mb-inbox": true],
+            keywords: [:],
+            receivedAt: now.addingTimeInterval(-3600),
+            subject: "Keep me"
+        ))
+
+        let db = try AppGroupDatabase.openInMemory()
+        let client = await backend.makeClient()
+        defer { Task { await backend.teardown() } }
+
+        let config = SyncEngineConfiguration(now: { now })
+        let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
+        _ = try await engine.bootstrap()
+
+        // Create a local draft AND a queued offline mutation (mark em-1 read).
+        _ = try await engine.draftSync.saveLocalDraft(
+            LocalDraftRecord(accountId: "acc-test", clientId: "draft-keep", subject: "Unsent work", bodyMarkdown: "Important")
+        )
+        _ = try await engine.outbox.markRead(emailIds: ["em-1"], isRead: true)
+
+        // Add another email on server and trigger cannotCalculateChanges on Email/changes.
+        await backend.putEmail(Email(
+            id: "em-2",
+            threadId: "th-2",
+            mailboxIds: ["mb-inbox": true],
+            keywords: [:],
+            receivedAt: now.addingTimeInterval(-1800),
+            subject: "Server added"
+        ))
+        await backend.setEmailState("e99")
+        await backend.setCannotCalculateChanges(["Email/changes"])
+
+        // Run delta sync directly (without flushing outbox first) so pending mutation stays queued during reconcile.
+        let result = try await engine.deltaSync.performDeltaSync()
+        #expect(result.recalculatedTypes.contains(.email))
+
+        let (draftCount, pendingCount, em1, em2) = try await db.reader.read { db in
+            let drafts = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM local_drafts") ?? 0
+            let pending = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM pending_mutations WHERE state = 'queued'") ?? 0
+            let e1 = try EmailRecord.fetchOne(accountId: "acc-test", id: "em-1", in: db)
+            let e2 = try EmailRecord.fetchOne(accountId: "acc-test", id: "em-2", in: db)
+            return (drafts, pending, e1, e2)
+        }
+        #expect(draftCount == 1)
+        #expect(pendingCount == 1)
+        // Rebase kept em-1 marked read even though server returned it unread!
+        #expect(em1?.isUnread == false)
+        #expect(em2 != nil)
+    }
+
+    @Test("Scheduled submission transitioning to final enqueues move out of scheduled into sent and clears $draft")
+    func scheduledSubmissionFinalizedMovesToSent() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+        await backend.setContactsSupported(false)
+
+        let scheduledEmail = Email(
+            id: "em-sched",
+            threadId: "th-sched",
+            mailboxIds: ["mb-scheduled": true],
+            keywords: ["$seen": true, "$draft": true],
+            receivedAt: now.addingTimeInterval(-300),
+            subject: "Scheduled email"
+        )
+        let pendingSub = EmailSubmission(
+            id: "sub-sched",
+            identityId: "id-1",
+            emailId: "em-sched",
+            threadId: "th-sched",
+            sendAt: now.addingTimeInterval(3600),
+            undoStatus: .pending
+        )
+        await backend.putEmail(scheduledEmail)
+        await backend.putSubmission(pendingSub)
+
+        let db = try AppGroupDatabase.openInMemory()
+        let client = await backend.makeClient()
+        defer { Task { await backend.teardown() } }
+
+        let config = SyncEngineConfiguration(now: { now })
+        let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
+        _ = try await engine.bootstrap()
+
+        // Server transitions submission to `final`
+        let finalSub = EmailSubmission(
+            id: "sub-sched",
+            identityId: "id-1",
+            emailId: "em-sched",
+            threadId: "th-sched",
+            sendAt: now,
+            undoStatus: .final
+        )
+        await backend.putSubmission(finalSub)
+        await backend.setSubmissionState("s2")
+        await backend.scriptChanges(
+            method: "EmailSubmission/changes",
+            sinceState: "s1",
+            response: ChangesResponse(
+                accountId: "acc-test",
+                oldState: "s1",
+                newState: "s2",
+                hasMoreChanges: false,
+                created: [],
+                updated: ["sub-sched"],
+                destroyed: []
+            )
+        )
+
+        let delta = try await engine.syncNow()
+        #expect(delta.scheduledSubmissionsFinalized == 1)
+        #expect(delta.contactsSupported == false)
+
+        // Verify local email moved out of scheduled, into sent, and $draft cleared!
+        let localEmail = try await db.reader.read { db in
+            try EmailRecord.fetchOne(accountId: "acc-test", id: "em-sched", in: db)
+        }
+        #expect(localEmail?.parsedMailboxIds == ["mb-sent"])
+        #expect(localEmail?.parsedKeywords[EmailKeyword.draft] != true)
+
+        // And server email was updated via flushed outbox patch!
+        let serverEmail = await backend.emails["em-sched"]
+        #expect(serverEmail?.mailboxIds?["mb-scheduled"] != true)
+        #expect(serverEmail?.mailboxIds?["mb-sent"] == true)
+        #expect(serverEmail?.keywords?[EmailKeyword.draft] != true)
+    }
+
+    @Test("On-demand attachment download caches blobs in AttachmentDiskCache")
+    func attachmentDownloadCachesToDisk() async throws {
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+        let payload = Data("PDF-BYTES-12345".utf8)
+        await backend.putBlob("blob-pdf-1", data: payload)
+
+        let db = try AppGroupDatabase.openInMemory()
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("sync-att-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let cache = try AttachmentDiskCache(rootDirectory: tempDir)
+
+        let client = await backend.makeClient()
+        defer { Task { await backend.teardown() } }
+
+        let engine = SyncEngine(accountId: "acc-test", client: client, database: db, attachmentCache: cache)
+        let url1 = try await engine.downloadAttachment(blobId: "blob-pdf-1", filename: "report.pdf", contentType: "application/pdf")
+        #expect(try Data(contentsOf: url1) == payload)
+        #expect(cache.contains(blobId: "blob-pdf-1"))
+
+        // Second call hits disk cache directly without needing the blob on the server.
+        await backend.putBlob("blob-pdf-1", data: Data())
+        let url2 = try await engine.downloadAttachment(blobId: "blob-pdf-1", filename: "report.pdf", contentType: "application/pdf")
+        #expect(url2 == url1)
+        #expect(try Data(contentsOf: url2) == payload)
+    }
+}

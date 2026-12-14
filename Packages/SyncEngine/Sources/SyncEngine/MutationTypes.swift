@@ -1,0 +1,243 @@
+import Foundation
+import JMAPClient
+import Storage
+
+/// Supported outbox mutation types persisted in `pending_mutations.mutationType`.
+public enum MutationType: String, Codable, Sendable, Hashable {
+    case emailPatch
+    case emailDestroy
+    case mailboxCreate
+    case mailboxUpdate
+    case mailboxDestroy
+    case draftSync
+    case submitEmail
+
+    /// The primary JMAP `SyncDataType` whose `sync_states` token tracks this mutation's `ackedNewState`.
+    public var syncDataType: SyncDataType {
+        switch self {
+        case .emailPatch, .emailDestroy, .draftSync:
+            return .email
+        case .mailboxCreate, .mailboxUpdate, .mailboxDestroy:
+            return .mailbox
+        case .submitEmail:
+            return .emailSubmission
+        }
+    }
+
+    /// True if this mutation is purely idempotent on replay without server-state reconciliation.
+    public var isIdempotentPatchOrDestroy: Bool {
+        switch self {
+        case .emailPatch, .emailDestroy, .mailboxUpdate, .mailboxDestroy:
+            return true
+        case .mailboxCreate, .draftSync, .submitEmail:
+            return false
+        }
+    }
+}
+
+/// Entity types tracked in `id_mappings`.
+public enum IDMappingEntityType: String, Sendable {
+    case mailbox = "Mailbox"
+    case email = "Email"
+    case emailSubmission = "EmailSubmission"
+}
+
+// MARK: - Typed Mutation Payloads
+
+/// JMAP patch-path mutation for one or more emails (`Email/set update`).
+/// Keys in `patches` are strictly RFC 6901 JSON Pointer patch paths (e.g. `keywords/$seen`, `mailboxIds/<id>`).
+public struct EmailPatchPayload: Codable, Sendable, Equatable {
+    public let emailIds: [String]
+    public let patches: [String: JSONValue]
+
+    public init(emailIds: [String], patches: [String: JSONValue]) {
+        self.emailIds = emailIds
+        self.patches = patches
+    }
+}
+
+/// Permanent deletion mutation for one or more emails (`Email/set destroy`).
+public struct EmailDestroyPayload: Codable, Sendable, Equatable {
+    public let emailIds: [String]
+
+    public init(emailIds: [String]) {
+        self.emailIds = emailIds
+    }
+}
+
+/// Offline-first mailbox creation payload (`Mailbox/set create`).
+public struct MailboxCreatePayload: Codable, Sendable, Equatable {
+    public let clientId: String
+    public let name: String
+    public let parentId: String?
+    public let sortOrder: Int?
+    public let localColor: String?
+    public let isSubscribed: Bool
+
+    public init(
+        clientId: String,
+        name: String,
+        parentId: String? = nil,
+        sortOrder: Int? = nil,
+        localColor: String? = nil,
+        isSubscribed: Bool = true
+    ) {
+        self.clientId = clientId
+        self.name = name
+        self.parentId = parentId
+        self.sortOrder = sortOrder
+        self.localColor = localColor
+        self.isSubscribed = isSubscribed
+    }
+}
+
+/// Mailbox update payload (`Mailbox/set update` via patch paths).
+public struct MailboxUpdatePayload: Codable, Sendable, Equatable {
+    public let mailboxId: String
+    public let patches: [String: JSONValue]
+
+    public init(mailboxId: String, patches: [String: JSONValue]) {
+        self.mailboxId = mailboxId
+        self.patches = patches
+    }
+}
+
+/// Mailbox destroy payload (`Mailbox/set destroy`).
+public struct MailboxDestroyPayload: Codable, Sendable, Equatable {
+    public let mailboxId: String
+    public let onDestroyRemoveEmails: Bool
+
+    public init(mailboxId: String, onDestroyRemoveEmails: Bool = false) {
+        self.mailboxId = mailboxId
+        self.onDestroyRemoveEmails = onDestroyRemoveEmails
+    }
+}
+
+/// Draft sync payload bundling create-new + destroy-old in a single `Email/set`.
+public struct DraftSyncPayload: Codable, Sendable, Equatable {
+    public let localDraftId: String
+    public let creationId: String
+    public let previousServerEmailId: String?
+    public let emailCreate: EmailCreate
+    public let messageIdHeader: String
+
+    public init(
+        localDraftId: String,
+        creationId: String,
+        previousServerEmailId: String? = nil,
+        emailCreate: EmailCreate,
+        messageIdHeader: String
+    ) {
+        self.localDraftId = localDraftId
+        self.creationId = creationId
+        self.previousServerEmailId = previousServerEmailId
+        self.emailCreate = emailCreate
+        self.messageIdHeader = messageIdHeader
+    }
+}
+
+/// Send mode metadata for `SubmitEmailPayload`.
+public enum SubmitSendMode: Codable, Sendable, Equatable {
+    /// Send immediately without `FUTURERELEASE`.
+    case immediate
+    /// Undo send held until `undoDeadline` (when flushed online, computes remaining `HOLDFOR` seconds; sends immediately if elapsed).
+    case undoSend(undoDeadline: Date, holdForBufferSeconds: Int)
+    /// Scheduled send at `sendAt` UTC timestamp (`HOLDUNTIL`, clamped to `maxDelayedSend`).
+    case scheduled(sendAt: Date)
+}
+
+/// Outbox payload for creating (if needed) and submitting an email via `EmailSubmission/set`.
+public struct SubmitEmailPayload: Codable, Sendable, Equatable {
+    public let localDraftId: String?
+    public let emailCreationId: String
+    public let existingServerEmailId: String?
+    public let previousDraftServerEmailId: String?
+    public let emailCreate: EmailCreate?
+    public let identityId: String
+    public let identityEmail: String
+    public let rcptTo: [String]
+    public let messageIdHeader: String
+    public let sendMode: SubmitSendMode
+    public let draftsMailboxId: String
+    public let sentMailboxId: String
+    public let scheduledMailboxId: String?
+
+    public init(
+        localDraftId: String? = nil,
+        emailCreationId: String,
+        existingServerEmailId: String? = nil,
+        previousDraftServerEmailId: String? = nil,
+        emailCreate: EmailCreate? = nil,
+        identityId: String,
+        identityEmail: String,
+        rcptTo: [String],
+        messageIdHeader: String,
+        sendMode: SubmitSendMode,
+        draftsMailboxId: String,
+        sentMailboxId: String,
+        scheduledMailboxId: String? = nil
+    ) {
+        self.localDraftId = localDraftId
+        self.emailCreationId = emailCreationId
+        self.existingServerEmailId = existingServerEmailId
+        self.previousDraftServerEmailId = previousDraftServerEmailId
+        self.emailCreate = emailCreate
+        self.identityId = identityId
+        self.identityEmail = identityEmail
+        self.rcptTo = rcptTo
+        self.messageIdHeader = messageIdHeader
+        self.sendMode = sendMode
+        self.draftsMailboxId = draftsMailboxId
+        self.sentMailboxId = sentMailboxId
+        self.scheduledMailboxId = scheduledMailboxId
+    }
+}
+
+/// Snapshot of pre-request JMAP state tokens captured atomically when a mutation transitions to `inFlight`.
+struct PreRequestStateSnapshot: Codable, Sendable, Equatable {
+    var states: [String: String]
+
+    init(_ states: [String: String] = [:]) {
+        self.states = states
+    }
+
+    func state(for type: SyncDataType) -> String? {
+        states[type.rawValue]
+    }
+
+    func encodeToString() -> String? {
+        guard !states.isEmpty else { return nil }
+        return StorageJSON.encode(states)
+    }
+
+    static func decode(from raw: String?, fallbackType: SyncDataType) -> PreRequestStateSnapshot {
+        guard let raw, !raw.isEmpty else { return PreRequestStateSnapshot() }
+        if let dict = StorageJSON.decode([String: String].self, from: raw) {
+            return PreRequestStateSnapshot(dict)
+        }
+        return PreRequestStateSnapshot([fallbackType.rawValue: raw])
+    }
+}
+
+/// Summary returned after flushing the mutation outbox.
+public struct OutboxFlushResult: Sendable, Equatable {
+    public let processedCount: Int
+    public let ackedCount: Int
+    public let reconciledCount: Int
+    public let retriedCount: Int
+    public let failedCount: Int
+
+    public init(
+        processedCount: Int = 0,
+        ackedCount: Int = 0,
+        reconciledCount: Int = 0,
+        retriedCount: Int = 0,
+        failedCount: Int = 0
+    ) {
+        self.processedCount = processedCount
+        self.ackedCount = ackedCount
+        self.reconciledCount = reconciledCount
+        self.retriedCount = retriedCount
+        self.failedCount = failedCount
+    }
+}
