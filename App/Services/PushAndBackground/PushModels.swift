@@ -1,0 +1,296 @@
+import Foundation
+
+/// APNs push delivery environment detected at runtime from entitlements/provisioning profile.
+public enum APNsEnvironment: String, Codable, Hashable, Sendable {
+    case sandbox
+    case production
+
+    /// Detects the active APNs environment (`sandbox` vs `production`) at runtime by inspecting
+    /// the app's embedded provisioning profile (`aps-environment`), falling back safely on Simulator
+    /// or App Store builds where `embedded.mobileprovision` is stripped.
+    public static func detectCurrent(bundle: Bundle = .main) -> APNsEnvironment {
+        #if targetEnvironment(simulator)
+        return .sandbox
+        #else
+        if let profileURL = bundle.url(forResource: "embedded", withExtension: "mobileprovision"),
+           let data = try? Data(contentsOf: profileURL),
+           let parsed = parse(fromProvisioningProfileData: data)
+        {
+            return parsed
+        }
+        #if DEBUG
+        return .sandbox
+        #else
+        return .production
+        #endif
+        #endif
+    }
+
+    /// Parses `aps-environment` (`development` -> `.sandbox`, `production` -> `.production`)
+    /// from an embedded CMS-wrapped `.mobileprovision` plist payload.
+    public static func parse(fromProvisioningProfileData data: Data) -> APNsEnvironment? {
+        guard let raw = String(data: data, encoding: .isoLatin1),
+              let startRange = raw.range(of: "<?xml"),
+              let endRange = raw.range(of: "</plist>", range: startRange.lowerBound..<raw.endIndex)
+        else {
+            return nil
+        }
+        let xmlSubstring = raw[startRange.lowerBound..<endRange.upperBound]
+        guard let plistData = xmlSubstring.data(using: .utf8),
+              let plist = try? PropertyListSerialization.propertyList(
+                from: plistData,
+                options: [],
+                format: nil
+              ) as? [String: Any],
+              let entitlements = plist["Entitlements"] as? [String: Any],
+              let apsEnv = entitlements["aps-environment"] as? String
+        else {
+            return nil
+        }
+
+        switch apsEnv.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "development", "sandbox":
+            return .sandbox
+        case "production":
+            return .production
+        default:
+            return nil
+        }
+    }
+}
+
+/// Lifecycle state of the zero-knowledge Push Worker + JMAP PushSubscription pipeline.
+public enum PushRegistrationState: String, Codable, Hashable, Sendable {
+    case unregistered
+    case registering
+    case pendingVerification
+    case active
+    case degraded
+    case revoked
+    case failed
+}
+
+/// Live push notification health snapshot exposed to Settings and diagnostics UI.
+public struct PushHealthStatus: Codable, Equatable, Sendable {
+    public var state: PushRegistrationState
+    public var apnsEnvironment: APNsEnvironment
+    public var hasDeviceToken: Bool
+    public var channelId: String?
+    public var deviceId: String?
+    public var alertSubscriptionId: String?
+    public var syncSubscriptionId: String?
+    public var alertExpiresAt: Date?
+    public var syncExpiresAt: Date?
+    public var sentAlertCount: Int
+    public var sentSyncCount: Int
+    public var lastAlertAt: Date?
+    public var lastSyncAt: Date?
+    public var lastApnsStatus: Int?
+    public var lastApnsReason: String?
+    public var backoffUntil: Date?
+    public var lastCheckedAt: Date?
+    public var lastError: String?
+
+    public init(
+        state: PushRegistrationState = .unregistered,
+        apnsEnvironment: APNsEnvironment = .detectCurrent(),
+        hasDeviceToken: Bool = false,
+        channelId: String? = nil,
+        deviceId: String? = nil,
+        alertSubscriptionId: String? = nil,
+        syncSubscriptionId: String? = nil,
+        alertExpiresAt: Date? = nil,
+        syncExpiresAt: Date? = nil,
+        sentAlertCount: Int = 0,
+        sentSyncCount: Int = 0,
+        lastAlertAt: Date? = nil,
+        lastSyncAt: Date? = nil,
+        lastApnsStatus: Int? = nil,
+        lastApnsReason: String? = nil,
+        backoffUntil: Date? = nil,
+        lastCheckedAt: Date? = nil,
+        lastError: String? = nil
+    ) {
+        self.state = state
+        self.apnsEnvironment = apnsEnvironment
+        self.hasDeviceToken = hasDeviceToken
+        self.channelId = channelId
+        self.deviceId = deviceId
+        self.alertSubscriptionId = alertSubscriptionId
+        self.syncSubscriptionId = syncSubscriptionId
+        self.alertExpiresAt = alertExpiresAt
+        self.syncExpiresAt = syncExpiresAt
+        self.sentAlertCount = sentAlertCount
+        self.sentSyncCount = sentSyncCount
+        self.lastAlertAt = lastAlertAt
+        self.lastSyncAt = lastSyncAt
+        self.lastApnsStatus = lastApnsStatus
+        self.lastApnsReason = lastApnsReason
+        self.backoffUntil = backoffUntil
+        self.lastCheckedAt = lastCheckedAt
+        self.lastError = lastError
+    }
+
+    public var isHealthy: Bool {
+        guard state == .active, lastError == nil else { return false }
+        if let backoffUntil, backoffUntil > Date() {
+            return false
+        }
+        return true
+    }
+
+    public var summaryText: String {
+        switch state {
+        case .unregistered:
+            return hasDeviceToken ? "Not Registered" : "Waiting for APNs Token"
+        case .registering:
+            return "Registering..."
+        case .pendingVerification:
+            return "Verifying Push Channel..."
+        case .active:
+            if let backoffUntil, backoffUntil > Date() {
+                return "APNs Backoff Active"
+            }
+            return "Active (\(apnsEnvironment.rawValue.capitalized))"
+        case .degraded:
+            return lastError ?? "Degraded"
+        case .revoked:
+            return "Channel Revoked"
+        case .failed:
+            return lastError ?? "Registration Failed"
+        }
+    }
+}
+
+// MARK: - Cloudflare Worker Wire DTOs (matching cloud/fastermail-worker/src/index.ts & types.ts)
+
+/// Zero-knowledge `POST /push/register` body.
+/// Strictly NEVER carries Fastmail tokens, JMAP credentials, or RFC 8291 private/auth secrets.
+public struct WorkerRegisterRequest: Codable, Equatable, Sendable {
+    public let deviceId: String
+    public let deviceToken: String
+    public let apnsEnvironment: String
+    public let channelType: String
+
+    public init(
+        deviceId: String,
+        deviceToken: String,
+        apnsEnvironment: APNsEnvironment,
+        channelType: String = "dual"
+    ) {
+        self.deviceId = deviceId
+        self.deviceToken = deviceToken
+        self.apnsEnvironment = apnsEnvironment.rawValue
+        self.channelType = channelType
+    }
+}
+
+public struct WorkerRegisterResponse: Codable, Equatable, Sendable {
+    public let channelId: String
+    public let deviceId: String
+    public let deviceKey: String
+    public let state: String
+    public let channelType: String
+    public let apnsEnvironment: String
+    public let alertUrl: String?
+    public let syncUrl: String?
+}
+
+public struct WorkerBufferedVerification: Codable, Equatable, Sendable {
+    public let kind: String
+    public let ciphertextBase64: String
+    public let contentEncoding: String?
+    public let encryption: String?
+    public let cryptoKey: String?
+    public let contentType: String?
+    public let receivedAt: Double
+}
+
+public struct WorkerVerificationPollResponse: Codable, Equatable, Sendable {
+    public let channelId: String
+    public let state: String
+    public let verifications: [WorkerBufferedVerification]
+    public let alert: WorkerBufferedVerification?
+    public let sync: WorkerBufferedVerification?
+}
+
+public struct WorkerActivateRequest: Codable, Equatable, Sendable {
+    public let channelId: String
+    public let deviceId: String
+
+    public init(channelId: String, deviceId: String) {
+        self.channelId = channelId
+        self.deviceId = deviceId
+    }
+}
+
+public struct WorkerActivateResponse: Codable, Equatable, Sendable {
+    public let channelId: String
+    public let state: String
+    public let activatedAt: Double?
+}
+
+public struct WorkerChannelStatusResponse: Codable, Equatable, Sendable {
+    public let exists: Bool
+    public let channelId: String
+    public let state: String?
+    public let channelType: String?
+    public let apnsEnvironment: String?
+    public let createdAt: Double?
+    public let activatedAt: Double?
+    public let sentAlertCount: Int?
+    public let sentSyncCount: Int?
+    public let lastAlertAt: Double?
+    public let lastSyncAt: Double?
+    public let pendingSyncCount: Int?
+    public let bufferedVerificationCount: Int?
+    public let lastApnsStatus: Int?
+    public let lastApnsReason: String?
+    public let backoffUntil: Double?
+}
+
+public struct WorkerAttestChallengeRequest: Codable, Equatable, Sendable {
+    public let keyId: String
+}
+
+public struct WorkerAttestChallengeResponse: Codable, Equatable, Sendable {
+    public let challenge: String
+    public let expiresAt: Double
+}
+
+public struct WorkerAttestVerifyRequest: Codable, Equatable, Sendable {
+    public let keyId: String
+    public let challenge: String
+    public let attestationObject: String
+}
+
+public struct WorkerAttestVerifyResponse: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let keyId: String
+    public let deviceId: String
+    public let environment: String?
+}
+
+// MARK: - JMAP Push Payloads (RFC 8620 §7.1 & §7.2.2)
+
+public struct JMAPPushVerificationPayload: Codable, Equatable, Sendable {
+    public let type: String
+    public let pushSubscriptionId: String
+    public let verificationCode: String
+
+    enum CodingKeys: String, CodingKey {
+        case type = "@type"
+        case pushSubscriptionId
+        case verificationCode
+    }
+}
+
+public struct JMAPPushStateChangePayload: Codable, Equatable, Sendable {
+    public let type: String
+    public let changed: [String: [String: String]]
+
+    enum CodingKeys: String, CodingKey {
+        case type = "@type"
+        case changed
+    }
+}
