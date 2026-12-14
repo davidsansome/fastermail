@@ -1,0 +1,470 @@
+import Foundation
+import GRDB
+import Testing
+@testable import Storage
+
+/// Serialized because suspension tests post `Database.suspendNotification` /
+/// `Database.resumeNotification` on `NotificationCenter.default`.
+@Suite("Database Lifecycle & Cross-Process Safety", .serialized)
+struct AppGroupDatabaseTests {
+    private func makeTempDirectory() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fastermail-storage-tests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    @Test("Migrations create all 14 tables and set PRAGMA user_version")
+    func migrationsAndSchemaVersion() throws {
+        let db = try AppGroupDatabase.openInMemory()
+        defer { try? db.close() }
+
+        let version = try db.schemaVersion()
+        #expect(version == Migrations.currentSchemaVersion)
+
+        let tables = try db.reader.read { db in
+            try String.fetchAll(
+                db,
+                sql: "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
+            )
+        }
+
+        let expectedTables = [
+            "accounts",
+            "contacts_cache",
+            "email_mailboxes",
+            "email_submissions",
+            "emails",
+            "emails_fts",
+            "id_mappings",
+            "identities",
+            "local_drafts",
+            "mailboxes",
+            "pending_mutations",
+            "saved_searches",
+            "sync_states",
+            "thread_mailbox_summaries",
+        ]
+        for expected in expectedTables {
+            #expect(tables.contains(expected), "Missing table: \(expected)")
+        }
+    }
+
+    @Test("NSE openForExtension rejects missing database without creating a file")
+    func nseRejectsMissingDatabase() throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let dbURL = dir.appendingPathComponent("missing.sqlite")
+        #expect(!FileManager.default.fileExists(atPath: dbURL.path))
+
+        #expect(throws: StorageError.schemaVersionMismatch(expected: Migrations.currentSchemaVersion, found: 0)) {
+            _ = try AppGroupDatabase.openForExtension(at: dbURL)
+        }
+        #expect(!FileManager.default.fileExists(atPath: dbURL.path))
+    }
+
+    @Test("NSE openForExtension refuses mismatched user_version and never runs migrations")
+    func nseRejectsMismatchedSchemaVersion() throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Case 1: unmigrated DB with user_version = 0
+        let unmigratedURL = dir.appendingPathComponent("unmigrated.sqlite")
+        do {
+            let rawQueue = try DatabaseQueue(path: unmigratedURL.path)
+            try rawQueue.write { db in
+                try db.execute(sql: "CREATE TABLE dummy (id INTEGER PRIMARY KEY)")
+            }
+            try rawQueue.close()
+        }
+
+        #expect(throws: StorageError.schemaVersionMismatch(expected: Migrations.currentSchemaVersion, found: 0)) {
+            _ = try AppGroupDatabase.openForExtension(at: unmigratedURL)
+        }
+
+        // Verify NSE did NOT run migrations on the unmigrated database.
+        do {
+            let checkQueue = try DatabaseQueue(path: unmigratedURL.path)
+            let tables = try checkQueue.read { db in
+                try String.fetchAll(db, sql: "SELECT name FROM sqlite_master WHERE type = 'table'")
+            }
+            #expect(!tables.contains("emails"))
+            #expect(tables.contains("dummy"))
+            try checkQueue.close()
+        }
+
+        // Case 2: future schema DB with user_version = 99
+        let futureURL = dir.appendingPathComponent("future.sqlite")
+        let mainDB = try AppGroupDatabase.openMainApp(at: futureURL, observesDarwinChanges: false)
+        try mainDB.writer.write { db in
+            try db.execute(sql: "PRAGMA user_version = 99")
+        }
+        try mainDB.close()
+
+        #expect(throws: StorageError.schemaVersionMismatch(expected: Migrations.currentSchemaVersion, found: 99)) {
+            _ = try AppGroupDatabase.openForExtension(at: futureURL)
+        }
+    }
+
+    @Test("NSE openForExtension opens lightweight DatabaseQueue and writes visible to main app")
+    func nseAndMainAppCrossProcessSharing() throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let dbURL = dir.appendingPathComponent("shared.sqlite")
+        let notifName = "com.davidsansome.fastermail.test.\(UUID().uuidString)"
+
+        let mainDB = try AppGroupDatabase.openMainApp(
+            at: dbURL,
+            observesDarwinChanges: false,
+            darwinNotificationName: notifName
+        )
+        defer { try? mainDB.close() }
+        #expect(mainDB.mode == .mainApp)
+        #expect(mainDB.pool != nil)
+        #expect(mainDB.queue == nil)
+
+        let nseDB = try AppGroupDatabase.openForExtension(
+            at: dbURL,
+            darwinNotificationName: notifName
+        )
+        defer { try? nseDB.close() }
+        #expect(nseDB.mode == .extension)
+        #expect(nseDB.queue != nil)
+        #expect(nseDB.pool == nil)
+
+        try nseDB.withExtensionAccess(postDarwinNotificationOnSuccess: true) { writer in
+            try writer.write { db in
+                let account = AccountRecord(
+                    accountId: "acc-1",
+                    displayName: "David",
+                    email: "david@fastermail.test",
+                    lastSuccessfulNSEWriteAt: 1_700_000_000
+                )
+                try account.save(db)
+            }
+        }
+        // Resume mainDB after NSE's withExtensionAccess posted suspendNotification on shared NotificationCenter.default.
+        mainDB.resume()
+
+        let fetched = try mainDB.reader.read { db in
+            try AccountRecord.fetchOne(db, sql: "SELECT * FROM accounts WHERE accountId = ?", arguments: ["acc-1"])
+        }
+        #expect(fetched?.email == "david@fastermail.test")
+        #expect(fetched?.lastSuccessfulNSEWriteAt == 1_700_000_000)
+    }
+
+    @Test("DatabasePool suspend blocks access until resume is called")
+    func databasePoolSuspendAndResume() throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let dbURL = dir.appendingPathComponent("suspend.sqlite")
+        let mainDB = try AppGroupDatabase.openMainApp(at: dbURL, observesDarwinChanges: false)
+        defer {
+            mainDB.resume()
+            try? mainDB.close()
+        }
+
+        // Write works before suspend.
+        try mainDB.writer.write { db in
+            try AccountRecord(accountId: "acc-suspend", email: "test@example.com").save(db)
+        }
+
+        // Suspend should cause SQLite access to fail with SQLITE_ABORT or SQLITE_INTERRUPT.
+        mainDB.suspend()
+
+        var caughtSuspensionError = false
+        do {
+            try mainDB.writer.write { db in
+                try AccountRecord(accountId: "acc-during-suspend", email: "nope@example.com").save(db)
+            }
+        } catch let error as DatabaseError {
+            caughtSuspensionError = (error.resultCode == .SQLITE_ABORT || error.resultCode == .SQLITE_INTERRUPT)
+        }
+        #expect(caughtSuspensionError, "Expected SQLITE_ABORT or SQLITE_INTERRUPT while suspended")
+
+        // Resume restores access.
+        mainDB.resume()
+
+        try mainDB.writer.write { db in
+            try AccountRecord(accountId: "acc-after-resume", email: "ok@example.com").save(db)
+        }
+        let count = try mainDB.reader.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM accounts")
+        }
+        #expect(count == 2)
+    }
+
+    @Test("DarwinNotifier posts and delivers notifications, and cancels cleanly")
+    func darwinNotifierDeliveryAndCancellation() async throws {
+        let notifName = "com.davidsansome.fastermail.test.darwin.\(UUID().uuidString)"
+        let notifier = DarwinNotifier.shared
+
+        let counter = CounterBox()
+        let token = notifier.observe(name: notifName) {
+            counter.increment()
+        }
+
+        notifier.post(name: notifName)
+
+        // Wait briefly for CFNotificationCenter delivery on Darwin.
+        let deadline = Date().addingTimeInterval(2.0)
+        while counter.value == 0 && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(counter.value >= 1)
+
+        let countBeforeCancel = counter.value
+        token.cancel()
+
+        notifier.post(name: notifName)
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(counter.value == countBeforeCancel)
+    }
+
+    @Test("Darwin notification from NSE automatically refreshes main-app ValueObservation")
+    func darwinNotificationRefreshesMainAppObservation() async throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let dbURL = dir.appendingPathComponent("observe.sqlite")
+        let notifName = "com.davidsansome.fastermail.test.obs.\(UUID().uuidString)"
+
+        let mainDB = try AppGroupDatabase.openMainApp(
+            at: dbURL,
+            observesDarwinChanges: true,
+            darwinNotificationName: notifName
+        )
+        defer {
+            mainDB.resume()
+            try? mainDB.close()
+        }
+
+        let observedCounts = ObservedBox<[Int]>([])
+        let observation = ValueObservation.tracking { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM accounts") ?? 0
+        }
+        let cancellable = observation.start(
+            in: mainDB.reader,
+            scheduling: .async(onQueue: .global()),
+            onError: { _ in },
+            onChange: { count in
+                observedCounts.mutate { $0.append(count) }
+            }
+        )
+        defer { cancellable.cancel() }
+
+        // Wait for initial observation emission (0).
+        let initDeadline = Date().addingTimeInterval(2.0)
+        while observedCounts.value.isEmpty && Date() < initDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(observedCounts.value.first == 0)
+
+        // Write from a separate NSE DatabaseQueue connection and post Darwin notification.
+        let nseDB = try AppGroupDatabase.openForExtension(
+            at: dbURL,
+            darwinNotificationName: notifName
+        )
+        defer { try? nseDB.close() }
+
+        try await nseDB.writer.write { db in
+            try AccountRecord(accountId: "acc-nse", email: "nse@fastermail.test").save(db)
+        }
+        nseDB.postCrossProcessChangeNotification()
+
+        let updateDeadline = Date().addingTimeInterval(2.0)
+        while observedCounts.value.last != 1 && Date() < updateDeadline {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(observedCounts.value.last == 1)
+    }
+
+    @Test("Darwin notifications received while suspended are replayed on resume")
+    func darwinNotificationReplayedOnResume() async throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let dbURL = dir.appendingPathComponent("replay.sqlite")
+        let notifName = "com.davidsansome.fastermail.test.replay.\(UUID().uuidString)"
+
+        let mainDB = try AppGroupDatabase.openMainApp(
+            at: dbURL,
+            observesDarwinChanges: true,
+            darwinNotificationName: notifName
+        )
+        defer {
+            mainDB.resume()
+            try? mainDB.close()
+        }
+
+        let observedCounts = ObservedBox<[Int]>([])
+        let observation = ValueObservation.tracking { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM accounts") ?? 0
+        }
+        let cancellable = observation.start(
+            in: mainDB.reader,
+            scheduling: .async(onQueue: .global()),
+            onError: { _ in },
+            onChange: { count in
+                observedCounts.mutate { $0.append(count) }
+            }
+        )
+        defer { cancellable.cancel() }
+
+        let initDeadline = Date().addingTimeInterval(2.0)
+        while observedCounts.value.isEmpty && Date() < initDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(observedCounts.value.first == 0)
+
+        // Suspend main app before external write + Darwin notification.
+        mainDB.suspend()
+
+        // Write from a raw non-suspended queue simulating a separate NSE process.
+        let externalQueue = try DatabaseQueue(path: dbURL.path)
+        try await externalQueue.write { db in
+            try AccountRecord(accountId: "acc-while-suspended", email: "bg@fastermail.test").save(db)
+        }
+        try externalQueue.close()
+
+        DarwinNotifier.shared.post(name: notifName)
+        try await Task.sleep(for: .milliseconds(60))
+
+        // Now resume main app -> queued Darwin refresh should replay and update ValueObservation!
+        mainDB.resume()
+
+        let replayDeadline = Date().addingTimeInterval(2.0)
+        while observedCounts.value.last != 1 && Date() < replayDeadline {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(observedCounts.value.last == 1)
+    }
+
+    @Test("Overlapping NSE withExtensionAccess scopes do not prematurely suspend active writes")
+    func overlappingExtensionAccessRefCounting() throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let dbURL = dir.appendingPathComponent("overlap.sqlite")
+        let mainDB = try AppGroupDatabase.openMainApp(at: dbURL, observesDarwinChanges: false)
+        try mainDB.close()
+
+        let nseDB = try AppGroupDatabase.openForExtension(at: dbURL)
+        defer {
+            nseDB.resume()
+            try? nseDB.close()
+        }
+
+        try nseDB.withExtensionAccess(postDarwinNotificationOnSuccess: false) { outerWriter in
+            // Inner overlapping scope enters and exits while outer scope is still active.
+            try nseDB.withExtensionAccess(postDarwinNotificationOnSuccess: false) { innerWriter in
+                try innerWriter.write { db in
+                    try AccountRecord(accountId: "acc-inner", email: "inner@test").save(db)
+                }
+            }
+            // Outer scope MUST still be able to write (not interrupted by inner scope's defer).
+            try outerWriter.write { db in
+                try AccountRecord(accountId: "acc-outer", email: "outer@test").save(db)
+            }
+        }
+
+        nseDB.resume()
+        let count = try nseDB.reader.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM accounts")
+        }
+        #expect(count == 2)
+    }
+
+    @Test("pending_mutations state CHECK constraint and all records round-trip scoped by accountId")
+    func recordsRoundTripAndAccountScoping() throws {
+        let db = try AppGroupDatabase.openInMemory()
+        defer { try? db.close() }
+
+        try db.writer.write { db in
+            // Two accounts sharing identical entity IDs must not collide.
+            for acc in ["acc-1", "acc-2"] {
+                try AccountRecord(accountId: acc, email: "\(acc)@example.com").save(db)
+                try SyncStateRecord(accountId: acc, dataType: "Email", stateToken: "st-\(acc)", oldestEagerSyncDate: 1000).save(db)
+                try MailboxRecord(accountId: acc, id: "mb-inbox", name: "Inbox", role: "inbox").save(db)
+                try IdentityRecord(accountId: acc, id: "id-1", name: "User", email: "\(acc)@example.com").save(db)
+                try ContactCacheRecord(accountId: acc, id: "c-1", displayName: "Alice", email: "ALICE@Example.com").save(db)
+                try EmailSubmissionRecord(accountId: acc, id: "sub-1", identityId: "id-1", emailId: "e-1", undoStatus: SubmissionUndoStatus.pending.rawValue).save(db)
+                try LocalDraftRecord(accountId: acc, clientId: "draft-1", subject: "Draft \(acc)").save(db)
+                try IDMappingRecord(accountId: acc, entityType: "email", clientId: "c-e1", serverId: "s-e1").save(db)
+                try SavedSearchRecord(accountId: acc, id: "ss-1", name: "Unread", query: "is:unread").save(db)
+                try PendingMutationRecord(
+                    accountId: acc,
+                    id: "mut-1",
+                    mutationType: "emailUpdate",
+                    targetId: "e-1",
+                    payloadJson: "{\"keywords\":{\"$seen\":true}}",
+                    messageIdHeader: "<msg-1@fastermail.test>",
+                    preRequestState: "s1",
+                    ackedNewState: nil,
+                    dependsOnClientId: "draft-1",
+                    state: .queued
+                ).save(db)
+            }
+        }
+
+        // Verify valid pending_mutations state transitions and rejection of invalid states.
+        for validState in [PendingMutationState.queued, .inFlight, .needsReconcile, .acked, .failed] {
+            try db.writer.write { db in
+                try db.execute(
+                    sql: "UPDATE pending_mutations SET state = ? WHERE accountId = 'acc-1' AND id = 'mut-1'",
+                    arguments: [validState.rawValue]
+                )
+            }
+        }
+
+        #expect(throws: DatabaseError.self) {
+            try db.writer.write { db in
+                try db.execute(
+                    sql: "UPDATE pending_mutations SET state = 'invalid_state' WHERE accountId = 'acc-1' AND id = 'mut-1'"
+                )
+            }
+        }
+
+        let acc1Draft = try db.reader.read { db in
+            try LocalDraftRecord.fetchOne(db, sql: "SELECT * FROM local_drafts WHERE accountId = 'acc-1' AND clientId = 'draft-1'")
+        }
+        let acc2Draft = try db.reader.read { db in
+            try LocalDraftRecord.fetchOne(db, sql: "SELECT * FROM local_drafts WHERE accountId = 'acc-2' AND clientId = 'draft-1'")
+        }
+        #expect(acc1Draft?.subject == "Draft acc-1")
+        #expect(acc2Draft?.subject == "Draft acc-2")
+    }
+}
+
+private final class CounterBox: Sendable {
+    private let lock = NSLock()
+    private nonisolated(unsafe) var count = 0
+
+    var value: Int {
+        lock.withLock { count }
+    }
+
+    func increment() {
+        lock.withLock { count += 1 }
+    }
+}
+
+private final class ObservedBox<T: Sendable>: Sendable {
+    private let lock = NSLock()
+    private nonisolated(unsafe) var storage: T
+
+    init(_ initial: T) {
+        self.storage = initial
+    }
+
+    var value: T {
+        lock.withLock { storage }
+    }
+
+    func mutate(_ transform: (inout T) -> Void) {
+        lock.withLock { transform(&storage) }
+    }
+}

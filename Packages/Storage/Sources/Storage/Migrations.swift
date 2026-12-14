@@ -1,0 +1,361 @@
+import Foundation
+import GRDB
+
+/// Central schema definition and GRDB `DatabaseMigrator` for Fastermail.
+///
+/// Every table is strictly scoped by `accountId`.
+/// The `emails` table uses an explicit stable `rowid INTEGER PRIMARY KEY` paired with
+/// `UNIQUE(accountId, id)` so `ON CONFLICT(accountId, id) DO UPDATE` preserves `rowid`
+/// stability for the contentless FTS5 index (`emails_fts`).
+public enum Migrations: Sendable {
+    /// Current `PRAGMA user_version` expected by both the main app and the NSE.
+    /// Increment this whenever a new migration is registered.
+    public static let currentSchemaVersion: Int = 1
+
+    public static var migrator: DatabaseMigrator {
+        var migrator = DatabaseMigrator()
+
+        migrator.registerMigration("v1_initial") { db in
+            // 1. accounts
+            try db.execute(sql: """
+                CREATE TABLE accounts (
+                    accountId TEXT PRIMARY KEY NOT NULL,
+                    displayName TEXT NOT NULL DEFAULT '',
+                    email TEXT NOT NULL DEFAULT '',
+                    username TEXT NOT NULL DEFAULT '',
+                    sessionUrl TEXT,
+                    apiUrl TEXT,
+                    downloadUrl TEXT,
+                    uploadUrl TEXT,
+                    eventSourceUrl TEXT,
+                    capabilitiesJson TEXT NOT NULL DEFAULT '{}',
+                    limitsJson TEXT NOT NULL DEFAULT '{}',
+                    mailboxMode TEXT NOT NULL DEFAULT 'labels',
+                    lastFullSyncAt REAL,
+                    lastSuccessfulNSEWriteAt REAL,
+                    createdAt REAL NOT NULL,
+                    updatedAt REAL NOT NULL
+                )
+            """)
+
+            // 2. sync_states
+            try db.execute(sql: """
+                CREATE TABLE sync_states (
+                    accountId TEXT NOT NULL,
+                    dataType TEXT NOT NULL,
+                    stateToken TEXT,
+                    oldestEagerSyncDate REAL,
+                    updatedAt REAL NOT NULL,
+                    PRIMARY KEY (accountId, dataType)
+                )
+            """)
+
+            // 3. mailboxes
+            try db.execute(sql: """
+                CREATE TABLE mailboxes (
+                    accountId TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    parentId TEXT,
+                    role TEXT,
+                    sortOrder INTEGER NOT NULL DEFAULT 0,
+                    totalEmails INTEGER NOT NULL DEFAULT 0,
+                    unreadEmails INTEGER NOT NULL DEFAULT 0,
+                    totalThreads INTEGER NOT NULL DEFAULT 0,
+                    unreadThreads INTEGER NOT NULL DEFAULT 0,
+                    localColor TEXT,
+                    isSubscribed INTEGER NOT NULL DEFAULT 1,
+                    PRIMARY KEY (accountId, id)
+                )
+            """)
+            try db.execute(sql: """
+                CREATE INDEX idx_mailboxes_account_role
+                ON mailboxes (accountId, role)
+            """)
+            try db.execute(sql: """
+                CREATE INDEX idx_mailboxes_account_parent_sort
+                ON mailboxes (accountId, parentId, sortOrder)
+            """)
+
+            // 4. emails (stable rowid INTEGER PRIMARY KEY AUTOINCREMENT + UNIQUE(accountId, id))
+            try db.execute(sql: """
+                CREATE TABLE emails (
+                    rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+                    accountId TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    threadId TEXT NOT NULL,
+                    blobId TEXT,
+                    messageIdHeader TEXT,
+                    receivedAt REAL NOT NULL,
+                    sentAt REAL,
+                    subject TEXT NOT NULL DEFAULT '',
+                    fromJson TEXT NOT NULL DEFAULT '[]',
+                    toJson TEXT NOT NULL DEFAULT '[]',
+                    ccJson TEXT NOT NULL DEFAULT '[]',
+                    bccJson TEXT NOT NULL DEFAULT '[]',
+                    replyToJson TEXT NOT NULL DEFAULT '[]',
+                    preview TEXT NOT NULL DEFAULT '',
+                    size INTEGER NOT NULL DEFAULT 0,
+                    hasAttachment INTEGER NOT NULL DEFAULT 0,
+                    keywordsJson TEXT NOT NULL DEFAULT '{}',
+                    mailboxIdsJson TEXT NOT NULL DEFAULT '{}',
+                    listUnsubscribeJson TEXT,
+                    listUnsubscribePost TEXT,
+                    dkimPass INTEGER,
+                    bodyFetched INTEGER NOT NULL DEFAULT 0,
+                    needsFtsIndex INTEGER NOT NULL DEFAULT 1,
+                    ftsIndexedAt REAL,
+                    plainTextExtracted TEXT,
+                    textBody TEXT,
+                    htmlBody TEXT,
+                    attachmentsJson TEXT NOT NULL DEFAULT '[]',
+                    inlinePartsJson TEXT NOT NULL DEFAULT '[]',
+                    UNIQUE (accountId, id)
+                )
+            """)
+            try db.execute(sql: """
+                CREATE INDEX idx_emails_account_thread
+                ON emails (accountId, threadId, receivedAt DESC)
+            """)
+            try db.execute(sql: """
+                CREATE INDEX idx_emails_needs_fts
+                ON emails (accountId, rowid)
+                WHERE needsFtsIndex = 1
+            """)
+            try db.execute(sql: """
+                CREATE INDEX idx_emails_message_id
+                ON emails (accountId, messageIdHeader)
+                WHERE messageIdHeader IS NOT NULL
+            """)
+
+            // 5. email_mailboxes
+            try db.execute(sql: """
+                CREATE TABLE email_mailboxes (
+                    accountId TEXT NOT NULL,
+                    emailId TEXT NOT NULL,
+                    mailboxId TEXT NOT NULL,
+                    receivedAt REAL NOT NULL,
+                    PRIMARY KEY (accountId, emailId, mailboxId)
+                )
+            """)
+            try db.execute(sql: """
+                CREATE INDEX idx_email_mailboxes_mailbox_date
+                ON email_mailboxes (accountId, mailboxId, receivedAt DESC)
+            """)
+            try db.execute(sql: """
+                CREATE INDEX idx_email_mailboxes_email
+                ON email_mailboxes (accountId, emailId)
+            """)
+
+            // 6. thread_mailbox_summaries
+            try db.execute(sql: """
+                CREATE TABLE thread_mailbox_summaries (
+                    accountId TEXT NOT NULL,
+                    mailboxId TEXT NOT NULL,
+                    threadId TEXT NOT NULL,
+                    latestReceivedAt REAL NOT NULL,
+                    latestEmailId TEXT NOT NULL,
+                    subject TEXT NOT NULL DEFAULT '',
+                    preview TEXT NOT NULL DEFAULT '',
+                    participantsJson TEXT NOT NULL DEFAULT '[]',
+                    messageCount INTEGER NOT NULL DEFAULT 0,
+                    unreadCount INTEGER NOT NULL DEFAULT 0,
+                    isUnread INTEGER NOT NULL DEFAULT 0,
+                    isPinned INTEGER NOT NULL DEFAULT 0,
+                    hasAttachment INTEGER NOT NULL DEFAULT 0,
+                    mailboxIdsJson TEXT NOT NULL DEFAULT '[]',
+                    PRIMARY KEY (accountId, mailboxId, threadId)
+                )
+            """)
+            try db.execute(sql: """
+                CREATE INDEX idx_thread_mailbox_summaries_page
+                ON thread_mailbox_summaries (
+                    accountId,
+                    mailboxId,
+                    isPinned DESC,
+                    latestReceivedAt DESC,
+                    threadId DESC
+                )
+            """)
+
+            // 7. emails_fts (Contentless FTS5 with contentless_delete=1, keyed by emails.rowid)
+            try db.execute(sql: """
+                CREATE VIRTUAL TABLE emails_fts USING fts5(
+                    subject,
+                    fromText,
+                    toText,
+                    ccText,
+                    bodyText,
+                    preview,
+                    content='',
+                    contentless_delete=1,
+                    tokenize='unicode61 remove_diacritics 2'
+                )
+            """)
+            // Automatically remove FTS5 rows whenever an email is deleted by any SQL path.
+            try db.execute(sql: """
+                CREATE TRIGGER emails_fts_ad AFTER DELETE ON emails BEGIN
+                    DELETE FROM emails_fts WHERE rowid = old.rowid;
+                END
+            """)
+
+            // 8. identities
+            try db.execute(sql: """
+                CREATE TABLE identities (
+                    accountId TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    name TEXT NOT NULL DEFAULT '',
+                    email TEXT NOT NULL,
+                    replyToJson TEXT NOT NULL DEFAULT '[]',
+                    bccJson TEXT NOT NULL DEFAULT '[]',
+                    textSignature TEXT NOT NULL DEFAULT '',
+                    htmlSignature TEXT NOT NULL DEFAULT '',
+                    mayDelete INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (accountId, id)
+                )
+            """)
+
+            // 9. contacts_cache
+            try db.execute(sql: """
+                CREATE TABLE contacts_cache (
+                    accountId TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    displayName TEXT NOT NULL DEFAULT '',
+                    email TEXT NOT NULL,
+                    normalizedEmail TEXT NOT NULL,
+                    avatarUrl TEXT,
+                    frequency INTEGER NOT NULL DEFAULT 0,
+                    lastUsedAt REAL,
+                    updatedAt REAL NOT NULL,
+                    PRIMARY KEY (accountId, id)
+                )
+            """)
+            try db.execute(sql: """
+                CREATE INDEX idx_contacts_cache_normalized_email
+                ON contacts_cache (accountId, normalizedEmail)
+            """)
+            try db.execute(sql: """
+                CREATE INDEX idx_contacts_cache_rank
+                ON contacts_cache (accountId, frequency DESC, lastUsedAt DESC)
+            """)
+
+            // 10. email_submissions
+            try db.execute(sql: """
+                CREATE TABLE email_submissions (
+                    accountId TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    identityId TEXT NOT NULL,
+                    emailId TEXT NOT NULL,
+                    threadId TEXT,
+                    envelopeJson TEXT,
+                    sendAt REAL,
+                    undoStatus TEXT NOT NULL DEFAULT 'final',
+                    deliveryStatusJson TEXT,
+                    dsnBlobIdsJson TEXT NOT NULL DEFAULT '[]',
+                    mdnBlobIdsJson TEXT NOT NULL DEFAULT '[]',
+                    updatedAt REAL NOT NULL,
+                    PRIMARY KEY (accountId, id)
+                )
+            """)
+            try db.execute(sql: """
+                CREATE INDEX idx_email_submissions_undo_send
+                ON email_submissions (accountId, undoStatus, sendAt)
+            """)
+
+            // 11. local_drafts
+            try db.execute(sql: """
+                CREATE TABLE local_drafts (
+                    accountId TEXT NOT NULL,
+                    clientId TEXT NOT NULL,
+                    serverEmailId TEXT,
+                    threadId TEXT,
+                    identityId TEXT,
+                    inReplyToEmailId TEXT,
+                    subject TEXT NOT NULL DEFAULT '',
+                    toJson TEXT NOT NULL DEFAULT '[]',
+                    ccJson TEXT NOT NULL DEFAULT '[]',
+                    bccJson TEXT NOT NULL DEFAULT '[]',
+                    bodyMarkdown TEXT NOT NULL DEFAULT '',
+                    bodyHtml TEXT,
+                    attachmentsJson TEXT NOT NULL DEFAULT '[]',
+                    scheduledSendAt REAL,
+                    updatedAt REAL NOT NULL,
+                    PRIMARY KEY (accountId, clientId)
+                )
+            """)
+            try db.execute(sql: """
+                CREATE INDEX idx_local_drafts_updated
+                ON local_drafts (accountId, updatedAt DESC)
+            """)
+
+            // 12. id_mappings
+            try db.execute(sql: """
+                CREATE TABLE id_mappings (
+                    accountId TEXT NOT NULL,
+                    entityType TEXT NOT NULL,
+                    clientId TEXT NOT NULL,
+                    serverId TEXT NOT NULL,
+                    createdAt REAL NOT NULL,
+                    PRIMARY KEY (accountId, entityType, clientId)
+                )
+            """)
+            try db.execute(sql: """
+                CREATE INDEX idx_id_mappings_server
+                ON id_mappings (accountId, entityType, serverId)
+            """)
+
+            // 13. saved_searches
+            try db.execute(sql: """
+                CREATE TABLE saved_searches (
+                    accountId TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    query TEXT NOT NULL,
+                    sortOrder INTEGER NOT NULL DEFAULT 0,
+                    createdAt REAL NOT NULL,
+                    updatedAt REAL NOT NULL,
+                    PRIMARY KEY (accountId, id)
+                )
+            """)
+
+            // 14. pending_mutations
+            try db.execute(sql: """
+                CREATE TABLE pending_mutations (
+                    accountId TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    mutationType TEXT NOT NULL,
+                    targetId TEXT,
+                    payloadJson TEXT NOT NULL,
+                    messageIdHeader TEXT,
+                    preRequestState TEXT,
+                    ackedNewState TEXT,
+                    dependsOnClientId TEXT,
+                    state TEXT NOT NULL DEFAULT 'queued'
+                        CHECK (state IN ('queued', 'inFlight', 'needsReconcile', 'acked', 'failed')),
+                    inFlightSince REAL,
+                    attemptId TEXT,
+                    retryCount INTEGER NOT NULL DEFAULT 0,
+                    nextAttemptAt REAL,
+                    lastError TEXT,
+                    createdAt REAL NOT NULL,
+                    updatedAt REAL NOT NULL,
+                    PRIMARY KEY (accountId, id)
+                )
+            """)
+            try db.execute(sql: """
+                CREATE INDEX idx_pending_mutations_queue
+                ON pending_mutations (accountId, state, nextAttemptAt, createdAt)
+            """)
+            try db.execute(sql: """
+                CREATE INDEX idx_pending_mutations_depends
+                ON pending_mutations (accountId, dependsOnClientId)
+                WHERE dependsOnClientId IS NOT NULL
+            """)
+
+            // Record schema version for NSE PRAGMA user_version verification.
+            try db.execute(sql: "PRAGMA user_version = 1")
+        }
+
+        return migrator
+    }
+}

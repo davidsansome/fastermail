@@ -1,0 +1,379 @@
+import Foundation
+import GRDB
+
+/// Keyset cursor for paginating `thread_mailbox_summaries` in
+/// `(isPinned DESC, latestReceivedAt DESC, threadId DESC)` order.
+public struct ThreadPageCursor: Hashable, Codable, Sendable {
+    public let isPinned: Bool
+    public let latestReceivedAt: Double
+    public let threadId: String
+
+    public init(isPinned: Bool, latestReceivedAt: Double, threadId: String) {
+        self.isPinned = isPinned
+        self.latestReceivedAt = latestReceivedAt
+        self.threadId = threadId
+    }
+}
+
+/// One keyset-paginated slice of `thread_mailbox_summaries`.
+public struct ThreadPage: Equatable, Sendable {
+    public let items: [ThreadMailboxSummaryRecord]
+    public let nextCursor: ThreadPageCursor?
+    public let hasMore: Bool
+
+    public init(
+        items: [ThreadMailboxSummaryRecord],
+        nextCursor: ThreadPageCursor?,
+        hasMore: Bool
+    ) {
+        self.items = items
+        self.nextCursor = nextCursor
+        self.hasMore = hasMore
+    }
+}
+
+/// Incrementally maintains `thread_mailbox_summaries` (both real mailboxes/labels
+/// and built-in Smart Views) inside GRDB write transactions, and provides covering-index
+/// keyset pagination for the 120fps thread list.
+///
+/// Semantics:
+/// - **Per-mailbox sort date, unread count, and pin state:** In each mailbox/label `M`,
+///   `latestReceivedAt`, `latestEmailId`, `subject`, `preview`, `unreadCount`, `isUnread`,
+///   `isPinned`, `hasAttachment`, and `messageCount` are derived strictly from the emails
+///   in that thread belonging to `M`.
+/// - **Trash & Junk exclusion:** Emails belonging to any mailbox with role `trash` or `junk`
+///   are strictly excluded from all non-Trash/non-Junk mailboxes and from all Smart Views
+///   (`smart:unread`, `smart:pinned`, `smart:attachments`). They appear only in Trash/Junk views.
+public struct ThreadSummaryProjector: Sendable {
+    public init() {}
+
+    /// Lightweight projection row avoiding decoding `htmlBody` / `textBody` / `plainTextExtracted`.
+    private struct ProjectedEmailRow: FetchableRecord, Decodable {
+        let rowid: Int64
+        let id: String
+        let receivedAt: Double
+        let subject: String
+        let preview: String
+        let fromJson: String
+        let keywordsJson: String
+        let mailboxIdsJson: String
+        let hasAttachment: Bool
+
+        var parsedMailboxIds: Set<String> {
+            StorageJSON.parseMailboxIDs(from: mailboxIdsJson)
+        }
+
+        var parsedFrom: [EmailAddressValue] {
+            StorageJSON.parseAddresses(from: fromJson)
+        }
+
+        var isUnread: Bool {
+            StorageJSON.parseKeywords(from: keywordsJson)["$seen"] != true
+        }
+
+        var isPinned: Bool {
+            let keywords = StorageJSON.parseKeywords(from: keywordsJson)
+            return keywords["$flagged"] == true || keywords["$pinned"] == true
+        }
+    }
+
+    // MARK: - Incremental Projection
+
+    /// Recomputes `thread_mailbox_summaries` for the specified `threadIds` inside an active
+    /// GRDB write transaction.
+    public func recompute(
+        accountId: String,
+        threadIds: some Sequence<String>,
+        in db: Database
+    ) throws {
+        let uniqueThreadIds = Set(threadIds)
+        guard !uniqueThreadIds.isEmpty else { return }
+
+        let trashOrJunkIds = try fetchTrashAndJunkMailboxIds(accountId: accountId, in: db)
+
+        for threadId in uniqueThreadIds {
+            try recomputeSingleThread(
+                accountId: accountId,
+                threadId: threadId,
+                trashOrJunkIds: trashOrJunkIds,
+                in: db
+            )
+        }
+    }
+
+    /// Recomputes `thread_mailbox_summaries` for every thread in the given account.
+    public func recomputeAll(
+        accountId: String,
+        in db: Database
+    ) throws {
+        let emailThreads = try String.fetchAll(
+            db,
+            sql: "SELECT DISTINCT threadId FROM emails WHERE accountId = ?",
+            arguments: [accountId]
+        )
+        let summaryThreads = try String.fetchAll(
+            db,
+            sql: "SELECT DISTINCT threadId FROM thread_mailbox_summaries WHERE accountId = ?",
+            arguments: [accountId]
+        )
+        let allThreadIds = Set(emailThreads).union(summaryThreads)
+        try recompute(accountId: accountId, threadIds: allThreadIds, in: db)
+    }
+
+    // MARK: - Keyset Pagination
+
+    /// Fetches a keyset-paginated slice of `thread_mailbox_summaries` using the covering index
+    /// `(accountId, mailboxId, isPinned DESC, latestReceivedAt DESC, threadId DESC)`.
+    public func fetchThreadPage(
+        accountId: String,
+        mailboxId: String,
+        after cursor: ThreadPageCursor? = nil,
+        limit: Int = 50,
+        in db: Database
+    ) throws -> ThreadPage {
+        let clampedLimit = max(1, limit)
+        let fetchLimit = clampedLimit + 1
+
+        let rows: [ThreadMailboxSummaryRecord]
+        if let cursor {
+            rows = try ThreadMailboxSummaryRecord.fetchAll(
+                db,
+                sql: """
+                    SELECT *
+                    FROM thread_mailbox_summaries
+                    WHERE accountId = ?
+                      AND mailboxId = ?
+                      AND (isPinned, latestReceivedAt, threadId) < (?, ?, ?)
+                    ORDER BY isPinned DESC, latestReceivedAt DESC, threadId DESC
+                    LIMIT ?
+                """,
+                arguments: [
+                    accountId,
+                    mailboxId,
+                    cursor.isPinned,
+                    cursor.latestReceivedAt,
+                    cursor.threadId,
+                    fetchLimit,
+                ]
+            )
+        } else {
+            rows = try ThreadMailboxSummaryRecord.fetchAll(
+                db,
+                sql: """
+                    SELECT *
+                    FROM thread_mailbox_summaries
+                    WHERE accountId = ?
+                      AND mailboxId = ?
+                    ORDER BY isPinned DESC, latestReceivedAt DESC, threadId DESC
+                    LIMIT ?
+                """,
+                arguments: [accountId, mailboxId, fetchLimit]
+            )
+        }
+
+        let hasMore = rows.count > clampedLimit
+        let pageItems = hasMore ? Array(rows.prefix(clampedLimit)) : rows
+        let nextCursor = hasMore ? pageItems.last?.cursor : nil
+
+        return ThreadPage(
+            items: pageItems,
+            nextCursor: nextCursor,
+            hasMore: hasMore
+        )
+    }
+
+    /// Convenience overload reading from any `DatabaseReader`.
+    public func fetchThreadPage(
+        accountId: String,
+        mailboxId: String,
+        after cursor: ThreadPageCursor? = nil,
+        limit: Int = 50,
+        from reader: any DatabaseReader
+    ) throws -> ThreadPage {
+        try reader.read { db in
+            try fetchThreadPage(
+                accountId: accountId,
+                mailboxId: mailboxId,
+                after: cursor,
+                limit: limit,
+                in: db
+            )
+        }
+    }
+
+    // MARK: - Internal Projection Logic
+
+    private func fetchTrashAndJunkMailboxIds(
+        accountId: String,
+        in db: Database
+    ) throws -> Set<String> {
+        let ids = try String.fetchAll(
+            db,
+            sql: """
+                SELECT id
+                FROM mailboxes
+                WHERE accountId = ?
+                  AND LOWER(COALESCE(role, '')) IN (?, ?)
+            """,
+            arguments: [
+                accountId,
+                StorageConstants.MailboxRole.trash,
+                StorageConstants.MailboxRole.junk,
+            ]
+        )
+        return Set(ids)
+    }
+
+    private func recomputeSingleThread(
+        accountId: String,
+        threadId: String,
+        trashOrJunkIds: Set<String>,
+        in db: Database
+    ) throws {
+        try db.execute(
+            sql: "DELETE FROM thread_mailbox_summaries WHERE accountId = ? AND threadId = ?",
+            arguments: [accountId, threadId]
+        )
+
+        // Select only lightweight columns so cached HTML/text bodies are never decoded here.
+        let emails = try ProjectedEmailRow.fetchAll(
+            db,
+            sql: """
+                SELECT rowid, id, receivedAt, subject, preview,
+                       fromJson, keywordsJson, mailboxIdsJson, hasAttachment
+                FROM emails
+                WHERE accountId = ? AND threadId = ?
+                ORDER BY receivedAt ASC, rowid ASC
+            """,
+            arguments: [accountId, threadId]
+        )
+        guard !emails.isEmpty else { return }
+
+        let emailMemberships: [(email: ProjectedEmailRow, mailboxIds: Set<String>, isTrashOrJunk: Bool)] = emails.map { email in
+            let ids = email.parsedMailboxIds
+            let inTrashOrJunk = !ids.isDisjoint(with: trashOrJunkIds)
+            return (email, ids, inTrashOrJunk)
+        }
+
+        let activeEmails = emailMemberships.filter { !$0.isTrashOrJunk }.map(\.email)
+
+        var activeLabelIds = Set<String>()
+        var emailsByMailbox: [String: [ProjectedEmailRow]] = [:]
+
+        for entry in emailMemberships {
+            for mailboxId in entry.mailboxIds {
+                let isTargetTrashOrJunk = trashOrJunkIds.contains(mailboxId)
+                if isTargetTrashOrJunk {
+                    emailsByMailbox[mailboxId, default: []].append(entry.email)
+                } else if !entry.isTrashOrJunk {
+                    emailsByMailbox[mailboxId, default: []].append(entry.email)
+                    activeLabelIds.insert(mailboxId)
+                }
+            }
+        }
+
+        let sortedActiveLabels = activeLabelIds.sorted()
+
+        for (mailboxId, subset) in emailsByMailbox {
+            guard !subset.isEmpty else { continue }
+            let labelsForRow = trashOrJunkIds.contains(mailboxId) ? [mailboxId] : sortedActiveLabels
+            let summary = buildSummary(
+                accountId: accountId,
+                mailboxId: mailboxId,
+                threadId: threadId,
+                subset: subset,
+                labelMailboxIds: labelsForRow
+            )
+            try summary.insert(db)
+        }
+
+        if !activeEmails.isEmpty {
+            let activeHasUnread = activeEmails.contains(where: \.isUnread)
+            let activeHasPinned = activeEmails.contains(where: \.isPinned)
+            let activeHasAttachment = activeEmails.contains(where: \.hasAttachment)
+
+            if activeHasUnread {
+                let summary = buildSummary(
+                    accountId: accountId,
+                    mailboxId: StorageConstants.SmartView.unread,
+                    threadId: threadId,
+                    subset: activeEmails,
+                    labelMailboxIds: sortedActiveLabels
+                )
+                try summary.insert(db)
+            }
+
+            if activeHasPinned {
+                let summary = buildSummary(
+                    accountId: accountId,
+                    mailboxId: StorageConstants.SmartView.pinned,
+                    threadId: threadId,
+                    subset: activeEmails,
+                    labelMailboxIds: sortedActiveLabels
+                )
+                try summary.insert(db)
+            }
+
+            if activeHasAttachment {
+                let summary = buildSummary(
+                    accountId: accountId,
+                    mailboxId: StorageConstants.SmartView.attachments,
+                    threadId: threadId,
+                    subset: activeEmails,
+                    labelMailboxIds: sortedActiveLabels
+                )
+                try summary.insert(db)
+            }
+        }
+    }
+
+    private func buildSummary(
+        accountId: String,
+        mailboxId: String,
+        threadId: String,
+        subset: [ProjectedEmailRow],
+        labelMailboxIds: [String]
+    ) -> ThreadMailboxSummaryRecord {
+        let latest = subset[subset.count - 1]
+        var unreadCount = 0
+        var isPinned = false
+        var hasAttachment = false
+        var participants: [EmailAddressValue] = []
+        var seenParticipantEmails = Set<String>()
+
+        for email in subset {
+            if email.isUnread {
+                unreadCount += 1
+            }
+            if email.isPinned {
+                isPinned = true
+            }
+            if email.hasAttachment {
+                hasAttachment = true
+            }
+            for sender in email.parsedFrom {
+                let key = sender.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if seenParticipantEmails.insert(key).inserted {
+                    participants.append(sender)
+                }
+            }
+        }
+
+        return ThreadMailboxSummaryRecord(
+            accountId: accountId,
+            mailboxId: mailboxId,
+            threadId: threadId,
+            latestReceivedAt: latest.receivedAt,
+            latestEmailId: latest.id,
+            subject: latest.subject,
+            preview: latest.preview,
+            participantsJson: StorageJSON.encode(participants),
+            messageCount: subset.count,
+            unreadCount: unreadCount,
+            isUnread: unreadCount > 0,
+            isPinned: isPinned,
+            hasAttachment: hasAttachment,
+            mailboxIdsJson: StorageJSON.encode(labelMailboxIds)
+        )
+    }
+}
