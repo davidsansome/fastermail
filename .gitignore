@@ -1,0 +1,23 @@
+# Xcode & Swift
+.DS_Store
+*.xcuserstate
+xcuserdata/
+DerivedData/
+.build/
+.swiftpm/
+*.xcodeproj/project.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
+build/
+
+# Node / Cloudflare Worker
+node_modules/
+.wrangler/
+.dev.vars
+dist/
+coverage/
+
+# Local test artifacts
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.tmp/
