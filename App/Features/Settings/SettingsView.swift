@@ -18,8 +18,18 @@ public struct SettingsView: View {
     @State private var isSignOutConfirmationPresented: Bool = false
     @State private var isClearCacheConfirmationPresented: Bool = false
     @State private var isSyncingNow: Bool = false
+    @State private var workerURLDraft: String = ""
+    @State private var workerURLDebounceTask: Task<Void, Never>?
+    @State private var cacheTrimTask: Task<Void, Never>?
+    @State private var hasPendingCacheTrim: Bool = false
+    @State private var pushToggleTask: Task<Void, Never>?
+    @State private var mailboxModeTask: Task<Void, Never>?
+    @State private var isRevertingMailboxMode: Bool = false
+    @State private var settingsErrorMessage: String?
 
-    private static let cacheCapSliderRangeMB: ClosedRange<Double> = 50...2048
+    private static var cacheCapSliderRangeMB: ClosedRange<Double> {
+        Double(AppSettings.attachmentCacheLimitRangeMB.lowerBound)...Double(AppSettings.attachmentCacheLimitRangeMB.upperBound)
+    }
 
     public init() {}
 
@@ -61,20 +71,57 @@ public struct SettingsView: View {
             .alert("Clear Attachment Cache?", isPresented: $isClearCacheConfirmationPresented) {
                 Button("Cancel", role: .cancel) {}
                 Button("Clear Cache", role: .destructive) {
-                    environment.attachmentCache.clearUnpinned()
+                    let cache = environment.attachmentCache
                     Task {
+                        await SettingsStorageStats.clearUnpinnedAttachments(cache)
                         await refreshStorageStats()
                     }
                 }
             } message: {
                 Text("Downloaded attachment files will be removed from this device and re-downloaded when opened.")
             }
+            .alert(
+                "Couldn't Update Setting",
+                isPresented: Binding(
+                    get: { settingsErrorMessage != nil },
+                    set: { if !$0 { settingsErrorMessage = nil } }
+                )
+            ) {
+                Button("OK", role: .cancel) { settingsErrorMessage = nil }
+            } message: {
+                Text(settingsErrorMessage ?? "")
+            }
             .task(id: environment.dbChangeRevision) {
                 await refreshStorageStats()
             }
             .task {
+                workerURLDraft = settings.workerBaseURLString
                 await refreshNotificationStatus()
                 await refreshStorageStats()
+            }
+            .onChange(of: settings.workerBaseURLString) { _, newValue in
+                if workerURLDraft != newValue && workerURLDebounceTask == nil {
+                    workerURLDraft = newValue
+                }
+            }
+            .onDisappear {
+                workerURLDebounceTask?.cancel()
+                workerURLDebounceTask = nil
+                let pendingURL = workerURLDraft
+                let pendingTrim = hasPendingCacheTrim
+                hasPendingCacheTrim = false
+                let targetCacheBytes = settings.attachmentCacheLimitBytes
+                let env = environment
+                let appSettings = settings
+                Task { @MainActor in
+                    await Self.applyWorkerURLIfChanged(pendingURL, settings: appSettings, environment: env)
+                    if pendingTrim {
+                        await SettingsStorageStats.enforceAttachmentCacheLimit(
+                            env.attachmentCache,
+                            maxBytes: targetCacheBytes
+                        )
+                    }
+                }
             }
         }
         .accessibilityElement(children: .contain)
@@ -241,6 +288,32 @@ public struct SettingsView: View {
 
                 Spacer(minLength: DesignMetrics.spacingSM)
 
+                if let actionLabel = pushHealthPresentation.actionLabel {
+                    Button {
+                        registerOrRetryPush()
+                    } label: {
+                        HStack(spacing: DesignMetrics.spacingXS) {
+                            if environment.pushCoordinator.isRegistering {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .tint(ThemePalette.accent)
+                            }
+                            Text(actionLabel)
+                                .font(Typography.labelPill)
+                        }
+                        .foregroundStyle(ThemePalette.accent)
+                        .padding(.horizontal, DesignMetrics.spacingSM)
+                        .padding(.vertical, DesignMetrics.spacingXXS + 2)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(ThemePalette.accentSubtle)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(environment.pushCoordinator.isRegistering)
+                    .accessibilityIdentifier("settings.pushRegisterButton")
+                }
+
                 Text(pushHealthPresentation.badge)
                     .font(Typography.labelPill)
                     .foregroundStyle(pushHealthPresentation.badgeForeground)
@@ -301,6 +374,10 @@ public struct SettingsView: View {
                     .foregroundStyle(ThemePalette.textPrimary)
             }
             .tint(ThemePalette.accent)
+            .onChange(of: settings.notificationsEnabled) { oldValue, newValue in
+                guard oldValue != newValue else { return }
+                handlePushAlertsToggle(enabled: newValue)
+            }
             .listRowBackground(ThemePalette.backgroundElevated)
             .accessibilityIdentifier("settings.notificationsToggle")
         } header: {
@@ -321,8 +398,9 @@ public struct SettingsView: View {
                 }
                 .pickerStyle(.segmented)
                 .accessibilityIdentifier("settings.mailboxModePicker")
-                .onChange(of: settings.mailboxMode) { _, newMode in
-                    persistMailboxMode(newMode)
+                .onChange(of: settings.mailboxMode) { oldMode, newMode in
+                    guard !isRevertingMailboxMode, oldMode != newMode else { return }
+                    persistMailboxMode(newMode, previousMode: oldMode)
                 }
 
                 Text(mailboxModeExplanation)
@@ -490,6 +568,11 @@ public struct SettingsView: View {
                 }
             }
             .tint(ThemePalette.accent)
+            .onChange(of: settings.trackerBlockingEnabled) { _, _ in
+                Task {
+                    await environment.reconfigureContentRuleList()
+                }
+            }
             .listRowBackground(ThemePalette.backgroundElevated)
             .accessibilityIdentifier("settings.trackerBlockingToggle")
 
@@ -532,7 +615,7 @@ public struct SettingsView: View {
                         .font(Typography.sectionHeader)
                         .foregroundStyle(ThemePalette.textTertiary)
 
-                    TextField("https://fastermail-worker.example.workers.dev", text: $bindableSettings.workerBaseURLString)
+                    TextField("https://fastermail-worker.example.workers.dev", text: $workerURLDraft)
                         .font(Typography.monoCaption)
                         .foregroundStyle(ThemePalette.textPrimary)
                         .keyboardType(.URL)
@@ -550,23 +633,20 @@ public struct SettingsView: View {
                                 .strokeBorder(ThemePalette.borderSubtle, lineWidth: DesignMetrics.hairlineWidth)
                         )
                         .onSubmit {
+                            workerURLDebounceTask?.cancel()
+                            workerURLDebounceTask = nil
+                            let submitted = workerURLDraft
                             Task {
-                                await environment.reconfigureContentRuleList()
+                                await Self.applyWorkerURLIfChanged(submitted, settings: settings, environment: environment)
                             }
                         }
-                        .onChange(of: settings.workerBaseURLString) { _, _ in
-                            Task {
-                                await environment.reconfigureContentRuleList()
-                            }
+                        .onChange(of: workerURLDraft) { _, newValue in
+                            scheduleWorkerURLCommit(newValue)
                         }
                         .accessibilityIdentifier("settings.workerURLField")
 
-                    if !settings.workerBaseURLString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        if let validURL = settings.workerBaseURL,
-                           let scheme = validURL.scheme?.lowercased(),
-                           (scheme == "https" || scheme == "http"),
-                           validURL.host != nil
-                        {
+                    if !workerURLDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        if let validURL = Self.validatedWorkerURL(from: workerURLDraft) {
                             Label("Valid endpoint (\(validURL.host ?? ""))", systemImage: "checkmark.circle.fill")
                                 .font(Typography.previewSnippet)
                                 .foregroundStyle(ThemePalette.success)
@@ -604,23 +684,18 @@ public struct SettingsView: View {
     // MARK: - 6. Offline Cache & Storage
 
     private var offlineCacheSection: some View {
+        let rangeMB = AppSettings.attachmentCacheLimitRangeMB
         let clampedSliderMB = min(
-            max(Double(settings.attachmentCacheLimitMB), Self.cacheCapSliderRangeMB.lowerBound),
-            Self.cacheCapSliderRangeMB.upperBound
+            max(Double(settings.attachmentCacheLimitMB), Double(rangeMB.lowerBound)),
+            Double(rangeMB.upperBound)
         )
         let cacheCapBinding = Binding<Double>(
             get: { clampedSliderMB },
             set: { newValue in
                 let stepped = Int((newValue / 50.0).rounded()) * 50
-                let bounded = min(max(stepped, 50), 2048)
+                let bounded = min(max(stepped, rangeMB.lowerBound), rangeMB.upperBound)
                 settings.attachmentCacheLimitMB = bounded
-                SettingsStorageStats.enforceAttachmentCacheLimit(
-                    environment.attachmentCache,
-                    maxBytes: settings.attachmentCacheLimitBytes
-                )
-                Task {
-                    await refreshStorageStats()
-                }
+                hasPendingCacheTrim = true
             }
         )
 
@@ -716,7 +791,12 @@ public struct SettingsView: View {
                 Slider(
                     value: cacheCapBinding,
                     in: Self.cacheCapSliderRangeMB,
-                    step: 50
+                    step: 50,
+                    onEditingChanged: { isEditing in
+                        if !isEditing {
+                            applyAttachmentCacheLimit()
+                        }
+                    }
                 )
                 .tint(ThemePalette.accent)
                 .accessibilityLabel("Attachment Cache Limit")
@@ -724,11 +804,11 @@ public struct SettingsView: View {
                 .accessibilityIdentifier("settings.cacheCapSlider")
 
                 HStack {
-                    Text("50 MB")
+                    Text(SettingsStorageStats.formattedCacheCap(megabytes: rangeMB.lowerBound))
                         .font(Typography.monoCaption)
                         .foregroundStyle(ThemePalette.textTertiary)
                     Spacer()
-                    Text("2 GB")
+                    Text(SettingsStorageStats.formattedCacheCap(megabytes: rangeMB.upperBound))
                         .font(Typography.monoCaption)
                         .foregroundStyle(ThemePalette.textTertiary)
                 }
@@ -886,6 +966,7 @@ public struct SettingsView: View {
         let badgeForeground: Color
         let badgeBackground: Color
         let detail: String
+        let actionLabel: String?
     }
 
     private var pushHealthPresentation: PushHealthPresentation {
@@ -908,7 +989,8 @@ public struct SettingsView: View {
                 badge: "Debug Mode",
                 badgeForeground: ThemePalette.offlineBannerText,
                 badgeBackground: ThemePalette.offlineBannerBackground,
-                detail: "Connected to local JMAP test server"
+                detail: "Connected to local JMAP test server",
+                actionLabel: nil
             )
         }
 
@@ -919,7 +1001,8 @@ public struct SettingsView: View {
                 badge: "Inactive",
                 badgeForeground: ThemePalette.badgeText,
                 badgeBackground: ThemePalette.badgeBackground,
-                detail: "Push alerts paused in Settings"
+                detail: "Push alerts paused in Settings",
+                actionLabel: nil
             )
         }
 
@@ -932,7 +1015,8 @@ public struct SettingsView: View {
                 badge: "Registered",
                 badgeForeground: ThemePalette.trackerPillText,
                 badgeBackground: ThemePalette.trackerPillBackground,
-                detail: "Zero-knowledge APNs relay active (\(health.apnsEnvironment.rawValue))"
+                detail: "Zero-knowledge APNs relay active (\(health.apnsEnvironment.rawValue))",
+                actionLabel: nil
             )
         case .registering, .pendingVerification:
             return PushHealthPresentation(
@@ -941,7 +1025,8 @@ public struct SettingsView: View {
                 badge: "Registering",
                 badgeForeground: ThemePalette.accent,
                 badgeBackground: ThemePalette.accentSubtle,
-                detail: "Verifying encrypted JMAP push channel…"
+                detail: "Verifying encrypted JMAP push channel…",
+                actionLabel: nil
             )
         case .degraded, .failed, .revoked:
             return PushHealthPresentation(
@@ -950,41 +1035,44 @@ public struct SettingsView: View {
                 badge: "Inactive",
                 badgeForeground: ThemePalette.offlineBannerText,
                 badgeBackground: ThemePalette.offlineBannerBackground,
-                detail: health.lastError ?? "Push relay degraded — re-registering automatically"
+                detail: health.lastError ?? "Push relay degraded — tap Retry to re-register",
+                actionLabel: settings.workerBaseURL != nil ? "Retry" : nil
             )
         case .unregistered:
-            let isAuthorized = notificationAuthStatus == .authorized || notificationAuthStatus == .provisional
-            if isAuthorized && settings.workerBaseURL != nil {
-                return PushHealthPresentation(
-                    icon: "bell.badge.fill",
-                    color: ThemePalette.success,
-                    badge: "Registered",
-                    badgeForeground: ThemePalette.trackerPillText,
-                    badgeBackground: ThemePalette.trackerPillBackground,
-                    detail: "Zero-knowledge APNs relay active"
-                )
-            }
-
             if notificationAuthStatus == .denied {
                 return PushHealthPresentation(
                     icon: "bell.slash.fill",
                     color: ThemePalette.destructive,
-                    badge: "Inactive",
+                    badge: "Not registered",
                     badgeForeground: ThemePalette.destructive,
                     badgeBackground: ThemePalette.backgroundSecondary,
-                    detail: "Notifications denied in iOS Settings"
+                    detail: "Notifications denied in iOS Settings",
+                    actionLabel: nil
+                )
+            }
+
+            if settings.workerBaseURL == nil {
+                return PushHealthPresentation(
+                    icon: "bell.fill",
+                    color: ThemePalette.warning,
+                    badge: "Not registered",
+                    badgeForeground: ThemePalette.offlineBannerText,
+                    badgeBackground: ThemePalette.offlineBannerBackground,
+                    detail: "Configure a Worker URL to enable push",
+                    actionLabel: nil
                 )
             }
 
             return PushHealthPresentation(
                 icon: "bell.fill",
                 color: ThemePalette.warning,
-                badge: "Inactive",
+                badge: "Not registered",
                 badgeForeground: ThemePalette.offlineBannerText,
                 badgeBackground: ThemePalette.offlineBannerBackground,
-                detail: settings.workerBaseURL == nil
-                    ? "Configure a Worker URL to enable push"
-                    : "Awaiting notification permission"
+                detail: notificationAuthStatus == .notDetermined
+                    ? "Awaiting notification permission"
+                    : "Push channel not yet registered",
+                actionLabel: "Register"
             )
         }
     }
@@ -1047,15 +1135,158 @@ public struct SettingsView: View {
         }
     }
 
-    private func persistMailboxMode(_ mode: MailboxMode) {
-        guard let accountId = environment.accountId else { return }
-        _ = try? environment.database.writer.write { db in
-            try db.execute(
-                sql: "UPDATE accounts SET mailboxMode = ?, updatedAt = ? WHERE accountId = ?",
-                arguments: [mode.rawValue, Date().timeIntervalSince1970, accountId]
-            )
+    private func scheduleWorkerURLCommit(_ draft: String) {
+        workerURLDebounceTask?.cancel()
+        workerURLDebounceTask = nil
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == settings.workerBaseURLString {
+            return
         }
-        DarwinNotifier.shared.postDatabaseDidChange()
+        workerURLDebounceTask = Task {
+            do {
+                try await Task.sleep(for: .milliseconds(500))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            await Self.applyWorkerURLIfChanged(draft, settings: settings, environment: environment)
+            workerURLDebounceTask = nil
+        }
+    }
+
+    private static func applyWorkerURLIfChanged(
+        _ rawDraft: String,
+        settings: AppSettings,
+        environment: AppEnvironment
+    ) async {
+        let trimmed = rawDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            guard !settings.workerBaseURLString.isEmpty else { return }
+            settings.workerBaseURLString = ""
+            await environment.reconfigureContentRuleList()
+            return
+        }
+
+        guard let validURL = validatedWorkerURL(from: trimmed) else {
+            return
+        }
+        let normalized = validURL.absoluteString
+        guard settings.workerBaseURLString != normalized else { return }
+        settings.workerBaseURLString = normalized
+        await environment.reconfigureContentRuleList()
+    }
+
+    private static func validatedWorkerURL(from raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host?.lowercased(),
+              !host.isEmpty,
+              components.user == nil,
+              components.password == nil,
+              components.query == nil,
+              components.fragment == nil
+        else {
+            return nil
+        }
+
+        if scheme == "https" {
+            return components.url
+        }
+
+        #if DEBUG
+        if scheme == "http" && (host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]") {
+            return components.url
+        }
+        #endif
+
+        return nil
+    }
+
+    private func applyAttachmentCacheLimit() {
+        hasPendingCacheTrim = false
+        let cache = environment.attachmentCache
+        let targetBytes = settings.attachmentCacheLimitBytes
+        cacheTrimTask?.cancel()
+        cacheTrimTask = Task {
+            await SettingsStorageStats.enforceAttachmentCacheLimit(cache, maxBytes: targetBytes)
+            guard !Task.isCancelled else { return }
+            await refreshStorageStats()
+        }
+    }
+
+    private func handlePushAlertsToggle(enabled: Bool) {
+        pushToggleTask?.cancel()
+        pushToggleTask = Task {
+            if enabled {
+                await refreshNotificationStatus()
+                guard !Task.isCancelled else { return }
+                if notificationAuthStatus == .notDetermined {
+                    _ = await environment.pushCoordinator.requestNotificationAuthorization()
+                    await refreshNotificationStatus()
+                }
+                guard !Task.isCancelled else { return }
+                await environment.pushCoordinator.ensurePushRegisteredAndRenewed(force: true)
+                await refreshNotificationStatus()
+            } else {
+                await environment.pushCoordinator.unregisterPushOnSignOut()
+                guard !Task.isCancelled else { return }
+                await refreshNotificationStatus()
+            }
+        }
+    }
+
+    private func registerOrRetryPush() {
+        pushToggleTask?.cancel()
+        pushToggleTask = Task {
+            await refreshNotificationStatus()
+            guard !Task.isCancelled else { return }
+            if notificationAuthStatus == .notDetermined {
+                _ = await environment.pushCoordinator.requestNotificationAuthorization()
+                await refreshNotificationStatus()
+            }
+            guard !Task.isCancelled else { return }
+            await environment.pushCoordinator.ensurePushRegisteredAndRenewed(force: true)
+            await refreshNotificationStatus()
+        }
+    }
+
+    private func persistMailboxMode(_ mode: MailboxMode, previousMode: MailboxMode) {
+        guard let accountId = environment.accountId else { return }
+        let database = environment.database
+        mailboxModeTask?.cancel()
+        mailboxModeTask = Task {
+            do {
+                let didUpdate = try await database.writer.write { db -> Bool in
+                    let existing = try String.fetchOne(
+                        db,
+                        sql: "SELECT mailboxMode FROM accounts WHERE accountId = ?",
+                        arguments: [accountId]
+                    )
+                    if existing == mode.rawValue {
+                        return false
+                    }
+                    try db.execute(
+                        sql: "UPDATE accounts SET mailboxMode = ?, updatedAt = ? WHERE accountId = ?",
+                        arguments: [mode.rawValue, Date().timeIntervalSince1970, accountId]
+                    )
+                    return true
+                }
+                guard !Task.isCancelled else { return }
+                if didUpdate {
+                    DarwinNotifier.shared.postDatabaseDidChange()
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                isRevertingMailboxMode = true
+                settings.mailboxMode = previousMode
+                isRevertingMailboxMode = false
+                settingsErrorMessage = "Couldn't save mailbox mode: \(error.localizedDescription)"
+            }
+        }
     }
 
     private func refreshStorageStats() async {

@@ -12,7 +12,8 @@ struct SettingsStorageStats: Equatable, Sendable {
 
     static let empty = SettingsStorageStats()
 
-    /// Loads live SQLite email counts, SQLite file sizes (including WAL/SHM), and `AttachmentDiskCache` usage.
+    /// Loads live SQLite email counts, SQLite file sizes (including WAL/SHM), and `AttachmentDiskCache` usage
+    /// completely off the main actor.
     static func load(
         database: AppGroupDatabase,
         accountId: String?,
@@ -20,59 +21,58 @@ struct SettingsStorageStats: Equatable, Sendable {
     ) async -> SettingsStorageStats {
         let dbURL = database.databaseURL
 
-        let counts: (emails: Int, threads: Int) = await Task.detached(priority: .userInitiated) {
-            guard let accountId else { return (0, 0) }
-            let result = try? database.reader.read { db -> (Int, Int) in
-                let emailCount = try Int.fetchOne(
-                    db,
-                    sql: "SELECT COUNT(*) FROM emails WHERE accountId = ?",
-                    arguments: [accountId]
-                ) ?? 0
-                let threadCount = try Int.fetchOne(
-                    db,
-                    sql: "SELECT COUNT(DISTINCT threadId) FROM emails WHERE accountId = ?",
-                    arguments: [accountId]
-                ) ?? 0
-                return (emailCount, threadCount)
+        return await Task.detached(priority: .userInitiated) {
+            let counts: (emails: Int, threads: Int)
+            if let accountId {
+                let result = try? database.reader.read { db -> (Int, Int) in
+                    let emailCount = try Int.fetchOne(
+                        db,
+                        sql: "SELECT COUNT(*) FROM emails WHERE accountId = ?",
+                        arguments: [accountId]
+                    ) ?? 0
+                    let threadCount = try Int.fetchOne(
+                        db,
+                        sql: "SELECT COUNT(DISTINCT threadId) FROM emails WHERE accountId = ?",
+                        arguments: [accountId]
+                    ) ?? 0
+                    return (emailCount, threadCount)
+                }
+                counts = result ?? (0, 0)
+            } else {
+                counts = (0, 0)
             }
-            return result ?? (0, 0)
+
+            let dbBytes = Self.measureDatabaseFileSize(at: dbURL)
+            let cacheBytes = attachmentCache.totalCachedBytes
+            let cacheEntries = attachmentCache.allEntries.count
+
+            return SettingsStorageStats(
+                cachedEmailCount: counts.emails,
+                cachedThreadCount: counts.threads,
+                databaseBytes: dbBytes,
+                attachmentCacheBytes: cacheBytes,
+                attachmentEntryCount: cacheEntries
+            )
         }.value
-
-        let dbBytes = Self.measureDatabaseFileSize(at: dbURL)
-        let cacheBytes = attachmentCache.totalCachedBytes
-        let cacheEntries = attachmentCache.allEntries.count
-
-        return SettingsStorageStats(
-            cachedEmailCount: counts.emails,
-            cachedThreadCount: counts.threads,
-            databaseBytes: dbBytes,
-            attachmentCacheBytes: cacheBytes,
-            attachmentEntryCount: cacheEntries
-        )
     }
 
-    /// Trims unpinned cached attachments in LRU order so disk usage respects a newly lowered `maxBytes` cap.
+    /// Updates `AttachmentDiskCache`'s active byte limit and evicts unpinned LRU entries off the main actor,
+    /// strictly preserving any pinned blobs.
     static func enforceAttachmentCacheLimit(
         _ attachmentCache: AttachmentDiskCache,
         maxBytes: Int64
-    ) {
+    ) async {
         let targetBytes = max(0, maxBytes)
-        var currentBytes = attachmentCache.totalCachedBytes
-        if currentBytes > targetBytes {
-            let candidates = attachmentCache.allEntries.sorted { lhs, rhs in
-                if lhs.lastAccessedAt != rhs.lastAccessedAt {
-                    return lhs.lastAccessedAt < rhs.lastAccessedAt
-                }
-                return lhs.blobId < rhs.blobId
-            }
-            for entry in candidates {
-                guard currentBytes > targetBytes else { break }
-                if attachmentCache.remove(blobId: entry.blobId) {
-                    currentBytes -= entry.byteSize
-                }
-            }
-        }
-        attachmentCache.evictIfNeeded()
+        await Task.detached(priority: .userInitiated) {
+            try? attachmentCache.setMaxBytes(targetBytes)
+        }.value
+    }
+
+    /// Removes all unpinned cached attachment blobs off the main actor.
+    static func clearUnpinnedAttachments(_ attachmentCache: AttachmentDiskCache) async {
+        await Task.detached(priority: .userInitiated) {
+            attachmentCache.clearUnpinned()
+        }.value
     }
 
     static func formattedByteCount(_ bytes: Int64) -> String {

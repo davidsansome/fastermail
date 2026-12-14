@@ -17,8 +17,12 @@ public struct SearchView: View {
     @State private var remoteError: String?
     @State private var savedSearches: [SavedSearchRecord] = []
     @State private var isSaveSheetPresented: Bool = false
-    @State private var historyStore = SearchHistoryStore()
+    @State private var loadingResultEmailId: String?
+    @State private var openResultTask: Task<Void, Never>?
+    @State private var actionErrorMessage: String?
     @FocusState private var isSearchFieldFocused: Bool
+
+    private let historyStore = SearchHistoryStore.shared
 
     public init() {}
 
@@ -79,10 +83,11 @@ public struct SearchView: View {
             }
             .sheet(isPresented: $isSaveSheetPresented) {
                 SaveSearchSheet(
-                    query: trimmedQuery,
-                    historyStore: historyStore
+                    query: trimmedQuery
                 ) { record, symbol in
-                    loadSavedSearches()
+                    Task {
+                        await loadSavedSearches()
+                    }
                     router.showUndoBanner(
                         message: "Saved “\(record.name)”",
                         systemImage: symbol,
@@ -90,17 +95,33 @@ public struct SearchView: View {
                     )
                 }
             }
+            .alert(
+                "Search Error",
+                isPresented: Binding(
+                    get: { actionErrorMessage != nil },
+                    set: { if !$0 { actionErrorMessage = nil } }
+                )
+            ) {
+                Button("OK", role: .cancel) { actionErrorMessage = nil }
+            } message: {
+                Text(actionErrorMessage ?? "")
+            }
             .task(id: environment.dbChangeRevision) {
-                loadSavedSearches()
+                await loadSavedSearches()
             }
             .task(id: query) {
                 await executeSearch(for: query)
             }
             .onAppear {
-                loadSavedSearches()
                 Task { @MainActor in
                     isSearchFieldFocused = true
+                    await loadSavedSearches()
                 }
+            }
+            .onDisappear {
+                openResultTask?.cancel()
+                openResultTask = nil
+                loadingResultEmailId = nil
             }
         }
         .accessibilityElement(children: .contain)
@@ -215,6 +236,9 @@ public struct SearchView: View {
     }
 
     private var resultCountSummary: String {
+        if items.isEmpty && isRemotePending {
+            return "Searching server…"
+        }
         switch items.count {
         case 0: return "No matches"
         case 1: return "1 match"
@@ -273,6 +297,8 @@ public struct SearchView: View {
     private var contentArea: some View {
         if !hasExecutableQuery {
             landingContent
+        } else if items.isEmpty && (isRemotePending || !hasCompletedInitialPass) {
+            searchingLoadingState
         } else if items.isEmpty && hasCompletedInitialPass && !isRemotePending {
             EmptyMailboxView.noSearchResults(
                 query: trimmedQuery,
@@ -284,6 +310,20 @@ public struct SearchView: View {
         } else {
             resultsList
         }
+    }
+
+    private var searchingLoadingState: some View {
+        VStack(spacing: DesignMetrics.spacingMD) {
+            ProgressView()
+                .controlSize(.regular)
+                .tint(ThemePalette.accent)
+            Text(isRemotePending ? "Searching mail on server…" : "Searching…")
+                .font(Typography.previewSnippet)
+                .foregroundStyle(ThemePalette.textSecondary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(ThemePalette.backgroundPrimary)
+        .accessibilityIdentifier("search.loadingState")
     }
 
     private var landingContent: some View {
@@ -341,7 +381,7 @@ public struct SearchView: View {
                             historyStore.record(query: saved.query)
                         } label: {
                             HStack(spacing: DesignMetrics.spacingMD) {
-                                Image(systemName: historyStore.icon(for: saved.id))
+                                Image(systemName: saved.symbolName ?? historyStore.icon(for: saved.id))
                                     .font(.subheadline.weight(.medium))
                                     .foregroundStyle(ThemePalette.accent)
                                     .frame(width: 24)
@@ -542,10 +582,12 @@ public struct SearchView: View {
                 } label: {
                     SearchResultRowView(
                         item: item,
-                        localHighlightTerms: highlightTerms
+                        localHighlightTerms: highlightTerms,
+                        isLoading: loadingResultEmailId == item.email.id
                     )
                 }
                 .buttonStyle(.plain)
+                .disabled(loadingResultEmailId == item.email.id)
                 .listRowBackground(ThemePalette.backgroundPrimary)
                 .listRowInsets(EdgeInsets(
                     top: DesignMetrics.spacingSM + 2,
@@ -584,17 +626,18 @@ public struct SearchView: View {
         let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let parsed = SearchQueryParser.parse(trimmed)
 
+        // Reset stale results immediately so prior query rows are never painted with new highlight terms.
+        items = []
+        hasCompletedInitialPass = false
+        remoteError = nil
+
         guard !parsed.isEmpty else {
-            items = []
             isRemotePending = false
-            hasCompletedInitialPass = false
-            remoteError = nil
             return
         }
 
-        remoteError = nil
-
         guard let engine = environment.syncEngine else {
+            isRemotePending = false
             // Fallback: local-only FTS5 when engine isn't active yet.
             if let accountId = environment.accountId {
                 let hits = (try? await environment.database.reader.read { db in
@@ -611,84 +654,158 @@ public struct SearchView: View {
                 items = hits.map {
                     HybridSearchItem(email: $0.email, source: .local, rank: $0.rank)
                 }
-            } else {
-                items = []
             }
-            isRemotePending = false
+            guard !Task.isCancelled else { return }
             hasCompletedInitialPass = true
             return
         }
 
-        if environment.isOffline {
-            let localItems = (try? await engine.searchCoordinator.searchLocal(
+        // 1. Instant local FTS5 pass (zero debounce so local matches appear immediately).
+        let localItems: [HybridSearchItem]
+        do {
+            localItems = try await engine.searchCoordinator.searchLocal(
                 query: trimmed,
                 limit: 50,
                 collapseByThread: false
-            )) ?? []
-            guard !Task.isCancelled else { return }
-            items = localItems
+            )
+        } catch is CancellationError {
+            return
+        } catch {
+            localItems = []
+        }
+
+        guard !Task.isCancelled else { return }
+
+        items = localItems
+        hasCompletedInitialPass = true
+
+        if environment.isOffline {
             isRemotePending = false
-            hasCompletedInitialPass = true
             return
         }
 
-        // Stream instant local FTS5 (< 20ms) followed by merged JMAP server results + SearchSnippet highlights.
-        let stream = engine.searchCoordinator.searchStream(
-            query: trimmed,
-            limit: 50,
-            collapseByThread: false
-        )
+        // 2. Debounce remote JMAP search (~250ms) so rapid keystrokes cancel before hitting the server.
+        isRemotePending = true
+        do {
+            try await Task.sleep(for: .milliseconds(250))
+        } catch {
+            return
+        }
+        guard !Task.isCancelled else { return }
 
-        var receivedFirst = false
-        for await snapshot in stream {
-            guard !Task.isCancelled else { break }
-            if receivedFirst {
-                withAnimation(.easeInOut(duration: 0.16)) {
-                    items = snapshot.items
-                    isRemotePending = snapshot.isRemotePending
-                    remoteError = snapshot.remoteError
-                    hasCompletedInitialPass = true
-                }
-            } else {
+        do {
+            let snapshot = try await engine.searchCoordinator.searchHybrid(
+                query: trimmed,
+                limit: 50,
+                collapseByThread: false
+            )
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.16)) {
                 items = snapshot.items
-                isRemotePending = snapshot.isRemotePending
+                isRemotePending = false
                 remoteError = snapshot.remoteError
                 hasCompletedInitialPass = true
-                receivedFirst = true
             }
+        } catch is CancellationError {
+            return
+        } catch {
+            guard !Task.isCancelled else { return }
+            isRemotePending = false
+            remoteError = error.localizedDescription
         }
     }
 
     private func selectResult(_ item: HybridSearchItem) {
         historyStore.record(query: trimmedQuery)
-        router.selectedThreadID = item.email.threadId
-        dismiss()
+
+        openResultTask?.cancel()
+        openResultTask = Task { @MainActor in
+            let threadId = item.email.threadId
+            let emailId = item.email.id
+            let accountId = environment.accountId
+
+            let isCachedLocally: Bool
+            if item.source == .remote {
+                isCachedLocally = false
+            } else if let accountId {
+                isCachedLocally = (try? await environment.database.reader.read { db in
+                    try Int.fetchOne(
+                        db,
+                        sql: "SELECT 1 FROM emails WHERE accountId = ? AND id = ? LIMIT 1",
+                        arguments: [accountId, emailId]
+                    ) != nil
+                }) ?? false
+            } else {
+                isCachedLocally = true
+            }
+
+            guard !Task.isCancelled else { return }
+
+            if !isCachedLocally {
+                guard let engine = environment.syncEngine, !environment.isOffline else {
+                    actionErrorMessage = "Connect to the internet to open this older server conversation."
+                    return
+                }
+
+                loadingResultEmailId = emailId
+                defer {
+                    if loadingResultEmailId == emailId {
+                        loadingResultEmailId = nil
+                    }
+                }
+
+                do {
+                    try await engine.fetchAndCacheThread(threadId: threadId)
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    actionErrorMessage = "Couldn't load conversation: \(error.localizedDescription)"
+                    return
+                }
+
+                guard !Task.isCancelled else { return }
+            }
+
+            router.selectedThreadID = threadId
+            dismiss()
+        }
     }
 
-    private func loadSavedSearches() {
+    private func loadSavedSearches() async {
         guard let accountId = environment.accountId else {
             savedSearches = []
             return
         }
-        savedSearches = (try? environment.database.reader.read { db in
+        let database = environment.database
+        let fetched = (try? await database.reader.read { db in
             try SavedSearchRecord.fetchAll(
                 db,
                 sql: "SELECT * FROM saved_searches WHERE accountId = ? ORDER BY sortOrder ASC, createdAt DESC",
                 arguments: [accountId]
             )
         }) ?? []
+        guard !Task.isCancelled else { return }
+        savedSearches = fetched
     }
 
     private func deleteSavedSearch(_ saved: SavedSearchRecord) {
-        _ = try? environment.database.writer.write { db in
-            try db.execute(
-                sql: "DELETE FROM saved_searches WHERE accountId = ? AND id = ?",
-                arguments: [saved.accountId, saved.id]
-            )
+        let database = environment.database
+        Task { @MainActor in
+            do {
+                try await database.writer.write { db in
+                    try db.execute(
+                        sql: "DELETE FROM saved_searches WHERE accountId = ? AND id = ?",
+                        arguments: [saved.accountId, saved.id]
+                    )
+                }
+                historyStore.removeIcon(for: saved.id)
+                DarwinNotifier.shared.postDatabaseDidChange()
+                await loadSavedSearches()
+            } catch {
+                actionErrorMessage = "Couldn't delete saved search: \(error.localizedDescription)"
+            }
         }
-        historyStore.removeIcon(for: saved.id)
-        DarwinNotifier.shared.postDatabaseDidChange()
-        loadSavedSearches()
     }
 }
 
@@ -697,6 +814,7 @@ public struct SearchView: View {
 private struct SearchResultRowView: View {
     let item: HybridSearchItem
     let localHighlightTerms: [String]
+    let isLoading: Bool
 
     private var email: EmailRecord { item.email }
 
@@ -775,7 +893,12 @@ private struct SearchResultRowView: View {
 
                     Spacer(minLength: DesignMetrics.spacingXS)
 
-                    if item.source == .remote {
+                    if isLoading {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(ThemePalette.accent)
+                            .accessibilityIdentifier("search.result.loading.\(item.email.id)")
+                    } else if item.source == .remote {
                         Label("Server", systemImage: "cloud")
                             .font(Typography.labelPill)
                             .foregroundStyle(ThemePalette.accent)

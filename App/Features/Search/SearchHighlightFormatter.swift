@@ -40,22 +40,26 @@ enum SearchHighlightFormatter {
         while cursor < end {
             if let openRange = rawSnippet.range(of: openTag, options: [.caseInsensitive], range: cursor..<end) {
                 if cursor < openRange.lowerBound {
-                    let plain = decodeHTMLEntities(String(rawSnippet[cursor..<openRange.lowerBound]))
+                    let rawPlain = stripRawMarkTags(String(rawSnippet[cursor..<openRange.lowerBound]))
+                    let plain = decodeHTMLEntities(rawPlain)
                     appendSegment(plain, highlighted: false, baseFont: baseFont, baseColor: baseColor, to: &result)
                 }
 
                 let afterOpen = openRange.upperBound
                 if let closeRange = rawSnippet.range(of: closeTag, options: [.caseInsensitive], range: afterOpen..<end) {
-                    let marked = decodeHTMLEntities(String(rawSnippet[afterOpen..<closeRange.lowerBound]))
+                    let rawMarked = stripRawMarkTags(String(rawSnippet[afterOpen..<closeRange.lowerBound]))
+                    let marked = decodeHTMLEntities(rawMarked)
                     appendSegment(marked, highlighted: true, baseFont: baseFont, baseColor: baseColor, to: &result)
                     cursor = closeRange.upperBound
                 } else {
-                    let remainder = decodeHTMLEntities(String(rawSnippet[afterOpen..<end]))
+                    let rawRemainder = stripRawMarkTags(String(rawSnippet[afterOpen..<end]))
+                    let remainder = decodeHTMLEntities(rawRemainder)
                     appendSegment(remainder, highlighted: true, baseFont: baseFont, baseColor: baseColor, to: &result)
                     cursor = end
                 }
             } else {
-                let remainder = decodeHTMLEntities(String(rawSnippet[cursor..<end]))
+                let rawRemainder = stripRawMarkTags(String(rawSnippet[cursor..<end]))
+                let remainder = decodeHTMLEntities(rawRemainder)
                 appendSegment(remainder, highlighted: false, baseFont: baseFont, baseColor: baseColor, to: &result)
                 cursor = end
             }
@@ -131,22 +135,103 @@ enum SearchHighlightFormatter {
         result.append(segment)
     }
 
-    private static func decodeHTMLEntities(_ text: String) -> String {
-        guard text.contains("&") else { return text }
-        var decoded = text
-            .replacingOccurrences(of: "&amp;", with: "&")
-            .replacingOccurrences(of: "&lt;", with: "<")
-            .replacingOccurrences(of: "&gt;", with: ">")
-            .replacingOccurrences(of: "&quot;", with: "\"")
-            .replacingOccurrences(of: "&#39;", with: "'")
-            .replacingOccurrences(of: "&#x27;", with: "'")
-            .replacingOccurrences(of: "&apos;", with: "'")
-            .replacingOccurrences(of: "&nbsp;", with: " ")
+    /// Strips any stray raw `<mark>` / `</mark>` markup BEFORE HTML entity decoding so
+    /// literal `&lt;mark&gt;` text inside an email is preserved verbatim after decoding.
+    private static func stripRawMarkTags(_ raw: String) -> String {
+        guard raw.contains("<") && raw.contains(">") else { return raw }
+        return raw.replacingOccurrences(of: "</?mark>", with: "", options: [.regularExpression, .caseInsensitive])
+    }
 
-        // Strip any stray non-mark HTML tags cleanly if a server returned escaped/mixed markup.
-        if decoded.contains("<") && decoded.contains(">") {
-            decoded = decoded.replacingOccurrences(of: "</?mark>", with: "", options: [.regularExpression, .caseInsensitive])
+    /// Single-pass left-to-right HTML entity decoder supporting named entities, decimal
+    /// numeric character references (`&#8217;`), and hexadecimal references (`&#x2014;`).
+    /// Decoding in one pass guarantees double-encoded input like `&amp;lt;` decodes once to `&lt;`.
+    static func decodeHTMLEntities(_ text: String) -> String {
+        guard text.contains("&") else { return text }
+
+        var result = String()
+        result.reserveCapacity(text.count)
+
+        var index = text.startIndex
+        let end = text.endIndex
+
+        while index < end {
+            if text[index] == "&" {
+                let bodyStart = text.index(after: index)
+                let maxScanEnd = text.index(bodyStart, offsetBy: 16, limitedBy: end) ?? end
+                var scan = bodyStart
+                var semicolonIndex: String.Index?
+
+                while scan < maxScanEnd {
+                    let ch = text[scan]
+                    if ch == ";" {
+                        semicolonIndex = scan
+                        break
+                    }
+                    if ch == "&" || ch.isWhitespace {
+                        break
+                    }
+                    scan = text.index(after: scan)
+                }
+
+                if let semi = semicolonIndex,
+                   let decoded = decodeEntityBody(text[bodyStart..<semi])
+                {
+                    result.append(decoded)
+                    index = text.index(after: semi)
+                    continue
+                }
+            }
+
+            result.append(text[index])
+            index = text.index(after: index)
         }
-        return decoded
+
+        return result
+    }
+
+    private static func decodeEntityBody(_ body: Substring) -> String? {
+        guard !body.isEmpty else { return nil }
+
+        if body.first == "#" {
+            let digits = body.dropFirst()
+            guard !digits.isEmpty else { return nil }
+
+            let codePoint: UInt32?
+            if let first = digits.first, first == "x" || first == "X" {
+                let hex = digits.dropFirst()
+                codePoint = hex.isEmpty ? nil : UInt32(hex, radix: 16)
+            } else {
+                codePoint = UInt32(digits, radix: 10)
+            }
+
+            guard let value = codePoint else { return nil }
+            if value == 0 {
+                return "\u{FFFD}"
+            }
+            guard let scalar = UnicodeScalar(value) else { return nil }
+            return String(scalar)
+        }
+
+        switch body {
+        case "amp", "AMP": return "&"
+        case "lt", "LT": return "<"
+        case "gt", "GT": return ">"
+        case "quot", "QUOT": return "\""
+        case "apos": return "'"
+        case "nbsp": return " "
+        case "ndash": return "–"
+        case "mdash": return "—"
+        case "lsquo": return "‘"
+        case "rsquo": return "’"
+        case "ldquo": return "“"
+        case "rdquo": return "”"
+        case "hellip": return "…"
+        case "copy", "COPY": return "©"
+        case "reg", "REG": return "®"
+        case "trade": return "™"
+        case "bull": return "•"
+        case "middot": return "·"
+        default: return nil
+        }
     }
 }

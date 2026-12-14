@@ -6,6 +6,9 @@ import Storage
 @Observable
 @MainActor
 final class SearchHistoryStore {
+    /// Shared instance so SwiftUI parent re-initializations never re-read `UserDefaults` repeatedly.
+    static let shared = SearchHistoryStore()
+
     private enum Keys {
         static let recentQueries = "search.recentQueries"
         static let savedSearchIcons = "savedSearch.icons"

@@ -9,13 +9,15 @@ struct SaveSearchSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let query: String
-    let historyStore: SearchHistoryStore
     let onSaved: (SavedSearchRecord, String) -> Void
 
     @State private var name: String
     @State private var selectedSymbol: String = "magnifyingglass"
     @State private var errorMessage: String?
+    @State private var isSaving: Bool = false
     @FocusState private var isNameFocused: Bool
+
+    private static let maxNameLength = 80
 
     private static let availableSymbols: [(symbol: String, label: String)] = [
         ("magnifyingglass", "Search"),
@@ -34,22 +36,20 @@ struct SaveSearchSheet: View {
 
     init(
         query: String,
-        historyStore: SearchHistoryStore,
         onSaved: @escaping (SavedSearchRecord, String) -> Void
     ) {
         self.query = query
-        self.historyStore = historyStore
         self.onSaved = onSaved
         self._name = State(initialValue: Self.suggestedName(for: query))
         self._selectedSymbol = State(initialValue: Self.suggestedSymbol(for: query))
     }
 
     private var trimmedName: String {
-        name.trimmingCharacters(in: .whitespacesAndNewlines)
+        String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(Self.maxNameLength))
     }
 
     private var canSave: Bool {
-        !trimmedName.isEmpty && !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !isSaving && !trimmedName.isEmpty && !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
@@ -143,6 +143,11 @@ struct SaveSearchSheet: View {
                 .foregroundStyle(ThemePalette.textPrimary)
                 .focused($isNameFocused)
                 .submitLabel(.done)
+                .onChange(of: name) { _, newValue in
+                    if newValue.count > Self.maxNameLength {
+                        name = String(newValue.prefix(Self.maxNameLength))
+                    }
+                }
                 .onSubmit {
                     if canSave { saveSearch() }
                 }
@@ -204,41 +209,52 @@ struct SaveSearchSheet: View {
     }
 
     private func saveSearch() {
+        guard !isSaving else { return }
         guard let accountId = environment.accountId else {
             errorMessage = "Sign in to save searches."
             return
         }
 
+        let finalName = trimmedName
         let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedName.isEmpty, !trimmedQuery.isEmpty else { return }
+        guard !finalName.isEmpty, !trimmedQuery.isEmpty else { return }
 
+        let chosenSymbol = selectedSymbol
+        let database = environment.database
         let now = Date().timeIntervalSince1970
-        do {
-            let savedRecord = try environment.database.writer.write { db -> SavedSearchRecord in
-                let maxOrder = try Int.fetchOne(
-                    db,
-                    sql: "SELECT COALESCE(MAX(sortOrder), -1) FROM saved_searches WHERE accountId = ?",
-                    arguments: [accountId]
-                ) ?? -1
-                let record = SavedSearchRecord(
-                    accountId: accountId,
-                    id: UUID().uuidString,
-                    name: trimmedName,
-                    query: trimmedQuery,
-                    sortOrder: maxOrder + 1,
-                    createdAt: now,
-                    updatedAt: now
-                )
-                try record.insert(db)
-                return record
+
+        isSaving = true
+        errorMessage = nil
+
+        Task {
+            defer { isSaving = false }
+            do {
+                let savedRecord = try await database.writer.write { db -> SavedSearchRecord in
+                    let maxOrder = try Int.fetchOne(
+                        db,
+                        sql: "SELECT COALESCE(MAX(sortOrder), -1) FROM saved_searches WHERE accountId = ?",
+                        arguments: [accountId]
+                    ) ?? -1
+                    let record = SavedSearchRecord(
+                        accountId: accountId,
+                        id: UUID().uuidString,
+                        name: finalName,
+                        query: trimmedQuery,
+                        sortOrder: maxOrder + 1,
+                        createdAt: now,
+                        updatedAt: now,
+                        symbolName: chosenSymbol
+                    )
+                    try record.insert(db)
+                    return record
+                }
+                // Bump AppEnvironment.dbChangeRevision immediately so Sidebar reloads saved searches.
+                DarwinNotifier.shared.postDatabaseDidChange()
+                onSaved(savedRecord, chosenSymbol)
+                dismiss()
+            } catch {
+                errorMessage = "Couldn't save search: \(error.localizedDescription)"
             }
-            historyStore.setIcon(selectedSymbol, for: savedRecord.id)
-            // Bump AppEnvironment.dbChangeRevision immediately so Sidebar reloads saved searches.
-            DarwinNotifier.shared.postDatabaseDidChange()
-            onSaved(savedRecord, selectedSymbol)
-            dismiss()
-        } catch {
-            errorMessage = "Couldn't save search: \(error.localizedDescription)"
         }
     }
 
