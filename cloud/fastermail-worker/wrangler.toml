@@ -1,0 +1,33 @@
+name = "fastermail-worker"
+main = "src/index.ts"
+compatibility_date = "2025-02-01"
+
+[vars]
+APNS_TOPIC = "com.davidsansome.fastermail"
+# Set in wrangler.toml or dashboard for production:
+# APNS_KEY_ID = "YOUR_10_CHAR_KEY_ID"
+# APNS_TEAM_ID = "YOUR_10_CHAR_TEAM_ID"
+# APP_ATTEST_APP_ID = "YOUR_TEAM_ID.com.davidsansome.fastermail"
+# WORKER_HOSTNAMES = "push.fastermail.example"
+DEV_MODE = "false"
+
+# Secrets (configure via `wrangler secret put <NAME>` or `.dev.vars` locally):
+# - MASTER_SECRET: >= 32-byte high-entropy secret for stateless per-device HMAC key derivation
+# - APNS_PRIVATE_KEY_P8: Apple Push Notification Service PKCS#8 .p8 private key PEM
+# - APP_ATTEST_ROOT_CA_SPKI_BASE64: Base64 SPKI of Apple's App Attestation Root CA certificate
+# - DEV_ATTEST_BYPASS_SECRET: Optional dev-only bypass secret (active ONLY when DEV_MODE = "true")
+# - APNS_FORWARDER_URL: Optional thin HTTP/2 forwarder endpoint fallback for APNs delivery (verify HTTP/2 in staging)
+# - APNS_FORWARDER_AUTH: Optional bearer/shared token sent to APNS_FORWARDER_URL
+# - DENIED_DEVICE_IDS: Optional comma-separated list of revoked device IDs
+
+[[durable_objects.bindings]]
+name = "PUSH_CHANNEL_DO"
+class_name = "PushChannelDO"
+
+[[durable_objects.bindings]]
+name = "APNS_TOKEN_DO"
+class_name = "ApnsTokenDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["PushChannelDO", "ApnsTokenDO"]
