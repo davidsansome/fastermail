@@ -98,7 +98,7 @@ async function fetchChannelAuthMeta(
 
 /**
  * Authenticates a client request via either:
- * 1) Dev bypass header (ONLY when `DEV_MODE === "true"` and `DEV_ATTEST_BYPASS_SECRET` matches), OR
+ * 1) Dev bypass header (ONLY when `DEV_MODE === "true"` and `FASTERMAIL_DEV_ATTEST_BYPASS_SECRET` matches), OR
  * 2) Atomic DO-side App Attest assertion verification + monotonic counter CAS against the
  *    server-stored attested key (`attest:<keyId>`).
  */
@@ -392,7 +392,7 @@ async function handlePushRegister(
   }
 
   const channelId = generateHighEntropyChannelId();
-  const deviceKeyBytes = await deriveDeviceKey(env.MASTER_SECRET, deviceId);
+  const deviceKeyBytes = await deriveDeviceKey(env.FASTERMAIL_MASTER_SECRET, deviceId);
   const deviceKey = base64UrlEncode(deviceKeyBytes);
 
   const stub = env.PUSH_CHANNEL_DO.get(env.PUSH_CHANNEL_DO.idFromName(channelId));

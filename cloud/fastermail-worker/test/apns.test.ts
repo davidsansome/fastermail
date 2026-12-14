@@ -304,7 +304,7 @@ describe("ApnsTokenDO & APNs Sender", () => {
     expect(syncPayload.aps).toEqual({ "content-available": 1 });
   });
 
-  it("supports optional APNS_FORWARDER_URL fallback with forwarder headers", async () => {
+  it("supports optional FASTERMAIL_APNS_FORWARDER_URL fallback with forwarder headers", async () => {
     const mockFetch = vi.fn<typeof fetch>(async () => {
       return new Response(null, { status: 200, headers: { "apns-id": "fwd-1" } });
     });
@@ -312,8 +312,8 @@ describe("ApnsTokenDO & APNs Sender", () => {
     const { env } = createTestEnv({
       apnsPrivateKeyPem: keyPair.pkcs8Pem,
       overrides: {
-        APNS_FORWARDER_URL: "https://apns-fwd.example.com/relay",
-        APNS_FORWARDER_AUTH: "fwd-secret-token",
+        FASTERMAIL_APNS_FORWARDER_URL: "https://apns-fwd.example.com/relay",
+        FASTERMAIL_APNS_FORWARDER_AUTH: "fwd-secret-token",
       },
     });
 

@@ -253,12 +253,12 @@ async function sendRawApnsRequest(
   });
 
   let fetchUrl = directTargetUrl;
-  if (env.APNS_FORWARDER_URL?.trim()) {
-    fetchUrl = env.APNS_FORWARDER_URL.trim();
+  if (env.FASTERMAIL_APNS_FORWARDER_URL?.trim()) {
+    fetchUrl = env.FASTERMAIL_APNS_FORWARDER_URL.trim();
     headers.set("x-apns-target-url", directTargetUrl);
     headers.set("x-apns-environment", params.apnsEnvironment);
-    if (env.APNS_FORWARDER_AUTH?.trim()) {
-      headers.set("x-forwarder-auth", env.APNS_FORWARDER_AUTH.trim());
+    if (env.FASTERMAIL_APNS_FORWARDER_AUTH?.trim()) {
+      headers.set("x-forwarder-auth", env.FASTERMAIL_APNS_FORWARDER_AUTH.trim());
     }
   }
 

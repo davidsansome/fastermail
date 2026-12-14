@@ -218,7 +218,7 @@ describe("Zero-Knowledge Push Relay & PushChannelDO", () => {
     expect(regJson.deviceId).toBe(attested.deviceId);
     expect(regJson.state).toBe("pendingVerification");
     const expectedKey = base64UrlEncode(
-      await deriveDeviceKey(env.MASTER_SECRET, attested.deviceId),
+      await deriveDeviceKey(env.FASTERMAIL_MASTER_SECRET, attested.deviceId),
     );
     expect(regJson.deviceKey).toBe(expectedKey);
 

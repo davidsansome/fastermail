@@ -403,14 +403,14 @@ export function createTestEnv(params: {
   const nowFn = params.nowFn ?? (() => Date.now());
 
   const env = {
-    MASTER_SECRET: "super-secret-master-key-at-least-32-bytes-long-0123456789",
-    APNS_PRIVATE_KEY_P8: params.apnsPrivateKeyPem,
+    FASTERMAIL_MASTER_SECRET: "super-secret-master-key-at-least-32-bytes-long-0123456789",
+    FASTERMAIL_APNS_PRIVATE_KEY_P8: params.apnsPrivateKeyPem,
     APNS_KEY_ID: "ABC1234567",
     APNS_TEAM_ID: "TEAM987654",
     APNS_TOPIC: "com.davidsansome.fastermail",
     APP_ATTEST_APP_ID: "TEAM987654.com.davidsansome.fastermail",
     DEV_MODE: "true",
-    DEV_ATTEST_BYPASS_SECRET: "local-dev-bypass-secret",
+    FASTERMAIL_DEV_ATTEST_BYPASS_SECRET: "local-dev-bypass-secret",
     ...params.overrides,
   } as Env;
 

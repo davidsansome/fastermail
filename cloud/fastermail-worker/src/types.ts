@@ -8,17 +8,17 @@ export interface Env {
   APNS_TOKEN_DO: DurableObjectNamespace;
 
   /** High-entropy server master secret used to statelessly derive per-device HMAC keys. */
-  MASTER_SECRET: string;
+  FASTERMAIL_MASTER_SECRET: string;
 
   /** Apple Push Notification Service PKCS#8 .p8 private key PEM. */
-  APNS_PRIVATE_KEY_P8: string;
+  FASTERMAIL_APNS_PRIVATE_KEY_P8: string;
   APNS_KEY_ID: string;
   APNS_TEAM_ID: string;
   APNS_TOPIC?: string;
 
   /** Optional thin HTTP/2 forwarder URL fallback for APNs delivery. */
-  APNS_FORWARDER_URL?: string;
-  APNS_FORWARDER_AUTH?: string;
+  FASTERMAIL_APNS_FORWARDER_URL?: string;
+  FASTERMAIL_APNS_FORWARDER_AUTH?: string;
 
   /** Apple App Attest App ID: "<TEAM_ID>.com.davidsansome.fastermail" (required when DEV_MODE !== "true"). */
   APP_ATTEST_APP_ID?: string;
@@ -28,10 +28,10 @@ export interface Env {
 
   /** Dev-mode App Attest bypass (ONLY active when DEV_MODE === "true"). */
   DEV_MODE?: string;
-  DEV_ATTEST_BYPASS_SECRET?: string;
+  FASTERMAIL_DEV_ATTEST_BYPASS_SECRET?: string;
 
   /** Comma-separated list of revoked device IDs. */
-  DENIED_DEVICE_IDS?: string;
+  FASTERMAIL_DENIED_DEVICE_IDS?: string;
 
   /** Comma-separated list of this Worker's own hostnames for SSRF loop prevention. */
   WORKER_HOSTNAMES?: string;

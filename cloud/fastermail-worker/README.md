@@ -6,7 +6,7 @@ Lightweight, **zero-knowledge** Cloudflare Worker + Durable Objects service powe
 
 - **Never stores** Fastmail API tokens, JMAP credentials, email plaintext, or RFC 8291 private/auth keys.
 - Fastmail JMAP push payloads are relayed strictly as opaque RFC 8291 ciphertexts decrypted only on-device inside Fastermail's Notification Service Extension (NSE).
-- Per-device proxy HMAC keys are derived statelessly via `deviceKey = HMAC-SHA256(MASTER_SECRET, deviceId)` — zero database lookup required on `/img` or `/unsub`.
+- Per-device proxy HMAC keys are derived statelessly via `deviceKey = HMAC-SHA256(FASTERMAIL_MASTER_SECRET, deviceId)` — zero database lookup required on `/img` or `/unsub`.
 
 ## Durable Objects
 
@@ -37,7 +37,7 @@ Lightweight, **zero-knowledge** Cloudflare Worker + Durable Objects service powe
 
 ### Proxy HMAC Signature Format
 
-- `deviceKey` = 32-byte raw output of `HMAC-SHA256(UTF8(MASTER_SECRET), UTF8(deviceId))`, returned as unpadded base64url from `POST /push/register`.
+- `deviceKey` = 32-byte raw output of `HMAC-SHA256(UTF8(FASTERMAIL_MASTER_SECRET), UTF8(deviceId))`, returned as unpadded base64url from `POST /push/register`.
 - `u` = unpadded base64url-encoded UTF-8 target URL.
 - `exp` = integer Unix timestamp in seconds (must satisfy `now <= exp <= now + 14 days`).
 - `sig` = unpadded base64url (canonical 43 chars; 64-char hex also accepted) of:
@@ -58,12 +58,12 @@ Configure non-secret variables in `wrangler.toml` (`[vars]`):
 
 Configure secrets via `wrangler secret put <NAME>` (or `.dev.vars` locally, never committed):
 
-- `MASTER_SECRET` — >=32-byte random secret for stateless per-device key derivation
-- `APNS_PRIVATE_KEY_P8` — PKCS#8 `.p8` PEM private key from Apple Developer portal
-- `DEV_ATTEST_BYPASS_SECRET` — optional dev-only bypass secret (honored **only** when `DEV_MODE="true"`, via `X-Dev-Attest-Bypass` header)
-- `APNS_FORWARDER_URL` — optional thin HTTP/2 forwarder endpoint fallback for APNs (verify outbound HTTP/2 negotiation to `api.push.apple.com` in staging; set this if your deployment requires an HTTP/2 relay)
-- `APNS_FORWARDER_AUTH` — optional auth header value (`X-Forwarder-Auth`) for the forwarder
-- `DENIED_DEVICE_IDS` — optional comma-separated list of revoked device IDs
+- `FASTERMAIL_MASTER_SECRET` — >=32-byte random secret for stateless per-device key derivation
+- `FASTERMAIL_APNS_PRIVATE_KEY_P8` — PKCS#8 `.p8` PEM private key from Apple Developer portal
+- `FASTERMAIL_DEV_ATTEST_BYPASS_SECRET` — optional dev-only bypass secret (honored **only** when `DEV_MODE="true"`, via `X-Dev-Attest-Bypass` header)
+- `FASTERMAIL_APNS_FORWARDER_URL` — optional thin HTTP/2 forwarder endpoint fallback for APNs (verify outbound HTTP/2 negotiation to `api.push.apple.com` in staging; set this if your deployment requires an HTTP/2 relay)
+- `FASTERMAIL_APNS_FORWARDER_AUTH` — optional auth header value (`X-Forwarder-Auth`) for the forwarder
+- `FASTERMAIL_DENIED_DEVICE_IDS` — optional comma-separated list of revoked device IDs
 
 ## Development & Testing
 

@@ -135,8 +135,8 @@ export function validateProxyTargetUrl(
 }
 
 export function isDeviceDenied(deviceId: string, env: Env): boolean {
-  if (!env.DENIED_DEVICE_IDS) return false;
-  const denied = env.DENIED_DEVICE_IDS.split(",")
+  if (!env.FASTERMAIL_DENIED_DEVICE_IDS) return false;
+  const denied = env.FASTERMAIL_DENIED_DEVICE_IDS.split(",")
     .map((s) => s.trim())
     .filter(Boolean);
   return denied.includes(deviceId);

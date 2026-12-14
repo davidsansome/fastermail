@@ -197,11 +197,11 @@ export class ApnsTokenDO {
       this.inFlightMint = (async () => {
         if (!this.importedKey) {
           this.importedKey = await importApnsPrivateKey(
-            this.env.APNS_PRIVATE_KEY_P8,
+            this.env.FASTERMAIL_APNS_PRIVATE_KEY_P8,
           );
         }
         const minted = await mintApnsJwt({
-          privateKeyPem: this.env.APNS_PRIVATE_KEY_P8,
+          privateKeyPem: this.env.FASTERMAIL_APNS_PRIVATE_KEY_P8,
           keyId: this.env.APNS_KEY_ID,
           teamId: this.env.APNS_TEAM_ID,
           nowSeconds,

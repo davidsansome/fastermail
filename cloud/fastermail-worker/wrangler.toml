@@ -4,21 +4,21 @@ compatibility_date = "2025-02-01"
 
 [vars]
 APNS_TOPIC = "com.davidsansome.fastermail"
-# Set in wrangler.toml or dashboard for production:
-# APNS_KEY_ID = "YOUR_10_CHAR_KEY_ID"
-# APNS_TEAM_ID = "YOUR_10_CHAR_TEAM_ID"
-# APP_ATTEST_APP_ID = "YOUR_TEAM_ID.com.davidsansome.fastermail"
-# WORKER_HOSTNAMES = "push.fastermail.example"
+APNS_KEY_ID = "JW9GB6Y82Q"
+APNS_TEAM_ID = "7B2GP77Y4A"
+APP_ATTEST_APP_ID = "7B2GP77Y4A.com.davidsansome.fastermail"
+APP_ATTEST_ROOT_CA_SPKI_BASE64 = "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAERTHhmLW07ATaFQIEVwTtT4dyctdhNbJhFs/Ii2FdCgAHGbpphY3+d8qjuDngIN3WVhQUBHAoMeQ/cLiP1sOUtgjqK9auYen1mMEvRq9Sk3Jm5X8U62H+xTD3FE9TgS41"
+# Set once you know your workers.dev subdomain or custom domain (SSRF loop guard):
+# WORKER_HOSTNAMES = "fastermail-worker.<your-subdomain>.workers.dev"
 DEV_MODE = "false"
 
-# Secrets (configure via `wrangler secret put <NAME>` or `.dev.vars` locally):
-# - MASTER_SECRET: >= 32-byte high-entropy secret for stateless per-device HMAC key derivation
-# - APNS_PRIVATE_KEY_P8: Apple Push Notification Service PKCS#8 .p8 private key PEM
-# - APP_ATTEST_ROOT_CA_SPKI_BASE64: Base64 SPKI of Apple's App Attestation Root CA certificate
-# - DEV_ATTEST_BYPASS_SECRET: Optional dev-only bypass secret (active ONLY when DEV_MODE = "true")
-# - APNS_FORWARDER_URL: Optional thin HTTP/2 forwarder endpoint fallback for APNs delivery (verify HTTP/2 in staging)
-# - APNS_FORWARDER_AUTH: Optional bearer/shared token sent to APNS_FORWARDER_URL
-# - DENIED_DEVICE_IDS: Optional comma-separated list of revoked device IDs
+# Secrets (per-Worker, configured via `npx wrangler secret put <NAME>` or `.dev.vars` locally):
+# - FASTERMAIL_MASTER_SECRET: >= 32-byte high-entropy secret for stateless per-device HMAC key derivation
+# - FASTERMAIL_APNS_PRIVATE_KEY_P8: Apple Push Notification Service PKCS#8 .p8 private key PEM
+# - FASTERMAIL_DEV_ATTEST_BYPASS_SECRET: Optional dev-only bypass secret (active ONLY when DEV_MODE = "true")
+# - FASTERMAIL_APNS_FORWARDER_URL: Optional thin HTTP/2 forwarder endpoint fallback for APNs delivery (verify HTTP/2 in staging)
+# - FASTERMAIL_APNS_FORWARDER_AUTH: Optional bearer/shared token sent to FASTERMAIL_APNS_FORWARDER_URL
+# - FASTERMAIL_DENIED_DEVICE_IDS: Optional comma-separated list of revoked device IDs
 
 [[durable_objects.bindings]]
 name = "PUSH_CHANNEL_DO"

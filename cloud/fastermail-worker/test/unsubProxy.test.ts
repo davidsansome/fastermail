@@ -25,7 +25,7 @@ describe("Authenticated One-Click Unsubscribe Proxy (POST /unsub)", () => {
     const targetUrl = "https://lists.example.org/unsubscribe?id=9981";
     const u = base64UrlEncode(utf8Encode(targetUrl));
     const exp = String(BASE_NOW_SEC + 600);
-    const deviceKey = await deriveDeviceKey(env.MASTER_SECRET, "dev-unsub-1");
+    const deviceKey = await deriveDeviceKey(env.FASTERMAIL_MASTER_SECRET, "dev-unsub-1");
     const sig = await signProxyMessage(deviceKey, `v1|unsub|${u}|${exp}`);
 
     const upstreamFetch = vi.fn<typeof fetch>(async (url, init) => {
@@ -69,7 +69,7 @@ describe("Authenticated One-Click Unsubscribe Proxy (POST /unsub)", () => {
     const targetUrl = "https://lists.example.org/one-click";
     const u = base64UrlEncode(utf8Encode(targetUrl));
     const exp = BASE_NOW_SEC + 600;
-    const deviceKey = await deriveDeviceKey(env.MASTER_SECRET, "dev-unsub-2");
+    const deviceKey = await deriveDeviceKey(env.FASTERMAIL_MASTER_SECRET, "dev-unsub-2");
 
     // Signature created for /img (`v1|u|exp`) MUST NOT validate on /unsub (`v1|unsub|u|exp`)
     const imgSig = await signProxyMessage(deviceKey, `v1|${u}|${exp}`);
@@ -132,7 +132,7 @@ describe("Authenticated One-Click Unsubscribe Proxy (POST /unsub)", () => {
     const { env } = createTestEnv({
       apnsPrivateKeyPem: apnsKey.pkcs8Pem,
       overrides: {
-        DENIED_DEVICE_IDS: "bad-dev",
+        FASTERMAIL_DENIED_DEVICE_IDS: "bad-dev",
         UNSUB_RATE_LIMIT_PER_MIN: "1",
       },
     });
@@ -141,7 +141,7 @@ describe("Authenticated One-Click Unsubscribe Proxy (POST /unsub)", () => {
     const makeReq = async (did: string, targetUrl: string) => {
       const u = base64UrlEncode(utf8Encode(targetUrl));
       const exp = String(BASE_NOW_SEC + 300);
-      const key = await deriveDeviceKey(env.MASTER_SECRET, did);
+      const key = await deriveDeviceKey(env.FASTERMAIL_MASTER_SECRET, did);
       const sig = await signProxyMessage(key, `v1|unsub|${u}|${exp}`);
       return new Request(
         `https://proxy.fastermail.test/unsub?did=${did}&u=${u}&exp=${exp}&sig=${sig}`,

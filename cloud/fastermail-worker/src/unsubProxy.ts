@@ -132,7 +132,7 @@ export async function handleUnsubProxy(
 
   let deviceKey: Uint8Array;
   try {
-    deviceKey = await deriveDeviceKey(env.MASTER_SECRET, did);
+    deviceKey = await deriveDeviceKey(env.FASTERMAIL_MASTER_SECRET, did);
   } catch {
     return jsonResponse({ error: "Worker proxy secret not configured" }, 500);
   }

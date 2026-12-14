@@ -89,7 +89,7 @@ describe("Stateless Per-Device Signed Image Proxy (GET /img)", () => {
     } as unknown as ExecutionContext;
 
     const req1 = await makeSignedImgRequest({
-      masterSecret: env.MASTER_SECRET,
+      masterSecret: env.FASTERMAIL_MASTER_SECRET,
       did: "device-img-1",
       targetUrl: "https://cdn.example.com/photo.png",
       extraHeaders: {
@@ -125,7 +125,7 @@ describe("Stateless Per-Device Signed Image Proxy (GET /img)", () => {
 
     // Second authenticated request (hex fallback) hits edge cache with 0 upstream calls
     const req2 = await makeSignedImgRequest({
-      masterSecret: env.MASTER_SECRET,
+      masterSecret: env.FASTERMAIL_MASTER_SECRET,
       did: "device-img-2",
       targetUrl: "https://cdn.example.com/photo.png",
       sigFormat: "hex",
@@ -157,7 +157,7 @@ describe("Stateless Per-Device Signed Image Proxy (GET /img)", () => {
     const { env } = createTestEnv({
       apnsPrivateKeyPem: apnsKey.pkcs8Pem,
       overrides: {
-        DENIED_DEVICE_IDS: "revoked-dev-1,revoked-dev-2",
+        FASTERMAIL_DENIED_DEVICE_IDS: "revoked-dev-1,revoked-dev-2",
         IMG_RATE_LIMIT_PER_MIN: "2",
       },
     });
@@ -173,7 +173,7 @@ describe("Stateless Per-Device Signed Image Proxy (GET /img)", () => {
     // Delimiter injection attempt: valid /unsub signature replayed with u = "unsub|<target>"
     const uReal = base64UrlEncode(utf8Encode("https://cdn.example.com/a.jpg"));
     const expStr = String(BASE_NOW_SEC + 3600);
-    const key = await deriveDeviceKey(env.MASTER_SECRET, "dev-ok");
+    const key = await deriveDeviceKey(env.FASTERMAIL_MASTER_SECRET, "dev-ok");
     const unsubSig = await signProxyMessage(key, `v1|unsub|${uReal}|${expStr}`);
     const delimiterAttack = new Request(
       `https://proxy.fastermail.test/img?did=dev-ok&u=${encodeURIComponent(`unsub|${uReal}`)}&exp=${expStr}&sig=${unsubSig}`,
@@ -191,7 +191,7 @@ describe("Stateless Per-Device Signed Image Proxy (GET /img)", () => {
 
     // Expired
     const expiredReq = await makeSignedImgRequest({
-      masterSecret: env.MASTER_SECRET,
+      masterSecret: env.FASTERMAIL_MASTER_SECRET,
       did: "dev-ok",
       targetUrl: "https://cdn.example.com/a.jpg",
       exp: BASE_NOW_SEC - 1,
@@ -209,7 +209,7 @@ describe("Stateless Per-Device Signed Image Proxy (GET /img)", () => {
 
     // > 14 days ahead
     const tooFarReq = await makeSignedImgRequest({
-      masterSecret: env.MASTER_SECRET,
+      masterSecret: env.FASTERMAIL_MASTER_SECRET,
       did: "dev-ok",
       targetUrl: "https://cdn.example.com/a.jpg",
       exp: BASE_NOW_SEC + MAX_EXP_AHEAD_SECONDS + 1,
@@ -227,7 +227,7 @@ describe("Stateless Per-Device Signed Image Proxy (GET /img)", () => {
 
     // Revoked device
     const revokedReq = await makeSignedImgRequest({
-      masterSecret: env.MASTER_SECRET,
+      masterSecret: env.FASTERMAIL_MASTER_SECRET,
       did: "revoked-dev-1",
       targetUrl: "https://cdn.example.com/a.jpg",
     });
@@ -245,7 +245,7 @@ describe("Stateless Per-Device Signed Image Proxy (GET /img)", () => {
     // Rate limit: 2 allowed, 3rd returns 429
     for (let i = 0; i < 2; i++) {
       const okReq = await makeSignedImgRequest({
-        masterSecret: env.MASTER_SECRET,
+        masterSecret: env.FASTERMAIL_MASTER_SECRET,
         did: "dev-rl",
         targetUrl: `https://cdn.example.com/${i}.jpg`,
       });
@@ -262,7 +262,7 @@ describe("Stateless Per-Device Signed Image Proxy (GET /img)", () => {
     }
 
     const thirdReq = await makeSignedImgRequest({
-      masterSecret: env.MASTER_SECRET,
+      masterSecret: env.FASTERMAIL_MASTER_SECRET,
       did: "dev-rl",
       targetUrl: "https://cdn.example.com/3.jpg",
     });
@@ -306,7 +306,7 @@ describe("Stateless Per-Device Signed Image Proxy (GET /img)", () => {
 
     for (const targetUrl of blockedUrls) {
       const req = await makeSignedImgRequest({
-        masterSecret: env.MASTER_SECRET,
+        masterSecret: env.FASTERMAIL_MASTER_SECRET,
         did: "dev-ssrf",
         targetUrl,
       });
@@ -332,7 +332,7 @@ describe("Stateless Per-Device Signed Image Proxy (GET /img)", () => {
       });
     });
     const req1 = await makeSignedImgRequest({
-      masterSecret: env.MASTER_SECRET,
+      masterSecret: env.FASTERMAIL_MASTER_SECRET,
       did: "dev-redir",
       targetUrl: "https://legit.example.com/start.png",
     });
@@ -360,7 +360,7 @@ describe("Stateless Per-Device Signed Image Proxy (GET /img)", () => {
       });
     });
     const req2 = await makeSignedImgRequest({
-      masterSecret: env.MASTER_SECRET,
+      masterSecret: env.FASTERMAIL_MASTER_SECRET,
       did: "dev-redir",
       targetUrl: "https://hop0.example.com/img.webp",
     });
@@ -381,7 +381,7 @@ describe("Stateless Per-Device Signed Image Proxy (GET /img)", () => {
       });
     });
     const req3 = await makeSignedImgRequest({
-      masterSecret: env.MASTER_SECRET,
+      masterSecret: env.FASTERMAIL_MASTER_SECRET,
       did: "dev-redir",
       targetUrl: "https://loop.example.com/a",
     });
@@ -408,7 +408,7 @@ describe("Stateless Per-Device Signed Image Proxy (GET /img)", () => {
 
     for (const [allowed, bytes] of allowedCases) {
       const req = await makeSignedImgRequest({
-        masterSecret: env.MASTER_SECRET,
+        masterSecret: env.FASTERMAIL_MASTER_SECRET,
         did: "dev-mime",
         targetUrl: "https://cdn.example.com/pic",
       });
@@ -428,7 +428,7 @@ describe("Stateless Per-Device Signed Image Proxy (GET /img)", () => {
 
     // Spoofed Content-Type: image/png carrying SVG/HTML bytes -> rejected with 415!
     const spoofReq = await makeSignedImgRequest({
-      masterSecret: env.MASTER_SECRET,
+      masterSecret: env.FASTERMAIL_MASTER_SECRET,
       did: "dev-mime",
       targetUrl: "https://cdn.example.com/spoofed.png",
     });
@@ -453,7 +453,7 @@ describe("Stateless Per-Device Signed Image Proxy (GET /img)", () => {
       "image/x-icon",
     ]) {
       const req = await makeSignedImgRequest({
-        masterSecret: env.MASTER_SECRET,
+        masterSecret: env.FASTERMAIL_MASTER_SECRET,
         did: "dev-mime",
         targetUrl: "https://cdn.example.com/evil",
       });
@@ -476,7 +476,7 @@ describe("Stateless Per-Device Signed Image Proxy (GET /img)", () => {
 
     // 1. Declared Content-Length > 10 MB -> rejected immediately with 413
     const reqDeclared = await makeSignedImgRequest({
-      masterSecret: env.MASTER_SECRET,
+      masterSecret: env.FASTERMAIL_MASTER_SECRET,
       did: "dev-size",
       targetUrl: "https://cdn.example.com/huge.png",
     });
@@ -525,7 +525,7 @@ describe("Stateless Per-Device Signed Image Proxy (GET /img)", () => {
     });
 
     const reqLying = await makeSignedImgRequest({
-      masterSecret: env.MASTER_SECRET,
+      masterSecret: env.FASTERMAIL_MASTER_SECRET,
       did: "dev-size",
       targetUrl: "https://cdn.example.com/liar.png",
     });
@@ -563,7 +563,7 @@ describe("Stateless Per-Device Signed Image Proxy (GET /img)", () => {
       },
     });
     const reqExact = await makeSignedImgRequest({
-      masterSecret: env.MASTER_SECRET,
+      masterSecret: env.FASTERMAIL_MASTER_SECRET,
       did: "dev-size",
       targetUrl: "https://cdn.example.com/exact10mb.png",
     });

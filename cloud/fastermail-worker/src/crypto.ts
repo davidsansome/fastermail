@@ -115,7 +115,7 @@ export async function deriveDeviceKey(
   deviceId: string,
 ): Promise<Uint8Array> {
   if (!masterSecret) {
-    throw new Error("MASTER_SECRET is not configured");
+    throw new Error("FASTERMAIL_MASTER_SECRET is not configured");
   }
   return hmacSha256(utf8Encode(masterSecret), utf8Encode(deviceId));
 }

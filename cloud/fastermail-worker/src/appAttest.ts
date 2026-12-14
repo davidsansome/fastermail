@@ -590,14 +590,14 @@ export async function verifyAppAttestAttestation(params: {
 
 /**
  * Checks whether a request carries a valid dev-mode bypass header.
- * ONLY active when `DEV_MODE === "true"` AND `DEV_ATTEST_BYPASS_SECRET` matches.
+ * ONLY active when `DEV_MODE === "true"` AND `FASTERMAIL_DEV_ATTEST_BYPASS_SECRET` matches.
  */
 export function checkDevAttestBypass(request: Request, env: Env): AppAttestResult | null {
-  if (env.DEV_MODE === "true" && env.DEV_ATTEST_BYPASS_SECRET) {
+  if (env.DEV_MODE === "true" && env.FASTERMAIL_DEV_ATTEST_BYPASS_SECRET) {
     const bypassHeader = request.headers.get("x-dev-attest-bypass");
     if (
       bypassHeader !== null &&
-      timingSafeEqualStrings(bypassHeader, env.DEV_ATTEST_BYPASS_SECRET)
+      timingSafeEqualStrings(bypassHeader, env.FASTERMAIL_DEV_ATTEST_BYPASS_SECRET)
     ) {
       return {
         ok: true,
