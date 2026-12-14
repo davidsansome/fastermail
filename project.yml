@@ -1,0 +1,142 @@
+name: Fastermail
+options:
+  bundleIdPrefix: com.davidsansome
+  deploymentTarget:
+    iOS: "26.0"
+  defaultConfig: Debug
+  createIntermediateGroups: true
+  transitivelyLinkDependencies: true
+
+packages:
+  DesignSystem:
+    path: Packages/DesignSystem
+  JMAPClient:
+    path: Packages/JMAPClient
+  Storage:
+    path: Packages/Storage
+  SyncEngine:
+    path: Packages/SyncEngine
+  HTMLRendering:
+    path: Packages/HTMLRendering
+  MIMEParser:
+    path: Packages/MIMEParser
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    TARGETED_DEVICE_FAMILY: "1,2"
+    IPHONEOS_DEPLOYMENT_TARGET: "26.0"
+    CODE_SIGN_STYLE: Automatic
+    CODE_SIGNING_ALLOWED: YES
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    DEAD_CODE_STRIPPING: YES
+
+targets:
+  Fastermail:
+    type: application
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: App
+        type: syncedFolder
+        excludes:
+          - "Extensions/**"
+          - "Resources/Info.plist"
+          - "Resources/Info-Debug.plist"
+          - "Resources/*.entitlements"
+          - "Resources/*.entitlements.production-template"
+    dependencies:
+      - package: DesignSystem
+      - package: JMAPClient
+      - package: Storage
+      - package: SyncEngine
+      - package: HTMLRendering
+      - package: MIMEParser
+      - target: NotificationService
+        embed: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.davidsansome.fastermail
+        PRODUCT_NAME: Fastermail
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_ENTITLEMENTS: App/Resources/Fastermail.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SUPPORTS_MACCATALYST: NO
+        SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: NO
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+      configs:
+        Debug:
+          INFOPLIST_FILE: App/Resources/Info-Debug.plist
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: "DEBUG"
+        Release:
+          INFOPLIST_FILE: App/Resources/Info.plist
+
+  NotificationService:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: App/Extensions/NotificationService
+        type: syncedFolder
+        excludes:
+          - "Info.plist"
+          - "*.entitlements"
+          - "*.entitlements.production-template"
+    dependencies:
+      - package: JMAPClient
+      - package: Storage
+      - package: SyncEngine
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.davidsansome.fastermail.NotificationService
+        PRODUCT_NAME: NotificationService
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: App/Extensions/NotificationService/Info.plist
+        CODE_SIGN_ENTITLEMENTS: App/Extensions/NotificationService/NotificationService.entitlements
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+          - "@executable_path/../../Frameworks"
+
+  FastermailTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: AppTests
+        type: syncedFolder
+    dependencies:
+      - target: Fastermail
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.davidsansome.fastermail.tests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Fastermail.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Fastermail"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+
+schemes:
+  Fastermail:
+    build:
+      targets:
+        Fastermail: all
+        NotificationService: all
+        FastermailTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - FastermailTests
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Production Entitlements Template for App Store / TestFlight distribution.
+  Requires Apple-managed provisioning profile approvals for:
+  - com.apple.developer.mail-client (default mail app eligibility)
+  - aps-environment (Apple Push Notification service)
+  Do not add restricted entitlements to Fastermail.entitlements for unsigned Simulator builds.
+-->
+<plist version="1.0">
+<dict>
+	<key>aps-environment</key>
+	<string>production</string>
+	<key>com.apple.developer.mail-client</key>
+	<true/>
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.com.davidsansome.fastermail</string>
+	</array>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)group.com.davidsansome.fastermail</string>
+	</array>
+</dict>
+</plist>

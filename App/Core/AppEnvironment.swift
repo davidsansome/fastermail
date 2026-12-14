@@ -1,0 +1,704 @@
+import Foundation
+import GRDB
+import HTMLRendering
+import JMAPClient
+import Network
+import Observation
+import Storage
+import SwiftUI
+import SyncEngine
+#if canImport(UIKit)
+import UIKit
+#endif
+
+/// Errors surfaced during authentication or environment initialization.
+public enum AppAuthError: LocalizedError, Sendable {
+    case emptyToken
+    case invalidSessionURL
+    case missingMailAccount
+
+    public var errorDescription: String? {
+        switch self {
+        case .emptyToken:
+            return "Please enter your Fastmail API token."
+        case .invalidSessionURL:
+            return "The custom JMAP session URL is not valid."
+        case .missingMailAccount:
+            return "This Fastmail token does not grant access to a mail account."
+        }
+    }
+}
+
+/// Top-level shared dependency container and application lifecycle coordinator.
+///
+/// Designed for instant cold startup: when credentials exist in Keychain (or `#if DEBUG`
+/// launch arguments), opens SQLite immediately and displays cached mail with zero blocking
+/// network awaits while launching bootstrap/delta sync and SSE in the background.
+@Observable
+@MainActor
+public final class AppEnvironment {
+    public enum CredentialKey {
+        public static let apiToken = "fastmail.apiToken"
+        public static let sessionURL = "fastmail.sessionURL"
+        public static let accountId = "fastmail.accountId"
+        public static let accountEmail = "fastmail.accountEmail"
+        public static let accountDisplayName = "fastmail.accountDisplayName"
+    }
+
+    public let database: AppGroupDatabase
+    public let keychain: any KeychainStoring
+    public let attachmentCache: AttachmentDiskCache
+    public let webViewPool: WebViewPool
+    public let settings: AppSettings
+    public let router: AppRouter
+    public let launchConfiguration: LaunchConfiguration
+    public let pushCoordinator: PushAndBackgroundCoordinator
+
+    public private(set) var jmapClient: JMAPClient?
+    public private(set) var syncEngine: SyncEngine?
+    public private(set) var accountId: String?
+    public private(set) var accountEmail: String?
+    public private(set) var accountDisplayName: String?
+
+    public private(set) var isAuthenticated: Bool = false
+    public private(set) var isConnecting: Bool = false
+    public private(set) var authErrorMessage: String?
+
+    public private(set) var isOffline: Bool = false
+    public private(set) var queuedOutboxCount: Int = 0
+    public private(set) var syncStatus: SyncStatus = .idle
+    public private(set) var unreadCount: Int = 0
+    public private(set) var lastSuccessfulNSEWriteAt: Date?
+    public private(set) var dbChangeRevision: Int = 0
+
+    private var hasStarted = false
+    private var darwinToken: DarwinNotificationToken?
+    private var metricsObservationCancellable: AnyDatabaseCancellable?
+    private var backgroundSyncTask: Task<Void, Never>?
+    private var pathMonitor: NWPathMonitor?
+    private let pathMonitorQueue = DispatchQueue(
+        label: "com.davidsansome.fastermail.network-monitor",
+        qos: .utility
+    )
+
+    public init(
+        database: AppGroupDatabase,
+        keychain: any KeychainStoring,
+        attachmentCache: AttachmentDiskCache,
+        webViewPool: WebViewPool? = nil,
+        settings: AppSettings? = nil,
+        router: AppRouter? = nil,
+        launchConfiguration: LaunchConfiguration = .fromProcessInfo(),
+        pushCoordinator: PushAndBackgroundCoordinator? = nil
+    ) {
+        self.database = database
+        self.keychain = keychain
+        self.attachmentCache = attachmentCache
+        self.webViewPool = webViewPool ?? WebViewPool(maxPoolSize: 4)
+        self.settings = settings ?? AppSettings()
+        self.router = router ?? AppRouter()
+        self.launchConfiguration = launchConfiguration
+        self.pushCoordinator = pushCoordinator ?? PushAndBackgroundCoordinator()
+    }
+
+    /// Creates the default production/simulator environment backed by the App Group container.
+    public static func makeLive(
+        launchConfiguration: LaunchConfiguration = .fromProcessInfo()
+    ) -> AppEnvironment {
+        let settings = AppSettings()
+
+        #if DEBUG
+        if launchConfiguration.resetLocalCache {
+            Self.wipeLocalStorageForDebugReset()
+            settings.resetToDefaults()
+        }
+        #endif
+
+        let database = Self.openDefaultDatabase()
+        let keychain = Self.makeResilientKeychain()
+        let cache = Self.openDefaultAttachmentCache(maxBytes: settings.attachmentCacheLimitBytes)
+
+        let env = AppEnvironment(
+            database: database,
+            keychain: keychain,
+            attachmentCache: cache,
+            settings: settings,
+            router: AppRouter(),
+            launchConfiguration: launchConfiguration
+        )
+        env.pushCoordinator.configure(environment: env)
+        return env
+    }
+
+    // MARK: - Startup & Lifecycle
+
+    /// Performs instant, non-blocking startup: wires Darwin notifications, network monitoring,
+    /// WebView content rules, and restores an existing session immediately from SQLite.
+    public func start() {
+        guard !hasStarted else { return }
+        hasStarted = true
+
+        startDarwinObservation()
+        startNetworkMonitor()
+        pushCoordinator.registerBackgroundTasks()
+
+        #if DEBUG
+        if launchConfiguration.disableAnimations {
+            UIView.setAnimationsEnabled(false)
+        }
+        if let proxyURL = launchConfiguration.imageProxyBaseURL {
+            settings.workerBaseURLString = proxyURL.absoluteString
+        }
+        if let proxyKey = launchConfiguration.deviceProxyKey {
+            settings.deviceProxyKey = proxyKey
+        }
+        #endif
+
+        Task { @MainActor [weak self] in
+            await self?.reconfigureContentRuleList()
+            self?.webViewPool.prewarm(count: 2)
+        }
+
+        #if DEBUG
+        if let debugToken = launchConfiguration.apiToken {
+            let sessionURL = launchConfiguration.jmapSessionURL ?? JMAPClientConfiguration.defaultFastmailSessionURL
+            bootAuthenticatedFromDebugArgs(apiToken: debugToken, sessionURL: sessionURL)
+            return
+        }
+        #endif
+
+        restoreStoredSessionIfPresent()
+    }
+
+    /// Connects a new account from Onboarding: validates the token via JMAP session discovery,
+    /// persists credentials & account metadata, transitions to authenticated state, and begins syncing.
+    public func connect(apiToken rawToken: String, customSessionURL: URL? = nil) async throws {
+        let token = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !token.isEmpty else {
+            authErrorMessage = AppAuthError.emptyToken.localizedDescription
+            throw AppAuthError.emptyToken
+        }
+
+        let sessionURL = customSessionURL ?? JMAPClientConfiguration.defaultFastmailSessionURL
+        isConnecting = true
+        authErrorMessage = nil
+        defer { isConnecting = false }
+
+        let client = JMAPClient(sessionURL: sessionURL, bearerToken: token)
+        do {
+            let session = try await client.discoverSession(forceRefresh: true)
+            guard let mailAccountId = session.primaryMailAccountId else {
+                authErrorMessage = AppAuthError.missingMailAccount.localizedDescription
+                throw AppAuthError.missingMailAccount
+            }
+
+            let accountInfo = session.accounts[mailAccountId]
+            let displayName = accountInfo?.name.isEmpty == false ? (accountInfo?.name ?? session.username) : session.username
+            let email = session.username
+
+            try persistAccountAndCredentials(
+                token: token,
+                sessionURL: sessionURL,
+                accountId: mailAccountId,
+                email: email,
+                displayName: displayName,
+                session: session
+            )
+
+            activateAccount(
+                accountId: mailAccountId,
+                email: email,
+                displayName: displayName,
+                sessionURL: sessionURL,
+                client: client
+            )
+
+            kickOffBackgroundSync(runBootstrap: true)
+        } catch {
+            authErrorMessage = error.localizedDescription
+            throw error
+        }
+    }
+
+    /// Signs out of the current account, stops live SSE, and clears stored Keychain credentials.
+    public func signOut() async {
+        backgroundSyncTask?.cancel()
+        backgroundSyncTask = nil
+        metricsObservationCancellable?.cancel()
+        metricsObservationCancellable = nil
+
+        if let engine = syncEngine {
+            await engine.stopListening()
+        }
+
+        try? keychain.deleteAll()
+
+        jmapClient = nil
+        syncEngine = nil
+        accountId = nil
+        accountEmail = nil
+        accountDisplayName = nil
+        isAuthenticated = false
+        syncStatus = .idle
+        unreadCount = 0
+        queuedOutboxCount = 0
+        lastSuccessfulNSEWriteAt = nil
+        authErrorMessage = nil
+        router.selectedDestination = nil
+        router.selectedThreadID = nil
+        router.composeContext = nil
+        router.presentedAttachment = nil
+        router.activeUndoBanner = nil
+    }
+
+    /// Handles SwiftUI `scenePhase` transitions so SQLite WAL/SHM locks are released cleanly in background
+    /// (preventing `0xdead10cc` termination) and resumed immediately on foreground return.
+    public func handleScenePhaseChange(_ phase: ScenePhase) {
+        switch phase {
+        case .background:
+            Task { [weak self] in
+                await self?.syncEngine?.stopListening()
+            }
+            database.suspend()
+            pushCoordinator.scheduleBackgroundWork()
+        case .active:
+            database.resume()
+            if isAuthenticated {
+                refreshLocalMetrics()
+                kickOffBackgroundSync(runBootstrap: false)
+            }
+        case .inactive:
+            break
+        @unknown default:
+            break
+        }
+    }
+
+    /// Triggers an explicit foreground sync (e.g., pull-to-refresh or Retry on OfflineBannerView).
+    public func triggerSync() async {
+        guard let engine = syncEngine else { return }
+        syncStatus = .syncing
+        do {
+            _ = try await engine.syncNow()
+            syncStatus = await engine.status
+            refreshLocalMetrics()
+        } catch {
+            syncStatus = isOffline ? .offline : .failed(error.localizedDescription)
+        }
+    }
+
+    /// Rebuilds and applies the default-deny `WKContentRuleList` to `webViewPool`.
+    public func reconfigureContentRuleList() async {
+        let builder = ContentRuleListBuilder(
+            proxyBaseURL: settings.imageProxyEnabled ? settings.workerBaseURL : nil,
+            allowProxiedImages: settings.loadRemoteImagesAutomatically && settings.imageProxyEnabled
+        )
+        if let ruleList = try? await builder.compile() {
+            webViewPool.updateContentRuleList(ruleList)
+        }
+    }
+
+    /// Refreshes Inbox unread count, pending outbox count, NSE timestamp, and default destination from SQLite.
+    public func refreshLocalMetrics() {
+        guard let accountId else { return }
+        let snapshot = try? database.reader.read { db -> (unread: Int, queued: Int, nseAt: Double?, inboxId: String?) in
+            let inbox = try MailboxRecord.fetchOne(
+                db,
+                sql: "SELECT * FROM mailboxes WHERE accountId = ? AND LOWER(role) = ? LIMIT 1",
+                arguments: [accountId, StorageConstants.MailboxRole.inbox]
+            )
+            let queued = try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM pending_mutations WHERE accountId = ? AND state IN ('queued', 'inFlight', 'needsReconcile')",
+                arguments: [accountId]
+            ) ?? 0
+            let nseTimestamp = try Double.fetchOne(
+                db,
+                sql: "SELECT lastSuccessfulNSEWriteAt FROM accounts WHERE accountId = ?",
+                arguments: [accountId]
+            )
+            return (inbox?.unreadThreads ?? 0, queued, nseTimestamp, inbox?.id)
+        }
+
+        if let snapshot {
+            unreadCount = snapshot.unread
+            queuedOutboxCount = snapshot.queued
+            lastSuccessfulNSEWriteAt = snapshot.nseAt.map { Date(timeIntervalSince1970: $0) }
+            if router.selectedDestination == nil, let inboxId = snapshot.inboxId {
+                router.selectedDestination = .mailbox(id: inboxId)
+            }
+        }
+    }
+
+    // MARK: - Private Session Restoration & Background Sync
+
+    private func restoreStoredSessionIfPresent() {
+        guard let token = try? keychain.string(forKey: CredentialKey.apiToken),
+              !token.isEmpty,
+              let storedAccountId = try? keychain.string(forKey: CredentialKey.accountId),
+              !storedAccountId.isEmpty
+        else {
+            isAuthenticated = false
+            return
+        }
+
+        let storedURLString = try? keychain.string(forKey: CredentialKey.sessionURL)
+        let sessionURL = storedURLString.flatMap(URL.init(string:)) ?? JMAPClientConfiguration.defaultFastmailSessionURL
+        let storedEmail = (try? keychain.string(forKey: CredentialKey.accountEmail)) ?? ""
+        let storedName = (try? keychain.string(forKey: CredentialKey.accountDisplayName)) ?? storedEmail
+
+        let client = JMAPClient(sessionURL: sessionURL, bearerToken: token)
+        activateAccount(
+            accountId: storedAccountId,
+            email: storedEmail,
+            displayName: storedName,
+            sessionURL: sessionURL,
+            client: client
+        )
+        kickOffBackgroundSync(runBootstrap: true)
+    }
+
+    #if DEBUG
+    private func bootAuthenticatedFromDebugArgs(apiToken: String, sessionURL: URL) {
+        let existingAccount = try? database.reader.read { db in
+            try AccountRecord.fetchOne(db, sql: "SELECT * FROM accounts ORDER BY updatedAt DESC LIMIT 1")
+        }
+
+        let initialAccountId = existingAccount?.accountId ?? "acc-1"
+        let initialEmail = existingAccount?.email ?? "debug@fastermail.local"
+        let initialName = existingAccount?.displayName ?? "Debug Account"
+
+        try? keychain.setString(apiToken, forKey: CredentialKey.apiToken)
+        try? keychain.setString(sessionURL.absoluteString, forKey: CredentialKey.sessionURL)
+        try? keychain.setString(initialAccountId, forKey: CredentialKey.accountId)
+
+        let client = JMAPClient(sessionURL: sessionURL, bearerToken: apiToken)
+        activateAccount(
+            accountId: initialAccountId,
+            email: initialEmail,
+            displayName: initialName,
+            sessionURL: sessionURL,
+            client: client
+        )
+
+        backgroundSyncTask?.cancel()
+        backgroundSyncTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let session = try await client.discoverSession(forceRefresh: true)
+                if let resolvedId = session.primaryMailAccountId {
+                    let displayName = session.accounts[resolvedId]?.name ?? session.username
+                    try? self.persistAccountAndCredentials(
+                        token: apiToken,
+                        sessionURL: sessionURL,
+                        accountId: resolvedId,
+                        email: session.username,
+                        displayName: displayName,
+                        session: session
+                    )
+                    if resolvedId != self.accountId {
+                        self.activateAccount(
+                            accountId: resolvedId,
+                            email: session.username,
+                            displayName: displayName,
+                            sessionURL: sessionURL,
+                            client: client
+                        )
+                    } else {
+                        self.accountEmail = session.username
+                        self.accountDisplayName = displayName
+                    }
+                }
+            } catch {
+                self.syncStatus = self.isOffline ? .offline : .failed(error.localizedDescription)
+                return
+            }
+
+            await self.runBootstrapAndStartSSE()
+        }
+    }
+    #endif
+
+    private func activateAccount(
+        accountId: String,
+        email: String,
+        displayName: String,
+        sessionURL: URL,
+        client: JMAPClient
+    ) {
+        self.accountId = accountId
+        self.accountEmail = email
+        self.accountDisplayName = displayName
+        self.jmapClient = client
+
+        let rollingWindowSeconds: TimeInterval
+        #if DEBUG
+        if let customDays = launchConfiguration.rollingWindowDays {
+            rollingWindowSeconds = TimeInterval(customDays) * 24 * 60 * 60
+        } else if Self.isLoopbackURL(sessionURL) {
+            // Local FakeJMAPServer fixtures use a fixed deterministic seed clock (2026-03-15)
+            // with older-pagination fixtures 120-140 days earlier. A 365-day debug loopback
+            // window includes recent fixtures while keeping 120+ day fixtures paginated on demand.
+            rollingWindowSeconds = 365 * 24 * 60 * 60
+        } else {
+            rollingWindowSeconds = 90 * 24 * 60 * 60
+        }
+        #else
+        rollingWindowSeconds = 90 * 24 * 60 * 60
+        #endif
+
+        let config = SyncEngineConfiguration(
+            rollingWindowSeconds: rollingWindowSeconds,
+            defaultUndoSendDelaySeconds: settings.undoSendDelaySeconds
+        )
+        self.syncEngine = SyncEngine(
+            accountId: accountId,
+            client: client,
+            database: database,
+            attachmentCache: attachmentCache,
+            configuration: config
+        )
+
+        self.isAuthenticated = true
+        refreshLocalMetrics()
+        startMetricsObservation(for: accountId)
+    }
+
+    private func persistAccountAndCredentials(
+        token: String,
+        sessionURL: URL,
+        accountId: String,
+        email: String,
+        displayName: String,
+        session: JMAPSession
+    ) throws {
+        try keychain.setString(token, forKey: CredentialKey.apiToken)
+        try keychain.setString(sessionURL.absoluteString, forKey: CredentialKey.sessionURL)
+        try keychain.setString(accountId, forKey: CredentialKey.accountId)
+        try keychain.setString(email, forKey: CredentialKey.accountEmail)
+        try keychain.setString(displayName, forKey: CredentialKey.accountDisplayName)
+
+        let now = Date().timeIntervalSince1970
+        let mode: MailboxMode = (session.mailCapability(for: accountId)?.maxMailboxesPerEmail == 1)
+            ? .folders
+            : .labels
+        settings.mailboxMode = mode
+
+        let record = AccountRecord(
+            accountId: accountId,
+            displayName: displayName,
+            email: email,
+            username: session.username,
+            sessionUrl: sessionURL.absoluteString,
+            apiUrl: session.apiUrl,
+            downloadUrl: session.downloadUrl,
+            uploadUrl: session.uploadUrl,
+            eventSourceUrl: session.eventSourceUrl,
+            capabilitiesJson: StorageJSON.encode(session.capabilities),
+            limitsJson: StorageJSON.encode(session.coreCapability),
+            mailboxMode: mode.rawValue,
+            createdAt: now,
+            updatedAt: now
+        )
+
+        try database.writer.write { db in
+            try record.save(db)
+        }
+    }
+
+    private func kickOffBackgroundSync(runBootstrap: Bool) {
+        backgroundSyncTask?.cancel()
+        backgroundSyncTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            if runBootstrap {
+                await self.runBootstrapAndStartSSE()
+            } else {
+                await self.runDeltaSyncAndStartSSE()
+            }
+        }
+    }
+
+    private func runBootstrapAndStartSSE() async {
+        guard let engine = syncEngine else { return }
+        syncStatus = .bootstrapping(completed: 0, total: 0)
+        do {
+            _ = try await engine.bootstrap { [weak self] completed, total in
+                Task { @MainActor in
+                    self?.syncStatus = .bootstrapping(completed: completed, total: total)
+                }
+            }
+            refreshLocalMetrics()
+            try await engine.startListening()
+            syncStatus = await engine.status
+        } catch is CancellationError {
+            return
+        } catch {
+            syncStatus = isOffline ? .offline : .failed(error.localizedDescription)
+        }
+    }
+
+    private func runDeltaSyncAndStartSSE() async {
+        guard let engine = syncEngine else { return }
+        syncStatus = .syncing
+        do {
+            _ = try await engine.syncNow()
+            refreshLocalMetrics()
+            try await engine.startListening()
+            syncStatus = await engine.status
+        } catch is CancellationError {
+            return
+        } catch {
+            syncStatus = isOffline ? .offline : .failed(error.localizedDescription)
+        }
+    }
+
+    // MARK: - Observers (GRDB, Darwin, Network)
+
+    private func startMetricsObservation(for accountId: String) {
+        metricsObservationCancellable?.cancel()
+        let observation = ValueObservation.tracking { db -> (Int, Int, Double?, String?, Int, Double?) in
+            let inbox = try MailboxRecord.fetchOne(
+                db,
+                sql: "SELECT * FROM mailboxes WHERE accountId = ? AND LOWER(role) = ? LIMIT 1",
+                arguments: [accountId, StorageConstants.MailboxRole.inbox]
+            )
+            let queued = try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM pending_mutations WHERE accountId = ? AND state IN ('queued', 'inFlight', 'needsReconcile')",
+                arguments: [accountId]
+            ) ?? 0
+            let nseAt = try Double.fetchOne(
+                db,
+                sql: "SELECT lastSuccessfulNSEWriteAt FROM accounts WHERE accountId = ?",
+                arguments: [accountId]
+            )
+            let summaryCount = try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM thread_mailbox_summaries WHERE accountId = ?",
+                arguments: [accountId]
+            ) ?? 0
+            let latestThreadAt = try Double.fetchOne(
+                db,
+                sql: "SELECT MAX(latestReceivedAt) FROM thread_mailbox_summaries WHERE accountId = ?",
+                arguments: [accountId]
+            )
+            return (inbox?.unreadThreads ?? 0, queued, nseAt, inbox?.id, summaryCount, latestThreadAt)
+        }
+
+        metricsObservationCancellable = observation.start(
+            in: database.reader,
+            scheduling: .async(onQueue: .main),
+            onError: { _ in },
+            onChange: { [weak self] unread, queued, nseAt, inboxId, _, _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.unreadCount = unread
+                    self.queuedOutboxCount = queued
+                    self.lastSuccessfulNSEWriteAt = nseAt.map { Date(timeIntervalSince1970: $0) }
+                    if self.router.selectedDestination == nil, let inboxId {
+                        self.router.selectedDestination = .mailbox(id: inboxId)
+                    }
+                    self.dbChangeRevision &+= 1
+                }
+            }
+        )
+    }
+
+    private func startDarwinObservation() {
+        darwinToken = DarwinNotifier.shared.observe(name: StorageConstants.dbDidChangeNotificationName) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.dbChangeRevision &+= 1
+                self.refreshLocalMetrics()
+            }
+        }
+    }
+
+    private func startNetworkMonitor() {
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let offline = path.status != .satisfied
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let wasOffline = self.isOffline
+                self.isOffline = offline
+                if offline {
+                    self.syncStatus = .offline
+                } else if wasOffline, self.isAuthenticated {
+                    self.kickOffBackgroundSync(runBootstrap: false)
+                }
+            }
+        }
+        monitor.start(queue: pathMonitorQueue)
+        pathMonitor = monitor
+    }
+
+    // MARK: - Resilient Storage Helpers
+
+    private static func openDefaultDatabase() -> AppGroupDatabase {
+        if let db = try? AppGroupDatabase.openMainApp() {
+            return db
+        }
+        let fallbackDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let fallbackURL = fallbackDir
+            .appendingPathComponent("Fastermail", isDirectory: true)
+            .appendingPathComponent(StorageConstants.databaseFileName)
+        if let db = try? AppGroupDatabase.openMainApp(at: fallbackURL) {
+            return db
+        }
+        // Final fail-safe for sandboxless previews/tests.
+        return try! AppGroupDatabase.openInMemory()
+    }
+
+    private static func openDefaultAttachmentCache(maxBytes: Int64) -> AttachmentDiskCache {
+        let cacheRoot: URL
+        if let container = try? AppGroupDatabase.appGroupContainerURL() {
+            cacheRoot = container.appendingPathComponent("AttachmentCache", isDirectory: true)
+        } else {
+            let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+                ?? FileManager.default.temporaryDirectory
+            cacheRoot = caches.appendingPathComponent("FastermailAttachments", isDirectory: true)
+        }
+        if let cache = try? AttachmentDiskCache(rootDirectory: cacheRoot, maxBytes: maxBytes) {
+            return cache
+        }
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FastermailAttachments-\(UUID().uuidString)", isDirectory: true)
+        return try! AttachmentDiskCache(rootDirectory: tempRoot, maxBytes: maxBytes)
+    }
+
+    private static func makeResilientKeychain() -> any KeychainStoring {
+        let shared = SharedKeychain()
+        // Probe shared access group; unsigned simulator runs may return errSecMissingEntitlement (-34018).
+        do {
+            _ = try shared.data(forKey: "__probe__")
+            return shared
+        } catch StorageError.keychainError(status: -34018) {
+            return SharedKeychain(accessGroup: nil)
+        } catch {
+            return shared
+        }
+    }
+
+    #if DEBUG
+    private static func isLoopbackURL(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        return host == "127.0.0.1" || host == "localhost" || host == "::1"
+    }
+
+    private static func wipeLocalStorageForDebugReset() {
+        try? SharedKeychain().deleteAll()
+        try? SharedKeychain(accessGroup: nil).deleteAll()
+
+        let fm = FileManager.default
+        if let container = try? AppGroupDatabase.appGroupContainerURL() {
+            try? fm.removeItem(at: container.appendingPathComponent("Database", isDirectory: true))
+            try? fm.removeItem(at: container.appendingPathComponent("AttachmentCache", isDirectory: true))
+        }
+        if let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            try? fm.removeItem(at: appSupport.appendingPathComponent("Fastermail", isDirectory: true))
+        }
+    }
+    #endif
+}

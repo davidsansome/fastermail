@@ -1,0 +1,763 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		02134D10E34F2BAA74C8234E /* SyncEngine in Frameworks */ = {isa = PBXBuildFile; productRef = F1A7D336D6349AAF38FED65F /* SyncEngine */; };
+		047ADD5E92CFB7CCF37E7828 /* SyncEngine in Frameworks */ = {isa = PBXBuildFile; productRef = 75E7B27B1ECDEB124F9C350A /* SyncEngine */; };
+		301354BA6C8C56753CCC8843 /* JMAPClient in Frameworks */ = {isa = PBXBuildFile; productRef = E86FE93C0C7D222418681003 /* JMAPClient */; };
+		32514954EA4206803C671965 /* DesignSystem in Frameworks */ = {isa = PBXBuildFile; productRef = 54E60A5812C59AB14D45E013 /* DesignSystem */; };
+		4E57862621B6FC3E8AAEC0E1 /* Storage in Frameworks */ = {isa = PBXBuildFile; productRef = AFA7C49D96F4C220406FF545 /* Storage */; };
+		6CCCD237FC6F9B5901D89122 /* JMAPClient in Frameworks */ = {isa = PBXBuildFile; productRef = 519B461AC6E6C4B4AE01626D /* JMAPClient */; };
+		8E3929A540F43AEC59D7453A /* MIMEParser in Frameworks */ = {isa = PBXBuildFile; productRef = D6E32108C8309AB03F2E2058 /* MIMEParser */; };
+		96EFA20E316A24D9AFA2A0CB /* Storage in Frameworks */ = {isa = PBXBuildFile; productRef = C4B084829B06A8792CBFE586 /* Storage */; };
+		A68BF100F9020F8FBA79EB66 /* NotificationService.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 05E32D3B5D573999DF5C1156 /* NotificationService.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		B276563A4B6E553AC8BBB150 /* HTMLRendering in Frameworks */ = {isa = PBXBuildFile; productRef = 11157C6D7EEC50DBF511B633 /* HTMLRendering */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		3FFC6D99A3CB4985E3D4E6F5 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A4C4B4F51158EACA48EE7F0C /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = FE36DFB543442F1A268903EE;
+			remoteInfo = NotificationService;
+		};
+		9440CDD348EF08ADF0B73BFB /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A4C4B4F51158EACA48EE7F0C /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 9D57E00654B774729EE245E7;
+			remoteInfo = Fastermail;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		610567F6954E5A2C94AF86A9 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				A68BF100F9020F8FBA79EB66 /* NotificationService.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		05E32D3B5D573999DF5C1156 /* NotificationService.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = NotificationService.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		1A57B7B21A469E048936486B /* DesignSystem */ = {isa = PBXFileReference; lastKnownFileType = folder; name = DesignSystem; path = Packages/DesignSystem; sourceTree = SOURCE_ROOT; };
+		2337C17CB40197F6D41C3B20 /* Storage */ = {isa = PBXFileReference; lastKnownFileType = folder; name = Storage; path = Packages/Storage; sourceTree = SOURCE_ROOT; };
+		35ADC863F11904A187B86366 /* JMAPClient */ = {isa = PBXFileReference; lastKnownFileType = folder; name = JMAPClient; path = Packages/JMAPClient; sourceTree = SOURCE_ROOT; };
+		4462DDF61546BA8EB5364418 /* SyncEngine */ = {isa = PBXFileReference; lastKnownFileType = folder; name = SyncEngine; path = Packages/SyncEngine; sourceTree = SOURCE_ROOT; };
+		5265E43D4FE7EE67CE7C33E1 /* MIMEParser */ = {isa = PBXFileReference; lastKnownFileType = folder; name = MIMEParser; path = Packages/MIMEParser; sourceTree = SOURCE_ROOT; };
+		8D43E673916C325CE0D731E0 /* HTMLRendering */ = {isa = PBXFileReference; lastKnownFileType = folder; name = HTMLRendering; path = Packages/HTMLRendering; sourceTree = SOURCE_ROOT; };
+		C66EACD6C96DD83EC3452F67 /* FastermailTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = FastermailTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		C80F830345F8775E6C9FC976 /* Fastermail.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Fastermail.app; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		7FA667A9BFD7DB3D7451DE10 /* PBXFileSystemSynchronizedBuildFileExceptionSet */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Extensions/NotificationService,
+				Extensions/NotificationService/Info.plist,
+				Extensions/NotificationService/NotificationService.entitlements,
+				"Extensions/NotificationService/NotificationService.entitlements.production-template",
+				Extensions/NotificationService/NotificationService.swift,
+				Resources/Fastermail.entitlements,
+				"Resources/Fastermail.entitlements.production-template",
+				"Resources/Info-Debug.plist",
+				Resources/Info.plist,
+			);
+			target = 9D57E00654B774729EE245E7 /* Fastermail */;
+		};
+		C14605038636F6F5FF97B180 /* PBXFileSystemSynchronizedBuildFileExceptionSet */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+				NotificationService.entitlements,
+				"NotificationService.entitlements.production-template",
+			);
+			target = FE36DFB543442F1A268903EE /* NotificationService */;
+		};
+/* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		CEA62906F834385D502CDDAD /* AppTests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			explicitFileTypes = {
+			};
+			explicitFolders = (
+			);
+			path = AppTests;
+			sourceTree = "<group>";
+		};
+		EED812E8C62732E17EF175C0 /* App */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				7FA667A9BFD7DB3D7451DE10 /* PBXFileSystemSynchronizedBuildFileExceptionSet */,
+			);
+			explicitFileTypes = {
+			};
+			explicitFolders = (
+			);
+			path = App;
+			sourceTree = "<group>";
+		};
+		FF49638755DF8043CED87244 /* NotificationService */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				C14605038636F6F5FF97B180 /* PBXFileSystemSynchronizedBuildFileExceptionSet */,
+			);
+			explicitFileTypes = {
+			};
+			explicitFolders = (
+			);
+			name = NotificationService;
+			path = NotificationService;
+			sourceTree = "<group>";
+		};
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		CD468157054DD9825A8341AC /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				6CCCD237FC6F9B5901D89122 /* JMAPClient in Frameworks */,
+				96EFA20E316A24D9AFA2A0CB /* Storage in Frameworks */,
+				047ADD5E92CFB7CCF37E7828 /* SyncEngine in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		DB18BFEB8A163EAED6B82B97 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				32514954EA4206803C671965 /* DesignSystem in Frameworks */,
+				B276563A4B6E553AC8BBB150 /* HTMLRendering in Frameworks */,
+				301354BA6C8C56753CCC8843 /* JMAPClient in Frameworks */,
+				8E3929A540F43AEC59D7453A /* MIMEParser in Frameworks */,
+				4E57862621B6FC3E8AAEC0E1 /* Storage in Frameworks */,
+				02134D10E34F2BAA74C8234E /* SyncEngine in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		812394ABF7BF5260F50DE037 /* Extensions */ = {
+			isa = PBXGroup;
+			children = (
+				FF49638755DF8043CED87244 /* NotificationService */,
+			);
+			path = Extensions;
+			sourceTree = "<group>";
+		};
+		9B5BF5BAFC07A0A9F29937E2 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				C80F830345F8775E6C9FC976 /* Fastermail.app */,
+				C66EACD6C96DD83EC3452F67 /* FastermailTests.xctest */,
+				05E32D3B5D573999DF5C1156 /* NotificationService.appex */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		AD58EB7BF471CC3B1C5CD2F6 = {
+			isa = PBXGroup;
+			children = (
+				EED812E8C62732E17EF175C0 /* App */,
+				F8B0ED2AD44951166D301FAE /* App */,
+				CEA62906F834385D502CDDAD /* AppTests */,
+				CA6B2D17131B090F4BEE66BE /* Packages */,
+				9B5BF5BAFC07A0A9F29937E2 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		CA6B2D17131B090F4BEE66BE /* Packages */ = {
+			isa = PBXGroup;
+			children = (
+				1A57B7B21A469E048936486B /* DesignSystem */,
+				8D43E673916C325CE0D731E0 /* HTMLRendering */,
+				35ADC863F11904A187B86366 /* JMAPClient */,
+				5265E43D4FE7EE67CE7C33E1 /* MIMEParser */,
+				2337C17CB40197F6D41C3B20 /* Storage */,
+				4462DDF61546BA8EB5364418 /* SyncEngine */,
+			);
+			path = Packages;
+			sourceTree = "<group>";
+		};
+		F8B0ED2AD44951166D301FAE /* App */ = {
+			isa = PBXGroup;
+			children = (
+				812394ABF7BF5260F50DE037 /* Extensions */,
+			);
+			path = App;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		19960FCD3E0740EEB5B62B1E /* FastermailTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 3CDD919A92715992DEA4111E /* Build configuration list for PBXNativeTarget "FastermailTests" */;
+			buildPhases = (
+				76B38E8A35BD969438A0AE20 /* Sources */,
+				946190C9D2ACAFE17E75CCBC /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				8C76366D316951C491DFA597 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				CEA62906F834385D502CDDAD /* AppTests */,
+			);
+			name = FastermailTests;
+			packageProductDependencies = (
+			);
+			productName = FastermailTests;
+			productReference = C66EACD6C96DD83EC3452F67 /* FastermailTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		9D57E00654B774729EE245E7 /* Fastermail */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 06AA12EB9DCCC3AD3C0A036F /* Build configuration list for PBXNativeTarget "Fastermail" */;
+			buildPhases = (
+				4571AD5D9E52BDE6523F2A63 /* Sources */,
+				DC600EB28DBEA15FEEDD87CA /* Resources */,
+				DB18BFEB8A163EAED6B82B97 /* Frameworks */,
+				610567F6954E5A2C94AF86A9 /* Embed Foundation Extensions */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				62716C859CD4A6507240EE9B /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				EED812E8C62732E17EF175C0 /* App */,
+			);
+			name = Fastermail;
+			packageProductDependencies = (
+				54E60A5812C59AB14D45E013 /* DesignSystem */,
+				11157C6D7EEC50DBF511B633 /* HTMLRendering */,
+				E86FE93C0C7D222418681003 /* JMAPClient */,
+				D6E32108C8309AB03F2E2058 /* MIMEParser */,
+				AFA7C49D96F4C220406FF545 /* Storage */,
+				F1A7D336D6349AAF38FED65F /* SyncEngine */,
+			);
+			productName = Fastermail;
+			productReference = C80F830345F8775E6C9FC976 /* Fastermail.app */;
+			productType = "com.apple.product-type.application";
+		};
+		FE36DFB543442F1A268903EE /* NotificationService */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = DE6EBDFAF783873132F30532 /* Build configuration list for PBXNativeTarget "NotificationService" */;
+			buildPhases = (
+				194D59BE76F915840A2E070D /* Sources */,
+				4DDB4E7AF645EEAAD4CB5624 /* Resources */,
+				CD468157054DD9825A8341AC /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				FF49638755DF8043CED87244 /* NotificationService */,
+			);
+			name = NotificationService;
+			packageProductDependencies = (
+				519B461AC6E6C4B4AE01626D /* JMAPClient */,
+				C4B084829B06A8792CBFE586 /* Storage */,
+				75E7B27B1ECDEB124F9C350A /* SyncEngine */,
+			);
+			productName = NotificationService;
+			productReference = 05E32D3B5D573999DF5C1156 /* NotificationService.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		A4C4B4F51158EACA48EE7F0C /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1430;
+				TargetAttributes = {
+					19960FCD3E0740EEB5B62B1E = {
+						ProvisioningStyle = Automatic;
+					};
+					9D57E00654B774729EE245E7 = {
+						ProvisioningStyle = Automatic;
+					};
+					FE36DFB543442F1A268903EE = {
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = AE241235849E5E2422F33798 /* Build configuration list for PBXProject "Fastermail" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = AD58EB7BF471CC3B1C5CD2F6;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				168F24698A70FB06B76E8C18 /* XCLocalSwiftPackageReference "Packages/DesignSystem" */,
+				48090AB1514B8BF69E1B9845 /* XCLocalSwiftPackageReference "Packages/HTMLRendering" */,
+				7143A1530F6B79A9CFBE2656 /* XCLocalSwiftPackageReference "Packages/JMAPClient" */,
+				7F86E36D1BDC738AF7418D50 /* XCLocalSwiftPackageReference "Packages/MIMEParser" */,
+				45A289580931FEF6B36E4651 /* XCLocalSwiftPackageReference "Packages/Storage" */,
+				F616775657699D18608AB406 /* XCLocalSwiftPackageReference "Packages/SyncEngine" */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 9B5BF5BAFC07A0A9F29937E2 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				9D57E00654B774729EE245E7 /* Fastermail */,
+				FE36DFB543442F1A268903EE /* NotificationService */,
+				19960FCD3E0740EEB5B62B1E /* FastermailTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		4DDB4E7AF645EEAAD4CB5624 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		946190C9D2ACAFE17E75CCBC /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		DC600EB28DBEA15FEEDD87CA /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		194D59BE76F915840A2E070D /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		4571AD5D9E52BDE6523F2A63 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		76B38E8A35BD969438A0AE20 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		62716C859CD4A6507240EE9B /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = FE36DFB543442F1A268903EE /* NotificationService */;
+			targetProxy = 3FFC6D99A3CB4985E3D4E6F5 /* PBXContainerItemProxy */;
+		};
+		8C76366D316951C491DFA597 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 9D57E00654B774729EE245E7 /* Fastermail */;
+			targetProxy = 9440CDD348EF08ADF0B73BFB /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		0F30D5266AA6BEAC55427151 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.davidsansome.fastermail.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Fastermail.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Fastermail";
+			};
+			name = Debug;
+		};
+		385177D72E24B89E2BE6C905 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.davidsansome.fastermail.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Fastermail.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Fastermail";
+			};
+			name = Release;
+		};
+		468AFFC955213B350633D33D /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = App/Resources/Fastermail.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "App/Resources/Info-Debug.plist";
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.davidsansome.fastermail;
+				PRODUCT_NAME = Fastermail;
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		69FE469519B8A0659EB655AE /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGNING_ALLOWED = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEAD_CODE_STRIPPING = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				MARKETING_VERSION = 1.0.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		784BB641282FF6EACC217DE7 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = App/Extensions/NotificationService/NotificationService.entitlements;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = App/Extensions/NotificationService/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.davidsansome.fastermail.NotificationService;
+				PRODUCT_NAME = NotificationService;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		A2A2AF4E058A346193E2E320 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = App/Resources/Fastermail.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = App/Resources/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.davidsansome.fastermail;
+				PRODUCT_NAME = Fastermail;
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD = NO;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		A546DE7EC3A0C815AA64C89E /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = App/Extensions/NotificationService/NotificationService.entitlements;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = App/Extensions/NotificationService/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.davidsansome.fastermail.NotificationService;
+				PRODUCT_NAME = NotificationService;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		F1965367D142EADAFB6DA340 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGNING_ALLOWED = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEAD_CODE_STRIPPING = YES;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				MARKETING_VERSION = 1.0.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		06AA12EB9DCCC3AD3C0A036F /* Build configuration list for PBXNativeTarget "Fastermail" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				468AFFC955213B350633D33D /* Debug */,
+				A2A2AF4E058A346193E2E320 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		3CDD919A92715992DEA4111E /* Build configuration list for PBXNativeTarget "FastermailTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				0F30D5266AA6BEAC55427151 /* Debug */,
+				385177D72E24B89E2BE6C905 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		AE241235849E5E2422F33798 /* Build configuration list for PBXProject "Fastermail" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F1965367D142EADAFB6DA340 /* Debug */,
+				69FE469519B8A0659EB655AE /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		DE6EBDFAF783873132F30532 /* Build configuration list for PBXNativeTarget "NotificationService" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A546DE7EC3A0C815AA64C89E /* Debug */,
+				784BB641282FF6EACC217DE7 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		168F24698A70FB06B76E8C18 /* XCLocalSwiftPackageReference "Packages/DesignSystem" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/DesignSystem;
+		};
+		45A289580931FEF6B36E4651 /* XCLocalSwiftPackageReference "Packages/Storage" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/Storage;
+		};
+		48090AB1514B8BF69E1B9845 /* XCLocalSwiftPackageReference "Packages/HTMLRendering" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/HTMLRendering;
+		};
+		7143A1530F6B79A9CFBE2656 /* XCLocalSwiftPackageReference "Packages/JMAPClient" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/JMAPClient;
+		};
+		7F86E36D1BDC738AF7418D50 /* XCLocalSwiftPackageReference "Packages/MIMEParser" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/MIMEParser;
+		};
+		F616775657699D18608AB406 /* XCLocalSwiftPackageReference "Packages/SyncEngine" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/SyncEngine;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		11157C6D7EEC50DBF511B633 /* HTMLRendering */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = HTMLRendering;
+		};
+		519B461AC6E6C4B4AE01626D /* JMAPClient */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = JMAPClient;
+		};
+		54E60A5812C59AB14D45E013 /* DesignSystem */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = DesignSystem;
+		};
+		75E7B27B1ECDEB124F9C350A /* SyncEngine */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = SyncEngine;
+		};
+		AFA7C49D96F4C220406FF545 /* Storage */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = Storage;
+		};
+		C4B084829B06A8792CBFE586 /* Storage */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = Storage;
+		};
+		D6E32108C8309AB03F2E2058 /* MIMEParser */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = MIMEParser;
+		};
+		E86FE93C0C7D222418681003 /* JMAPClient */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = JMAPClient;
+		};
+		F1A7D336D6349AAF38FED65F /* SyncEngine */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = SyncEngine;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = A4C4B4F51158EACA48EE7F0C /* Project object */;
+}
