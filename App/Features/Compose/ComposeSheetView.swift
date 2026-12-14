@@ -1,43 +1,386 @@
 import DesignSystem
+import PhotosUI
+import Storage
 import SwiftUI
+import UniformTypeIdentifiers
 
-/// Compose sheet entry point (stub for Wave 4 Compose worker).
+/// Full-featured Compose sheet supporting New, Reply, Reply All, Forward, Draft editing, and `mailto:`.
 public struct ComposeSheetView: View {
+    @Environment(AppEnvironment.self) private var environment
+    @Environment(AppRouter.self) private var router
     @Environment(\.dismiss) private var dismiss
 
     public let context: ComposeContext
 
+    @State private var viewModel: ComposeViewModel
+    @FocusState private var focusedField: ComposeFocusField?
+
+    @State private var isFileImporterPresented: Bool = false
+    @State private var selectedPhotoItems: [PhotosPickerItem] = []
+    @State private var isScheduleSheetPresented: Bool = false
+    @State private var isDiscardDialogPresented: Bool = false
+
     public init(context: ComposeContext) {
         self.context = context
+        _viewModel = State(initialValue: ComposeViewModel(context: context))
     }
 
     public var body: some View {
         NavigationStack {
-            VStack(alignment: .leading, spacing: DesignMetrics.spacingMD) {
-                if !context.to.isEmpty {
-                    Text("To: \(context.to.joined(separator: ", "))")
-                        .font(Typography.messageHeaderTitle)
-                        .foregroundStyle(ThemePalette.textPrimary)
+            VStack(spacing: 0) {
+                if let errorMessage = viewModel.validationError {
+                    validationBanner(message: errorMessage)
+                        .transition(.move(edge: .top).combined(with: .opacity))
                 }
-                if !context.subject.isEmpty {
-                    Text("Subject: \(context.subject)")
-                        .font(Typography.subjectUnread)
-                        .foregroundStyle(ThemePalette.textSecondary)
+
+                // Recipient Header Fields (To, collapsible Cc/Bcc)
+                RecipientSectionView(
+                    viewModel: viewModel,
+                    focusedField: $focusedField
+                )
+
+                // Content Area with Floating Autocomplete Dropdown Overlay
+                ZStack(alignment: .top) {
+                    VStack(spacing: 0) {
+                        IdentityPickerRow(
+                            viewModel: viewModel,
+                            focusedField: $focusedField
+                        )
+
+                        subjectRow
+
+                        if !viewModel.attachments.isEmpty {
+                            attachmentsStrip
+                        }
+
+                        // Native Markdown Editor / Sandboxed HTML Preview
+                        MarkdownEditorView(viewModel: viewModel)
+                    }
+
+                    if let activeField = RecipientSectionView.activeAutocompleteField(
+                        viewModel: viewModel,
+                        focusedField: focusedField
+                    ) {
+                        let suggestions = viewModel.autocompleteSuggestions(for: activeField)
+                        if !suggestions.isEmpty {
+                            RecipientAutocompleteList(
+                                suggestions: suggestions,
+                                onSelect: { suggestion in
+                                    viewModel.selectSuggestion(
+                                        suggestion,
+                                        for: activeField,
+                                        environment: environment
+                                    )
+                                }
+                            )
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                        }
+                    }
                 }
-                Spacer()
             }
-            .padding(DesignMetrics.spacingLG)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .background(ThemePalette.backgroundPrimary)
-            .navigationTitle("New Message")
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                ComposeFormattingBar(
+                    isPreviewMode: $viewModel.isPreviewMode,
+                    selectedPhotoItems: $selectedPhotoItems,
+                    onFormat: { action in
+                        viewModel.applyMarkdownAction(action, environment: environment)
+                    },
+                    onAttachFile: {
+                        isFileImporterPresented = true
+                    }
+                )
+            }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("Cancel") { dismiss() }
-                        .accessibilityIdentifier("compose.cancelButton")
+                    Button("Cancel") {
+                        handleCancelTapped()
+                    }
+                    .foregroundStyle(ThemePalette.accent)
+                    .accessibilityIdentifier("compose.cancelButton")
+                }
+
+                ToolbarItem(placement: .principal) {
+                    VStack(spacing: 1) {
+                        Text(viewModel.navigationTitle)
+                            .font(.headline.weight(.semibold))
+                            .foregroundStyle(ThemePalette.textPrimary)
+
+                        if let statusLabel = viewModel.draftSaveStatus.label {
+                            Text(statusLabel)
+                                .font(Typography.attachmentMeta)
+                                .foregroundStyle(ThemePalette.textTertiary)
+                                .accessibilityIdentifier("compose.draftStatus")
+                        }
+                    }
+                }
+
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        focusedField = nil
+                        viewModel.commitAllPendingRecipientInputs(environment: environment)
+                        isScheduleSheetPresented = true
+                    } label: {
+                        Image(systemName: "clock")
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(
+                                viewModel.canSend ? ThemePalette.accent : ThemePalette.textTertiary
+                            )
+                    }
+                    .disabled(!viewModel.canSend)
+                    .accessibilityLabel(Text("Schedule Send"))
+                    .accessibilityIdentifier("compose.scheduleButton")
+
+                    Button {
+                        focusedField = nil
+                        viewModel.sendWithUndo(
+                            environment: environment,
+                            router: router,
+                            dismiss: dismiss
+                        )
+                    } label: {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(
+                                viewModel.canSend ? ThemePalette.accent : ThemePalette.textTertiary
+                            )
+                    }
+                    .disabled(!viewModel.canSend)
+                    .accessibilityLabel(Text("Send"))
+                    .accessibilityIdentifier("compose.sendButton")
                 }
             }
+            .interactiveDismissDisabled(viewModel.isDirty && viewModel.hasAnyContent)
+            .confirmationDialog(
+                "Save changes to this draft?",
+                isPresented: $isDiscardDialogPresented,
+                titleVisibility: .visible
+            ) {
+                Button("Save Draft") {
+                    Task {
+                        await viewModel.saveDraftAndSyncNow(environment: environment)
+                        dismiss()
+                    }
+                }
+                .accessibilityIdentifier("compose.saveDraftAction")
+
+                Button("Discard Draft", role: .destructive) {
+                    Task {
+                        await viewModel.discardDraft(environment: environment)
+                        dismiss()
+                    }
+                }
+                .accessibilityIdentifier("compose.discardDraftAction")
+
+                Button("Keep Editing", role: .cancel) {}
+                    .accessibilityIdentifier("compose.keepEditingAction")
+            }
+            .fileImporter(
+                isPresented: $isFileImporterPresented,
+                allowedContentTypes: [.item],
+                allowsMultipleSelection: true
+            ) { result in
+                if case .success(let urls) = result {
+                    viewModel.attachFiles(urls: urls, environment: environment)
+                }
+            }
+            .onChange(of: selectedPhotoItems) { _, newItems in
+                guard !newItems.isEmpty else { return }
+                let captured = newItems
+                selectedPhotoItems = []
+                viewModel.attachPhotoItems(captured, environment: environment)
+            }
+            .sheet(isPresented: $isScheduleSheetPresented) {
+                ScheduledSendSheet(
+                    maxDelayedSendSeconds: viewModel.maxDelayedSendSeconds,
+                    supportsDelayedSend: viewModel.supportsDelayedSend,
+                    onSchedule: { selectedDate in
+                        viewModel.sendScheduled(
+                            at: selectedDate,
+                            environment: environment,
+                            router: router,
+                            dismiss: dismiss
+                        )
+                    }
+                )
+                .presentationDetents([.fraction(0.70), .large])
+                .presentationDragIndicator(.visible)
+            }
+            .task {
+                await viewModel.loadInitialData(environment: environment)
+            }
         }
+        .animation(.easeInOut(duration: 0.18), value: viewModel.validationError)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("compose.root")
+    }
+
+    // MARK: - Subviews
+
+    private var subjectRow: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: DesignMetrics.spacingSM) {
+                TextField("Subject", text: Binding(
+                    get: { viewModel.subject },
+                    set: { newValue in
+                        viewModel.subject = newValue
+                        viewModel.markDirtyAndScheduleAutoSave(environment: environment)
+                    }
+                ))
+                .font(Typography.subjectUnread)
+                .foregroundStyle(ThemePalette.textPrimary)
+                .focused($focusedField, equals: .subject)
+                .submitLabel(.next)
+                .onSubmit {
+                    focusedField = .body
+                }
+                .accessibilityIdentifier("compose.subjectField")
+            }
+            .padding(.horizontal, DesignMetrics.spacingLG)
+            .padding(.vertical, DesignMetrics.spacingMD)
+
+            Rectangle()
+                .fill(ThemePalette.separator)
+                .frame(height: DesignMetrics.hairlineWidth)
+        }
+    }
+
+    private var attachmentsStrip: some View {
+        VStack(spacing: 0) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: DesignMetrics.spacingSM) {
+                    ForEach(viewModel.attachments) { item in
+                        ComposeAttachmentCard(
+                            item: item,
+                            onTap: {
+                                if item.state.isFailed {
+                                    viewModel.retryAttachment(item, environment: environment)
+                                }
+                            },
+                            onRemove: {
+                                viewModel.removeAttachment(item, environment: environment)
+                            }
+                        )
+                    }
+                }
+                .padding(.horizontal, DesignMetrics.spacingLG)
+                .padding(.vertical, DesignMetrics.spacingSM)
+            }
+            .background(ThemePalette.backgroundPrimary)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("compose.attachmentsStrip")
+
+            Rectangle()
+                .fill(ThemePalette.separator)
+                .frame(height: DesignMetrics.hairlineWidth)
+        }
+    }
+
+    private func validationBanner(message: String) -> some View {
+        HStack(spacing: DesignMetrics.spacingSM) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(ThemePalette.destructive)
+
+            Text(message)
+                .font(Typography.offlineBanner)
+                .foregroundStyle(ThemePalette.destructive)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button {
+                viewModel.validationError = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(ThemePalette.destructive)
+                    .frame(width: 28, height: 28)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text("Dismiss error"))
+        }
+        .padding(.horizontal, DesignMetrics.spacingLG)
+        .padding(.vertical, DesignMetrics.spacingSM)
+        .background(ThemePalette.destructive.opacity(0.10))
+        .overlay(
+            Rectangle()
+                .fill(ThemePalette.destructive.opacity(0.25))
+                .frame(height: DesignMetrics.hairlineWidth),
+            alignment: .bottom
+        )
+        .accessibilityIdentifier("compose.validationBanner")
+    }
+
+    // MARK: - Actions
+
+    private func handleCancelTapped() {
+        focusedField = nil
+        viewModel.commitAllPendingRecipientInputs(environment: environment)
+        if viewModel.isDirty && viewModel.hasAnyContent {
+            isDiscardDialogPresented = true
+        } else {
+            dismiss()
+        }
+    }
+}
+
+// MARK: - Compose Attachment Chip Card
+
+private struct ComposeAttachmentCard: View {
+    let item: ComposeAttachmentItem
+    let onTap: () -> Void
+    let onRemove: () -> Void
+
+    private var downloadState: AttachmentDownloadState {
+        switch item.state {
+        case .uploading(let progress):
+            return .downloading(progress: progress)
+        case .uploaded, .reused:
+            return .downloaded
+        case .failed:
+            return .failed
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            VStack(alignment: .leading, spacing: 3) {
+                AttachmentChipView(
+                    filename: item.filename,
+                    byteCount: item.byteCount,
+                    mimeType: item.mimeType,
+                    downloadState: downloadState,
+                    accessibilityIdentifier: "compose.attachment.\(item.filename)",
+                    onTap: item.state.isFailed ? onTap : nil
+                )
+
+                if item.state.isReused {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.uturn.right.circle.fill")
+                            .font(.caption2)
+                        Text("Forwarded · Ready")
+                            .font(Typography.attachmentMeta)
+                    }
+                    .foregroundStyle(ThemePalette.accent)
+                    .padding(.leading, DesignMetrics.spacingXS)
+                } else if case .failed = item.state {
+                    Text("Upload failed · Tap to retry")
+                        .font(Typography.attachmentMeta)
+                        .foregroundStyle(ThemePalette.destructive)
+                        .padding(.leading, DesignMetrics.spacingXS)
+                }
+            }
+
+            Button(action: onRemove) {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.body)
+                    .foregroundStyle(ThemePalette.textTertiary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text("Remove \(item.filename)"))
+            .accessibilityIdentifier("compose.removeAttachment.\(item.filename)")
+        }
     }
 }
