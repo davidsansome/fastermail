@@ -1,0 +1,696 @@
+import DesignSystem
+import HTMLRendering
+import Storage
+import SwiftUI
+import UIKit
+
+/// Expandable Fastmail-inspired conversation card for a single `EmailRecord` inside a thread.
+struct MessageCardView: View {
+    @Environment(AppEnvironment.self) private var environment
+    @Environment(AppRouter.self) private var router
+    @Environment(\.colorScheme) private var colorScheme
+
+    let email: EmailRecord
+    let canCollapse: Bool
+    let isExpanded: Bool
+    let isLoadingBody: Bool
+    let isUnsubscribed: Bool
+    let onToggleExpand: () -> Void
+    let onMarkUnsubscribed: () -> Void
+    let onReply: () -> Void
+    let onReplyAll: () -> Void
+    let onForward: () -> Void
+    let onSuspiciousLink: (SuspiciousLinkWarning) -> Void
+
+    @State private var forceLightMode = false
+    @State private var showQuotedText = false
+    @State private var showHeaderDetails = false
+    @State private var showTrackerPopover = false
+    @State private var renderedPayload: RenderedMessagePayload?
+    @State private var webViewHeight: CGFloat = 88
+
+    private var senderColor: LabelColorToken {
+        ThemePalette.labelColor(for: email.senderDisplayName)
+    }
+
+    private var visibleAttachments: [EmailAttachmentValue] {
+        email.visibleAttachments
+    }
+
+    private var unsubscribeDecision: UnsubscribeDecision {
+        #if DEBUG
+        let debugSessionURL = environment.launchConfiguration.jmapSessionURL
+        #else
+        let debugSessionURL: URL? = nil
+        #endif
+        return ThreadUnsubscribeEvaluator.evaluate(
+            email: email,
+            debugLoopbackSessionURL: debugSessionURL
+        )
+    }
+
+    private var hasMultipleRecipients: Bool {
+        let total = email.parsedTo.count + email.parsedCc.count
+        return total > 1
+    }
+
+    private struct RenderTriggerKey: Equatable {
+        let emailId: String
+        let bodyFetched: Bool
+        let htmlLength: Int
+        let textLength: Int
+        let isDarkMode: Bool
+        let forceLightMode: Bool
+        let showQuotedText: Bool
+        let trackerBlockingEnabled: Bool
+        let imageProxyEnabled: Bool
+        let loadRemoteImagesAutomatically: Bool
+        let workerBaseURL: String
+        let deviceProxyKey: String
+    }
+
+    private var renderKey: RenderTriggerKey {
+        RenderTriggerKey(
+            emailId: email.id,
+            bodyFetched: email.bodyFetched,
+            htmlLength: email.htmlBody?.count ?? 0,
+            textLength: email.textBody?.count ?? 0,
+            isDarkMode: colorScheme == .dark,
+            forceLightMode: forceLightMode,
+            showQuotedText: showQuotedText,
+            trackerBlockingEnabled: environment.settings.trackerBlockingEnabled,
+            imageProxyEnabled: environment.settings.imageProxyEnabled,
+            loadRemoteImagesAutomatically: environment.settings.loadRemoteImagesAutomatically,
+            workerBaseURL: environment.settings.workerBaseURLString,
+            deviceProxyKey: environment.settings.deviceProxyKey
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if isExpanded {
+                expandedContent
+            } else {
+                collapsedRow
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: DesignMetrics.radiusMD, style: .continuous)
+                .fill(ThemePalette.backgroundElevated)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: DesignMetrics.radiusMD, style: .continuous)
+                .strokeBorder(
+                    email.isUnread ? ThemePalette.accent.opacity(0.35) : ThemePalette.borderSubtle,
+                    lineWidth: DesignMetrics.hairlineWidth
+                )
+        )
+        .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.radiusMD, style: .continuous))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("threadDetail.message.\(email.id)")
+        .task(id: isExpanded ? renderKey : nil) {
+            guard isExpanded else { return }
+            await renderBodyOffMainThread()
+        }
+    }
+
+    // MARK: - Collapsed Card
+
+    private var collapsedRow: some View {
+        Button(action: onToggleExpand) {
+            HStack(alignment: .center, spacing: DesignMetrics.spacingMD) {
+                avatarCircle(size: 34)
+
+                VStack(alignment: .leading, spacing: DesignMetrics.spacingXXS) {
+                    HStack(spacing: DesignMetrics.spacingXS) {
+                        if email.isUnread {
+                            UnreadDotView(isUnread: true, size: 7)
+                        }
+
+                        Text(email.senderDisplayName)
+                            .font(Typography.sender(isUnread: email.isUnread))
+                            .foregroundStyle(ThemePalette.textPrimary)
+                            .lineLimit(1)
+
+                        if email.isPinned {
+                            PinBadgeView(style: .iconOnly)
+                        }
+
+                        Spacer(minLength: DesignMetrics.spacingSM)
+
+                        if !visibleAttachments.isEmpty || email.hasAttachment {
+                            Image(systemName: "paperclip")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(ThemePalette.textTertiary)
+                                .accessibilityLabel("Has attachment")
+                        }
+
+                        Text(ThreadFormatting.compactTimestamp(for: email.receivedAt))
+                            .font(Typography.timestamp)
+                            .foregroundStyle(ThemePalette.textTertiary)
+                            .lineLimit(1)
+                    }
+
+                    Text(email.collapsedSnippet)
+                        .font(Typography.previewSnippet)
+                        .foregroundStyle(ThemePalette.textSecondary)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, DesignMetrics.spacingLG)
+            .padding(.vertical, DesignMetrics.spacingMD)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(email.senderDisplayName), \(email.collapsedSnippet)")
+        .accessibilityHint("Double tap to expand message")
+        .accessibilityIdentifier("threadDetail.message.\(email.id).collapsed")
+    }
+
+    // MARK: - Expanded Card
+
+    private var expandedContent: some View {
+        VStack(alignment: .leading, spacing: DesignMetrics.spacingMD) {
+            expandedHeader
+
+            if showHeaderDetails {
+                headerDetailsDrawer
+            }
+
+            if shouldShowPrivacyOrUnsubscribeStrip {
+                VStack(alignment: .leading, spacing: DesignMetrics.spacingSM) {
+                    if let payload = renderedPayload, payload.rendered.blockedTrackerCount > 0 {
+                        trackerPillRow(
+                            count: payload.rendered.blockedTrackerCount,
+                            domains: payload.rendered.blockedDomains
+                        )
+                    }
+
+                    if unsubscribeDecision != .unavailable {
+                        UnsubscribeBannerView(
+                            email: email,
+                            decision: unsubscribeDecision,
+                            isUnsubscribed: isUnsubscribed,
+                            onMarkUnsubscribed: onMarkUnsubscribed
+                        )
+                    }
+                }
+                .padding(.horizontal, DesignMetrics.spacingLG)
+            }
+
+            Rectangle()
+                .fill(ThemePalette.separator)
+                .frame(height: DesignMetrics.hairlineWidth)
+                .padding(.horizontal, DesignMetrics.spacingLG)
+
+            bodySection
+
+            if !visibleAttachments.isEmpty {
+                attachmentStrip
+            }
+
+            perMessageActionBar
+        }
+        .padding(.vertical, DesignMetrics.spacingMD)
+    }
+
+    private var shouldShowPrivacyOrUnsubscribeStrip: Bool {
+        let hasTrackers = (renderedPayload?.rendered.blockedTrackerCount ?? 0) > 0
+        return hasTrackers || unsubscribeDecision != .unavailable
+    }
+
+    // MARK: - Expanded Header
+
+    private var expandedHeader: some View {
+        VStack(alignment: .leading, spacing: DesignMetrics.spacingSM) {
+            HStack(alignment: .top, spacing: DesignMetrics.spacingMD) {
+                avatarCircle(size: 38)
+                    .onTapGesture {
+                        if canCollapse {
+                            onToggleExpand()
+                        }
+                    }
+
+                VStack(alignment: .leading, spacing: DesignMetrics.spacingXXS) {
+                    HStack(spacing: DesignMetrics.spacingXS) {
+                        Text(email.senderDisplayName)
+                            .font(Typography.messageHeaderTitle)
+                            .foregroundStyle(ThemePalette.textPrimary)
+                            .lineLimit(1)
+
+                        if email.isPinned {
+                            PinBadgeView(style: .iconOnly)
+                        }
+
+                        Spacer(minLength: DesignMetrics.spacingXS)
+
+                        Text(ThreadFormatting.compactTimestamp(for: email.receivedAt))
+                            .font(Typography.timestamp)
+                            .foregroundStyle(ThemePalette.textTertiary)
+                            .lineLimit(1)
+                    }
+
+                    HStack(spacing: DesignMetrics.spacingXS) {
+                        let summary = ThreadFormatting.recipientSummary(
+                            to: email.parsedTo,
+                            cc: email.parsedCc,
+                            myEmail: environment.accountEmail
+                        )
+                        if !summary.isEmpty {
+                            Text(summary)
+                                .font(Typography.messageHeaderValue)
+                                .foregroundStyle(ThemePalette.textSecondary)
+                                .lineLimit(1)
+                        } else if !email.primarySender.email.isEmpty {
+                            Text(email.primarySender.email)
+                                .font(Typography.messageHeaderValue)
+                                .foregroundStyle(ThemePalette.textSecondary)
+                                .lineLimit(1)
+                        }
+
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                showHeaderDetails.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 2) {
+                                Text(showHeaderDetails ? "Hide" : "Details")
+                                    .font(Typography.labelPill)
+                                Image(systemName: showHeaderDetails ? "chevron.up" : "chevron.down")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .foregroundStyle(ThemePalette.accent)
+                            .padding(.vertical, 2)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("threadDetail.detailsToggle.\(email.id)")
+
+                        Spacer(minLength: 0)
+
+                        if canCollapse {
+                            Button(action: onToggleExpand) {
+                                Image(systemName: "chevron.up.circle")
+                                    .font(.subheadline)
+                                    .foregroundStyle(ThemePalette.textTertiary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Collapse message")
+                            .accessibilityIdentifier("threadDetail.collapse.\(email.id)")
+                        }
+                    }
+                }
+            }
+
+            if colorScheme == .dark {
+                HStack(spacing: DesignMetrics.spacingSM) {
+                    Spacer()
+
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            forceLightMode.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: DesignMetrics.spacingXS) {
+                            Image(systemName: forceLightMode ? "moon.fill" : "sun.max.fill")
+                                .font(.caption.weight(.semibold))
+                            Text(forceLightMode ? "Dark Mode" : "View in Light Mode")
+                                .font(Typography.labelPill)
+                        }
+                        .foregroundStyle(ThemePalette.accent)
+                        .padding(.horizontal, DesignMetrics.spacingMD)
+                        .padding(.vertical, DesignMetrics.spacingXS + 2)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(ThemePalette.accentSubtle)
+                        )
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(ThemePalette.accent.opacity(0.28), lineWidth: DesignMetrics.hairlineWidth)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("threadDetail.lightModeToggle")
+                }
+            }
+        }
+        .padding(.horizontal, DesignMetrics.spacingLG)
+    }
+
+    private var headerDetailsDrawer: some View {
+        VStack(alignment: .leading, spacing: DesignMetrics.spacingXS) {
+            detailRow(label: "From", value: ThreadFormatting.formattedAddressList(email.parsedFrom))
+            if !email.parsedTo.isEmpty {
+                detailRow(label: "To", value: ThreadFormatting.formattedAddressList(email.parsedTo))
+            }
+            if !email.parsedCc.isEmpty {
+                detailRow(label: "Cc", value: ThreadFormatting.formattedAddressList(email.parsedCc))
+            }
+            detailRow(label: "Date", value: ThreadFormatting.fullTimestamp(for: email.receivedAt))
+            if let dkimPass = email.dkimPass {
+                detailRow(
+                    label: "Security",
+                    value: dkimPass ? "DKIM Verified" : "Standard delivery"
+                )
+            }
+        }
+        .padding(DesignMetrics.spacingMD)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: DesignMetrics.radiusSM, style: .continuous)
+                .fill(ThemePalette.backgroundSecondary)
+        )
+        .padding(.horizontal, DesignMetrics.spacingLG)
+        .accessibilityIdentifier("threadDetail.headerDetails.\(email.id)")
+    }
+
+    private func detailRow(label: String, value: String) -> some View {
+        HStack(alignment: .top, spacing: DesignMetrics.spacingSM) {
+            Text(label)
+                .font(Typography.messageHeaderLabel)
+                .foregroundStyle(ThemePalette.textTertiary)
+                .frame(width: 56, alignment: .trailing)
+
+            Text(value)
+                .font(Typography.messageHeaderValue)
+                .foregroundStyle(ThemePalette.textPrimary)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    // MARK: - Tracker Blocked Pill & Popover
+
+    private func trackerPillRow(count: Int, domains: [String]) -> some View {
+        HStack(spacing: DesignMetrics.spacingSM) {
+            TrackerBlockedPillView(
+                blockedCount: count,
+                accessibilityIdentifier: "threadDetail.trackerPill.\(email.id)"
+            ) {
+                showTrackerPopover = true
+            }
+            .popover(isPresented: $showTrackerPopover, arrowEdge: .top) {
+                VStack(alignment: .leading, spacing: DesignMetrics.spacingMD) {
+                    HStack(spacing: DesignMetrics.spacingSM) {
+                        Image(systemName: "shield.lefthalf.filled.badge.checkmark")
+                            .font(.headline)
+                            .foregroundStyle(ThemePalette.trackerPillText)
+                        Text(TrackerBlockedPillView.formattedLabel(for: count))
+                            .font(Typography.messageHeaderTitle)
+                            .foregroundStyle(ThemePalette.textPrimary)
+                    }
+
+                    Text("Fastermail stripped tracking pixels before loading this message so the sender cannot see when you opened it.")
+                        .font(Typography.messageHeaderValue)
+                        .foregroundStyle(ThemePalette.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if !domains.isEmpty {
+                        VStack(alignment: .leading, spacing: DesignMetrics.spacingXS) {
+                            Text("BLOCKED DOMAINS")
+                                .font(Typography.sectionHeader)
+                                .foregroundStyle(ThemePalette.textTertiary)
+
+                            ForEach(domains, id: \.self) { domain in
+                                HStack(spacing: DesignMetrics.spacingSM) {
+                                    Image(systemName: "nosign")
+                                        .font(.caption2)
+                                        .foregroundStyle(ThemePalette.destructive)
+                                    Text(domain)
+                                        .font(Typography.monoCaption)
+                                        .foregroundStyle(ThemePalette.textPrimary)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, DesignMetrics.spacingLG)
+                .padding(.vertical, DesignMetrics.spacingLG + 2)
+                .frame(minWidth: 260, maxWidth: 320, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .background(ThemePalette.backgroundElevated)
+                .presentationCompactAdaptation(.popover)
+                .accessibilityIdentifier("threadDetail.trackerPopover.\(email.id)")
+            }
+
+            Spacer(minLength: 0)
+        }
+    }
+
+    // MARK: - Body Section (Pre-Warmed Pooled WKWebView)
+
+    private var bodySection: some View {
+        VStack(alignment: .leading, spacing: DesignMetrics.spacingSM) {
+            if let payload = renderedPayload {
+                let webView = MessageBodyWebView(
+                    emailId: email.id,
+                    html: payload.rendered.html,
+                    inlineParts: email.allInlineCIDParts,
+                    forceLightMode: forceLightMode,
+                    webViewPool: environment.webViewPool,
+                    attachmentCache: environment.attachmentCache,
+                    syncEngine: environment.syncEngine,
+                    dynamicHeight: $webViewHeight,
+                    onLinkActivated: { url in
+                        handleLinkTap(url, anchorTexts: payload.anchorTexts)
+                    }
+                )
+                .frame(height: webViewHeight)
+                .accessibilityIdentifier("threadDetail.webView.\(email.id)")
+
+                if colorScheme == .dark && forceLightMode {
+                    webView
+                        .padding(DesignMetrics.spacingMD)
+                        .background(
+                            RoundedRectangle(cornerRadius: DesignMetrics.radiusSM, style: .continuous)
+                                .fill(ThemePalette.Tokens.backgroundElevated.color(for: .light))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: DesignMetrics.radiusSM, style: .continuous)
+                                .strokeBorder(ThemePalette.borderSubtle, lineWidth: DesignMetrics.hairlineWidth)
+                        )
+                } else {
+                    webView
+                }
+
+                if payload.hasQuotedText {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showQuotedText.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: DesignMetrics.spacingXS) {
+                            Image(systemName: "ellipsis")
+                                .font(.caption.weight(.bold))
+                            if showQuotedText {
+                                Text("Hide quoted")
+                                    .font(Typography.labelPill)
+                            }
+                        }
+                        .foregroundStyle(ThemePalette.textSecondary)
+                        .padding(.horizontal, DesignMetrics.spacingMD)
+                        .padding(.vertical, DesignMetrics.spacingXS + 1)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(ThemePalette.backgroundSecondary)
+                        )
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(ThemePalette.borderSubtle, lineWidth: DesignMetrics.hairlineWidth)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(showQuotedText ? "Hide quoted text" : "Show quoted text")
+                    .accessibilityIdentifier("threadDetail.quotedTextToggle.\(email.id)")
+                }
+            } else {
+                VStack(alignment: .leading, spacing: DesignMetrics.spacingSM) {
+                    Text(email.textBody ?? email.preview)
+                        .font(.body)
+                        .foregroundStyle(ThemePalette.textPrimary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    if isLoadingBody {
+                        HStack(spacing: DesignMetrics.spacingSM) {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(ThemePalette.accent)
+                            Text("Loading full message…")
+                                .font(Typography.messageHeaderValue)
+                                .foregroundStyle(ThemePalette.textTertiary)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, DesignMetrics.spacingLG)
+    }
+
+    // MARK: - Attachment Strip
+
+    private var attachmentStrip: some View {
+        VStack(alignment: .leading, spacing: DesignMetrics.spacingXS) {
+            Text(visibleAttachments.count == 1 ? "1 ATTACHMENT" : "\(visibleAttachments.count) ATTACHMENTS")
+                .font(Typography.sectionHeader)
+                .foregroundStyle(ThemePalette.textTertiary)
+                .padding(.horizontal, DesignMetrics.spacingLG)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: DesignMetrics.spacingSM) {
+                    ForEach(visibleAttachments, id: \.blobId) { attachment in
+                        let displayName = attachment.name ?? "Attachment"
+                        let isCached = environment.attachmentCache.contains(blobId: attachment.blobId)
+                        AttachmentChipView(
+                            filename: displayName,
+                            byteCount: attachment.size,
+                            mimeType: attachment.type,
+                            downloadState: isCached ? .downloaded : .idle,
+                            accessibilityIdentifier: "threadDetail.attachment.\(attachment.blobId)"
+                        ) {
+                            let localURL = environment.attachmentCache.url(forBlobId: attachment.blobId)
+                            router.presentAttachment(
+                                AttachmentPresentation(
+                                    blobId: attachment.blobId,
+                                    filename: displayName,
+                                    mimeType: attachment.type,
+                                    size: attachment.size,
+                                    localURL: localURL
+                                )
+                            )
+                        }
+                    }
+                }
+                .padding(.horizontal, DesignMetrics.spacingLG)
+            }
+        }
+    }
+
+    // MARK: - Per-Message Quick Actions
+
+    private var perMessageActionBar: some View {
+        HStack(spacing: DesignMetrics.spacingSM) {
+            quickActionButton(
+                title: "Reply",
+                systemImage: "arrowshape.turn.up.left",
+                id: "threadDetail.message.\(email.id).reply",
+                action: onReply
+            )
+
+            if hasMultipleRecipients {
+                quickActionButton(
+                    title: "Reply All",
+                    systemImage: "arrowshape.turn.up.left.2",
+                    id: "threadDetail.message.\(email.id).replyAll",
+                    action: onReplyAll
+                )
+            }
+
+            quickActionButton(
+                title: "Forward",
+                systemImage: "arrowshape.turn.up.right",
+                id: "threadDetail.message.\(email.id).forward",
+                action: onForward
+            )
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, DesignMetrics.spacingLG)
+        .padding(.top, DesignMetrics.spacingXS)
+    }
+
+    private func quickActionButton(
+        title: String,
+        systemImage: String,
+        id: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: DesignMetrics.spacingXS) {
+                Image(systemName: systemImage)
+                    .font(.caption.weight(.medium))
+                Text(title)
+                    .font(Typography.messageHeaderLabel)
+            }
+            .foregroundStyle(ThemePalette.textSecondary)
+            .padding(.horizontal, DesignMetrics.spacingMD)
+            .padding(.vertical, DesignMetrics.spacingXS + 3)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(ThemePalette.backgroundSecondary)
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(ThemePalette.borderSubtle, lineWidth: DesignMetrics.hairlineWidth)
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(id)
+    }
+
+    // MARK: - Avatar
+
+    private func avatarCircle(size: CGFloat) -> some View {
+        ZStack {
+            Circle()
+                .fill(senderColor.background.color)
+                .overlay(
+                    Circle()
+                        .strokeBorder(senderColor.border.color, lineWidth: DesignMetrics.hairlineWidth)
+                )
+
+            Text(email.senderInitials)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(senderColor.foreground.color)
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+
+    // MARK: - Off-Main-Thread Rendering & Link Handling
+
+    private func renderBodyOffMainThread() async {
+        let rewriter = ThreadProxyFactory.makeRewriter(environment: environment)
+        let input = EmailRenderInput(
+            htmlBody: email.htmlBody,
+            textBody: email.textBody,
+            preview: email.preview,
+            isDarkMode: colorScheme == .dark,
+            forceLightMode: forceLightMode,
+            showQuotedText: showQuotedText,
+            trackerBlockingEnabled: environment.settings.trackerBlockingEnabled,
+            loadRemoteImages: environment.settings.loadRemoteImagesAutomatically,
+            imageProxyRewriter: rewriter
+        )
+
+        let payload = await Task.detached(priority: .userInitiated) {
+            EmailBodyDocumentBuilder.render(input)
+        }.value
+
+        guard !Task.isCancelled else { return }
+        renderedPayload = payload
+    }
+
+    private func handleLinkTap(_ url: URL, anchorTexts: [String: [String]]) {
+        guard let scheme = url.scheme?.lowercased() else { return }
+
+        if scheme == "mailto" {
+            _ = router.handleURL(url)
+            return
+        }
+
+        if scheme == "tel" {
+            UIApplication.shared.open(url)
+            return
+        }
+
+        if scheme == "http" || scheme == "https" {
+            if let warning = LinkPhishingInspector.inspect(url: url, anchorTextMap: anchorTexts) {
+                onSuspiciousLink(warning)
+            } else {
+                UIApplication.shared.open(url)
+            }
+        }
+    }
+}
