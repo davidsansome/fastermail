@@ -1,0 +1,438 @@
+import Foundation
+
+/// Provides the `Authorization` header value (e.g., `"Bearer <token>"`) for JMAP HTTP requests.
+public protocol JMAPAuthProvider: Sendable {
+    func authorizationHeaderValue() async throws -> String
+}
+
+/// Static Bearer token authentication provider.
+public struct BearerTokenAuthProvider: JMAPAuthProvider {
+    public let token: String
+
+    public init(token: String) {
+        self.token = token
+    }
+
+    public func authorizationHeaderValue() async throws -> String {
+        "Bearer \(token)"
+    }
+}
+
+/// Closure-backed authentication provider (for OAuth token refresh or Keychain-backed tokens).
+public struct ClosureAuthProvider: JMAPAuthProvider {
+    private let provider: @Sendable () async throws -> String
+
+    public init(_ provider: @escaping @Sendable () async throws -> String) {
+        self.provider = provider
+    }
+
+    public func authorizationHeaderValue() async throws -> String {
+        try await provider()
+    }
+}
+
+/// Configuration for `JMAPClient`.
+public struct JMAPClientConfiguration: Sendable, Equatable {
+    public static let defaultFastmailSessionURL = URL(string: "https://api.fastmail.com/.well-known/jmap")!
+
+    public let sessionURL: URL
+    public let userAgent: String
+    public let requestTimeout: TimeInterval
+
+    public init(
+        sessionURL: URL = defaultFastmailSessionURL,
+        userAgent: String = "Fastermail-JMAPClient/1.0",
+        requestTimeout: TimeInterval = 30
+    ) {
+        self.sessionURL = sessionURL
+        self.userAgent = userAgent
+        self.requestTimeout = requestTimeout
+    }
+
+    /// Creates a configuration targeting `<baseURL>/.well-known/jmap`.
+    public init(
+        baseURL: URL,
+        userAgent: String = "Fastermail-JMAPClient/1.0",
+        requestTimeout: TimeInterval = 30
+    ) {
+        let wellKnown = baseURL.appendingPathComponent(".well-known").appendingPathComponent("jmap")
+        self.init(sessionURL: wellKnown, userAgent: userAgent, requestTimeout: requestTimeout)
+    }
+}
+
+/// Pure Swift 6 actor implementing the JMAP HTTP client (RFC 8620, 8621, 9610).
+public actor JMAPClient {
+    public let configuration: JMAPClientConfiguration
+    public let authProvider: any JMAPAuthProvider
+    public let urlSession: URLSession
+
+    private var cachedSession: JMAPSession?
+    private var inFlightDiscovery: Task<JMAPSession, Error>?
+
+    public init(
+        configuration: JMAPClientConfiguration = JMAPClientConfiguration(),
+        authProvider: any JMAPAuthProvider,
+        urlSession: URLSession = .shared
+    ) {
+        self.configuration = configuration
+        self.authProvider = authProvider
+        self.urlSession = urlSession
+    }
+
+    public init(
+        sessionURL: URL = JMAPClientConfiguration.defaultFastmailSessionURL,
+        bearerToken: String,
+        urlSession: URLSession = .shared
+    ) {
+        self.init(
+            configuration: JMAPClientConfiguration(sessionURL: sessionURL),
+            authProvider: BearerTokenAuthProvider(token: bearerToken),
+            urlSession: urlSession
+        )
+    }
+
+    // MARK: - Session Discovery
+
+    /// Returns the cached session if available.
+    public func currentSession() -> JMAPSession? {
+        cachedSession
+    }
+
+    /// Injects a pre-loaded `JMAPSession` (useful for restoring persisted session state or testing).
+    public func setSession(_ session: JMAPSession) {
+        cachedSession = session
+        inFlightDiscovery?.cancel()
+        inFlightDiscovery = nil
+    }
+
+    /// Clears the cached session so the next call triggers fresh session discovery.
+    public func invalidateSession() {
+        cachedSession = nil
+        inFlightDiscovery?.cancel()
+        inFlightDiscovery = nil
+    }
+
+    /// Discovers the JMAP session via `GET /.well-known/jmap` (or configured custom session URL).
+    /// Concurrent callers share a single in-flight discovery request.
+    @discardableResult
+    public func discoverSession(forceRefresh: Bool = false) async throws -> JMAPSession {
+        if !forceRefresh, let cachedSession {
+            return cachedSession
+        }
+
+        if !forceRefresh, let existing = inFlightDiscovery {
+            return try await existing.value
+        }
+
+        let task = Task<JMAPSession, Error> {
+            try await self.fetchSessionFromNetwork()
+        }
+        inFlightDiscovery = task
+
+        do {
+            let session = try await task.value
+            self.cachedSession = session
+            self.inFlightDiscovery = nil
+            return session
+        } catch {
+            self.inFlightDiscovery = nil
+            throw error
+        }
+    }
+
+    private func fetchSessionFromNetwork() async throws -> JMAPSession {
+        var urlRequest = URLRequest(url: configuration.sessionURL)
+        urlRequest.httpMethod = "GET"
+        urlRequest.timeoutInterval = configuration.requestTimeout
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Accept")
+        urlRequest.setValue(configuration.userAgent, forHTTPHeaderField: "User-Agent")
+        urlRequest.setValue(try await authProvider.authorizationHeaderValue(), forHTTPHeaderField: "Authorization")
+
+        let (data, httpResponse) = try await performDataRequest(urlRequest)
+        try validateHTTPResponse(httpResponse, data: data)
+
+        do {
+            return try JMAPCoding.makeDecoder().decode(JMAPSession.self, from: data)
+        } catch {
+            throw JMAPError.codingError("Failed to decode JMAPSession: \(error)")
+        }
+    }
+
+    /// Resolves an account ID, defaulting to the primary account for `capability`.
+    public func resolveAccountId(_ accountId: String?, for capability: String) async throws -> String {
+        if let accountId {
+            return accountId
+        }
+        let session = try await discoverSession()
+        guard let primary = session.primaryAccountId(for: capability) else {
+            throw JMAPError.missingAccount(capability: capability)
+        }
+        return primary
+    }
+
+    // MARK: - Request Execution
+
+    /// Executes a `JMAPRequest`, automatically splitting into multiple HTTP requests if `methodCalls.count > maxCallsInRequest`.
+    public func execute(_ request: JMAPRequest) async throws -> JMAPResponse {
+        let session = try await discoverSession()
+        guard let apiURL = session.apiURL else {
+            throw JMAPError.invalidRequest("Session apiUrl is not a valid URL: \(session.apiUrl)")
+        }
+
+        let chunks = try JMAPRequestChunker.chunk(
+            request: request,
+            maxCallsInRequest: session.maxCallsInRequest
+        )
+
+        var mergedResponses: [InvocationResponse] = []
+        var mergedCreatedIds: [String: String] = request.createdIds ?? [:]
+        var latestSessionState = session.state
+        var sessionStateDrifted = false
+
+        for chunk in chunks {
+            let chunkWithCreatedIds = JMAPRequest(
+                using: chunk.using,
+                methodCalls: chunk.methodCalls,
+                createdIds: mergedCreatedIds.isEmpty ? nil : mergedCreatedIds
+            )
+            let singleResponse = try await sendSingleHTTPRequest(
+                chunkWithCreatedIds,
+                to: apiURL,
+                maxSizeRequest: session.maxSizeRequest
+            )
+            mergedResponses.append(contentsOf: singleResponse.methodResponses)
+            if let created = singleResponse.createdIds {
+                mergedCreatedIds.merge(created) { _, new in new }
+            }
+            latestSessionState = singleResponse.sessionState
+            if singleResponse.sessionState != session.state {
+                sessionStateDrifted = true
+            }
+        }
+
+        // RFC 8620 §3.4: invalidate cached session if server reports a changed sessionState.
+        if sessionStateDrifted, cachedSession?.state == session.state {
+            cachedSession = nil
+        }
+
+        return JMAPResponse(
+            methodResponses: mergedResponses,
+            createdIds: mergedCreatedIds.isEmpty ? nil : mergedCreatedIds,
+            sessionState: latestSessionState
+        )
+    }
+
+    /// Builds and executes a batched JMAP request using `JMAPRequestBuilder`.
+    public func executeBatch(
+        using capabilities: [String] = [JMAPCapability.core],
+        _ build: (inout JMAPRequestBuilder) throws -> Void
+    ) async throws -> JMAPResponse {
+        var builder = JMAPRequestBuilder(using: capabilities)
+        try build(&builder)
+        return try await execute(builder.build())
+    }
+
+    /// Executes a single typed JMAP method invocation and decodes its typed response.
+    public func executeSingle<Args: Encodable, Result: Decodable>(
+        method: String,
+        arguments: Args,
+        using capabilities: [String] = [JMAPCapability.core]
+    ) async throws -> Result {
+        var builder = JMAPRequestBuilder(using: capabilities)
+        let callId = try builder.add(method: method, arguments: arguments)
+        let response = try await execute(builder.build())
+        return try response.decodeResponse(Result.self, forCallId: callId, expectedMethod: method)
+    }
+
+    /// Executes a `/get` method with automatic chunking respecting `session.maxObjectsInGet` and `session.maxCallsInRequest`.
+    public func executeChunkedGet<Item: Decodable & Sendable>(
+        method: String,
+        accountId: String?,
+        ids: [String]?,
+        properties: [String]? = nil,
+        extraArguments: [String: JSONValue] = [:],
+        using capabilities: [String]
+    ) async throws -> GetResponse<Item> {
+        let session = try await discoverSession()
+
+        func makeArguments(for chunkIds: [String]?) -> [String: JSONValue] {
+            var args = extraArguments
+            if let accountId {
+                args["accountId"] = .string(accountId)
+            }
+            if let chunkIds {
+                args["ids"] = .array(chunkIds.map { .string($0) })
+            }
+            if let properties {
+                args["properties"] = .array(properties.map { .string($0) })
+            }
+            return args
+        }
+
+        guard let ids else {
+            var builder = JMAPRequestBuilder(using: capabilities)
+            let callId = builder.addRaw(method: method, arguments: makeArguments(for: nil))
+            let response = try await execute(builder.build())
+            return try response.decodeResponse(GetResponse<Item>.self, forCallId: callId, expectedMethod: method)
+        }
+
+        let idChunks = JMAPRequestChunker.chunkIDs(ids, maxObjectsInGet: session.maxObjectsInGet)
+        var builder = JMAPRequestBuilder(using: capabilities)
+        var callIds: [String] = []
+        callIds.reserveCapacity(idChunks.count)
+
+        for idChunk in idChunks {
+            let callId = builder.addRaw(method: method, arguments: makeArguments(for: idChunk))
+            callIds.append(callId)
+        }
+
+        let response = try await execute(builder.build())
+
+        var mergedList: [Item] = []
+        var mergedNotFound: [String] = []
+        var resolvedAccountId = accountId
+        var earliestState: String?
+        var distinctStates = Set<String>()
+
+        for callId in callIds {
+            let part: GetResponse<Item> = try response.decodeResponse(
+                GetResponse<Item>.self,
+                forCallId: callId,
+                expectedMethod: method
+            )
+            resolvedAccountId = part.accountId ?? resolvedAccountId
+            if !part.state.isEmpty {
+                if earliestState == nil {
+                    earliestState = part.state
+                }
+                distinctStates.insert(part.state)
+            }
+            mergedList.append(contentsOf: part.list)
+            mergedNotFound.append(contentsOf: part.notFound)
+        }
+
+        return GetResponse(
+            accountId: resolvedAccountId,
+            state: earliestState ?? "",
+            list: mergedList,
+            notFound: mergedNotFound,
+            isStateConsistent: distinctStates.count <= 1
+        )
+    }
+
+    // MARK: - Internal HTTP Helpers
+
+    private func sendSingleHTTPRequest(
+        _ request: JMAPRequest,
+        to apiURL: URL,
+        maxSizeRequest: Int64
+    ) async throws -> JMAPResponse {
+        let bodyData: Data
+        do {
+            bodyData = try JMAPCoding.makeEncoder().encode(request)
+        } catch {
+            throw JMAPError.codingError("Failed to encode JMAPRequest: \(error)")
+        }
+
+        if maxSizeRequest > 0, Int64(bodyData.count) > maxSizeRequest {
+            throw JMAPError.methodError(
+                JMAPMethodError(
+                    type: .requestTooLarge,
+                    description: "Serialized request size \(bodyData.count) bytes exceeds maxSizeRequest \(maxSizeRequest)"
+                )
+            )
+        }
+
+        var urlRequest = URLRequest(url: apiURL)
+        urlRequest.httpMethod = "POST"
+        urlRequest.timeoutInterval = configuration.requestTimeout
+        urlRequest.httpBody = bodyData
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Accept")
+        urlRequest.setValue(configuration.userAgent, forHTTPHeaderField: "User-Agent")
+        urlRequest.setValue(try await authProvider.authorizationHeaderValue(), forHTTPHeaderField: "Authorization")
+
+        let (data, httpResponse) = try await performDataRequest(urlRequest)
+        try validateHTTPResponse(httpResponse, data: data)
+
+        do {
+            return try JMAPCoding.makeDecoder().decode(JMAPResponse.self, from: data)
+        } catch {
+            throw JMAPError.codingError("Failed to decode JMAPResponse: \(error)")
+        }
+    }
+
+    func performDataRequest(_ urlRequest: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await urlSession.data(for: urlRequest)
+        } catch {
+            throw JMAPError.transportError(error.localizedDescription)
+        }
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw JMAPError.transportError("Non-HTTP response received")
+        }
+        return (data, httpResponse)
+    }
+
+    func validateHTTPResponse(_ response: HTTPURLResponse, data: Data) throws {
+        let status = response.statusCode
+        guard !(200..<300).contains(status) else { return }
+
+        if status == 401 {
+            let body = String(data: data, encoding: .utf8)
+            throw JMAPError.unauthorized(message: body?.isEmpty == false ? body : nil)
+        }
+
+        if status == 429 {
+            let retryAfter = RetryAfterParser.parse(response.value(forHTTPHeaderField: "Retry-After"))
+            throw JMAPError.rateLimited(retryAfter: retryAfter)
+        }
+
+        if status == 413 {
+            if let problem = try? JMAPCoding.makeDecoder().decode(JMAPProblemDetails.self, from: data) {
+                throw JMAPError.requestProblem(problem)
+            }
+            throw JMAPError.methodError(JMAPMethodError(type: .requestTooLarge, description: "HTTP 413 Payload Too Large"))
+        }
+
+        if let problem = try? JMAPCoding.makeDecoder().decode(JMAPProblemDetails.self, from: data) {
+            throw JMAPError.requestProblem(problem)
+        }
+
+        let body = String(data: data, encoding: .utf8)
+        throw JMAPError.httpStatus(code: status, body: body?.isEmpty == false ? body : nil)
+    }
+
+    /// Creates a `JMAPBlobTransfer` bound to this client's auth provider, session, and `URLSession`.
+    public func blobTransfer() async throws -> JMAPBlobTransfer {
+        let session = try await discoverSession()
+        return JMAPBlobTransfer(
+            session: session,
+            authProvider: authProvider,
+            urlSession: urlSession,
+            userAgent: configuration.userAgent
+        )
+    }
+
+    /// Creates a `JMAPEventSource` bound to this client's auth provider, session, and `URLSession`.
+    public func eventSource(
+        types: [String] = ["*"],
+        closeAfter: JMAPEventSource.CloseAfter = .no,
+        pingInterval: Int = 60,
+        reconnectPolicy: JMAPEventSource.ReconnectPolicy = .default
+    ) async throws -> JMAPEventSource {
+        let session = try await discoverSession()
+        return JMAPEventSource(
+            eventSourceUrlTemplate: session.eventSourceUrl,
+            authProvider: authProvider,
+            urlSession: urlSession,
+            types: types,
+            closeAfter: closeAfter,
+            pingInterval: pingInterval,
+            reconnectPolicy: reconnectPolicy,
+            userAgent: configuration.userAgent
+        )
+    }
+}
