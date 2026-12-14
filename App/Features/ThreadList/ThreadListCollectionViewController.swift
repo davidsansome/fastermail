@@ -1,0 +1,404 @@
+import DesignSystem
+import SwiftUI
+import UIKit
+
+/// Callbacks bridged from the 120Hz UIKit `UICollectionView` back to `ThreadListView`.
+@MainActor
+struct ThreadListCollectionCallbacks {
+    let onSelectThread: (String) -> Void
+    let onToggleMultiSelect: (String) -> Void
+    let onSwipeAction: (SwipeAction, ThreadRowModel) -> Void
+    let onPullToRefresh: (@escaping @MainActor () -> Void) -> Void
+    let onReachBottom: () -> Void
+}
+
+/// Pure UIKit 120Hz `UICollectionView` controller using `UICollectionLayoutListConfiguration`
+/// + `UICollectionViewDiffableDataSource` with sticky Pinned section headers and configurable swipes.
+final class ThreadListCollectionViewController: UIViewController, UICollectionViewDelegate {
+    private var collectionView: UICollectionView!
+    private var dataSource: UICollectionViewDiffableDataSource<ThreadListSection, String>!
+    private let refreshControl = UIRefreshControl()
+
+    private var callbacks: ThreadListCollectionCallbacks?
+    private var rowModelsById: [String: ThreadRowModel] = [:]
+    private var pinnedIds: [String] = []
+    private var regularIds: [String] = []
+    private var activeThreadId: String?
+    private var isMultiSelectMode: Bool = false
+    private var selectedThreadIds: Set<String> = []
+    private var swipeConfig = ThreadListSwipeConfig(
+        leading: .toggleRead,
+        trailingPrimary: .archive,
+        trailingSecondary: .delete,
+        isTrashOrJunk: false
+    )
+    private var hasNotifiedBottomForCurrentCount: Int = -1
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = ThemePalette.UIKit.backgroundPrimary
+        configureCollectionView()
+        configureDataSource()
+    }
+
+    private func configureCollectionView() {
+        let layout = UICollectionViewCompositionalLayout { [weak self] sectionIndex, layoutEnvironment in
+            guard let self else {
+                let fallback = UICollectionLayoutListConfiguration(appearance: .plain)
+                return NSCollectionLayoutSection.list(using: fallback, layoutEnvironment: layoutEnvironment)
+            }
+
+            let hasPinned = !self.pinnedIds.isEmpty
+            var listConfig = UICollectionLayoutListConfiguration(appearance: .plain)
+            listConfig.backgroundColor = ThemePalette.UIKit.backgroundPrimary
+            listConfig.showsSeparators = true
+            listConfig.headerMode = hasPinned ? .supplementary : .none
+            listConfig.headerTopPadding = 0
+            listConfig.itemSeparatorHandler = { [weak self] _, separatorConfig in
+                var updated = separatorConfig
+                updated.color = ThemePalette.UIKit.separator
+                let leadingInset: CGFloat = (self?.isMultiSelectMode ?? false) ? 60 : 34
+                updated.topSeparatorVisibility = .hidden
+                updated.bottomSeparatorInsets = NSDirectionalEdgeInsets(
+                    top: 0,
+                    leading: leadingInset,
+                    bottom: 0,
+                    trailing: 0
+                )
+                return updated
+            }
+
+            listConfig.leadingSwipeActionsConfigurationProvider = { [weak self] indexPath in
+                self?.makeLeadingSwipeConfiguration(for: indexPath)
+            }
+
+            listConfig.trailingSwipeActionsConfigurationProvider = { [weak self] indexPath in
+                self?.makeTrailingSwipeConfiguration(for: indexPath)
+            }
+
+            let section = NSCollectionLayoutSection.list(using: listConfig, layoutEnvironment: layoutEnvironment)
+            // Keep Pinned / Messages section headers sticky while scrolling!
+            if hasPinned {
+                for item in section.boundarySupplementaryItems
+                where item.elementKind == UICollectionView.elementKindSectionHeader {
+                    item.pinToVisibleBounds = true
+                }
+            }
+            return section
+        }
+
+        collectionView = UICollectionView(frame: view.bounds, collectionViewLayout: layout)
+        collectionView.translatesAutoresizingMaskIntoConstraints = false
+        collectionView.backgroundColor = ThemePalette.UIKit.backgroundPrimary
+        collectionView.delegate = self
+        collectionView.alwaysBounceVertical = true
+        collectionView.keyboardDismissMode = .onDrag
+        collectionView.accessibilityIdentifier = "threadList.collectionView"
+
+        refreshControl.tintColor = ThemePalette.UIKit.accent
+        refreshControl.addTarget(self, action: #selector(handlePullToRefresh), for: .valueChanged)
+        collectionView.refreshControl = refreshControl
+
+        view.addSubview(collectionView)
+        NSLayoutConstraint.activate([
+            collectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            collectionView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            collectionView.topAnchor.constraint(equalTo: view.topAnchor),
+            collectionView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+        ])
+    }
+
+    private func configureDataSource() {
+        let cellRegistration = UICollectionView.CellRegistration<ThreadListCell, String> { [weak self] cell, _, threadId in
+            guard let self, let model = self.rowModelsById[threadId] else { return }
+            cell.configure(
+                with: model,
+                isActiveThread: !self.isMultiSelectMode && self.activeThreadId == threadId,
+                isMultiSelectMode: self.isMultiSelectMode,
+                isMultiSelected: self.isMultiSelectMode && self.selectedThreadIds.contains(threadId)
+            )
+        }
+
+        let headerRegistration = UICollectionView.SupplementaryRegistration<ThreadSectionHeaderView>(
+            elementKind: UICollectionView.elementKindSectionHeader
+        ) { [weak self] headerView, _, indexPath in
+            guard let self else { return }
+            let sections = self.dataSource.snapshot().sectionIdentifiers
+            guard indexPath.section < sections.count else { return }
+            let section = sections[indexPath.section]
+            let count = section == .pinned ? self.pinnedIds.count : self.regularIds.count
+            headerView.configure(section: section, count: count)
+        }
+
+        dataSource = UICollectionViewDiffableDataSource<ThreadListSection, String>(
+            collectionView: collectionView
+        ) { collectionView, indexPath, threadId in
+            collectionView.dequeueConfiguredReusableCell(
+                using: cellRegistration,
+                for: indexPath,
+                item: threadId
+            )
+        }
+
+        dataSource.supplementaryViewProvider = { collectionView, _, indexPath in
+            collectionView.dequeueConfiguredReusableSupplementary(
+                using: headerRegistration,
+                for: indexPath
+            )
+        }
+    }
+
+    // MARK: - Snapshot Updates
+
+    func applyState(
+        pinned: [ThreadRowModel],
+        regular: [ThreadRowModel],
+        activeThreadId: String?,
+        isMultiSelectMode: Bool,
+        selectedThreadIds: Set<String>,
+        swipeConfig: ThreadListSwipeConfig,
+        callbacks: ThreadListCollectionCallbacks
+    ) {
+        self.callbacks = callbacks
+
+        let previousModels = self.rowModelsById
+        let previousActive = self.activeThreadId
+        let previousMultiMode = self.isMultiSelectMode
+        let previousSelected = self.selectedThreadIds
+        let previousHadPinned = !self.pinnedIds.isEmpty
+        let nextHadPinned = !pinned.isEmpty
+
+        var nextMap: [String: ThreadRowModel] = [:]
+        nextMap.reserveCapacity(pinned.count + regular.count)
+        var nextPinnedIds: [String] = []
+        nextPinnedIds.reserveCapacity(pinned.count)
+        var nextRegularIds: [String] = []
+        nextRegularIds.reserveCapacity(regular.count)
+
+        for row in pinned {
+            if nextMap[row.threadId] == nil {
+                nextMap[row.threadId] = row
+                nextPinnedIds.append(row.threadId)
+            }
+        }
+        for row in regular {
+            if nextMap[row.threadId] == nil {
+                nextMap[row.threadId] = row
+                nextRegularIds.append(row.threadId)
+            }
+        }
+
+        let totalChanged = (nextPinnedIds.count + nextRegularIds.count) != (self.pinnedIds.count + self.regularIds.count)
+        if totalChanged {
+            hasNotifiedBottomForCurrentCount = -1
+        }
+
+        self.rowModelsById = nextMap
+        self.pinnedIds = nextPinnedIds
+        self.regularIds = nextRegularIds
+        self.activeThreadId = activeThreadId
+        self.isMultiSelectMode = isMultiSelectMode
+        self.selectedThreadIds = selectedThreadIds
+        self.swipeConfig = swipeConfig
+
+        guard dataSource != nil else { return }
+
+        let oldSnapshot = dataSource.snapshot()
+        let oldSet = Set(oldSnapshot.itemIdentifiers)
+
+        var newSnapshot = NSDiffableDataSourceSnapshot<ThreadListSection, String>()
+        if !nextPinnedIds.isEmpty {
+            newSnapshot.appendSections([.pinned])
+            newSnapshot.appendItems(nextPinnedIds, toSection: .pinned)
+        }
+        if !nextRegularIds.isEmpty {
+            newSnapshot.appendSections([.messages])
+            newSnapshot.appendItems(nextRegularIds, toSection: .messages)
+        }
+
+        // Determine which existing items need in-place reconfiguration (zero cell teardown!).
+        var itemsToReconfigure: [String] = []
+        for id in newSnapshot.itemIdentifiers where oldSet.contains(id) {
+            if previousMultiMode != isMultiSelectMode {
+                itemsToReconfigure.append(id)
+                continue
+            }
+            if previousModels[id] != nextMap[id] {
+                itemsToReconfigure.append(id)
+                continue
+            }
+            if id == previousActive || id == activeThreadId {
+                if previousActive != activeThreadId {
+                    itemsToReconfigure.append(id)
+                    continue
+                }
+            }
+            if previousSelected.contains(id) != selectedThreadIds.contains(id) {
+                itemsToReconfigure.append(id)
+                continue
+            }
+        }
+
+        if !itemsToReconfigure.isEmpty {
+            newSnapshot.reconfigureItems(itemsToReconfigure)
+        }
+
+        let animate = !oldSet.isEmpty && UIView.areAnimationsEnabled && previousHadPinned == nextHadPinned
+        dataSource.apply(newSnapshot, animatingDifferences: animate)
+
+        // If header visibility or multi-select separator inset toggled, invalidate layout cleanly.
+        if previousHadPinned != nextHadPinned || previousMultiMode != isMultiSelectMode {
+            collectionView.collectionViewLayout.invalidateLayout()
+        }
+    }
+
+    // MARK: - Actions & Delegate
+
+    @objc private func handlePullToRefresh() {
+        guard let callbacks else {
+            refreshControl.endRefreshing()
+            return
+        }
+        callbacks.onPullToRefresh { [weak self] in
+            self?.refreshControl.endRefreshing()
+        }
+    }
+
+    func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
+        collectionView.deselectItem(at: indexPath, animated: false)
+        guard let threadId = dataSource.itemIdentifier(for: indexPath) else { return }
+        if isMultiSelectMode {
+            callbacks?.onToggleMultiSelect(threadId)
+        } else {
+            callbacks?.onSelectThread(threadId)
+        }
+    }
+
+    func collectionView(
+        _ collectionView: UICollectionView,
+        willDisplay cell: UICollectionViewCell,
+        forItemAt indexPath: IndexPath
+    ) {
+        let total = pinnedIds.count + regularIds.count
+        guard total > 0, hasNotifiedBottomForCurrentCount != total else { return }
+
+        let sections = dataSource.snapshot().sectionIdentifiers
+        guard indexPath.section == sections.count - 1 else { return }
+        let lastSection = sections[indexPath.section]
+        let sectionCount = lastSection == .pinned ? pinnedIds.count : regularIds.count
+        if indexPath.item >= max(0, sectionCount - 8) {
+            hasNotifiedBottomForCurrentCount = total
+            callbacks?.onReachBottom()
+        }
+    }
+
+    // MARK: - Configurable Swipe Actions
+
+    private func makeLeadingSwipeConfiguration(for indexPath: IndexPath) -> UISwipeActionsConfiguration? {
+        guard !isMultiSelectMode,
+              swipeConfig.leading != .none,
+              let threadId = dataSource.itemIdentifier(for: indexPath),
+              let model = rowModelsById[threadId]
+        else { return nil }
+
+        let action = makeContextualAction(for: swipeConfig.leading, model: model)
+        let config = UISwipeActionsConfiguration(actions: [action])
+        config.performsFirstActionWithFullSwipe = swipeConfig.leading != .move
+        return config
+    }
+
+    private func makeTrailingSwipeConfiguration(for indexPath: IndexPath) -> UISwipeActionsConfiguration? {
+        guard !isMultiSelectMode,
+              let threadId = dataSource.itemIdentifier(for: indexPath),
+              let model = rowModelsById[threadId]
+        else { return nil }
+
+        var actions: [UIContextualAction] = []
+        if swipeConfig.trailingPrimary != .none {
+            actions.append(makeContextualAction(for: swipeConfig.trailingPrimary, model: model))
+        }
+        if swipeConfig.trailingSecondary != .none && swipeConfig.trailingSecondary != swipeConfig.trailingPrimary {
+            actions.append(makeContextualAction(for: swipeConfig.trailingSecondary, model: model))
+        }
+        guard !actions.isEmpty else { return nil }
+
+        let config = UISwipeActionsConfiguration(actions: actions)
+        config.performsFirstActionWithFullSwipe = swipeConfig.trailingPrimary != .move
+        return config
+    }
+
+    private func makeContextualAction(for swipeAction: SwipeAction, model: ThreadRowModel) -> UIContextualAction {
+        let style: UIContextualAction.Style = (swipeAction == .delete && swipeConfig.isTrashOrJunk)
+            ? .destructive
+            : .normal
+
+        let title: String
+        let symbolName: String
+        let backgroundColor: UIColor
+
+        switch swipeAction {
+        case .archive:
+            title = "Archive"
+            symbolName = "archivebox.fill"
+            backgroundColor = ThemePalette.UIKit.swipeArchive
+        case .delete:
+            title = swipeConfig.isTrashOrJunk ? "Delete Forever" : "Delete"
+            symbolName = "trash.fill"
+            backgroundColor = ThemePalette.UIKit.swipeDelete
+        case .toggleRead:
+            title = model.isUnread ? "Read" : "Unread"
+            symbolName = model.isUnread ? "envelope.open.fill" : "envelope.badge.fill"
+            backgroundColor = ThemePalette.UIKit.swipeRead
+        case .togglePin:
+            title = model.isPinned ? "Unpin" : "Pin"
+            symbolName = model.isPinned ? "pin.slash.fill" : "pin.fill"
+            backgroundColor = ThemePalette.UIKit.swipePin
+        case .move:
+            title = "Move"
+            symbolName = "folder.fill"
+            backgroundColor = ThemePalette.UIKit.swipeMove
+        case .none:
+            title = ""
+            symbolName = "minus"
+            backgroundColor = ThemePalette.UIKit.backgroundSecondary
+        }
+
+        let action = UIContextualAction(style: style, title: title) { [weak self] _, _, completion in
+            self?.callbacks?.onSwipeAction(swipeAction, model)
+            completion(true)
+        }
+        action.backgroundColor = backgroundColor
+        action.image = UIImage(systemName: symbolName)?.withTintColor(
+            ThemePalette.UIKit.onSwipeAction,
+            renderingMode: .alwaysOriginal
+        )
+        return action
+    }
+}
+
+/// SwiftUI bridge hosting `ThreadListCollectionViewController`.
+struct ThreadListCollectionViewRepresentable: UIViewControllerRepresentable {
+    let pinned: [ThreadRowModel]
+    let regular: [ThreadRowModel]
+    let activeThreadId: String?
+    let isMultiSelectMode: Bool
+    let selectedThreadIds: Set<String>
+    let swipeConfig: ThreadListSwipeConfig
+    let callbacks: ThreadListCollectionCallbacks
+
+    func makeUIViewController(context: Context) -> ThreadListCollectionViewController {
+        ThreadListCollectionViewController()
+    }
+
+    func updateUIViewController(_ uiViewController: ThreadListCollectionViewController, context: Context) {
+        uiViewController.applyState(
+            pinned: pinned,
+            regular: regular,
+            activeThreadId: activeThreadId,
+            isMultiSelectMode: isMultiSelectMode,
+            selectedThreadIds: selectedThreadIds,
+            swipeConfig: swipeConfig,
+            callbacks: callbacks
+        )
+    }
+}

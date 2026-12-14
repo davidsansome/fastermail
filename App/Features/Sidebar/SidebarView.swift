@@ -2,123 +2,581 @@ import DesignSystem
 import GRDB
 import Storage
 import SwiftUI
+import SyncEngine
 
-/// Sidebar feature entry point (stub wired to live SQLite mailboxes for Wave 4 expansion).
+/// Primary navigation sidebar displaying system mailboxes in Fastmail order,
+/// collapsible nested user Labels/Folders with CRUD controls, Smart Views,
+/// Saved Searches, and quick access to Settings & Compose.
 public struct SidebarView: View {
     @Environment(AppEnvironment.self) private var environment
     @Environment(AppRouter.self) private var router
 
-    @State private var mailboxes: [MailboxRecord] = []
+    @State private var snapshot: SidebarSnapshot = .empty
+    @State private var expandedParentIds: Set<String> = []
+    @State private var hasInitializedExpansion = false
+    @State private var editorMode: LabelEditorMode?
+    @State private var pendingDeleteMailbox: MailboxRecord?
+    @State private var localReloadToken: Int = 0
 
     public init() {}
+
+    private var isFolderMode: Bool {
+        environment.settings.mailboxMode == .folders
+    }
+
+    private var userSectionTitle: String {
+        isFolderMode ? "Folders" : "Labels"
+    }
+
+    private var flattenedUserItems: [FlattenedMailboxTreeItem] {
+        SidebarDataLoader.flatten(nodes: snapshot.userMailboxTree, expandedIds: expandedParentIds)
+    }
 
     public var body: some View {
         @Bindable var bindableRouter = router
 
         List(selection: $bindableRouter.selectedDestination) {
-            Section {
-                ForEach(mailboxes, id: \.id) { mailbox in
-                    HStack(spacing: DesignMetrics.spacingSM) {
-                        Image(systemName: iconName(for: mailbox.role))
-                            .foregroundStyle(ThemePalette.accent)
-                            .frame(width: 22)
-                        Text(mailbox.name)
-                            .font(.body)
-                            .foregroundStyle(ThemePalette.textPrimary)
-                        Spacer()
-                        UnreadCountBadgeView(count: mailbox.unreadThreads)
-                    }
-                    .tag(SidebarDestination.mailbox(id: mailbox.id))
-                    .accessibilityIdentifier("sidebar.mailbox.\(mailbox.id)")
-                }
-            } header: {
-                Text("Mailboxes")
-                    .font(Typography.sectionHeader)
-                    .foregroundStyle(ThemePalette.textTertiary)
-            }
-
-            Section {
-                ForEach(SmartView.allCases) { smart in
-                    Label(smart.title, systemImage: smart.systemImage)
-                        .foregroundStyle(ThemePalette.textPrimary)
-                        .tag(SidebarDestination.smartView(smart))
-                        .accessibilityIdentifier("sidebar.smartView.\(smart.rawValue)")
-                }
-
-                Label("Scheduled", systemImage: "clock")
-                    .foregroundStyle(ThemePalette.textPrimary)
-                    .tag(SidebarDestination.scheduled)
-                    .accessibilityIdentifier("sidebar.scheduled")
-            } header: {
-                Text("Smart Views")
-                    .font(Typography.sectionHeader)
-                    .foregroundStyle(ThemePalette.textTertiary)
-            }
+            systemMailboxesSection
+            smartViewsSection
+            userLabelsSection
+            savedSearchesSection
         }
         .listStyle(.sidebar)
         .scrollContentBackground(.hidden)
         .background(ThemePalette.sidebarBackground)
         .navigationTitle(environment.accountDisplayName ?? "Fastermail")
         .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                Button {
-                    router.isSettingsPresented = true
-                } label: {
-                    Image(systemName: "gearshape")
-                }
-                .accessibilityLabel("Settings")
-                .accessibilityIdentifier("sidebar.settingsButton")
-            }
-
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button {
                     router.isSearchPresented = true
                 } label: {
                     Image(systemName: "magnifyingglass")
+                        .foregroundStyle(ThemePalette.textPrimary)
                 }
                 .accessibilityLabel("Search")
                 .accessibilityIdentifier("sidebar.searchButton")
 
                 Button {
-                    router.presentCompose(.new())
+                    editorMode = .create()
                 } label: {
-                    Image(systemName: "square.and.pencil")
+                    Image(systemName: isFolderMode ? "folder.badge.plus" : "tag")
+                        .foregroundStyle(ThemePalette.accent)
                 }
-                .accessibilityLabel("Compose")
-                .accessibilityIdentifier("sidebar.composeButton")
+                .accessibilityLabel(isFolderMode ? "New Folder" : "New Label")
+                .accessibilityIdentifier("sidebar.newLabelButton")
             }
         }
-        .task(id: environment.dbChangeRevision) {
-            loadMailboxes()
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            bottomQuickBar
+        }
+        .sheet(item: $editorMode) { mode in
+            LabelEditorSheet(
+                mode: mode,
+                allUserMailboxes: snapshot.allUserMailboxes,
+                onComplete: {
+                    localReloadToken &+= 1
+                }
+            )
+        }
+        .confirmationDialog(
+            deleteDialogTitle,
+            isPresented: Binding(
+                get: { pendingDeleteMailbox != nil },
+                set: { if !$0 { pendingDeleteMailbox = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let mailbox = pendingDeleteMailbox {
+                Button("Delete \(isFolderMode ? "Folder" : "Label")", role: .destructive) {
+                    Task { await deleteMailbox(mailbox) }
+                }
+                Button("Cancel", role: .cancel) {
+                    pendingDeleteMailbox = nil
+                }
+            }
+        } message: {
+            if let mailbox = pendingDeleteMailbox {
+                Text("Messages in “\(mailbox.name)” will remain in Archive unless removed separately.")
+            }
+        }
+        .task(id: SidebarReloadKey(accountId: environment.accountId, dbRev: environment.dbChangeRevision, localRev: localReloadToken)) {
+            loadSidebar()
         }
         .accessibilityIdentifier("sidebar.root")
     }
 
-    private func loadMailboxes() {
-        guard let accountId = environment.accountId else {
-            mailboxes = []
-            return
-        }
-        let fetched = (try? environment.database.reader.read { db in
-            try MailboxRecord.fetchAll(
-                db,
-                sql: "SELECT * FROM mailboxes WHERE accountId = ? ORDER BY sortOrder ASC, name COLLATE NOCASE ASC",
-                arguments: [accountId]
-            )
-        }) ?? []
-        mailboxes = fetched
+    private struct SidebarReloadKey: Equatable {
+        let accountId: String?
+        let dbRev: Int
+        let localRev: Int
     }
 
-    private func iconName(for role: String?) -> String {
-        switch role?.lowercased() {
-        case StorageConstants.MailboxRole.inbox: return "tray"
-        case StorageConstants.MailboxRole.archive: return "archivebox"
-        case StorageConstants.MailboxRole.drafts: return "doc.text"
-        case StorageConstants.MailboxRole.sent: return "paperplane"
-        case StorageConstants.MailboxRole.junk: return "exclamationmark.octagon"
-        case StorageConstants.MailboxRole.trash: return "trash"
-        case StorageConstants.MailboxRole.scheduled: return "clock"
-        default: return "folder"
+    private var deleteDialogTitle: String {
+        guard let mailbox = pendingDeleteMailbox else { return "Delete?" }
+        return "Delete “\(mailbox.name)”?"
+    }
+
+    // MARK: - Sections
+
+    private var systemMailboxesSection: some View {
+        Section {
+            ForEach(snapshot.systemMailboxes) { item in
+                NavigationLink(value: item.destination) {
+                    HStack(spacing: DesignMetrics.spacingSM) {
+                        Image(systemName: item.systemImage)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(iconTint(for: item.role))
+                            .frame(width: 22, alignment: .center)
+
+                        Text(item.title)
+                            .font(.body)
+                            .foregroundStyle(ThemePalette.textPrimary)
+                            .lineLimit(1)
+
+                        Spacer(minLength: DesignMetrics.spacingSM)
+
+                        if item.badgeCount > 0 {
+                            UnreadCountBadgeView(
+                                count: item.badgeCount,
+                                kind: item.role == .drafts || item.role == .scheduled ? .messageCount : .unread,
+                                accessibilityIdentifier: "\(item.accessibilityID).badge"
+                            )
+                        }
+                    }
+                }
+                .listRowBackground(rowBackground(for: item.destination))
+                .accessibilityIdentifier(item.accessibilityID)
+            }
+        } header: {
+            Text("Mailboxes")
+                .font(Typography.sectionHeader)
+                .foregroundStyle(ThemePalette.textTertiary)
         }
+    }
+
+    private var smartViewsSection: some View {
+        Section {
+            ForEach(snapshot.smartViews) { item in
+                let destination = SidebarDestination.smartView(item.smartView)
+                NavigationLink(value: destination) {
+                    HStack(spacing: DesignMetrics.spacingSM) {
+                        Image(systemName: item.smartView == .pinned ? "pin.fill" : item.systemImage)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(smartViewTint(for: item.smartView))
+                            .frame(width: 22, alignment: .center)
+
+                        Text(item.title)
+                            .font(.body)
+                            .foregroundStyle(ThemePalette.textPrimary)
+                            .lineLimit(1)
+
+                        Spacer(minLength: DesignMetrics.spacingSM)
+
+                        if item.count > 0 {
+                            UnreadCountBadgeView(
+                                count: item.count,
+                                kind: item.smartView == .unread ? .unread : .messageCount,
+                                accessibilityIdentifier: "sidebar.smartView.\(item.smartView.rawValue).badge"
+                            )
+                        }
+                    }
+                }
+                .listRowBackground(rowBackground(for: destination))
+                .accessibilityIdentifier("sidebar.smartView.\(item.smartView.rawValue)")
+            }
+        } header: {
+            Text("Smart Views")
+                .font(Typography.sectionHeader)
+                .foregroundStyle(ThemePalette.textTertiary)
+        }
+    }
+
+    private var userLabelsSection: some View {
+        Section {
+            if flattenedUserItems.isEmpty {
+                Button {
+                    editorMode = .create()
+                } label: {
+                    HStack(spacing: DesignMetrics.spacingSM) {
+                        Image(systemName: "plus.circle")
+                            .foregroundStyle(ThemePalette.accent)
+                            .frame(width: 22, alignment: .center)
+                        Text("New \(isFolderMode ? "Folder" : "Label")")
+                            .font(.subheadline)
+                            .foregroundStyle(ThemePalette.accent)
+                    }
+                }
+                .listRowBackground(ThemePalette.clear)
+                .accessibilityIdentifier("sidebar.emptyNewLabelButton")
+            } else {
+                ForEach(flattenedUserItems) { item in
+                    userMailboxRow(item)
+                }
+            }
+        } header: {
+            HStack {
+                Text(userSectionTitle)
+                    .font(Typography.sectionHeader)
+                    .foregroundStyle(ThemePalette.textTertiary)
+
+                Spacer()
+
+                Button {
+                    editorMode = .create()
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(ThemePalette.accent)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Add \(isFolderMode ? "Folder" : "Label")")
+                .accessibilityIdentifier("sidebar.labels.addButton")
+            }
+        }
+    }
+
+    private var hasAnyNestedUserLabels: Bool {
+        snapshot.userMailboxTree.contains { !$0.children.isEmpty }
+    }
+
+    @ViewBuilder
+    private func userMailboxRow(_ item: FlattenedMailboxTreeItem) -> some View {
+        let mailbox = item.node.mailbox
+        let destination = SidebarDestination.mailbox(id: mailbox.id)
+        let isExpanded = expandedParentIds.contains(mailbox.id)
+
+        NavigationLink(value: destination) {
+            HStack(spacing: DesignMetrics.spacingSM) {
+                if item.depth > 0 {
+                    ThemePalette.clear
+                        .frame(width: CGFloat(item.depth) * 18, height: 1)
+                }
+
+                if item.hasChildren {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            toggleExpanded(mailbox.id)
+                        }
+                    } label: {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(ThemePalette.textTertiary)
+                            .frame(width: 14, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(isExpanded ? "Collapse \(mailbox.name)" : "Expand \(mailbox.name)")
+                    .accessibilityIdentifier("sidebar.mailbox.\(mailbox.id).disclosure")
+                } else if hasAnyNestedUserLabels {
+                    ThemePalette.clear
+                        .frame(width: 14, height: 1)
+                }
+
+                ZStack {
+                    Circle()
+                        .fill(item.node.colorToken.background.color)
+                        .frame(width: 20, height: 20)
+                        .overlay(
+                            Circle()
+                                .strokeBorder(item.node.colorToken.border.color, lineWidth: DesignMetrics.hairlineWidth)
+                        )
+                    Circle()
+                        .fill(item.node.colorToken.foreground.color)
+                        .frame(width: 8, height: 8)
+                }
+                .accessibilityHidden(true)
+
+                Text(mailbox.name)
+                    .font(.body)
+                    .foregroundStyle(ThemePalette.textPrimary)
+                    .lineLimit(1)
+
+                Spacer(minLength: DesignMetrics.spacingSM)
+
+                if item.node.unreadCount > 0 {
+                    UnreadCountBadgeView(
+                        count: item.node.unreadCount,
+                        kind: .unread,
+                        accessibilityIdentifier: "sidebar.mailbox.\(mailbox.id).badge"
+                    )
+                }
+            }
+        }
+        .listRowBackground(rowBackground(for: destination))
+        .contextMenu {
+            Button {
+                editorMode = .edit(mailbox)
+            } label: {
+                Label("Rename / Edit…", systemImage: "pencil")
+            }
+
+            Button {
+                editorMode = .create(defaultParentId: mailbox.id)
+            } label: {
+                Label("New Sub-\(isFolderMode ? "Folder" : "Label")", systemImage: "folder.badge.plus")
+            }
+
+            Menu {
+                ForEach(ThemePalette.labelColors) { colorToken in
+                    Button {
+                        Task { await updateColor(mailboxId: mailbox.id, colorId: colorToken.id) }
+                    } label: {
+                        let isCurrent = item.node.colorToken.id == colorToken.id
+                        Label(
+                            colorToken.name,
+                            systemImage: isCurrent ? "checkmark.circle.fill" : "circle.fill"
+                        )
+                    }
+                }
+            } label: {
+                Label("Pick Color", systemImage: "paintpalette")
+            }
+
+            Divider()
+
+            Button(role: .destructive) {
+                pendingDeleteMailbox = mailbox
+            } label: {
+                Label("Delete", systemImage: "trash")
+            }
+        }
+        .accessibilityIdentifier("sidebar.mailbox.\(mailbox.id)")
+    }
+
+    private var savedSearchesSection: some View {
+        Section {
+            if snapshot.savedSearches.isEmpty {
+                Button {
+                    router.isSearchPresented = true
+                } label: {
+                    HStack(spacing: DesignMetrics.spacingSM) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.subheadline)
+                            .foregroundStyle(ThemePalette.textTertiary)
+                            .frame(width: 22, alignment: .center)
+                        Text("Save a filter from Search")
+                            .font(Typography.previewSnippet)
+                            .foregroundStyle(ThemePalette.textSecondary)
+                    }
+                }
+                .listRowBackground(ThemePalette.clear)
+                .accessibilityIdentifier("sidebar.savedSearch.empty")
+            } else {
+                ForEach(snapshot.savedSearches, id: \.id) { search in
+                    let destination = SidebarDestination.savedSearch(id: search.id)
+                    NavigationLink(value: destination) {
+                        HStack(spacing: DesignMetrics.spacingSM) {
+                            Image(systemName: "bookmark")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(ThemePalette.accent)
+                                .frame(width: 22, alignment: .center)
+
+                            VStack(alignment: .leading, spacing: DesignMetrics.spacingXXS) {
+                                Text(search.name)
+                                    .font(.body)
+                                    .foregroundStyle(ThemePalette.textPrimary)
+                                    .lineLimit(1)
+
+                                Text(search.query)
+                                    .font(Typography.monoCaption)
+                                    .foregroundStyle(ThemePalette.textTertiary)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                    .listRowBackground(rowBackground(for: destination))
+                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                        Button(role: .destructive) {
+                            Task { await deleteSavedSearch(search) }
+                        } label: {
+                            Label("Delete", systemImage: "trash")
+                        }
+                        .tint(ThemePalette.swipeDelete)
+                    }
+                    .accessibilityIdentifier("sidebar.savedSearch.\(search.id)")
+                }
+            }
+        } header: {
+            Text("Saved Searches")
+                .font(Typography.sectionHeader)
+                .foregroundStyle(ThemePalette.textTertiary)
+        }
+    }
+
+    // MARK: - Bottom Quick Bar
+
+    private var bottomQuickBar: some View {
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(ThemePalette.separator)
+                .frame(height: DesignMetrics.hairlineWidth)
+
+            HStack(spacing: DesignMetrics.spacingMD) {
+                Button {
+                    router.isSettingsPresented = true
+                } label: {
+                    HStack(spacing: DesignMetrics.spacingXS) {
+                        Image(systemName: "gearshape")
+                            .font(.subheadline.weight(.medium))
+                        Text("Settings")
+                            .font(Typography.buttonLabel)
+                    }
+                    .foregroundStyle(ThemePalette.textSecondary)
+                    .padding(.horizontal, DesignMetrics.spacingSM)
+                    .frame(minHeight: DesignMetrics.minimumTapTarget)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("sidebar.settingsButton")
+
+                Spacer()
+
+                Button {
+                    router.presentCompose(.new())
+                } label: {
+                    HStack(spacing: DesignMetrics.spacingXS) {
+                        Image(systemName: "square.and.pencil")
+                            .font(.subheadline.weight(.semibold))
+                        Text("Compose")
+                            .font(Typography.buttonLabel)
+                    }
+                    .foregroundStyle(ThemePalette.onAccent)
+                    .padding(.horizontal, DesignMetrics.spacingMD)
+                    .frame(minHeight: 36)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(ThemePalette.accent)
+                    )
+                    .frame(minHeight: DesignMetrics.minimumTapTarget)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("sidebar.composeButton")
+            }
+            .padding(.horizontal, DesignMetrics.spacingMD)
+            .padding(.vertical, DesignMetrics.spacingXS)
+            .background(ThemePalette.sidebarBackground)
+        }
+        .accessibilityIdentifier("sidebar.bottomBar")
+    }
+
+    // MARK: - Styling Helpers
+
+    private func rowBackground(for destination: SidebarDestination) -> some View {
+        Group {
+            if router.selectedDestination == destination {
+                RoundedRectangle(cornerRadius: DesignMetrics.radiusMD, style: .continuous)
+                    .fill(ThemePalette.selectedRowBackground)
+            } else {
+                ThemePalette.clear
+            }
+        }
+    }
+
+    private func iconTint(for role: SystemMailboxRoleOrder) -> Color {
+        switch role {
+        case .inbox: ThemePalette.accent
+        case .archive: ThemePalette.success
+        case .drafts: ThemePalette.textSecondary
+        case .sent: ThemePalette.accent
+        case .scheduled: ThemePalette.warning
+        case .junk: ThemePalette.warning
+        case .trash: ThemePalette.destructive
+        }
+    }
+
+    private func smartViewTint(for smart: SmartView) -> Color {
+        switch smart {
+        case .unread: ThemePalette.unreadIndicator
+        case .pinned: ThemePalette.pinHighlight
+        case .attachments: ThemePalette.accent
+        }
+    }
+
+    // MARK: - Data & Mutations
+
+    private func loadSidebar() {
+        guard let accountId = environment.accountId else {
+            snapshot = .empty
+            return
+        }
+        guard let loaded = try? SidebarDataLoader.load(accountId: accountId, from: environment.database.reader) else {
+            return
+        }
+        snapshot = loaded
+
+        if !hasInitializedExpansion && !loaded.userMailboxTree.isEmpty {
+            hasInitializedExpansion = true
+            // Default all parent nodes to expanded so nested labels (e.g., Finance -> Receipts) are immediately visible.
+            var parentIds = Set<String>()
+            func collectParents(_ nodes: [MailboxTreeNode]) {
+                for node in nodes where !node.children.isEmpty {
+                    parentIds.insert(node.id)
+                    collectParents(node.children)
+                }
+            }
+            collectParents(loaded.userMailboxTree)
+            expandedParentIds = parentIds
+        }
+    }
+
+    private func toggleExpanded(_ id: String) {
+        if expandedParentIds.contains(id) {
+            expandedParentIds.remove(id)
+        } else {
+            expandedParentIds.insert(id)
+        }
+    }
+
+    private func updateColor(mailboxId: String, colorId: String) async {
+        guard let accountId = environment.accountId else { return }
+        try? await environment.database.writer.write { db in
+            try db.execute(
+                sql: "UPDATE mailboxes SET localColor = ? WHERE accountId = ? AND id = ?",
+                arguments: [colorId, accountId, mailboxId]
+            )
+        }
+        localReloadToken &+= 1
+    }
+
+    private func deleteMailbox(_ mailbox: MailboxRecord) async {
+        defer { pendingDeleteMailbox = nil }
+        guard let engine = environment.syncEngine else { return }
+        do {
+            _ = try await engine.outbox.deleteMailbox(mailboxId: mailbox.id)
+            if router.selectedDestination == .mailbox(id: mailbox.id) {
+                if let inbox = snapshot.systemMailboxes.first(where: { $0.role == .inbox }) {
+                    router.selectedDestination = inbox.destination
+                } else {
+                    router.selectedDestination = nil
+                }
+            }
+            localReloadToken &+= 1
+            Task {
+                _ = try? await engine.flushOutbox()
+            }
+        } catch {
+            // Keep UI stable if delete fails
+        }
+    }
+
+    private func deleteSavedSearch(_ search: SavedSearchRecord) async {
+        guard let accountId = environment.accountId else { return }
+        try? await environment.database.writer.write { db in
+            try db.execute(
+                sql: "DELETE FROM saved_searches WHERE accountId = ? AND id = ?",
+                arguments: [accountId, search.id]
+            )
+        }
+        if router.selectedDestination == .savedSearch(id: search.id) {
+            if let inbox = snapshot.systemMailboxes.first(where: { $0.role == .inbox }) {
+                router.selectedDestination = inbox.destination
+            } else {
+                router.selectedDestination = nil
+            }
+        }
+        localReloadToken &+= 1
     }
 }
