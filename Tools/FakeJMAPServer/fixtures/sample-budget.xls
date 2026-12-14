@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<?mso-application progid="Excel.Sheet"?>
+<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"
+          xmlns:o="urn:schemas-microsoft-com:office:office"
+          xmlns:x="urn:schemas-microsoft-com:office:excel"
+          xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+  <Worksheet ss:Name="Summary">
+    <Table>
+      <Row>
+        <Cell><Data ss:Type="String">Category</Data></Cell>
+        <Cell><Data ss:Type="String">Planned USD</Data></Cell>
+        <Cell><Data ss:Type="String">Actual USD</Data></Cell>
+      </Row>
+      <Row>
+        <Cell><Data ss:Type="String">Infrastructure</Data></Cell>
+        <Cell><Data ss:Type="Number">1200</Data></Cell>
+        <Cell><Data ss:Type="Number">1140</Data></Cell>
+      </Row>
+      <Row>
+        <Cell><Data ss:Type="String">Testing Devices</Data></Cell>
+        <Cell><Data ss:Type="Number">2400</Data></Cell>
+        <Cell><Data ss:Type="Number">2350</Data></Cell>
+      </Row>
+      <Row>
+        <Cell><Data ss:Type="String">Total</Data></Cell>
+        <Cell><Data ss:Type="Number">3600</Data></Cell>
+        <Cell><Data ss:Type="Number">3490</Data></Cell>
+      </Row>
+    </Table>
+  </Worksheet>
+  <Worksheet ss:Name="Q1 Expenses">
+    <Table>
+      <Row>
+        <Cell><Data ss:Type="String">Date</Data></Cell>
+        <Cell><Data ss:Type="String">Vendor</Data></Cell>
+        <Cell><Data ss:Type="String">Amount</Data></Cell>
+      </Row>
+      <Row>
+        <Cell><Data ss:Type="String">2026-01-10</Data></Cell>
+        <Cell><Data ss:Type="String">Cloudflare</Data></Cell>
+        <Cell><Data ss:Type="Number">25</Data></Cell>
+      </Row>
+      <Row>
+        <Cell><Data ss:Type="String">2026-02-01</Data></Cell>
+        <Cell><Data ss:Type="String">Fastmail</Data></Cell>
+        <Cell><Data ss:Type="Number">60</Data></Cell>
+      </Row>
+      <Row>
+        <Cell><Data ss:Type="String">2026-03-15</Data></Cell>
+        <Cell><Data ss:Type="String">Apple Developer</Data></Cell>
+        <Cell><Data ss:Type="Number">99</Data></Cell>
+      </Row>
+    </Table>
+  </Worksheet>
+</Workbook>

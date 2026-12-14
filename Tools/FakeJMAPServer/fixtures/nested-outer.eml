@@ -1,0 +1,67 @@
+From: Bob Rivera <bob@fastermail.test>
+To: David Sansome <david@fastermail.test>
+Date: Thu, 12 Mar 2026 16:05:00 +0000
+Subject: Fwd: Quarterly Receipt (Nested EML)
+Message-ID: <nested-outer-001@fastermail.test>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="outer-mixed-boundary"
+
+--outer-mixed-boundary
+Content-Type: text/plain; charset="utf-8"
+
+Forwarding the original Acme billing email as an RFC 822 attachment.
+Open the nested .eml to inspect its inline cid: image and embedded PDF invoice.
+
+--outer-mixed-boundary
+Content-Type: message/rfc822; name="inner-receipt.eml"
+Content-Disposition: attachment; filename="inner-receipt.eml"
+
+From: Acme Billing <billing@acme.test>
+To: David Sansome <david@fastermail.test>
+Date: Wed, 11 Mar 2026 14:22:00 +0000
+Subject: =?UTF-8?B?UmVjZWlwdDogQWNtZSBDbG91ZCAjSU5WLTIwMjYtMDQxMg==?=
+Message-ID: <inner-receipt-001@acme.test>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="inner-mixed-boundary"
+
+--inner-mixed-boundary
+Content-Type: multipart/related; boundary="inner-rel-boundary"
+
+--inner-rel-boundary
+Content-Type: text/html; charset="utf-8"
+
+<html><body><h2>Acme Cloud Receipt</h2><p><img src="cid:receipt-badge@fastermail.test" alt="Badge" width="48" height="48"/></p><p>Your invoice PDF is attached inside this nested message.</p></body></html>
+--inner-rel-boundary
+Content-Type: image/png; name="receipt-badge.png"
+Content-Transfer-Encoding: base64
+Content-ID: <receipt-badge@fastermail.test>
+Content-Disposition: inline; filename="receipt-badge.png"
+
+iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAIAAADYYG7QAAAApUlEQVR4nO3Yuw3AIAwEUIZgWCZl
+kyhSqiwQ/AEb7Oikq7knGrDLdT+hUo4LAAIoKqi2fhhUW6ezCcQ6FmU60IRGa5KCpilalghkohGa
+eJChRmJiQOYa1pQK5KShTUOQq4YwATQH2qAZmQACyAG0TfNpynBDAAFkAAr3lgEkAIX7MbqaiMZs
+oHBzmbmJ7co526+z5BXJ90Mq2dyxP9oxOgUggFbzAs4uHenDd0I3AAAAAElFTkSuQmCC
+--inner-rel-boundary--
+--inner-mixed-boundary
+Content-Type: application/pdf; name="embedded-receipt.pdf"
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="embedded-receipt.pdf"
+
+JVBERi0xLjQKJeLjz9MKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPj4K
+ZW5kb2JqCjIgMCBvYmoKPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIFs0IDAgUl0gL0NvdW50IDEgPj4K
+ZW5kb2JqCjMgMCBvYmoKPDwgL1R5cGUgL0ZvbnQgL1N1YnR5cGUgL1R5cGUxIC9CYXNlRm9udCAv
+SGVsdmV0aWNhID4+CmVuZG9iago0IDAgb2JqCjw8IC9UeXBlIC9QYWdlIC9QYXJlbnQgMiAwIFIg
+L01lZGlhQm94IFswIDAgNjEyIDc5Ml0gL1Jlc291cmNlcyA8PCAvRm9udCA8PCAvRjEgMyAwIFIg
+Pj4gPj4gL0NvbnRlbnRzIDUgMCBSID4+CmVuZG9iago1IDAgb2JqCjw8IC9MZW5ndGggMjk2ID4+
+CnN0cmVhbQpCVAovRjEgMTggVGYKNzIgNzMwIFRkCihBY21lIENsb3VkIEludm9pY2UgI0lOVi0y
+MDI2LTA0MTIpIFRqCi9GMSAxMiBUZgowIC0yOCBUZAooQmlsbGVkIHRvOiBEYXZpZCBTYW5zb21l
+IDxkYXZpZEBmYXN0ZXJtYWlsLnRlc3Q+KSBUagowIC0xOCBUZAooQW1vdW50IFBhaWQ6ICQ0Mi4w
+MCBVU0QpIFRqCjAgLTE4IFRkCihTdGF0dXM6IFBhaWQgaW4gZnVsbCB2aWEgY29ycG9yYXRlIGNh
+cmQuKSBUagowIC0xOCBUZAooU2VhcmNoYWJsZSB0b2tlbjogTkVTVEVELUVNTC1FTUJFRERFRC1Q
+REYpIFRqCjAgLTE4IFRkCkVUCmVuZHN0cmVhbQplbmRvYmoKeHJlZgowIDYKMDAwMDAwMDAwMCA2
+NTUzNSBmIAowMDAwMDAwMDE1IDAwMDAwIG4gCjAwMDAwMDAwNjQgMDAwMDAgbiAKMDAwMDAwMDEy
+MSAwMDAwMCBuIAowMDAwMDAwMTkxIDAwMDAwIG4gCjAwMDAwMDAzMTcgMDAwMDAgbiAKdHJhaWxl
+cgo8PCAvU2l6ZSA2IC9Sb290IDEgMCBSID4+CnN0YXJ0eHJlZgo2NjMKJSVFT0YK
+--inner-mixed-boundary--
+
+--outer-mixed-boundary--

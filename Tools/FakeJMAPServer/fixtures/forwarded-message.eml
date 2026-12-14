@@ -1,0 +1,21 @@
+From: Alice Chen <alice@fastermail.test>
+To: David Sansome <david@fastermail.test>
+Date: Thu, 12 Mar 2026 09:30:00 +0000
+Subject: Forwarded: Design Review Notes
+Message-ID: <forwarded-001@fastermail.test>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="fwd-alt-boundary"
+
+--fwd-alt-boundary
+Content-Type: text/plain; charset="utf-8"
+
+Hi David,
+
+Attached are the design review notes from yesterday's meeting.
+Let's ship the crisp typography updates this week.
+
+--fwd-alt-boundary
+Content-Type: text/html; charset="utf-8"
+
+<html><body><p>Hi David,</p><p>Attached are the <strong>design review notes</strong> from yesterday's meeting.</p></body></html>
+--fwd-alt-boundary--

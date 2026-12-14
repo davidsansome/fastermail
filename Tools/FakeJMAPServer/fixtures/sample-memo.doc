@@ -1,0 +1,8 @@
+{\rtf1\ansi\ansicpg1252\deff0
+{\fonttbl{\f0\fswiss\fcharset0 Helvetica;}}
+{\info{\title Fastermail Architecture Memo}}
+\pard\sa240\f0\fs36\b Fastermail Architecture Memo\b0\par
+\pard\sa180\sl276\slmult1\f0\fs24 This legacy .doc fixture uses valid RTF formatting so QuickLook and Word open it cleanly offline.\par
+\pard\sa180\sl276\slmult1\f0\fs24 All attachments are cached locally with LRU eviction and open-file pinning.\par
+\pard\sa180\sl276\slmult1\f0\fs24 Searchable token: FASTERMAIL-DOC-MEMO\par
+}

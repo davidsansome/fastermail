@@ -1,0 +1,72 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [4 0 R 6 0 R] /Count 2 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+4 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>
+endobj
+5 0 obj
+<< /Length 371 >>
+stream
+BT
+/F1 18 Tf
+72 730 Td
+(Fastermail Q4 Engineering Report) Tj
+/F1 12 Tf
+0 -28 Td
+(Executive Summary: Offline-first JMAP sync architecture.) Tj
+0 -18 Td
+(Target framerate: 120fps scrolling with GRDB SQLite WAL + FTS5.) Tj
+0 -18 Td
+(Key milestone: Zero-knowledge Cloudflare push and image proxy.) Tj
+0 -18 Td
+(Searchable token: FASTERMAIL-PDF-PAGE1-VERIFIED) Tj
+0 -18 Td
+ET
+endstream
+endobj
+6 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 7 0 R >>
+endobj
+7 0 obj
+<< /Length 349 >>
+stream
+BT
+/F1 18 Tf
+72 730 Td
+(Page 2: Latency & Reliability Benchmarks) Tj
+/F1 12 Tf
+0 -28 Td
+(Cold launch to interactive inbox: under 150ms.) Tj
+0 -18 Td
+(FTS5 search over 100k messages: under 15ms p95.) Tj
+0 -18 Td
+(Outbox idempotency verified under commit-then-drop faults.) Tj
+0 -18 Td
+(Searchable token: FASTERMAIL-PDF-PAGE2-VERIFIED) Tj
+0 -18 Td
+ET
+endstream
+endobj
+xref
+0 8
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000127 00000 n 
+0000000197 00000 n 
+0000000323 00000 n 
+0000000744 00000 n 
+0000000870 00000 n 
+trailer
+<< /Size 8 /Root 1 0 R >>
+startxref
+1269
+%%EOF
