@@ -145,17 +145,23 @@ actor MockJMAPBackend {
 
     func setContactsSupported(_ value: Bool) { contactsSupported = value }
     func setMaxDelayedSend(_ value: Int) { maxDelayedSend = value }
+    func setMaxObjectsInGet(_ value: Int) { maxObjectsInGet = value }
     func setCommitThenDropNext(_ value: Bool) { commitThenDropNextRequest = value }
     func setDropNextBeforeCommit(_ value: Bool) { dropNextRequestBeforeCommit = value }
     func setCannotCalculateChanges(_ methods: Set<String>) { cannotCalculateChangesFor = methods }
     func setCannotUnsend(_ ids: Set<String>) { cannotUnsendIds = ids }
+    func setCustomMethodHandler(_ handler: (@Sendable (MethodInvocation, MockJMAPBackend) async throws -> InvocationResponse?)?) {
+        customMethodHandler = handler
+    }
     func scriptChanges(method: String, sinceState: String, response: ChangesResponse) {
         scriptedChanges[method, default: [:]][sinceState] = response
     }
     func putEmail(_ email: Email) { emails[email.id] = email }
     func putMailbox(_ mb: Mailbox) { mailboxes[mb.id] = mb }
     func removeMailbox(_ id: String) { mailboxes.removeValue(forKey: id) }
+    func putIdentity(_ identity: Identity) { identities[identity.id] = identity }
     func putSubmission(_ sub: EmailSubmission) { submissions[sub.id] = sub }
+    func removeSubmission(_ id: String) { submissions.removeValue(forKey: id) }
     func putBlob(_ id: String, data: Data) { blobs[id] = data }
     func setEmailState(_ state: String) { emailState = state }
     func setSubmissionState(_ state: String) { submissionState = state }
@@ -432,11 +438,28 @@ actor MockJMAPBackend {
             ])
 
         case "Thread/get":
+            let requestedIds = call.arguments["ids"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            var list: [JSONValue] = []
+            var notFound: [JSONValue] = []
+            for tid in requestedIds {
+                let matchingIds = emails.values
+                    .filter { $0.threadId == tid }
+                    .sorted { ($0.receivedAt ?? .distantPast) < ($1.receivedAt ?? .distantPast) }
+                    .map(\.id)
+                if matchingIds.isEmpty {
+                    notFound.append(.string(tid))
+                } else {
+                    list.append(.object([
+                        "id": .string(tid),
+                        "emailIds": .array(matchingIds.map { .string($0) }),
+                    ]))
+                }
+            }
             return try makeResponse(call, payload: [
                 "accountId": .string(accountId),
                 "state": .string(threadState),
-                "list": .array([]),
-                "notFound": .array([]),
+                "list": .array(list),
+                "notFound": .array(notFound),
             ])
 
         case "Thread/changes":

@@ -203,8 +203,9 @@ struct FakeJMAPServerIntegrationTests {
         let dropFlush = try await engine.flushOutbox()
         #expect(dropFlush.retriedCount == 1)
 
-        // Disable fault and flush again -> reconciles via EmailSubmission/changes -> ZERO double-send!
+        // Disable fault, advance clock past retry backoff, and flush again -> reconciles via EmailSubmission/changes -> ZERO double-send!
         _ = try await server.postTestHook("__test/config", token: account.token, body: ["commitThenDrop": false])
+        syncedClock.withLock { $0 = $0.addingTimeInterval(1.0) }
         let reconcileFlush = try await engine.flushOutbox()
         #expect(reconcileFlush.reconciledCount == 1)
 

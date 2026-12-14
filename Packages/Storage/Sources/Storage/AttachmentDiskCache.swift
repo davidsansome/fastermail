@@ -37,20 +37,25 @@ public struct CachedAttachmentEntry: Codable, Equatable, Sendable {
 public final class AttachmentDiskCache: Sendable {
     public let rootDirectory: URL
     public let blobsDirectory: URL
-    public let maxBytes: Int64
+
+    /// Current maximum cache capacity in bytes. Mutable via ``setMaxBytes(_:)``.
+    public var maxBytes: Int64 {
+        state.withLock { $0.maxBytes }
+    }
 
     private let metadataURL: URL
     private let stagingDirectory: URL
     private let now: @Sendable () -> Date
 
     private struct State {
+        var maxBytes: Int64
         var entries: [String: CachedAttachmentEntry] = [:]
         var pinCounts: [String: Int] = [:]
         /// Old file paths superseded while a blob was pinned; removed once its last pin releases.
         var deferredDeletions: [String: [URL]] = [:]
     }
 
-    private let state = Mutex(State())
+    private let state: Mutex<State>
 
     public init(
         rootDirectory: URL,
@@ -61,7 +66,7 @@ public final class AttachmentDiskCache: Sendable {
         self.blobsDirectory = rootDirectory.appendingPathComponent("blobs", isDirectory: true)
         self.stagingDirectory = rootDirectory.appendingPathComponent(".staging", isDirectory: true)
         self.metadataURL = rootDirectory.appendingPathComponent("cache_metadata.json", isDirectory: false)
-        self.maxBytes = max(0, maxBytes)
+        self.state = Mutex(State(maxBytes: max(0, maxBytes)))
         self.now = now
 
         let fm = FileManager.default
@@ -269,11 +274,25 @@ public final class AttachmentDiskCache: Sendable {
         }
     }
 
-    /// Removes a specific cached blob. Skips removal if currently pinned unless `force == true`.
+    /// Updates the cache capacity limit and immediately evicts oldest unpinned entries
+    /// as needed to fit within `newMaxBytes`. Pinned entries are strictly preserved.
+    public func setMaxBytes(_ newMaxBytes: Int64) throws {
+        guard newMaxBytes >= 0 else {
+            throw StorageError.invalidRecord("Attachment cache maxBytes must be non-negative (got \(newMaxBytes)).")
+        }
+        let snapshot = state.withLock { state -> [String: CachedAttachmentEntry] in
+            state.maxBytes = newMaxBytes
+            evictLocked(&state, protectingBlobId: nil)
+            return state.entries
+        }
+        persistMetadata(snapshot)
+    }
+
+    /// Removes a specific cached blob. Strictly skips removal while the blob is pinned.
     @discardableResult
     public func remove(blobId: String, force: Bool = false) -> Bool {
         let result: (removed: Bool, snapshot: [String: CachedAttachmentEntry]?) = state.withLock { state in
-            if !force && (state.pinCounts[blobId] ?? 0) > 0 {
+            if (state.pinCounts[blobId] ?? 0) > 0 {
                 return (false, nil)
             }
             guard state.entries.removeValue(forKey: blobId) != nil else {
@@ -402,7 +421,7 @@ public final class AttachmentDiskCache: Sendable {
 
     private func evictLocked(_ state: inout State, protectingBlobId: String?) {
         var total = state.entries.values.reduce(Int64(0)) { $0 + $1.byteSize }
-        guard total > maxBytes else { return }
+        guard total > state.maxBytes else { return }
 
         let candidates = state.entries.values
             .filter { entry in
@@ -420,7 +439,7 @@ public final class AttachmentDiskCache: Sendable {
 
         let fm = FileManager.default
         for candidate in candidates {
-            guard total > maxBytes else { break }
+            guard total > state.maxBytes else { break }
             state.entries.removeValue(forKey: candidate.blobId)
             state.deferredDeletions.removeValue(forKey: candidate.blobId)
             let blobDir = blobsDirectory.appendingPathComponent(candidate.blobId, isDirectory: true)

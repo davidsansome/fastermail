@@ -28,6 +28,12 @@ public actor DraftSyncManager {
     private var autoSaveTasks: [String: Task<Void, Never>] = [:]
     private var remoteSyncTasks: [String: Task<Void, Never>] = [:]
     private var pendingDraftSnapshots: [String: LocalDraftRecord] = [:]
+    private var inFlightSyncTasks: [String: Task<String?, Error>] = [:]
+    private var dirtyDuringSync: Set<String> = []
+    private var retiredDraftIds: Set<String> = []
+
+    /// Last error encountered by a debounced local auto-save (cleared on next successful save).
+    public private(set) var lastAutoSaveError: String?
 
     public init(
         accountId: String,
@@ -45,34 +51,77 @@ public actor DraftSyncManager {
 
     // MARK: - Local Draft Auto-Save (1.5s Debounce)
 
+    /// Retires a draft (e.g., when sending or discarding): cancels pending auto-save and lazy
+    /// remote sync timers, clears any buffered snapshot, and tombstones `clientId` so late
+    /// auto-saves or background syncs are safe no-ops and never resurrect a sent/discarded draft.
+    public func retireDraft(clientId: String) {
+        retiredDraftIds.insert(clientId)
+        autoSaveTasks[clientId]?.cancel()
+        autoSaveTasks.removeValue(forKey: clientId)
+        remoteSyncTasks[clientId]?.cancel()
+        remoteSyncTasks.removeValue(forKey: clientId)
+        pendingDraftSnapshots.removeValue(forKey: clientId)
+        dirtyDuringSync.remove(clientId)
+    }
+
+    /// Removes the retirement tombstone (used when a pre-send server rejection leaves the draft editable).
+    func unretireDraft(clientId: String) {
+        retiredDraftIds.remove(clientId)
+    }
+
     /// Immediately saves or updates a `LocalDraftRecord` in `local_drafts`.
+    /// Never overwrites an existing DB `serverEmailId` with a caller-supplied value, and cancels
+    /// any pending debounced snapshot so stale edits cannot overwrite this explicit save.
     @discardableResult
     public func saveLocalDraft(_ draft: LocalDraftRecord) async throws -> LocalDraftRecord {
+        try await saveLocalDraftInternal(draft, fromDebounce: false)
+    }
+
+    private func saveLocalDraftInternal(
+        _ draft: LocalDraftRecord,
+        fromDebounce: Bool
+    ) async throws -> LocalDraftRecord {
+        let clientId = draft.clientId
+        guard !retiredDraftIds.contains(clientId) else {
+            return draft
+        }
+
+        if !fromDebounce {
+            autoSaveTasks[clientId]?.cancel()
+            autoSaveTasks.removeValue(forKey: clientId)
+            pendingDraftSnapshots.removeValue(forKey: clientId)
+        }
+
         var initial = draft
         initial.accountId = accountId
         initial.updatedAt = configuration.now().timeIntervalSince1970
         let snapshot = initial
 
-        return try await database.writer.write { db in
+        let saved = try await database.writer.write { db -> LocalDraftRecord in
             var record = snapshot
-            // Preserve serverEmailId if the caller passed a stale nil while DB already has one.
-            if record.serverEmailId == nil,
-               let existingServerId = try String.fetchOne(
-                   db,
-                   sql: "SELECT serverEmailId FROM local_drafts WHERE accountId = ? AND clientId = ?",
-                   arguments: [accountId, record.clientId]
-               ) {
-                record.serverEmailId = existingServerId
+            // Never overwrite a DB-owned `serverEmailId` with a stale caller value.
+            if let existingRow = try LocalDraftRecord.fetchOne(
+                db,
+                sql: "SELECT * FROM local_drafts WHERE accountId = ? AND clientId = ?",
+                arguments: [accountId, record.clientId]
+            ) {
+                if let dbServerId = existingRow.serverEmailId, !dbServerId.isEmpty {
+                    record.serverEmailId = dbServerId
+                }
             }
             try record.save(db)
             return record
         }
+        lastAutoSaveError = nil
+        return saved
     }
 
     /// Schedules a debounced local auto-save (`configuration.draftAutoSaveDebounce`, default 1.5s)
     /// and resets the lazy remote sync idle timer (`configuration.draftRemoteSyncIdleDelay`, default 10s).
     public func scheduleAutoSave(_ draft: LocalDraftRecord) {
         let clientId = draft.clientId
+        guard !retiredDraftIds.contains(clientId) else { return }
+
         pendingDraftSnapshots[clientId] = draft
 
         autoSaveTasks[clientId]?.cancel()
@@ -90,6 +139,7 @@ public actor DraftSyncManager {
 
     /// Schedules a lazy remote sync after `configuration.draftRemoteSyncIdleDelay` (default 10s).
     public func scheduleRemoteSync(clientId: String) {
+        guard !retiredDraftIds.contains(clientId) else { return }
         remoteSyncTasks[clientId]?.cancel()
         let remoteDelay = configuration.draftRemoteSyncIdleDelay
         remoteSyncTasks[clientId] = Task { [weak self] in
@@ -103,37 +153,129 @@ public actor DraftSyncManager {
 
     /// Flushes any pending debounced local auto-save immediately without waiting for the timer.
     public func flushLocalAutoSave(clientId: String) async throws {
+        guard !retiredDraftIds.contains(clientId) else {
+            pendingDraftSnapshots.removeValue(forKey: clientId)
+            return
+        }
         autoSaveTasks[clientId]?.cancel()
         autoSaveTasks.removeValue(forKey: clientId)
         if let pending = pendingDraftSnapshots.removeValue(forKey: clientId) {
-            _ = try await saveLocalDraft(pending)
+            do {
+                _ = try await saveLocalDraftInternal(pending, fromDebounce: true)
+            } catch {
+                // Preserve snapshot if no newer edit arrived so text is never silently lost.
+                if pendingDraftSnapshots[clientId] == nil && !retiredDraftIds.contains(clientId) {
+                    pendingDraftSnapshots[clientId] = pending
+                }
+                lastAutoSaveError = error.localizedDescription
+                throw error
+            }
         }
     }
 
     private func commitDebouncedAutoSave(clientId: String) async {
         autoSaveTasks.removeValue(forKey: clientId)
+        guard !retiredDraftIds.contains(clientId) else {
+            pendingDraftSnapshots.removeValue(forKey: clientId)
+            return
+        }
         guard let snapshot = pendingDraftSnapshots.removeValue(forKey: clientId) else { return }
-        _ = try? await saveLocalDraft(snapshot)
+        do {
+            _ = try await saveLocalDraftInternal(snapshot, fromDebounce: true)
+        } catch {
+            // Do not silently drop local save failures: retain snapshot and record error.
+            if pendingDraftSnapshots[clientId] == nil && !retiredDraftIds.contains(clientId) {
+                pendingDraftSnapshots[clientId] = snapshot
+            }
+            lastAutoSaveError = error.localizedDescription
+        }
     }
 
     // MARK: - Remote Draft Sync (Bundled Create-New + Destroy-Old)
 
     /// Syncs a local draft to the JMAP server immediately (called on 10s idle, backgrounding, or compose close).
+    /// Serialized per `clientId` (at most one in-flight `Email/set` per draft; concurrent callers await
+    /// the active sync and re-sync once if dirty).
     /// Bundles creating the new draft Email AND destroying the previous `serverEmailId` in a single `Email/set`
     /// request, updating `local_drafts.serverEmailId` and `id_mappings`.
-    /// Returns the newly assigned server email ID (or nil if queued offline).
+    /// Returns the newly assigned server email ID (or nil if queued offline / retired).
     @discardableResult
     public func syncDraftNow(
         clientId: String,
         threading: ComposeThreadingContext? = nil,
         queueIfOffline: Bool = true
     ) async throws -> String? {
+        guard !retiredDraftIds.contains(clientId) else {
+            return nil
+        }
+
+        // Flush any buffered local auto-save before joining or starting a remote sync.
         try await flushLocalAutoSave(clientId: clientId)
         remoteSyncTasks[clientId]?.cancel()
         remoteSyncTasks.removeValue(forKey: clientId)
 
-        let (draft, draftsMailboxId, identity, resolvedThreading) = try await database.reader.read {
-            db -> (LocalDraftRecord, String, IdentityRecord?, ComposeThreadingContext) in
+        // Serialize per `clientId`: if a sync is already in flight, mark dirty and await it.
+        if let existingTask = inFlightSyncTasks[clientId] {
+            dirtyDuringSync.insert(clientId)
+            let existingResult = try await existingTask.value
+            if retiredDraftIds.contains(clientId) {
+                return nil
+            }
+            if dirtyDuringSync.remove(clientId) != nil {
+                // Re-sync once with the latest local draft state if still present.
+                return try await syncDraftNow(
+                    clientId: clientId,
+                    threading: threading,
+                    queueIfOffline: queueIfOffline
+                )
+            }
+            return existingResult
+        }
+
+        let task = Task<String?, Error> {
+            try await self.performSingleDraftSync(
+                clientId: clientId,
+                threading: threading,
+                queueIfOffline: queueIfOffline
+            )
+        }
+        inFlightSyncTasks[clientId] = task
+        defer {
+            inFlightSyncTasks.removeValue(forKey: clientId)
+        }
+
+        let result = try await task.value
+
+        // If another edit arrived while we were syncing and the draft is still active, run one follow-up pass.
+        if !retiredDraftIds.contains(clientId), dirtyDuringSync.remove(clientId) != nil {
+            let stillExists = (try? await database.reader.read { db in
+                try Int.fetchOne(
+                    db,
+                    sql: "SELECT 1 FROM local_drafts WHERE accountId = ? AND clientId = ?",
+                    arguments: [accountId, clientId]
+                ) != nil
+            }) ?? false
+            if stillExists {
+                return try await syncDraftNow(
+                    clientId: clientId,
+                    threading: threading,
+                    queueIfOffline: queueIfOffline
+                )
+            }
+        }
+
+        return result
+    }
+
+    private func performSingleDraftSync(
+        clientId: String,
+        threading: ComposeThreadingContext?,
+        queueIfOffline: Bool
+    ) async throws -> String? {
+        guard !retiredDraftIds.contains(clientId) else { return nil }
+
+        let (draft, draftsMailboxId, identity, resolvedThreading, preEmailState) = try await database.reader.read {
+            db -> (LocalDraftRecord, String, IdentityRecord?, ComposeThreadingContext, String?) in
             guard let draft = try LocalDraftRecord.fetchOne(
                 db,
                 sql: "SELECT * FROM local_drafts WHERE accountId = ? AND clientId = ?",
@@ -158,14 +300,43 @@ public actor DraftSyncManager {
                 inReplyToEmailId: draft.inReplyToEmailId,
                 in: db
             )
-            return (draft, draftsId, identity, threadCtx)
+            let emailState = try String.fetchOne(
+                db,
+                sql: "SELECT stateToken FROM sync_states WHERE accountId = ? AND dataType = ?",
+                arguments: [accountId, SyncDataType.email.rawValue]
+            )
+            return (draft, draftsId, identity, threadCtx, emailState)
+        }
+
+        // Apply persisted `fromEmail` override on the effective identity if present.
+        let effectiveIdentity: IdentityRecord?
+        if let base = identity {
+            if let fromEmail = draft.fromEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !fromEmail.isEmpty {
+                effectiveIdentity = IdentityRecord(
+                    accountId: base.accountId,
+                    id: base.id,
+                    name: base.name,
+                    email: fromEmail,
+                    replyToJson: base.replyToJson,
+                    bccJson: base.bccJson,
+                    textSignature: base.textSignature,
+                    htmlSignature: base.htmlSignature,
+                    mayDelete: base.mayDelete
+                )
+            } else {
+                effectiveIdentity = base
+            }
+        } else if let fromEmail = draft.fromEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !fromEmail.isEmpty {
+            effectiveIdentity = IdentityRecord(accountId: accountId, id: "override", email: fromEmail)
+        } else {
+            effectiveIdentity = nil
         }
 
         let creationId = MutationOutbox.makeClientId(prefix: "draft")
-        let messageId = Self.generateMessageID(senderEmail: identity?.email)
+        let messageId = Self.generateMessageID(senderEmail: effectiveIdentity?.email)
         let emailCreate = buildEmailCreate(
             from: draft,
-            identity: identity,
+            identity: effectiveIdentity,
             mailboxId: draftsMailboxId,
             includeBccHeader: true,
             includeDraftKeyword: true,
@@ -200,8 +371,18 @@ public actor DraftSyncManager {
                 throw JMAPError.invalidRequest("Email/set draft sync returned no created object")
             }
 
+            // Re-check whether the draft was discarded or sent/retired while the request was in flight!
+            let wasRetired = retiredDraftIds.contains(clientId)
             let now = configuration.now().timeIntervalSince1970
-            try await database.writer.write { db in
+            let stillActive = try await database.writer.write { db -> Bool in
+                guard !wasRetired else { return false }
+                let exists = try Int.fetchOne(
+                    db,
+                    sql: "SELECT 1 FROM local_drafts WHERE accountId = ? AND clientId = ?",
+                    arguments: [accountId, clientId]
+                ) != nil
+                guard exists else { return false }
+
                 try db.execute(
                     sql: "UPDATE local_drafts SET serverEmailId = ?, updatedAt = ? WHERE accountId = ? AND clientId = ?",
                     arguments: [created.id, now, accountId, clientId]
@@ -214,9 +395,18 @@ public actor DraftSyncManager {
                     createdAt: now
                 )
                 try mapping.save(db)
+                return true
             }
+
+            if !stillActive {
+                // Draft was discarded or sent mid-flight: destroy the just-created server draft so it is never orphaned!
+                _ = try? await outbox.deletePermanently(emailIds: [created.id])
+                return nil
+            }
+
             return created.id
         } catch let error as JMAPError where queueIfOffline && isTransientTransportError(error) {
+            guard !retiredDraftIds.contains(clientId) else { return nil }
             let payload = DraftSyncPayload(
                 localDraftId: clientId,
                 creationId: creationId,
@@ -224,18 +414,41 @@ public actor DraftSyncManager {
                 emailCreate: emailCreate,
                 messageIdHeader: messageId
             )
-            _ = try await outbox.enqueueDraftSync(payload: payload)
+            // Uncertain 5xx / serverFail / transport failure may have committed on server:
+            // queue as `needsReconcile` with preRequestState so Message-ID check runs before recreating!
+            _ = try await outbox.enqueueDraftSyncNeedsReconcile(
+                payload: payload,
+                preRequestState: preEmailState,
+                errorDescription: String(describing: error)
+            )
+            return nil
+        } catch where queueIfOffline && !(error is JMAPError) && !(error is SyncEngineError) {
+            guard !retiredDraftIds.contains(clientId) else { return nil }
+            let payload = DraftSyncPayload(
+                localDraftId: clientId,
+                creationId: creationId,
+                previousServerEmailId: draft.serverEmailId,
+                emailCreate: emailCreate,
+                messageIdHeader: messageId
+            )
+            _ = try await outbox.enqueueDraftSyncNeedsReconcile(
+                payload: payload,
+                preRequestState: preEmailState,
+                errorDescription: String(describing: error)
+            )
             return nil
         }
     }
 
     /// Discards a draft locally and destroys its remote server draft (if any).
     public func discardDraft(clientId: String) async throws {
-        autoSaveTasks[clientId]?.cancel()
-        autoSaveTasks.removeValue(forKey: clientId)
-        remoteSyncTasks[clientId]?.cancel()
-        remoteSyncTasks.removeValue(forKey: clientId)
-        pendingDraftSnapshots.removeValue(forKey: clientId)
+        retireDraft(clientId: clientId)
+
+        // Wait for any in-flight sync for this draft to notice retirement and clean up,
+        // or settle before deleting the local row.
+        if let activeSync = inFlightSyncTasks[clientId] {
+            _ = try? await activeSync.value
+        }
 
         let existingServerId = try await database.writer.write { db -> String? in
             let serverId = try String.fetchOne(
@@ -246,6 +459,19 @@ public actor DraftSyncManager {
             try db.execute(
                 sql: "DELETE FROM local_drafts WHERE accountId = ? AND clientId = ?",
                 arguments: [accountId, clientId]
+            )
+            // Also drop any queued draftSync mutations for this discarded draft.
+            try db.execute(
+                sql: """
+                    DELETE FROM pending_mutations
+                    WHERE accountId = ? AND mutationType = ? AND targetId = ? AND state = ?
+                """,
+                arguments: [
+                    accountId,
+                    MutationType.draftSync.rawValue,
+                    clientId,
+                    PendingMutationState.queued.rawValue,
+                ]
             )
             return serverId
         }
@@ -446,26 +672,44 @@ public actor DraftSyncManager {
             return ComposeThreadingContext()
         }
 
-        // Gather prior message IDs in the same thread in chronological order to build `References`.
-        let threadMsgIds = try String.fetchAll(
-            db,
-            sql: """
-                SELECT messageIdHeader FROM emails
-                WHERE accountId = ? AND threadId = ? AND messageIdHeader IS NOT NULL
-                ORDER BY receivedAt ASC, rowid ASC
-            """,
-            arguments: [accountId, parent.threadId]
-        )
+        let normalizedParent = SyncRecordMapper.normalizeMessageID(parentMsgId)
         var refs: [String] = []
         var seen = Set<String>()
-        for raw in threadMsgIds {
-            let norm = SyncRecordMapper.normalizeMessageID(raw)
-            if !norm.isEmpty && seen.insert(norm).inserted {
-                refs.append(norm)
+
+        // Prefer stored RFC 5322 References from parent when available; otherwise gather non-draft ancestors in thread.
+        let storedParentRefs = parent.parsedReferences
+        if !storedParentRefs.isEmpty {
+            for raw in storedParentRefs {
+                let norm = SyncRecordMapper.normalizeMessageID(raw)
+                if !norm.isEmpty && norm != normalizedParent && seen.insert(norm).inserted {
+                    refs.append(norm)
+                }
+            }
+        } else {
+            let threadRows = try EmailRecord.fetchAll(
+                db,
+                sql: """
+                    SELECT * FROM emails
+                    WHERE accountId = ? AND threadId = ? AND messageIdHeader IS NOT NULL
+                      AND receivedAt <= ?
+                    ORDER BY receivedAt ASC, rowid ASC
+                """,
+                arguments: [accountId, parent.threadId, parent.receivedAt]
+            )
+            for row in threadRows {
+                if row.parsedKeywords[EmailKeyword.draft] == true {
+                    continue
+                }
+                guard let raw = row.messageIdHeader else { continue }
+                let norm = SyncRecordMapper.normalizeMessageID(raw)
+                if !norm.isEmpty && norm != normalizedParent && seen.insert(norm).inserted {
+                    refs.append(norm)
+                }
             }
         }
-        let normalizedParent = SyncRecordMapper.normalizeMessageID(parentMsgId)
-        if !seen.contains(normalizedParent) {
+
+        // Per RFC 5322 §3.6.4, the parent's Message-ID must be last in References.
+        if !normalizedParent.isEmpty {
             refs.append(normalizedParent)
         }
         return ComposeThreadingContext(

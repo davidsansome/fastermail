@@ -53,20 +53,37 @@ private final class TaskCompletionGuard: Sendable {
 /// Registers and schedules iOS `BGAppRefreshTask`, `BGProcessingTask`, and iOS 26
 /// `BGContinuedProcessingTask` handlers backed by `SyncEngine`.
 public final class BackgroundSyncScheduler: Sendable {
+    /// Tracks already-registered `BGTaskScheduler` identifiers across the process so
+    /// repeated registration calls never crash `BGTaskScheduler.shared.register(...)`.
+    private static let registeredIdentifiers = Mutex<Set<String>>([])
+
     private let engineProvider: @Sendable () async -> SyncEngine?
 
     public init(engineProvider: @escaping @Sendable () async -> SyncEngine?) {
         self.engineProvider = engineProvider
     }
 
+    /// Registers `identifier` with `BGTaskScheduler.shared` at most once per process.
+    private static func registerOnce(
+        identifier: String,
+        launchHandler: @escaping (BGTask) -> Void
+    ) {
+        let shouldRegister = registeredIdentifiers.withLock { set -> Bool in
+            set.insert(identifier).inserted
+        }
+        guard shouldRegister else { return }
+        BGTaskScheduler.shared.register(
+            forTaskWithIdentifier: identifier,
+            using: nil,
+            launchHandler: launchHandler
+        )
+    }
+
     // MARK: - Registration (Call Before App Finishes Launching)
 
     /// Registers `refresh` (`BGAppRefreshTask`) and `maintenance` (`BGProcessingTask`) handlers.
     public func registerBackgroundTasks() {
-        BGTaskScheduler.shared.register(
-            forTaskWithIdentifier: BackgroundSyncTaskIdentifier.refresh,
-            using: nil
-        ) { [weak self] task in
+        Self.registerOnce(identifier: BackgroundSyncTaskIdentifier.refresh) { [weak self] task in
             guard let self, let refreshTask = task as? BGAppRefreshTask else {
                 task.setTaskCompleted(success: false)
                 return
@@ -74,10 +91,7 @@ public final class BackgroundSyncScheduler: Sendable {
             self.handleAppRefresh(refreshTask)
         }
 
-        BGTaskScheduler.shared.register(
-            forTaskWithIdentifier: BackgroundSyncTaskIdentifier.maintenance,
-            using: nil
-        ) { [weak self] task in
+        Self.registerOnce(identifier: BackgroundSyncTaskIdentifier.maintenance) { [weak self] task in
             guard let self, let processingTask = task as? BGProcessingTask else {
                 task.setTaskCompleted(success: false)
                 return
@@ -96,10 +110,7 @@ public final class BackgroundSyncScheduler: Sendable {
     ) throws {
         let identifier = BackgroundSyncTaskIdentifier.bootstrapIdentifier(for: accountId)
 
-        BGTaskScheduler.shared.register(
-            forTaskWithIdentifier: identifier,
-            using: nil
-        ) { [weak self] task in
+        Self.registerOnce(identifier: identifier) { [weak self] task in
             guard let self, let continuedTask = task as? BGContinuedProcessingTask else {
                 task.setTaskCompleted(success: false)
                 return

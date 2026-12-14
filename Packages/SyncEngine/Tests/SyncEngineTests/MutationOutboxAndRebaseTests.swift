@@ -257,7 +257,7 @@ struct MutationOutboxAndRebaseTests {
 
     @Test("inFlight crash recovery + state-based Message-ID reconciliation guarantees ZERO double-send")
     func crashRecoveryMessageIDReconciliationNeverDoubleSends() async throws {
-        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let clock = Mutex(Date(timeIntervalSince1970: 1_750_000_000))
         let backend = MockJMAPBackend()
         await backend.seedDefaultMailboxes()
 
@@ -265,7 +265,7 @@ struct MutationOutboxAndRebaseTests {
         let client = await backend.makeClient()
         defer { Task { await backend.teardown() } }
 
-        let config = SyncEngineConfiguration(outboxBaseRetryDelay: 0.01, now: { now })
+        let config = SyncEngineConfiguration(outboxBaseRetryDelay: 0.5, now: { clock.withLock { $0 } })
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
         _ = try await engine.bootstrap()
 
@@ -299,6 +299,12 @@ struct MutationOutboxAndRebaseTests {
         }
         #expect(mutationState == PendingMutationState.needsReconcile.rawValue)
 
+        // Before backoff expires, flush must honor `nextAttemptAt` and NOT immediately hammer the server!
+        await backend.clearRecordedRequests()
+        let prematureFlush = try await engine.flushOutbox()
+        #expect(prematureFlush.reconciledCount == 0)
+        #expect(await backend.recordedRequests.isEmpty)
+
         // Script EmailSubmission/changes from preRequestState ("s1") returning the committed submission ID!
         let committedSubId = try #require(await backend.submissions.keys.first)
         let currentSubState = await backend.submissionState
@@ -316,7 +322,8 @@ struct MutationOutboxAndRebaseTests {
             )
         )
 
-        // Now simulate app restart + recovery + flush!
+        // Advance clock past backoff, then simulate app restart + recovery + flush!
+        clock.withLock { $0 = $0.addingTimeInterval(2.0) }
         _ = try await engine.outbox.recoverFromCrash()
         await backend.clearRecordedRequests()
         let secondFlush = try await engine.flushOutbox()
@@ -370,5 +377,334 @@ struct MutationOutboxAndRebaseTests {
 
         let serverEmail = await backend.emails["em-crash"]
         #expect(serverEmail?.keywords?["$seen"] == true)
+    }
+
+    @Test("Reconciliation detects sent-email proof when server deleted final EmailSubmission (ZERO double-send)")
+    func reconciliationDetectsSentEmailProofWithoutSubmission() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+
+        // Server has the email ALREADY moved to Sent with $draft cleared, and NO EmailSubmission object!
+        await backend.putEmail(Email(
+            id: "em-already-sent",
+            threadId: "th-sent",
+            mailboxIds: ["mb-sent": true],
+            keywords: ["$seen": true],
+            receivedAt: now,
+            messageId: ["<proof-msg-1@example.com>"],
+            subject: "Already sent"
+        ))
+        await backend.setEmailState("e2")
+        await backend.scriptChanges(
+            method: "Email/changes",
+            sinceState: "e1",
+            response: ChangesResponse(
+                accountId: "acc-test",
+                oldState: "e1",
+                newState: "e2",
+                hasMoreChanges: false,
+                created: ["em-already-sent"],
+                updated: [],
+                destroyed: []
+            )
+        )
+
+        let db = try AppGroupDatabase.openInMemory()
+        let client = await backend.makeClient()
+        defer { Task { await backend.teardown() } }
+
+        let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: SyncEngineConfiguration(now: { now }))
+        _ = try await engine.bootstrap()
+
+        // Insert a `needsReconcile` submitEmail row matching `<proof-msg-1@example.com>`.
+        let payload = SubmitEmailPayload(
+            localDraftId: "draft-proof",
+            emailCreationId: "c-send-1",
+            emailCreate: EmailCreate(mailboxIds: ["mb-drafts": true], keywords: ["$draft": true], subject: "Already sent"),
+            identityId: "id-1",
+            identityEmail: "david@example.com",
+            rcptTo: ["alice@example.com"],
+            messageIdHeader: "proof-msg-1@example.com",
+            sendMode: .immediate,
+            draftsMailboxId: "mb-drafts",
+            sentMailboxId: "mb-sent",
+            scheduledMailboxId: "mb-scheduled"
+        )
+        let preState = PreRequestStateSnapshot([
+            SyncDataType.email.rawValue: "e1",
+            SyncDataType.emailSubmission.rawValue: "s1",
+        ]).encodeToString()
+        try await db.writer.write { db in
+            try PendingMutationRecord(
+                accountId: "acc-test",
+                id: "mut-proof",
+                mutationType: MutationType.submitEmail.rawValue,
+                targetId: "draft-proof",
+                payloadJson: StorageJSON.encode(payload),
+                messageIdHeader: "proof-msg-1@example.com",
+                preRequestState: preState,
+                state: .needsReconcile,
+                createdAt: now.timeIntervalSince1970,
+                updatedAt: now.timeIntervalSince1970
+            ).insert(db)
+        }
+
+        await backend.clearRecordedRequests()
+        let flush = try await engine.flushOutbox()
+        #expect(flush.reconciledCount == 1)
+
+        // MUST ack without submitting again!
+        let state = try await db.reader.read { db in
+            try String.fetchOne(db, sql: "SELECT state FROM pending_mutations WHERE id = 'mut-proof'")
+        }
+        #expect(state == PendingMutationState.acked.rawValue)
+        #expect(await backend.submissions.isEmpty)
+        let methods = await backend.recordedRequests.flatMap(\.methodCalls).map(\.name)
+        #expect(!methods.contains("EmailSubmission/set"))
+    }
+
+    @Test("Poison-pill SyncEngineError marks row failed without blocking subsequent mutations or delta sync")
+    func poisonPillIsolationDoesNotBlockOutboxOrDeltaSync() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+        await backend.putEmail(Email(
+            id: "em-good",
+            threadId: "th-good",
+            mailboxIds: ["mb-inbox": true],
+            keywords: [:],
+            receivedAt: now,
+            subject: "Healthy mutation"
+        ))
+
+        let db = try AppGroupDatabase.openInMemory()
+        let client = await backend.makeClient()
+        defer { Task { await backend.teardown() } }
+
+        let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: SyncEngineConfiguration(now: { now }))
+        _ = try await engine.bootstrap()
+
+        // Insert a corrupt `submitEmail` payload ahead of a valid `markRead`.
+        try await db.writer.write { db in
+            try PendingMutationRecord(
+                accountId: "acc-test",
+                id: "mut-poison",
+                mutationType: MutationType.submitEmail.rawValue,
+                targetId: "bad-draft",
+                payloadJson: "{invalid-json",
+                state: .queued,
+                createdAt: now.timeIntervalSince1970 - 10,
+                updatedAt: now.timeIntervalSince1970 - 10
+            ).insert(db)
+        }
+        _ = try await engine.outbox.markRead(emailIds: ["em-good"], isRead: true)
+
+        let flush = try await engine.flushOutbox()
+        #expect(flush.failedCount == 1)
+        #expect(flush.ackedCount == 1)
+
+        let poisonState = try await db.reader.read { db in
+            try String.fetchOne(db, sql: "SELECT state FROM pending_mutations WHERE id = 'mut-poison'")
+        }
+        #expect(poisonState == PendingMutationState.failed.rawValue)
+        #expect(await backend.emails["em-good"]?.keywords?["$seen"] == true)
+    }
+
+    @Test("Failed mailboxCreate removes optimistic row and cascade-fails dependent mutations; failed emailPatch reverts local state")
+    func failedMailboxCreateCascadeAndEmailPatchRevert() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+        await backend.putEmail(Email(
+            id: "em-revert",
+            threadId: "th-revert",
+            mailboxIds: ["mb-inbox": true],
+            keywords: [:], // unread on server
+            receivedAt: now,
+            subject: "Revert test"
+        ))
+
+        let db = try AppGroupDatabase.openInMemory()
+        let client = await backend.makeClient()
+        defer { Task { await backend.teardown() } }
+
+        let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: SyncEngineConfiguration(now: { now }))
+        _ = try await engine.bootstrap()
+
+        // Queue offline mailboxCreate + dependent rename + emailPatch markRead.
+        let (optimisticMb, createMut) = try await engine.outbox.createMailbox(name: "Forbidden")
+        let renameMut = try await engine.outbox.renameMailbox(mailboxId: optimisticMb.id, newName: "Still Forbidden")
+        let readMut = try #require(try await engine.outbox.markRead(emailIds: ["em-revert"], isRead: true))
+
+        // Optimistically, em-revert is read locally and optimisticMb exists.
+        let beforeEmail = try await db.reader.read { db in
+            try EmailRecord.fetchOne(accountId: "acc-test", id: "em-revert", in: db)
+        }
+        #expect(beforeEmail?.isUnread == false)
+
+        // Reject both Mailbox/set create and Email/set update with permanent `forbidden` SetErrors.
+        await backend.setCustomMethodHandler { call, _ in
+            if call.name == "Mailbox/set", let createMap = call.arguments["create"]?.objectValue, let key = createMap.keys.first {
+                return InvocationResponse(
+                    name: "Mailbox/set",
+                    arguments: [
+                        "accountId": .string("acc-test"),
+                        "oldState": .string("m1"),
+                        "newState": .string("m1"),
+                        "notCreated": .object([key: .object(["type": .string("forbidden")])]),
+                    ],
+                    callId: call.callId
+                )
+            }
+            if call.name == "Email/set", let updateMap = call.arguments["update"]?.objectValue, let key = updateMap.keys.first {
+                return InvocationResponse(
+                    name: "Email/set",
+                    arguments: [
+                        "accountId": .string("acc-test"),
+                        "oldState": .string("e1"),
+                        "newState": .string("e1"),
+                        "notUpdated": .object([key: .object(["type": .string("forbidden")])]),
+                    ],
+                    callId: call.callId
+                )
+            }
+            return nil
+        }
+
+        _ = try await engine.flushOutbox()
+
+        let (mbStillExists, createState, renameState, readState, revertedEmail) = try await db.reader.read { db in
+            let mb = try MailboxRecord.fetchOne(db, sql: "SELECT * FROM mailboxes WHERE id = ?", arguments: [optimisticMb.id])
+            let cs = try String.fetchOne(db, sql: "SELECT state FROM pending_mutations WHERE id = ?", arguments: [createMut.id])
+            let rs = try String.fetchOne(db, sql: "SELECT state FROM pending_mutations WHERE id = ?", arguments: [renameMut.id])
+            let es = try String.fetchOne(db, sql: "SELECT state FROM pending_mutations WHERE id = ?", arguments: [readMut.id])
+            let em = try EmailRecord.fetchOne(accountId: "acc-test", id: "em-revert", in: db)
+            return (mb != nil, cs, rs, es, em)
+        }
+        #expect(!mbStillExists, "Failed mailboxCreate must remove optimistic mailbox row")
+        #expect(createState == PendingMutationState.failed.rawValue)
+        #expect(renameState == PendingMutationState.failed.rawValue, "Dependents of failed mailboxCreate must cascade-fail")
+        #expect(readState == PendingMutationState.failed.rawValue)
+        #expect(revertedEmail?.isUnread == true, "Failed emailPatch must refetch server truth and revert optimistic read state")
+    }
+
+    @Test("draftSync coalesces queued rows per localDraftId, submitEmail drops queued draftSync, and emptyMailbox purges server-only old Trash mail")
+    func draftSyncCoalescingAndServerEmptyMailbox() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+
+        // Seed an old Trash email outside the 90-day window so it is NOT cached locally!
+        await backend.putEmail(Email(
+            id: "em-old-trash",
+            threadId: "th-old-trash",
+            mailboxIds: ["mb-trash": true],
+            keywords: ["$seen": true],
+            receivedAt: now.addingTimeInterval(-180 * 86_400),
+            subject: "Old trash item"
+        ))
+
+        let db = try AppGroupDatabase.openInMemory()
+        let client = await backend.makeClient()
+        defer { Task { await backend.teardown() } }
+
+        let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: SyncEngineConfiguration(now: { now }))
+        _ = try await engine.bootstrap()
+
+        // Confirm em-old-trash is not cached locally.
+        let cachedTrash = try await db.reader.read { db in
+            try EmailRecord.fetchOne(accountId: "acc-test", id: "em-old-trash", in: db)
+        }
+        #expect(cachedTrash == nil)
+
+        // emptyMailbox("trash") must query server inMailbox and purge em-old-trash too!
+        let destroyMuts = try await engine.outbox.emptyMailbox(role: "trash")
+        #expect(!destroyMuts.isEmpty)
+        _ = try await engine.flushOutbox()
+        #expect(await backend.emails["em-old-trash"] == nil)
+
+        // Enqueue 3 offline draftSyncs for the same draft -> must coalesce to 1!
+        for i in 1...3 {
+            let p = DraftSyncPayload(
+                localDraftId: "d-coalesce",
+                creationId: "c-draft-\(i)",
+                emailCreate: EmailCreate(mailboxIds: ["mb-drafts": true], keywords: ["$draft": true], subject: "V\(i)"),
+                messageIdHeader: "m-\(i)@example.com"
+            )
+            _ = try await engine.outbox.enqueueDraftSync(payload: p)
+        }
+        let queuedDraftSyncCount = try await db.reader.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM pending_mutations WHERE mutationType = 'draftSync' AND targetId = 'd-coalesce'") ?? 0
+        }
+        #expect(queuedDraftSyncCount == 1)
+
+        // Enqueue submitEmail for the same draft -> drops queued draftSync row!
+        let submitPayload = SubmitEmailPayload(
+            localDraftId: "d-coalesce",
+            emailCreationId: "c-send-coalesce",
+            emailCreate: EmailCreate(mailboxIds: ["mb-drafts": true], keywords: ["$draft": true], subject: "Final"),
+            identityId: "id-1",
+            identityEmail: "david@example.com",
+            rcptTo: ["alice@example.com"],
+            messageIdHeader: "final@example.com",
+            sendMode: .immediate,
+            draftsMailboxId: "mb-drafts",
+            sentMailboxId: "mb-sent"
+        )
+        _ = try await engine.outbox.enqueueSubmitEmail(payload: submitPayload)
+        let afterSubmitDraftSyncCount = try await db.reader.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM pending_mutations WHERE mutationType = 'draftSync' AND targetId = 'd-coalesce'") ?? 0
+        }
+        #expect(afterSubmitDraftSyncCount == 0)
+    }
+
+    @Test("pruneCaughtUpAckedMutations skips time-based pruning on mid-pagination pages (isFinalPage == false)")
+    func midPagePruneDoesNotDropUnobservedAck() throws {
+        let db = try AppGroupDatabase.openInMemory()
+        defer { try? db.close() }
+
+        try db.writer.write { db in
+            try PendingMutationRecord(
+                accountId: "acc-test",
+                id: "mut-ack-1",
+                mutationType: MutationType.emailPatch.rawValue,
+                targetId: "em-1",
+                payloadJson: "{}",
+                preRequestState: "e1",
+                ackedNewState: "e3",
+                state: .acked,
+                createdAt: 100,
+                updatedAt: 100
+            ).insert(db)
+
+            // Mid-page (e1 -> e2, hasMoreChanges: true) started after ack (t=200): MUST NOT prune yet!
+            try MutationOutbox.pruneCaughtUpAckedMutations(
+                accountId: "acc-test",
+                dataType: .email,
+                previousSyncState: "e1",
+                currentSyncState: "e2",
+                deltaRequestStartedAt: 200,
+                isFullReconcile: false,
+                isFinalPage: false,
+                in: db
+            )
+            let midCount = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM pending_mutations WHERE id = 'mut-ack-1'") ?? 0
+            #expect(midCount == 1)
+
+            // Final page (e2 -> e4, hasMoreChanges: false): now safe to prune!
+            try MutationOutbox.pruneCaughtUpAckedMutations(
+                accountId: "acc-test",
+                dataType: .email,
+                previousSyncState: "e2",
+                currentSyncState: "e4",
+                deltaRequestStartedAt: 200,
+                isFullReconcile: false,
+                isFinalPage: true,
+                in: db
+            )
+            let finalCount = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM pending_mutations WHERE id = 'mut-ack-1'") ?? 0
+            #expect(finalCount == 0)
+        }
     }
 }

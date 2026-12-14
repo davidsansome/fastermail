@@ -32,7 +32,7 @@ public actor SyncEngine {
     private let ftsIndexer = FTS5Indexer()
     private let dkimValidator = DKIMUnsubscribeValidator()
     private var sseTask: Task<Void, Never>?
-    private var isSyncInProgress = false
+    private var activeSyncTask: Task<DeltaSyncResult, Error>?
     private var pendingSyncRequested = false
 
     public init(
@@ -130,34 +130,62 @@ public actor SyncEngine {
     }
 
     /// Runs a serialized flush + incremental delta sync cycle.
-    /// Coalesces overlapping calls so rapid SSE `StateChange` events never trigger parallel sync storms.
+    /// Shares an in-flight sync `Task` so concurrent callers (including `BGTask` handlers) await
+    /// actual completion rather than receiving a premature empty result, and schedules one extra pass
+    /// if another sync was requested while running. Outbox flush errors never block delta sync.
     @discardableResult
     public func syncNow() async throws -> DeltaSyncResult {
-        if isSyncInProgress {
+        if let existingTask = activeSyncTask {
             pendingSyncRequested = true
-            return DeltaSyncResult()
+            return try await existingTask.value
         }
 
-        isSyncInProgress = true
-        status = .syncing
+        let task = Task<DeltaSyncResult, Error> {
+            try await self.runSerializedSyncLoop()
+        }
+        activeSyncTask = task
         defer {
-            isSyncInProgress = false
+            activeSyncTask = nil
         }
+        return try await task.value
+    }
 
-        var lastResult = DeltaSyncResult()
+    private func runSerializedSyncLoop() async throws -> DeltaSyncResult {
+        status = .syncing
+        var combinedResult = DeltaSyncResult()
+        var hasRun = false
         do {
             repeat {
                 pendingSyncRequested = false
-                _ = try await outbox.flush()
-                lastResult = try await deltaSync.performDeltaSync()
+                // Never let an outbox flush error block incremental delta sync.
+                _ = try? await outbox.flush()
+                let passResult = try await deltaSync.performDeltaSync()
+                if hasRun {
+                    combinedResult = DeltaSyncResult(
+                        mailboxesUpdated: combinedResult.mailboxesUpdated + passResult.mailboxesUpdated,
+                        mailboxesDestroyed: combinedResult.mailboxesDestroyed + passResult.mailboxesDestroyed,
+                        emailsCreatedOrUpdated: combinedResult.emailsCreatedOrUpdated + passResult.emailsCreatedOrUpdated,
+                        emailsDestroyed: combinedResult.emailsDestroyed + passResult.emailsDestroyed,
+                        outOfWindowUpdatesIgnored: combinedResult.outOfWindowUpdatesIgnored + passResult.outOfWindowUpdatesIgnored,
+                        submissionsUpdated: combinedResult.submissionsUpdated + passResult.submissionsUpdated,
+                        scheduledSubmissionsFinalized: combinedResult.scheduledSubmissionsFinalized + passResult.scheduledSubmissionsFinalized,
+                        identitiesUpdated: combinedResult.identitiesUpdated + passResult.identitiesUpdated,
+                        contactsUpdated: combinedResult.contactsUpdated + passResult.contactsUpdated,
+                        contactsSupported: passResult.contactsSupported,
+                        recalculatedTypes: combinedResult.recalculatedTypes.union(passResult.recalculatedTypes)
+                    )
+                } else {
+                    combinedResult = passResult
+                    hasRun = true
+                }
                 // If scheduled-send finalization enqueued a move patch, flush it immediately.
-                if lastResult.scheduledSubmissionsFinalized > 0 {
-                    _ = try await outbox.flush()
+                if passResult.scheduledSubmissionsFinalized > 0 {
+                    _ = try? await outbox.flush()
                 }
             } while pendingSyncRequested
 
             status = sseTask != nil ? .listening : .idle
-            return lastResult
+            return combinedResult
         } catch {
             status = .failed(error.localizedDescription)
             throw error
@@ -277,6 +305,55 @@ public actor SyncEngine {
 
         return try await database.reader.read { db in
             try EmailRecord.fetchOne(accountId: accountId, id: emailId, in: db) ?? record
+        }
+    }
+
+    /// Fetches all emails belonging to `threadId` from the JMAP server (`Thread/get` + chunked `Email/get`),
+    /// caches them in local SQLite (`emails`, `email_mailboxes`), rebases pending mutations, and recomputes
+    /// `thread_mailbox_summaries` so remote-only search results open seamlessly in `ThreadDetailView`.
+    public func fetchAndCacheThread(threadId: String) async throws {
+        let session = try await client.discoverSession()
+        let maxObjectsInGet = max(1, session.maxObjectsInGet)
+
+        let threadResp = try await client.getThreads(accountId: accountId, ids: [threadId])
+        let emailIds = threadResp.list.first?.emailIds ?? []
+        guard !emailIds.isEmpty else {
+            throw SyncEngineError.invalidOperation("Thread '\(threadId)' not found on server.")
+        }
+
+        var fetchedRecords: [EmailRecord] = []
+        for chunk in JMAPRequestChunker.chunkIDs(emailIds, maxObjectsInGet: maxObjectsInGet) where !chunk.isEmpty {
+            let resp = try await client.getEmails(
+                accountId: accountId,
+                ids: chunk,
+                properties: SyncEmailProperties.fullBody,
+                fetchTextBodyValues: true,
+                fetchHTMLBodyValues: true
+            )
+            fetchedRecords.append(contentsOf: resp.list.map {
+                SyncRecordMapper.emailRecord(
+                    from: $0,
+                    accountId: accountId,
+                    bodyFetched: true,
+                    validator: dkimValidator
+                )
+            })
+        }
+
+        guard !fetchedRecords.isEmpty else {
+            throw SyncEngineError.invalidOperation("No emails returned for thread '\(threadId)'.")
+        }
+
+        let recordsToPersist = fetchedRecords
+        try await database.writer.write { db in
+            var affectedThreads = Set<String>([threadId])
+            for record in recordsToPersist {
+                try record.upsert(in: db, preserveFetchedBody: false, syncMailboxIndex: true, forceReindex: true)
+                affectedThreads.insert(record.threadId)
+            }
+            let rebasedThreads = try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db)
+            affectedThreads.formUnion(rebasedThreads)
+            try ThreadSummaryProjector().recompute(accountId: accountId, threadIds: affectedThreads, in: db)
         }
     }
 

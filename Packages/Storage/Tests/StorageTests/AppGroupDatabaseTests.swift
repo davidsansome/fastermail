@@ -437,6 +437,107 @@ struct AppGroupDatabaseTests {
         #expect(acc1Draft?.subject == "Draft acc-1")
         #expect(acc2Draft?.subject == "Draft acc-2")
     }
+
+    @Test("markTerminallyExpired permanently blocks resume and withExtensionAccess in NSE mode")
+    func terminalExpirationBlocksReopeningWAL() throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let dbURL = dir.appendingPathComponent("terminal-expire.sqlite")
+        let mainDB = try AppGroupDatabase.openMainApp(at: dbURL, observesDarwinChanges: false)
+        try mainDB.close()
+
+        let nseDB = try AppGroupDatabase.openForExtension(at: dbURL)
+        defer { try? nseDB.close() }
+
+        #expect(!nseDB.isTerminallyExpired)
+        nseDB.markTerminallyExpired()
+        #expect(nseDB.isTerminallyExpired)
+
+        // resume() must be a permanent no-op after terminal expiration.
+        nseDB.resume()
+        #expect(nseDB.isTerminallyExpired)
+
+        // withExtensionAccess must throw databaseTerminallyExpired without executing body or reopening WAL.
+        var bodyCalled = false
+        #expect(throws: StorageError.databaseTerminallyExpired) {
+            try nseDB.withExtensionAccess(postDarwinNotificationOnSuccess: false) { _ in
+                bodyCalled = true
+            }
+        }
+        #expect(!bodyCalled)
+    }
+
+    @Test("Migration v2 adds symbolName, fromEmail, inReplyToJson, referencesJson, and lastNotifiedReceivedAt cleanly")
+    func migrationV2SchemaAndRecordRoundTrip() throws {
+        let db = try AppGroupDatabase.openInMemory()
+        defer { try? db.close() }
+
+        #expect(try db.schemaVersion() == 2)
+
+        try db.writer.write { db in
+            let account = AccountRecord(
+                accountId: "acc-v2",
+                email: "user@example.com",
+                lastNotifiedReceivedAt: 1_750_000_123
+            )
+            try account.save(db)
+
+            let savedSearch = SavedSearchRecord(
+                accountId: "acc-v2",
+                id: "ss-v2",
+                name: "Receipts",
+                query: "subject:receipt",
+                symbolName: "doc.text.magnifyingglass"
+            )
+            try savedSearch.save(db)
+
+            let draft = LocalDraftRecord(
+                accountId: "acc-v2",
+                clientId: "draft-v2",
+                subject: "Wildcard draft",
+                fromEmail: "alias@example.com"
+            )
+            try draft.save(db)
+
+            let email = EmailRecord(
+                accountId: "acc-v2",
+                id: "em-v2",
+                threadId: "th-v2",
+                messageIdHeader: "msg-2@example.com",
+                receivedAt: 1_750_000_000,
+                subject: "Re: Hello",
+                inReplyToJson: StorageJSON.encode(["msg-1@example.com"]),
+                referencesJson: StorageJSON.encode(["msg-0@example.com", "msg-1@example.com"])
+            )
+            try email.upsert(in: db, preserveFetchedBody: false, syncMailboxIndex: false)
+
+            // Upserting metadata with nil threading headers preserves existing inReplyToJson/referencesJson.
+            let metadataUpdate = EmailRecord(
+                accountId: "acc-v2",
+                id: "em-v2",
+                threadId: "th-v2",
+                receivedAt: 1_750_000_000,
+                subject: "Re: Hello",
+                keywordsJson: StorageJSON.encode(["$seen": true])
+            )
+            try metadataUpdate.upsert(in: db, preserveFetchedBody: true, syncMailboxIndex: false)
+        }
+
+        let (acc, ss, draft, email) = try db.reader.read { db in
+            let a = try AccountRecord.fetchOne(db, sql: "SELECT * FROM accounts WHERE accountId = 'acc-v2'")
+            let s = try SavedSearchRecord.fetchOne(db, sql: "SELECT * FROM saved_searches WHERE id = 'ss-v2'")
+            let d = try LocalDraftRecord.fetchOne(db, sql: "SELECT * FROM local_drafts WHERE clientId = 'draft-v2'")
+            let e = try EmailRecord.fetchOne(accountId: "acc-v2", id: "em-v2", in: db)
+            return (a, s, d, e)
+        }
+
+        #expect(acc?.lastNotifiedReceivedAt == 1_750_000_123)
+        #expect(ss?.symbolName == "doc.text.magnifyingglass")
+        #expect(draft?.fromEmail == "alias@example.com")
+        #expect(email?.parsedInReplyTo == ["msg-1@example.com"])
+        #expect(email?.parsedReferences == ["msg-0@example.com", "msg-1@example.com"])
+    }
 }
 
 private final class CounterBox: Sendable {

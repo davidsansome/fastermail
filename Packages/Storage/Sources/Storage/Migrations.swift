@@ -10,7 +10,7 @@ import GRDB
 public enum Migrations: Sendable {
     /// Current `PRAGMA user_version` expected by both the main app and the NSE.
     /// Increment this whenever a new migration is registered.
-    public static let currentSchemaVersion: Int = 1
+    public static let currentSchemaVersion: Int = 2
 
     public static var migrator: DatabaseMigrator {
         var migrator = DatabaseMigrator()
@@ -354,6 +354,15 @@ public enum Migrations: Sendable {
 
             // Record schema version for NSE PRAGMA user_version verification.
             try db.execute(sql: "PRAGMA user_version = 1")
+        }
+
+        migrator.registerMigration("v2_schema_updates") { db in
+            try db.execute(sql: "ALTER TABLE saved_searches ADD COLUMN symbolName TEXT")
+            try db.execute(sql: "ALTER TABLE local_drafts ADD COLUMN fromEmail TEXT")
+            try db.execute(sql: "ALTER TABLE emails ADD COLUMN inReplyToJson TEXT")
+            try db.execute(sql: "ALTER TABLE emails ADD COLUMN referencesJson TEXT")
+            try db.execute(sql: "ALTER TABLE accounts ADD COLUMN lastNotifiedReceivedAt REAL")
+            try db.execute(sql: "PRAGMA user_version = 2")
         }
 
         return migrator

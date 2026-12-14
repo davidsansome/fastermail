@@ -139,6 +139,7 @@ public struct AccountRecord: Codable, Equatable, Sendable, FetchableRecord, Pers
     public var mailboxMode: String
     public var lastFullSyncAt: Double?
     public var lastSuccessfulNSEWriteAt: Double?
+    public var lastNotifiedReceivedAt: Double?
     public var createdAt: Double
     public var updatedAt: Double
 
@@ -158,7 +159,8 @@ public struct AccountRecord: Codable, Equatable, Sendable, FetchableRecord, Pers
         lastFullSyncAt: Double? = nil,
         lastSuccessfulNSEWriteAt: Double? = nil,
         createdAt: Double = Date().timeIntervalSince1970,
-        updatedAt: Double = Date().timeIntervalSince1970
+        updatedAt: Double = Date().timeIntervalSince1970,
+        lastNotifiedReceivedAt: Double? = nil
     ) {
         self.accountId = accountId
         self.displayName = displayName
@@ -174,6 +176,7 @@ public struct AccountRecord: Codable, Equatable, Sendable, FetchableRecord, Pers
         self.mailboxMode = mailboxMode
         self.lastFullSyncAt = lastFullSyncAt
         self.lastSuccessfulNSEWriteAt = lastSuccessfulNSEWriteAt
+        self.lastNotifiedReceivedAt = lastNotifiedReceivedAt
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
@@ -314,6 +317,8 @@ public struct EmailRecord: Codable, Equatable, Sendable, FetchableRecord, Persis
     public var htmlBody: String?
     public var attachmentsJson: String
     public var inlinePartsJson: String
+    public var inReplyToJson: String?
+    public var referencesJson: String?
 
     public init(
         rowid: Int64? = nil,
@@ -345,7 +350,9 @@ public struct EmailRecord: Codable, Equatable, Sendable, FetchableRecord, Persis
         textBody: String? = nil,
         htmlBody: String? = nil,
         attachmentsJson: String = "[]",
-        inlinePartsJson: String = "[]"
+        inlinePartsJson: String = "[]",
+        inReplyToJson: String? = nil,
+        referencesJson: String? = nil
     ) {
         self.rowid = rowid
         self.accountId = accountId
@@ -377,6 +384,8 @@ public struct EmailRecord: Codable, Equatable, Sendable, FetchableRecord, Persis
         self.htmlBody = htmlBody
         self.attachmentsJson = attachmentsJson
         self.inlinePartsJson = inlinePartsJson
+        self.inReplyToJson = inReplyToJson
+        self.referencesJson = referencesJson
     }
 
     // MARK: - Computed Helpers
@@ -399,6 +408,14 @@ public struct EmailRecord: Codable, Equatable, Sendable, FetchableRecord, Persis
 
     public var parsedCc: [EmailAddressValue] {
         StorageJSON.parseAddresses(from: ccJson)
+    }
+
+    public var parsedInReplyTo: [String] {
+        StorageJSON.decode([String].self, from: inReplyToJson) ?? []
+    }
+
+    public var parsedReferences: [String] {
+        StorageJSON.decode([String].self, from: referencesJson) ?? []
     }
 
     /// True when `$seen` is not set to `true` in `keywordsJson`.
@@ -488,7 +505,8 @@ public struct EmailRecord: Codable, Equatable, Sendable, FetchableRecord, Persis
                 listUnsubscribeJson, listUnsubscribePost, dkimPass,
                 bodyFetched, needsFtsIndex, ftsIndexedAt,
                 plainTextExtracted, textBody, htmlBody,
-                attachmentsJson, inlinePartsJson
+                attachmentsJson, inlinePartsJson,
+                inReplyToJson, referencesJson
             ) VALUES (
                 ?, ?, ?, ?, ?,
                 ?, ?, ?,
@@ -498,6 +516,7 @@ public struct EmailRecord: Codable, Equatable, Sendable, FetchableRecord, Persis
                 ?, ?, ?,
                 ?, 1, NULL,
                 ?, ?, ?,
+                ?, ?,
                 ?, ?
             )
             ON CONFLICT(accountId, id) DO UPDATE SET
@@ -520,6 +539,8 @@ public struct EmailRecord: Codable, Equatable, Sendable, FetchableRecord, Persis
                 listUnsubscribeJson = COALESCE(excluded.listUnsubscribeJson, emails.listUnsubscribeJson),
                 listUnsubscribePost = COALESCE(excluded.listUnsubscribePost, emails.listUnsubscribePost),
                 dkimPass = COALESCE(excluded.dkimPass, emails.dkimPass),
+                inReplyToJson = COALESCE(excluded.inReplyToJson, emails.inReplyToJson),
+                referencesJson = COALESCE(excluded.referencesJson, emails.referencesJson),
                 \(bodyUpdateClause),
                 needsFtsIndex = CASE
                     WHEN \(forceFlag) = 1
@@ -546,6 +567,7 @@ public struct EmailRecord: Codable, Equatable, Sendable, FetchableRecord, Persis
             bodyFetched,
             plainTextExtracted, textBody, htmlBody,
             attachmentsJson, inlinePartsJson,
+            inReplyToJson, referencesJson,
         ]
 
         guard let returnedRowID = try Int64.fetchOne(db, sql: sql, arguments: arguments) else {
@@ -872,6 +894,7 @@ public struct LocalDraftRecord: Codable, Equatable, Sendable, FetchableRecord, P
     public var attachmentsJson: String
     public var scheduledSendAt: Double?
     public var updatedAt: Double
+    public var fromEmail: String?
 
     public init(
         accountId: String,
@@ -888,7 +911,8 @@ public struct LocalDraftRecord: Codable, Equatable, Sendable, FetchableRecord, P
         bodyHtml: String? = nil,
         attachmentsJson: String = "[]",
         scheduledSendAt: Double? = nil,
-        updatedAt: Double = Date().timeIntervalSince1970
+        updatedAt: Double = Date().timeIntervalSince1970,
+        fromEmail: String? = nil
     ) {
         self.accountId = accountId
         self.clientId = clientId
@@ -905,6 +929,7 @@ public struct LocalDraftRecord: Codable, Equatable, Sendable, FetchableRecord, P
         self.attachmentsJson = attachmentsJson
         self.scheduledSendAt = scheduledSendAt
         self.updatedAt = updatedAt
+        self.fromEmail = fromEmail
     }
 }
 
@@ -946,6 +971,7 @@ public struct SavedSearchRecord: Codable, Equatable, Sendable, FetchableRecord, 
     public var sortOrder: Int
     public var createdAt: Double
     public var updatedAt: Double
+    public var symbolName: String?
 
     public init(
         accountId: String,
@@ -954,7 +980,8 @@ public struct SavedSearchRecord: Codable, Equatable, Sendable, FetchableRecord, 
         query: String,
         sortOrder: Int = 0,
         createdAt: Double = Date().timeIntervalSince1970,
-        updatedAt: Double = Date().timeIntervalSince1970
+        updatedAt: Double = Date().timeIntervalSince1970,
+        symbolName: String? = nil
     ) {
         self.accountId = accountId
         self.id = id
@@ -963,6 +990,7 @@ public struct SavedSearchRecord: Codable, Equatable, Sendable, FetchableRecord, 
         self.sortOrder = sortOrder
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+        self.symbolName = symbolName
     }
 }
 

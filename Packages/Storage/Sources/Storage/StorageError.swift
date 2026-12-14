@@ -22,6 +22,10 @@ public enum StorageError: Error, Equatable, Sendable, LocalizedError {
     /// A record failed semantic validation prior to persistence.
     case invalidRecord(String)
 
+    /// The extension database was marked terminally expired (e.g. `serviceExtensionTimeWillExpire`)
+    /// and refuses further access so WAL/SHM locks can never be reopened.
+    case databaseTerminallyExpired
+
     public var errorDescription: String? {
         switch self {
         case .appGroupContainerUnavailable(let groupID):
@@ -36,6 +40,8 @@ public enum StorageError: Error, Equatable, Sendable, LocalizedError {
             return "Keychain operation failed with OSStatus \(status)."
         case .invalidRecord(let reason):
             return "Invalid storage record: \(reason)."
+        case .databaseTerminallyExpired:
+            return "Extension database has terminally expired and cannot be reopened."
         }
     }
 }

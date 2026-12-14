@@ -188,6 +188,60 @@ struct CacheAndKeychainTests {
         #expect(!FileManager.default.fileExists(atPath: orphanDir.path))
     }
 
+    @Test("setMaxBytes dynamically updates cap, evicts unpinned entries, and strictly preserves pinned blobs")
+    func dynamicSetMaxBytesAndPinnedRemoveProtection() throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let clock = MutableClock(start: 2000)
+        let cache = try AttachmentDiskCache(rootDirectory: dir, maxBytes: 200, now: { clock.current })
+        let chunk50 = Data(repeating: 0x55, count: 50)
+
+        try cache.store(blobId: "b1", filename: "1.bin", data: chunk50)
+        clock.advance(by: 1)
+        try cache.store(blobId: "b2", filename: "2.bin", data: chunk50)
+        clock.advance(by: 1)
+        try cache.store(blobId: "b3", filename: "3.bin", data: chunk50)
+        #expect(cache.totalCachedBytes == 150)
+
+        // Pin oldest blob b1.
+        cache.pin(blobId: "b1")
+
+        // remove(blobId:) must strictly refuse while pinned (even with force: true).
+        #expect(cache.remove(blobId: "b1") == false)
+        #expect(cache.remove(blobId: "b1", force: true) == false)
+        #expect(cache.contains(blobId: "b1"))
+
+        // Negative maxBytes throws.
+        #expect(throws: StorageError.self) {
+            try cache.setMaxBytes(-1)
+        }
+
+        // Lower maxBytes to 60 -> b2 and b3 (unpinned) evicted, pinned b1 strictly preserved!
+        try cache.setMaxBytes(60)
+        #expect(cache.maxBytes == 60)
+        #expect(cache.contains(blobId: "b1"))
+        #expect(!cache.contains(blobId: "b2"))
+        #expect(!cache.contains(blobId: "b3"))
+        #expect(cache.totalCachedBytes == 50)
+
+        // Raise maxBytes to 160 -> subsequent stores up to 160 must NOT evict at old 60B limit!
+        try cache.setMaxBytes(160)
+        #expect(cache.maxBytes == 160)
+        clock.advance(by: 1)
+        try cache.store(blobId: "b4", filename: "4.bin", data: chunk50)
+        clock.advance(by: 1)
+        try cache.store(blobId: "b5", filename: "5.bin", data: chunk50)
+        #expect(cache.contains(blobId: "b1"))
+        #expect(cache.contains(blobId: "b4"))
+        #expect(cache.contains(blobId: "b5"))
+        #expect(cache.totalCachedBytes == 150)
+
+        cache.unpin(blobId: "b1")
+        #expect(cache.remove(blobId: "b1") == true)
+        #expect(!cache.contains(blobId: "b1"))
+    }
+
     // MARK: - SharedKeychain & InMemoryKeychain
 
     @Test("SharedKeychain configures kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly and App Group access group")

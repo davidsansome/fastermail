@@ -58,7 +58,8 @@ public enum SyncRecordMapper: Sendable {
             lastFullSyncAt: existing?.lastFullSyncAt,
             lastSuccessfulNSEWriteAt: existing?.lastSuccessfulNSEWriteAt,
             createdAt: existing?.createdAt ?? timestamp,
-            updatedAt: timestamp
+            updatedAt: timestamp,
+            lastNotifiedReceivedAt: existing?.lastNotifiedReceivedAt
         )
     }
 
@@ -134,6 +135,13 @@ public enum SyncRecordMapper: Sendable {
         let attachments = (email.attachments ?? []).compactMap(mapBodyPartToAttachment)
         let inlineParts = extractInlineParts(from: email.bodyStructure)
 
+        let inReplyToJson = email.inReplyTo.map { list in
+            StorageJSON.encode(list.map(normalizeMessageID).filter { !$0.isEmpty })
+        }
+        let referencesJson = email.references.map { list in
+            StorageJSON.encode(list.map(normalizeMessageID).filter { !$0.isEmpty })
+        }
+
         return EmailRecord(
             accountId: accountId,
             id: email.id,
@@ -163,7 +171,9 @@ public enum SyncRecordMapper: Sendable {
             textBody: extractedText,
             htmlBody: extractedHTML,
             attachmentsJson: StorageJSON.encode(attachments),
-            inlinePartsJson: StorageJSON.encode(inlineParts)
+            inlinePartsJson: StorageJSON.encode(inlineParts),
+            inReplyToJson: inReplyToJson,
+            referencesJson: referencesJson
         )
     }
 

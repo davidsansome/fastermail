@@ -193,6 +193,8 @@ public enum SyncEmailProperties: Sendable {
         EmailProperty.size,
         EmailProperty.receivedAt,
         EmailProperty.messageId,
+        EmailProperty.inReplyTo,
+        EmailProperty.references,
         EmailProperty.from,
         EmailProperty.to,
         EmailProperty.cc,
@@ -210,8 +212,6 @@ public enum SyncEmailProperties: Sendable {
 
     /// Full message properties fetched on-demand when opening an email or thread.
     public static let fullBody: [String] = metadata + [
-        EmailProperty.inReplyTo,
-        EmailProperty.references,
         EmailProperty.bodyStructure,
         EmailProperty.bodyValues,
         EmailProperty.textBody,

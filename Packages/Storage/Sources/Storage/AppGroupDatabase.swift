@@ -29,6 +29,7 @@ public final class AppGroupDatabase: Sendable {
 
     private struct LifecycleState {
         var isSuspended = false
+        var isTerminallyExpired = false
         var pendingExternalChange = false
         var darwinToken: DarwinNotificationToken?
     }
@@ -294,6 +295,23 @@ public final class AppGroupDatabase: Sendable {
 
     // MARK: - Suspension & Extension Lifecycle
 
+    /// True once ``markTerminallyExpired()`` has been called on this instance.
+    public var isTerminallyExpired: Bool {
+        lifecycle.withLock { $0.isTerminallyExpired }
+    }
+
+    /// Permanently marks this database instance as expired (intended for NSE
+    /// `serviceExtensionTimeWillExpire`) and immediately suspends SQLite connections.
+    /// Once marked terminally expired, ``resume()`` becomes a permanent no-op and
+    /// ``withExtensionAccess(postDarwinNotificationOnSuccess:_:)`` refuses to open WAL locks.
+    public func markTerminallyExpired() {
+        lifecycle.withLock { state in
+            state.isTerminallyExpired = true
+            state.isSuspended = true
+        }
+        notificationCenter.post(name: Database.suspendNotification, object: self)
+    }
+
     /// Suspends SQLite connections by posting `Database.suspendNotification` so iOS
     /// never terminates the process with `0xdead10cc` while holding WAL/SHM locks.
     public func suspend() {
@@ -304,16 +322,21 @@ public final class AppGroupDatabase: Sendable {
     /// Resumes suspended SQLite connections by posting `Database.resumeNotification`.
     /// If cross-process Darwin change notifications arrived while suspended, replays
     /// a refresh so in-process `ValueObservation` streams catch up immediately.
+    /// Refuses to resume once ``markTerminallyExpired()`` has been called.
     public func resume() {
-        let needsReplay = lifecycle.withLock { state -> Bool in
+        let outcome = lifecycle.withLock { state -> (allowed: Bool, needsReplay: Bool) in
+            if state.isTerminallyExpired {
+                return (false, false)
+            }
             state.isSuspended = false
             let pending = state.pendingExternalChange
             state.pendingExternalChange = false
-            return pending
+            return (true, pending)
         }
+        guard outcome.allowed else { return }
         notificationCenter.post(name: Database.resumeNotification, object: self)
 
-        if needsReplay {
+        if outcome.needsReplay {
             refreshQueue.async { [weak self] in
                 guard let self else { return }
                 self.attemptExternalChangeNotification()
@@ -328,11 +351,17 @@ public final class AppGroupDatabase: Sendable {
     /// `Database.resumeNotification` / `Database.suspendNotification` lifecycle:
     /// `resume()` is posted when the first request enters, and `suspend()` is posted
     /// only when the last active request finishes (or on `serviceExtensionTimeWillExpire`).
+    /// If ``markTerminallyExpired()`` has been called, throws ``StorageError/databaseTerminallyExpired``
+    /// without resuming or acquiring WAL locks.
     @discardableResult
     public func withExtensionAccess<T>(
         postDarwinNotificationOnSuccess: Bool = true,
         _ body: (any DatabaseWriter) throws -> T
     ) throws -> T {
+        guard !isTerminallyExpired else {
+            throw StorageError.databaseTerminallyExpired
+        }
+
         let shouldResume = Self.activeExtensionAccessCount.withLock { count -> Bool in
             count += 1
             return count == 1
@@ -349,6 +378,10 @@ public final class AppGroupDatabase: Sendable {
             if shouldSuspend {
                 suspend()
             }
+        }
+
+        guard !isTerminallyExpired else {
+            throw StorageError.databaseTerminallyExpired
         }
 
         let result = try body(writer)

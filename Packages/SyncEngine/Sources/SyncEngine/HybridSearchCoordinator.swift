@@ -61,6 +61,7 @@ public actor HybridSearchCoordinator {
     public let accountId: String
     public let client: JMAPClient
     public let database: AppGroupDatabase
+    public let remoteDebounceDuration: Duration
 
     private let ftsIndexer = FTS5Indexer()
     private let dkimValidator = DKIMUnsubscribeValidator()
@@ -68,11 +69,13 @@ public actor HybridSearchCoordinator {
     public init(
         accountId: String,
         client: JMAPClient,
-        database: AppGroupDatabase
+        database: AppGroupDatabase,
+        remoteDebounceDuration: Duration = .milliseconds(300)
     ) {
         self.accountId = accountId
         self.client = client
         self.database = database
+        self.remoteDebounceDuration = remoteDebounceDuration
     }
 
     // MARK: - Streaming Hybrid Search (Instant Local -> Merged Remote)
@@ -120,6 +123,15 @@ public actor HybridSearchCoordinator {
                     )
                 )
 
+                // Debounce remote JMAP search pass (default 300ms) so fast typing never floods Fastmail.
+                if self.remoteDebounceDuration > .zero {
+                    try? await Task.sleep(for: self.remoteDebounceDuration)
+                }
+                guard !Task.isCancelled else {
+                    continuation.finish()
+                    return
+                }
+
                 // 2. Background remote JMAP Email/query + Email/get + SearchSnippet/get pass.
                 do {
                     let remoteItems = try await self.runRemoteSearch(
@@ -131,9 +143,13 @@ public actor HybridSearchCoordinator {
                         continuation.finish()
                         return
                     }
+                    let filteredRemote = await self.filterRemoteItemsAgainstPendingMutations(
+                        remoteItems,
+                        includeTrashAndJunk: includeTrashAndJunk
+                    )
                     let merged = Self.mergeResults(
                         local: localItems,
-                        remote: remoteItems,
+                        remote: filteredRemote,
                         collapseByThread: collapseByThread,
                         limit: limit
                     )
@@ -209,9 +225,13 @@ public actor HybridSearchCoordinator {
                 limit: limit,
                 includeTrashAndJunk: includeTrashAndJunk
             )
+            let filteredRemote = await filterRemoteItemsAgainstPendingMutations(
+                remote,
+                includeTrashAndJunk: includeTrashAndJunk
+            )
             let merged = Self.mergeResults(
                 local: local,
-                remote: remote,
+                remote: filteredRemote,
                 collapseByThread: collapseByThread,
                 limit: limit
             )
@@ -275,10 +295,17 @@ public actor HybridSearchCoordinator {
             }
         }
         if let isPinned = parsed.isPinned {
+            // Align with FTS5Indexer: pinned means `$flagged` OR `$pinned`; unpinned means neither.
             if isPinned {
-                filters.append(.condition(EmailFilterCondition(hasKeyword: EmailKeyword.flagged)))
+                filters.append(.or([
+                    .condition(EmailFilterCondition(hasKeyword: EmailKeyword.flagged)),
+                    .condition(EmailFilterCondition(hasKeyword: "$pinned")),
+                ]))
             } else {
-                filters.append(.condition(EmailFilterCondition(notKeyword: EmailKeyword.flagged)))
+                filters.append(.and([
+                    .condition(EmailFilterCondition(notKeyword: EmailKeyword.flagged)),
+                    .condition(EmailFilterCondition(notKeyword: "$pinned")),
+                ]))
             }
         }
 
@@ -413,18 +440,26 @@ public actor HybridSearchCoordinator {
         )
 
         // SearchSnippet/get is optional on some servers; decode gracefully if unavailable.
+        // Use uniquingKeysWith so duplicate emailIds from a server never trap!
         let snippetsByEmailId: [String: SearchSnippet]
         if let snippetResp = try? response.decodeResponse(
             SearchSnippetGetResponse.self,
             forCallId: snippetCallId,
             expectedMethod: "SearchSnippet/get"
         ) {
-            snippetsByEmailId = Dictionary(uniqueKeysWithValues: snippetResp.list.map { ($0.emailId, $0) })
+            snippetsByEmailId = Dictionary(
+                snippetResp.list.map { ($0.emailId, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
         } else {
             snippetsByEmailId = [:]
         }
 
-        return getResp.list.map { email in
+        // Deduplicate `getResp.list` by emailId (first wins) so server duplicates never produce duplicate items.
+        var seenRemoteIds = Set<String>()
+        var results: [HybridSearchItem] = []
+        results.reserveCapacity(getResp.list.count)
+        for email in getResp.list where seenRemoteIds.insert(email.id).inserted {
             let record = SyncRecordMapper.emailRecord(
                 from: email,
                 accountId: accountId,
@@ -432,14 +467,78 @@ public actor HybridSearchCoordinator {
                 validator: dkimValidator
             )
             let snippet = snippetsByEmailId[email.id]
-            return HybridSearchItem(
+            results.append(HybridSearchItem(
                 email: record,
                 highlightedSubject: snippet?.subject,
                 highlightedPreview: snippet?.preview,
                 source: .remote,
                 rank: 0
-            )
+            ))
         }
+        return results
+    }
+
+    /// Excludes remote-only items that have pending local permanent-delete mutations (or local moves
+    /// into Trash/Junk when `includeTrashAndJunk == false`) so deleted/trashed mail doesn't reappear.
+    private func filterRemoteItemsAgainstPendingMutations(
+        _ remoteItems: [HybridSearchItem],
+        includeTrashAndJunk: Bool
+    ) async -> [HybridSearchItem] {
+        guard !remoteItems.isEmpty else { return [] }
+        let excludedIds: Set<String> = (try? await database.reader.read { db in
+            var excluded = Set<String>()
+            let activeStates = [
+                PendingMutationState.queued.rawValue,
+                PendingMutationState.inFlight.rawValue,
+                PendingMutationState.needsReconcile.rawValue,
+                PendingMutationState.acked.rawValue,
+            ]
+            let placeholders = Array(repeating: "?", count: activeStates.count).joined(separator: ", ")
+            var args: [any DatabaseValueConvertible] = [accountId]
+            args.append(contentsOf: activeStates)
+
+            let rows = try PendingMutationRecord.fetchAll(
+                db,
+                sql: """
+                    SELECT * FROM pending_mutations
+                    WHERE accountId = ?
+                      AND state IN (\(placeholders))
+                      AND mutationType IN ('emailDestroy', 'emailPatch')
+                """,
+                arguments: StatementArguments(args)
+            )
+            let trashOrJunkIds: Set<String> = includeTrashAndJunk ? [] : Set(
+                try String.fetchAll(
+                    db,
+                    sql: """
+                        SELECT id FROM mailboxes
+                        WHERE accountId = ? AND LOWER(COALESCE(role, '')) IN (?, ?)
+                    """,
+                    arguments: [accountId, StorageConstants.MailboxRole.trash, StorageConstants.MailboxRole.junk]
+                )
+            )
+
+            for row in rows {
+                if row.mutationType == MutationType.emailDestroy.rawValue,
+                   let payload = StorageJSON.decode(EmailDestroyPayload.self, from: row.payloadJson) {
+                    excluded.formUnion(payload.emailIds)
+                } else if !trashOrJunkIds.isEmpty,
+                          row.mutationType == MutationType.emailPatch.rawValue,
+                          let payload = StorageJSON.decode(EmailPatchPayload.self, from: row.payloadJson) {
+                    let movesToTrashOrJunk = trashOrJunkIds.contains { mbId in
+                        let path = JSONPointer.patchPath("mailboxIds", mbId)
+                        return payload.patches[path] == .bool(true)
+                    }
+                    if movesToTrashOrJunk {
+                        excluded.formUnion(payload.emailIds)
+                    }
+                }
+            }
+            return excluded
+        }) ?? []
+
+        guard !excludedIds.isEmpty else { return remoteItems }
+        return remoteItems.filter { !excludedIds.contains($0.email.id) }
     }
 
     // MARK: - Result Merge & Deduplication
@@ -458,9 +557,10 @@ public actor HybridSearchCoordinator {
 
         for remoteItem in remote {
             if let existing = byEmailId[remoteItem.email.id] {
-                // Keep richer local record (e.g. bodyFetched) while attaching server SearchSnippet highlights.
+                // Always keep the local EmailRecord (preserving optimistic local mutations & cached bodies)
+                // and take ONLY the server SearchSnippet highlight strings!
                 byEmailId[remoteItem.email.id] = HybridSearchItem(
-                    email: existing.email.bodyFetched ? existing.email : remoteItem.email,
+                    email: existing.email,
                     highlightedSubject: remoteItem.highlightedSubject ?? existing.highlightedSubject,
                     highlightedPreview: remoteItem.highlightedPreview ?? existing.highlightedPreview,
                     source: .both,

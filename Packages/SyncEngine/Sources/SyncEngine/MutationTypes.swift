@@ -161,6 +161,14 @@ public struct SubmitEmailPayload: Codable, Sendable, Equatable {
     public let draftsMailboxId: String
     public let sentMailboxId: String
     public let scheduledMailboxId: String?
+    /// Server-assigned `EmailSubmission.id` recorded once acked/reconciled so Undo can cancel via JMAP.
+    public var serverSubmissionId: String?
+    /// Persisted cancel intent for `inFlight`/`needsReconcile` submissions so reconciliation cancels instead of resending.
+    public var cancelRequested: Bool?
+
+    public var isCancelRequested: Bool {
+        cancelRequested == true
+    }
 
     public init(
         localDraftId: String? = nil,
@@ -175,7 +183,9 @@ public struct SubmitEmailPayload: Codable, Sendable, Equatable {
         sendMode: SubmitSendMode,
         draftsMailboxId: String,
         sentMailboxId: String,
-        scheduledMailboxId: String? = nil
+        scheduledMailboxId: String? = nil,
+        serverSubmissionId: String? = nil,
+        cancelRequested: Bool? = nil
     ) {
         self.localDraftId = localDraftId
         self.emailCreationId = emailCreationId
@@ -190,6 +200,8 @@ public struct SubmitEmailPayload: Codable, Sendable, Equatable {
         self.draftsMailboxId = draftsMailboxId
         self.sentMailboxId = sentMailboxId
         self.scheduledMailboxId = scheduledMailboxId
+        self.serverSubmissionId = serverSubmissionId
+        self.cancelRequested = cancelRequested
     }
 }
 

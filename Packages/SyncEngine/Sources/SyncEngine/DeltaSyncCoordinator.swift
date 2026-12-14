@@ -144,6 +144,18 @@ public actor DeltaSyncCoordinator {
             }
         }
 
+        // 5b. Capture Email & Thread state tokens BEFORE paginated Email/query so emails arriving
+        //     or destroyed during a long bootstrap query are NEVER missed by subsequent /changes!
+        let preQueryEmailState = try await client.getEmails(
+            accountId: accountId,
+            ids: [],
+            properties: [EmailProperty.id]
+        ).state
+        let preQueryThreadState = try await client.getThreads(
+            accountId: accountId,
+            ids: []
+        ).state
+
         // 6. Query all Email IDs in the 90-day rolling window (paginated).
         var emailIds = try await queryEmailIdsInWindow(after: cutoffDate)
 
@@ -167,58 +179,43 @@ public actor DeltaSyncCoordinator {
         let chunkSize = max(1, min(session.maxObjectsInGet, 100))
         let idChunks = emailIds.isEmpty ? [] : JMAPRequestChunker.chunkIDs(emailIds, maxObjectsInGet: chunkSize)
 
-        var earliestEmailState: String?
+        var earliestEmailState: String? = preQueryEmailState.isEmpty ? nil : preQueryEmailState
         var fetchedEmailsCount = 0
-        var sampleThreadId: String?
 
-        if idChunks.isEmpty {
-            // Capture current Email state even when the 90-day window has 0 emails.
-            let emptyGet = try await client.getEmails(accountId: accountId, ids: [], properties: [EmailProperty.id])
-            earliestEmailState = emptyGet.state
-        } else {
-            for chunk in idChunks {
-                try Task.checkCancellation()
-                let response = try await client.getEmails(
-                    accountId: accountId,
-                    ids: chunk,
-                    properties: SyncEmailProperties.metadata
-                )
-                if earliestEmailState == nil, !response.state.isEmpty {
-                    earliestEmailState = response.state
-                }
-                if sampleThreadId == nil {
-                    sampleThreadId = response.list.first?.threadId
-                }
-
-                let records = response.list.map {
-                    SyncRecordMapper.emailRecord(from: $0, accountId: accountId, bodyFetched: false, validator: dkimValidator)
-                }
-
-                try await database.writer.write { db in
-                    var affectedThreads = Set<String>()
-                    for record in records {
-                        try record.upsert(in: db, preserveFetchedBody: true, syncMailboxIndex: true)
-                        affectedThreads.insert(record.threadId)
-                    }
-                    let rebasedThreads = try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db)
-                    affectedThreads.formUnion(rebasedThreads)
-                    if !affectedThreads.isEmpty {
-                        try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
-                    }
-                }
-
-                fetchedEmailsCount += records.count
-                onProgress?(fetchedEmailsCount, totalEmails)
+        for chunk in idChunks {
+            try Task.checkCancellation()
+            let response = try await client.getEmails(
+                accountId: accountId,
+                ids: chunk,
+                properties: SyncEmailProperties.metadata
+            )
+            if earliestEmailState == nil, !response.state.isEmpty {
+                earliestEmailState = response.state
             }
+
+            let records = response.list.map {
+                SyncRecordMapper.emailRecord(from: $0, accountId: accountId, bodyFetched: false, validator: dkimValidator)
+            }
+
+            try await database.writer.write { db in
+                var affectedThreads = Set<String>()
+                for record in records {
+                    try record.upsert(in: db, preserveFetchedBody: true, syncMailboxIndex: true)
+                    affectedThreads.insert(record.threadId)
+                }
+                let rebasedThreads = try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db)
+                affectedThreads.formUnion(rebasedThreads)
+                if !affectedThreads.isEmpty {
+                    try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
+                }
+            }
+
+            fetchedEmailsCount += records.count
+            onProgress?(fetchedEmailsCount, totalEmails)
         }
 
-        // 8. Capture initial Thread state token.
-        let threadStateResponse = try await client.getThreads(
-            accountId: accountId,
-            ids: sampleThreadId.map { [$0] } ?? []
-        )
-
-        // 9. Save Email & Thread sync states and mark lastFullSyncAt.
+        // 8. Save pre-query Email & Thread sync states, mark lastFullSyncAt, and initialize
+        //    `lastNotifiedReceivedAt` baseline from Inbox so NSE reliably detects post-bootstrap mail.
         let finalEmailState = earliestEmailState
         try await database.writer.write { db in
             if let finalEmailState, !finalEmailState.isEmpty {
@@ -231,19 +228,41 @@ public actor DeltaSyncCoordinator {
                     in: db
                 )
             }
-            if !threadStateResponse.state.isEmpty {
+            if !preQueryThreadState.isEmpty {
                 try Self.saveSyncState(
                     accountId: accountId,
                     dataType: .thread,
-                    stateToken: threadStateResponse.state,
+                    stateToken: preQueryThreadState,
                     oldestEagerSyncDate: nil,
                     now: now,
                     in: db
                 )
             }
+            let inboxId = try MutationOutbox.mailboxId(
+                accountId: accountId,
+                role: StorageConstants.MailboxRole.inbox,
+                in: db
+            )
+            let maxInboxReceivedAt: Double?
+            if let inboxId {
+                maxInboxReceivedAt = try Double.fetchOne(
+                    db,
+                    sql: "SELECT MAX(receivedAt) FROM email_mailboxes WHERE accountId = ? AND mailboxId = ?",
+                    arguments: [accountId, inboxId]
+                )
+            } else {
+                maxInboxReceivedAt = nil
+            }
+            let initialNotifiedAt = maxInboxReceivedAt ?? now.timeIntervalSince1970
             try db.execute(
-                sql: "UPDATE accounts SET lastFullSyncAt = ?, updatedAt = ? WHERE accountId = ?",
-                arguments: [now.timeIntervalSince1970, now.timeIntervalSince1970, accountId]
+                sql: """
+                    UPDATE accounts
+                    SET lastFullSyncAt = ?,
+                        lastNotifiedReceivedAt = COALESCE(lastNotifiedReceivedAt, ?),
+                        updatedAt = ?
+                    WHERE accountId = ?
+                """,
+                arguments: [now.timeIntervalSince1970, initialNotifiedAt, now.timeIntervalSince1970, accountId]
             )
         }
 
@@ -281,22 +300,31 @@ public actor DeltaSyncCoordinator {
         var contactsSupported = session.supportsContacts(accountId: accountId)
         var recalculatedTypes = Set<SyncDataType>()
 
+        let maxObjectsInGet = max(1, session.maxObjectsInGet)
+        let maxChangesPerPage = max(50, min(maxObjectsInGet, 500))
+
         // 1. Mailbox/changes
         do {
-            let mbRes = try await syncMailboxChanges(syncStartedAt: syncStartedAt)
+            let mbRes = try await syncMailboxChanges(
+                syncStartedAt: syncStartedAt,
+                maxObjectsInGet: maxObjectsInGet,
+                maxChanges: maxChangesPerPage
+            )
             mailboxesUpdated = mbRes.updated
             mailboxesDestroyed = mbRes.destroyed
             if mbRes.recalculated { recalculatedTypes.insert(.mailbox) }
         }
 
         // 2. Thread/changes
-        let threadRes = try await syncThreadChanges()
+        let threadRes = try await syncThreadChanges(maxChanges: maxChangesPerPage)
         if threadRes.recalculated { recalculatedTypes.insert(.thread) }
 
         // 3. Email/changes (includes Thread/changes affected threads + rebase + ThreadSummaryProjector)
         let emailRes = try await syncEmailChanges(
             syncStartedAt: syncStartedAt,
-            extraAffectedThreads: threadRes.affectedThreads
+            extraAffectedThreads: threadRes.affectedThreads,
+            maxObjectsInGet: maxObjectsInGet,
+            maxChanges: maxChangesPerPage
         )
         emailsCreatedOrUpdated = emailRes.createdOrUpdated
         emailsDestroyed = emailRes.destroyed
@@ -304,18 +332,28 @@ public actor DeltaSyncCoordinator {
         if emailRes.recalculated { recalculatedTypes.insert(.email) }
 
         // 4. EmailSubmission/changes (detects scheduled submissions transitioning to `final`)
-        let subRes = try await syncSubmissionChanges(syncStartedAt: syncStartedAt)
+        let subRes = try await syncSubmissionChanges(
+            syncStartedAt: syncStartedAt,
+            maxObjectsInGet: maxObjectsInGet,
+            maxChanges: maxChangesPerPage
+        )
         submissionsUpdated = subRes.updated
         scheduledSubmissionsFinalized = subRes.scheduledFinalized
         if subRes.recalculated { recalculatedTypes.insert(.emailSubmission) }
 
         // 5. Identity/changes
-        let idRes = try await syncIdentityChanges()
+        let idRes = try await syncIdentityChanges(
+            maxObjectsInGet: maxObjectsInGet,
+            maxChanges: maxChangesPerPage
+        )
         identitiesUpdated = idRes.updated
         if idRes.recalculated { recalculatedTypes.insert(.identity) }
 
         // 6. ContactCard/changes (gracefully skipped when unsupported)
-        let contactRes = try await syncContactCardChanges()
+        let contactRes = try await syncContactCardChanges(
+            maxObjectsInGet: maxObjectsInGet,
+            maxChanges: maxChangesPerPage
+        )
         contactsUpdated = contactRes.updated
         contactsSupported = contactRes.supported
         if contactRes.recalculated { recalculatedTypes.insert(.contactCard) }
@@ -343,7 +381,9 @@ public actor DeltaSyncCoordinator {
     // MARK: - Per-Type Delta Sync Implementations
 
     private func syncMailboxChanges(
-        syncStartedAt: Double
+        syncStartedAt: Double,
+        maxObjectsInGet: Int,
+        maxChanges: Int
     ) async throws -> (updated: Int, destroyed: Int, recalculated: Bool) {
         guard var sinceState = try await readStateToken(for: .mailbox), !sinceState.isEmpty else {
             let count = try await reconcileAllMailboxes(syncStartedAt: syncStartedAt)
@@ -356,26 +396,30 @@ public actor DeltaSyncCoordinator {
         while true {
             let changes: ChangesResponse
             do {
-                changes = try await client.getMailboxChanges(accountId: accountId, sinceState: sinceState)
+                changes = try await client.getMailboxChanges(
+                    accountId: accountId,
+                    sinceState: sinceState,
+                    maxChanges: maxChanges
+                )
             } catch let error as JMAPError where isCannotCalculateChanges(error) {
                 let count = try await reconcileAllMailboxes(syncStartedAt: syncStartedAt)
                 return (count, totalDestroyed, true)
             }
 
             let fetchIds = Array(Set(changes.created + changes.updated))
-            let fetchedMailboxes: [Mailbox]
-            if !fetchIds.isEmpty {
-                let getResp = try await client.getMailboxes(accountId: accountId, ids: fetchIds)
-                fetchedMailboxes = getResp.list
-            } else {
-                fetchedMailboxes = []
+            var fetchedMailboxes: [Mailbox] = []
+            for chunk in JMAPRequestChunker.chunkIDs(fetchIds, maxObjectsInGet: maxObjectsInGet) where !chunk.isEmpty {
+                let getResp = try await client.getMailboxes(accountId: accountId, ids: chunk)
+                fetchedMailboxes.append(contentsOf: getResp.list)
             }
 
             let now = configuration.now()
             let previousState = sinceState
+            let isFinalPage = !changes.hasMoreChanges || changes.newState == sinceState
+            let immutableFetchedMailboxes = fetchedMailboxes
 
             try await database.writer.write { db in
-                for mb in fetchedMailboxes {
+                for mb in immutableFetchedMailboxes {
                     let existing = try MailboxRecord.fetchOne(
                         db,
                         sql: "SELECT * FROM mailboxes WHERE accountId = ? AND id = ?",
@@ -407,6 +451,7 @@ public actor DeltaSyncCoordinator {
                     previousSyncState: previousState,
                     currentSyncState: changes.newState,
                     deltaRequestStartedAt: syncStartedAt,
+                    isFinalPage: isFinalPage,
                     in: db
                 )
                 let rebasedThreads = try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db)
@@ -418,7 +463,7 @@ public actor DeltaSyncCoordinator {
             totalUpdated += fetchedMailboxes.count
             totalDestroyed += changes.destroyed.count
 
-            if !changes.hasMoreChanges || changes.newState == sinceState {
+            if isFinalPage {
                 break
             }
             sinceState = changes.newState
@@ -475,7 +520,7 @@ public actor DeltaSyncCoordinator {
         return response.list.count
     }
 
-    private func syncThreadChanges() async throws -> (affectedThreads: Set<String>, recalculated: Bool) {
+    private func syncThreadChanges(maxChanges: Int) async throws -> (affectedThreads: Set<String>, recalculated: Bool) {
         guard var sinceState = try await readStateToken(for: .thread), !sinceState.isEmpty else {
             let emptyResp = try await client.getThreads(accountId: accountId, ids: [])
             if !emptyResp.state.isEmpty {
@@ -498,7 +543,11 @@ public actor DeltaSyncCoordinator {
         while true {
             let changes: ChangesResponse
             do {
-                changes = try await client.getThreadChanges(accountId: accountId, sinceState: sinceState)
+                changes = try await client.getThreadChanges(
+                    accountId: accountId,
+                    sinceState: sinceState,
+                    maxChanges: maxChanges
+                )
             } catch let error as JMAPError where isCannotCalculateChanges(error) {
                 let emptyResp = try await client.getThreads(accountId: accountId, ids: [])
                 let now = configuration.now()
@@ -545,7 +594,9 @@ public actor DeltaSyncCoordinator {
 
     private func syncEmailChanges(
         syncStartedAt: Double,
-        extraAffectedThreads: Set<String>
+        extraAffectedThreads: Set<String>,
+        maxObjectsInGet: Int,
+        maxChanges: Int
     ) async throws -> (createdOrUpdated: Int, destroyed: Int, outOfWindowIgnored: Int, recalculated: Bool) {
         let syncStateRecord = try await readSyncStateRecord(for: .email)
         let now = configuration.now()
@@ -554,8 +605,8 @@ public actor DeltaSyncCoordinator {
 
         guard var sinceState = syncStateRecord?.stateToken, !sinceState.isEmpty else {
             let count = try await reconcileEmailWindow(
-                windowCutoff: windowCutoff,
-                syncStartedAt: syncStartedAt
+                syncStartedAt: syncStartedAt,
+                maxObjectsInGet: maxObjectsInGet
             )
             return (count, 0, 0, true)
         }
@@ -568,11 +619,15 @@ public actor DeltaSyncCoordinator {
         while true {
             let changes: ChangesResponse
             do {
-                changes = try await client.getEmailChanges(accountId: accountId, sinceState: sinceState)
+                changes = try await client.getEmailChanges(
+                    accountId: accountId,
+                    sinceState: sinceState,
+                    maxChanges: maxChanges
+                )
             } catch let error as JMAPError where isCannotCalculateChanges(error) {
                 let count = try await reconcileEmailWindow(
-                    windowCutoff: windowCutoff,
-                    syncStartedAt: syncStartedAt
+                    syncStartedAt: syncStartedAt,
+                    maxObjectsInGet: maxObjectsInGet
                 )
                 return (count, totalDestroyed, totalOutOfWindowIgnored, true)
             }
@@ -601,10 +656,10 @@ public actor DeltaSyncCoordinator {
             let fetchIds = Array(createdSet.union(cachedUpdatedSet))
 
             var recordsToUpsert: [EmailRecord] = []
-            if !fetchIds.isEmpty {
+            for chunk in JMAPRequestChunker.chunkIDs(fetchIds, maxObjectsInGet: maxObjectsInGet) where !chunk.isEmpty {
                 let getResponse = try await client.getEmails(
                     accountId: accountId,
-                    ids: fetchIds,
+                    ids: chunk,
                     properties: SyncEmailProperties.metadata
                 )
                 for email in getResponse.list {
@@ -630,6 +685,7 @@ public actor DeltaSyncCoordinator {
             let extraThreads = pendingExtraThreads
             pendingExtraThreads = []
             let immutableRecordsToUpsert = recordsToUpsert
+            let isFinalPage = !changes.hasMoreChanges || changes.newState == sinceState
 
             // Apply server changes, advance sync_states, prune caught-up acks, rebase pending mutations,
             // and recompute thread summaries ALL inside the SAME SQLite write transaction!
@@ -669,6 +725,7 @@ public actor DeltaSyncCoordinator {
                     previousSyncState: previousState,
                     currentSyncState: changes.newState,
                     deltaRequestStartedAt: syncStartedAt,
+                    isFinalPage: isFinalPage,
                     in: db
                 )
 
@@ -683,7 +740,7 @@ public actor DeltaSyncCoordinator {
             totalCreatedOrUpdated += recordsToUpsert.count
             totalDestroyed += changes.destroyed.count
 
-            if !changes.hasMoreChanges || changes.newState == sinceState {
+            if isFinalPage {
                 break
             }
             sinceState = changes.newState
@@ -692,42 +749,51 @@ public actor DeltaSyncCoordinator {
         return (totalCreatedOrUpdated, totalDestroyed, totalOutOfWindowIgnored, false)
     }
 
-    /// Reconciles the 90-day local window on `cannotCalculateChanges` WITHOUT discarding
-    /// `local_drafts` or `pending_mutations`.
+    /// Reconciles the rolling 90-day local window on `cannotCalculateChanges` WITHOUT discarding
+    /// `local_drafts` or `pending_mutations`. Dynamically recomputes the rolling cutoff and
+    /// captures pre-query Email & Thread state tokens BEFORE querying so concurrent arrivals are never missed.
     private func reconcileEmailWindow(
-        windowCutoff: Double,
-        syncStartedAt: Double
+        syncStartedAt: Double,
+        maxObjectsInGet: Int
     ) async throws -> Int {
-        let cutoffDate = Date(timeIntervalSince1970: windowCutoff)
+        let now = configuration.now()
+        let cutoffDate = now.addingTimeInterval(-configuration.rollingWindowSeconds)
+        let dynamicWindowCutoff = cutoffDate.timeIntervalSince1970
+
+        // Capture Email & Thread states BEFORE paginated Email/query!
+        let preQueryEmailState = try await client.getEmails(
+            accountId: accountId,
+            ids: [],
+            properties: [EmailProperty.id]
+        ).state
+        let preQueryThreadState = try await client.getThreads(
+            accountId: accountId,
+            ids: []
+        ).state
+
         let serverWindowIds = try await queryEmailIdsInWindow(after: cutoffDate)
         let serverWindowSet = Set(serverWindowIds)
 
-        let session = try await client.discoverSession()
-        let chunkSize = max(1, min(session.maxObjectsInGet, 100))
+        let chunkSize = max(1, min(maxObjectsInGet, 100))
 
         var fetchedRecords: [EmailRecord] = []
-        var latestState: String?
+        var latestState: String? = preQueryEmailState.isEmpty ? nil : preQueryEmailState
 
-        if serverWindowIds.isEmpty {
-            let emptyResp = try await client.getEmails(accountId: accountId, ids: [], properties: [EmailProperty.id])
-            latestState = emptyResp.state
-        } else {
-            for chunk in JMAPRequestChunker.chunkIDs(serverWindowIds, maxObjectsInGet: chunkSize) {
-                let getResp = try await client.getEmails(
-                    accountId: accountId,
-                    ids: chunk,
-                    properties: SyncEmailProperties.metadata
-                )
-                if latestState == nil, !getResp.state.isEmpty {
-                    latestState = getResp.state
-                }
-                fetchedRecords.append(contentsOf: getResp.list.map {
-                    SyncRecordMapper.emailRecord(from: $0, accountId: accountId, bodyFetched: false, validator: dkimValidator)
-                })
+        for chunk in JMAPRequestChunker.chunkIDs(serverWindowIds, maxObjectsInGet: chunkSize) where !chunk.isEmpty {
+            let getResp = try await client.getEmails(
+                accountId: accountId,
+                ids: chunk,
+                properties: SyncEmailProperties.metadata
+            )
+            if latestState == nil, !getResp.state.isEmpty {
+                latestState = getResp.state
             }
+            fetchedRecords.append(contentsOf: getResp.list.map {
+                SyncRecordMapper.emailRecord(from: $0, accountId: accountId, bodyFetched: false, validator: dkimValidator)
+            })
         }
 
-        let now = configuration.now()
+        let applyNow = configuration.now()
         let immutableFetchedRecords = fetchedRecords
         let finalLatestState = latestState
 
@@ -740,11 +806,11 @@ public actor DeltaSyncCoordinator {
                 affectedThreads.insert(record.threadId)
             }
 
-            // Delete local emails strictly inside the 90-day window that no longer exist on the server.
+            // Delete local emails strictly inside the rolling 90-day window that no longer exist on the server.
             let localWindowIds = try String.fetchAll(
                 db,
                 sql: "SELECT id FROM emails WHERE accountId = ? AND receivedAt >= ?",
-                arguments: [accountId, windowCutoff]
+                arguments: [accountId, dynamicWindowCutoff]
             )
             let missingIds = localWindowIds.filter { !serverWindowSet.contains($0) }
             if !missingIds.isEmpty {
@@ -757,8 +823,18 @@ public actor DeltaSyncCoordinator {
                     accountId: accountId,
                     dataType: .email,
                     stateToken: finalLatestState,
-                    oldestEagerSyncDate: windowCutoff,
-                    now: now,
+                    oldestEagerSyncDate: dynamicWindowCutoff,
+                    now: applyNow,
+                    in: db
+                )
+            }
+            if !preQueryThreadState.isEmpty {
+                try Self.saveSyncState(
+                    accountId: accountId,
+                    dataType: .thread,
+                    stateToken: preQueryThreadState,
+                    oldestEagerSyncDate: nil,
+                    now: applyNow,
                     in: db
                 )
             }
@@ -771,6 +847,7 @@ public actor DeltaSyncCoordinator {
                 currentSyncState: finalLatestState,
                 deltaRequestStartedAt: syncStartedAt,
                 isFullReconcile: true,
+                isFinalPage: true,
                 in: db
             )
             let rebasedThreads = try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db)
@@ -785,7 +862,9 @@ public actor DeltaSyncCoordinator {
     }
 
     private func syncSubmissionChanges(
-        syncStartedAt: Double
+        syncStartedAt: Double,
+        maxObjectsInGet: Int,
+        maxChanges: Int
     ) async throws -> (updated: Int, scheduledFinalized: Int, recalculated: Bool) {
         guard var sinceState = try await readStateToken(for: .emailSubmission), !sinceState.isEmpty else {
             let all = try await fetchAllSubmissions()
@@ -795,7 +874,8 @@ public actor DeltaSyncCoordinator {
                 previousState: nil,
                 newState: all.state,
                 syncStartedAt: syncStartedAt,
-                isFullReconcile: true
+                isFullReconcile: true,
+                isFinalPage: true
             )
             return (all.list.count, finalized, true)
         }
@@ -806,7 +886,11 @@ public actor DeltaSyncCoordinator {
         while true {
             let changes: ChangesResponse
             do {
-                changes = try await client.getEmailSubmissionChanges(accountId: accountId, sinceState: sinceState)
+                changes = try await client.getEmailSubmissionChanges(
+                    accountId: accountId,
+                    sinceState: sinceState,
+                    maxChanges: maxChanges
+                )
             } catch let error as JMAPError where isCannotCalculateChanges(error) {
                 let all = try await fetchAllSubmissions()
                 let finalized = try await applySubmissions(
@@ -815,32 +899,33 @@ public actor DeltaSyncCoordinator {
                     previousState: nil,
                     newState: all.state,
                     syncStartedAt: syncStartedAt,
-                    isFullReconcile: true
+                    isFullReconcile: true,
+                    isFinalPage: true
                 )
                 return (all.list.count, totalFinalized + finalized, true)
             }
 
             let fetchIds = Array(Set(changes.created + changes.updated))
-            let fetched: [EmailSubmission]
-            if !fetchIds.isEmpty {
-                let resp = try await client.getEmailSubmissions(accountId: accountId, ids: fetchIds)
-                fetched = resp.list
-            } else {
-                fetched = []
+            var fetched: [EmailSubmission] = []
+            for chunk in JMAPRequestChunker.chunkIDs(fetchIds, maxObjectsInGet: maxObjectsInGet) where !chunk.isEmpty {
+                let resp = try await client.getEmailSubmissions(accountId: accountId, ids: chunk)
+                fetched.append(contentsOf: resp.list)
             }
 
+            let isFinalPage = !changes.hasMoreChanges || changes.newState == sinceState
             let finalized = try await applySubmissions(
                 fetched,
                 destroyedIds: changes.destroyed,
                 previousState: sinceState,
                 newState: changes.newState,
                 syncStartedAt: syncStartedAt,
-                isFullReconcile: false
+                isFullReconcile: false,
+                isFinalPage: isFinalPage
             )
             totalUpdated += fetched.count
             totalFinalized += finalized
 
-            if !changes.hasMoreChanges || changes.newState == sinceState {
+            if isFinalPage {
                 break
             }
             sinceState = changes.newState
@@ -858,7 +943,8 @@ public actor DeltaSyncCoordinator {
         previousState: String?,
         newState: String?,
         syncStartedAt: Double,
-        isFullReconcile: Bool
+        isFullReconcile: Bool,
+        isFinalPage: Bool
     ) async throws -> Int {
         let now = configuration.now()
 
@@ -923,6 +1009,7 @@ public actor DeltaSyncCoordinator {
                     currentSyncState: newState,
                     deltaRequestStartedAt: syncStartedAt,
                     isFullReconcile: isFullReconcile,
+                    isFinalPage: isFinalPage,
                     in: db
                 )
 
@@ -948,7 +1035,10 @@ public actor DeltaSyncCoordinator {
         return finalizedCount
     }
 
-    private func syncIdentityChanges() async throws -> (updated: Int, recalculated: Bool) {
+    private func syncIdentityChanges(
+        maxObjectsInGet: Int,
+        maxChanges: Int
+    ) async throws -> (updated: Int, recalculated: Bool) {
         guard var sinceState = try await readStateToken(for: .identity), !sinceState.isEmpty else {
             let all = try await client.getIdentities(accountId: accountId)
             try await saveAllIdentities(all.list, state: all.state)
@@ -959,7 +1049,11 @@ public actor DeltaSyncCoordinator {
         while true {
             let changes: ChangesResponse
             do {
-                changes = try await client.getIdentityChanges(accountId: accountId, sinceState: sinceState)
+                changes = try await client.getIdentityChanges(
+                    accountId: accountId,
+                    sinceState: sinceState,
+                    maxChanges: maxChanges
+                )
             } catch let error as JMAPError where isCannotCalculateChanges(error) {
                 let all = try await client.getIdentities(accountId: accountId)
                 try await saveAllIdentities(all.list, state: all.state)
@@ -967,17 +1061,16 @@ public actor DeltaSyncCoordinator {
             }
 
             let fetchIds = Array(Set(changes.created + changes.updated))
-            let fetched: [Identity]
-            if !fetchIds.isEmpty {
-                let resp = try await client.getIdentities(accountId: accountId, ids: fetchIds)
-                fetched = resp.list
-            } else {
-                fetched = []
+            var fetched: [Identity] = []
+            for chunk in JMAPRequestChunker.chunkIDs(fetchIds, maxObjectsInGet: maxObjectsInGet) where !chunk.isEmpty {
+                let resp = try await client.getIdentities(accountId: accountId, ids: chunk)
+                fetched.append(contentsOf: resp.list)
             }
 
             let now = configuration.now()
+            let immutableFetched = fetched
             try await database.writer.write { db in
-                for identity in fetched {
+                for identity in immutableFetched {
                     let rec = SyncRecordMapper.identityRecord(from: identity, accountId: accountId)
                     try rec.save(db)
                 }
@@ -1038,7 +1131,10 @@ public actor DeltaSyncCoordinator {
         }
     }
 
-    private func syncContactCardChanges() async throws -> (updated: Int, supported: Bool, recalculated: Bool) {
+    private func syncContactCardChanges(
+        maxObjectsInGet: Int,
+        maxChanges: Int
+    ) async throws -> (updated: Int, supported: Bool, recalculated: Bool) {
         let supported = try await client.supportsContacts(accountId: accountId)
         guard supported else {
             return (0, false, false)
@@ -1059,7 +1155,11 @@ public actor DeltaSyncCoordinator {
         while true {
             let changesResult: ContactCardResult<ChangesResponse>
             do {
-                changesResult = try await client.getContactCardChanges(accountId: accountId, sinceState: sinceState)
+                changesResult = try await client.getContactCardChanges(
+                    accountId: accountId,
+                    sinceState: sinceState,
+                    maxChanges: maxChanges
+                )
             } catch let error as JMAPError where isCannotCalculateChanges(error) {
                 let res = try await client.getContactCards(accountId: accountId)
                 switch res {
@@ -1077,10 +1177,10 @@ public actor DeltaSyncCoordinator {
 
             let fetchIds = Array(Set(changes.created + changes.updated))
             var fetched: [ContactCard] = []
-            if !fetchIds.isEmpty {
-                let getRes = try await client.getContactCards(accountId: accountId, ids: fetchIds)
+            for chunk in JMAPRequestChunker.chunkIDs(fetchIds, maxObjectsInGet: maxObjectsInGet) where !chunk.isEmpty {
+                let getRes = try await client.getContactCards(accountId: accountId, ids: chunk)
                 if case .available(let resp) = getRes {
-                    fetched = resp.list
+                    fetched.append(contentsOf: resp.list)
                 }
             }
 
@@ -1190,12 +1290,18 @@ public actor DeltaSyncCoordinator {
             return PaginationResult(fetchedCount: 0, hasMore: false, oldestReceivedAt: beforeDate)
         }
 
-        let getResp = try await client.getEmails(
-            accountId: accountId,
-            ids: pageIds,
-            properties: SyncEmailProperties.metadata
-        )
-        let records = getResp.list.map {
+        let session = try? await client.discoverSession()
+        let maxObjectsInGet = max(1, session?.maxObjectsInGet ?? 100)
+        var fetchedEmails: [Email] = []
+        for chunk in JMAPRequestChunker.chunkIDs(pageIds, maxObjectsInGet: maxObjectsInGet) where !chunk.isEmpty {
+            let getResp = try await client.getEmails(
+                accountId: accountId,
+                ids: chunk,
+                properties: SyncEmailProperties.metadata
+            )
+            fetchedEmails.append(contentsOf: getResp.list)
+        }
+        let records = fetchedEmails.map {
             SyncRecordMapper.emailRecord(from: $0, accountId: accountId, bodyFetched: false, validator: dkimValidator)
         }
 

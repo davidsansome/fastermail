@@ -366,4 +366,135 @@ struct DeltaSyncAndBootstrapTests {
         #expect(url2 == url1)
         #expect(try Data(contentsOf: url2) == payload)
     }
+
+    @Test("DeltaSyncCoordinator chunks Email/get to session.maxObjectsInGet and captures pre-query Email state during bootstrap")
+    func deltaSyncChunkingAndPreQueryStateCapture() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+        await backend.setMaxObjectsInGet(2) // Tight cap to force chunking!
+
+        for i in 1...5 {
+            await backend.putEmail(Email(
+                id: "em-\(i)",
+                threadId: "th-\(i)",
+                mailboxIds: ["mb-inbox": true],
+                keywords: [:],
+                receivedAt: now.addingTimeInterval(TimeInterval(-i * 60)),
+                subject: "Chunk \(i)"
+            ))
+        }
+
+        let db = try AppGroupDatabase.openInMemory()
+        let client = await backend.makeClient()
+        defer { Task { await backend.teardown() } }
+
+        let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: SyncEngineConfiguration(now: { now }))
+        await backend.clearRecordedRequests()
+        _ = try await engine.bootstrap()
+
+        // Verify pre-query `Email/get ids: []` occurred BEFORE `Email/query`!
+        let methodSequence = await backend.recordedRequests.flatMap(\.methodCalls)
+        let firstEmptyGetIdx = methodSequence.firstIndex {
+            $0.name == "Email/get" && ($0.arguments["ids"]?.arrayValue?.isEmpty == true)
+        }
+        let firstQueryIdx = methodSequence.firstIndex { $0.name == "Email/query" }
+        #expect(firstEmptyGetIdx != nil)
+        #expect(firstQueryIdx != nil)
+        if let getIdx = firstEmptyGetIdx, let qIdx = firstQueryIdx {
+            #expect(getIdx < qIdx, "Email state MUST be captured via Email/get ids:[] BEFORE Email/query")
+        }
+
+        // Now script 5 created emails in a single Email/changes response and verify delta sync chunks Email/get to <= 2 IDs per call!
+        for i in 6...10 {
+            await backend.putEmail(Email(
+                id: "em-\(i)",
+                threadId: "th-\(i)",
+                mailboxIds: ["mb-inbox": true],
+                keywords: [:],
+                receivedAt: now.addingTimeInterval(TimeInterval(-i * 10)),
+                subject: "Delta chunk \(i)"
+            ))
+        }
+        await backend.setEmailState("e2")
+        await backend.scriptChanges(
+            method: "Email/changes",
+            sinceState: "e1",
+            response: ChangesResponse(
+                accountId: "acc-test",
+                oldState: "e1",
+                newState: "e2",
+                hasMoreChanges: false,
+                created: ["em-6", "em-7", "em-8", "em-9", "em-10"],
+                updated: [],
+                destroyed: []
+            )
+        )
+        await backend.clearRecordedRequests()
+        let delta = try await engine.syncNow()
+        #expect(delta.emailsCreatedOrUpdated == 5)
+
+        let emailGetCalls = await backend.recordedRequests.flatMap(\.methodCalls).filter { $0.name == "Email/get" }
+        #expect(emailGetCalls.count == 3, "5 IDs with maxObjectsInGet=2 must chunk into 3 Email/get calls (2, 2, 1)")
+        for call in emailGetCalls {
+            let count = call.arguments["ids"]?.arrayValue?.count ?? 0
+            #expect(count <= 2)
+        }
+    }
+
+    @Test("Concurrent SyncEngine.syncNow callers await in-flight sync completion instead of returning an empty result")
+    func concurrentSyncNowAwaitsCompletion() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+
+        let db = try AppGroupDatabase.openInMemory()
+        let client = await backend.makeClient()
+        defer { Task { await backend.teardown() } }
+
+        let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: SyncEngineConfiguration(now: { now }))
+        _ = try await engine.bootstrap()
+
+        // Add a new email and add slight latency on Email/changes so two concurrent syncNow() calls overlap!
+        await backend.putEmail(Email(
+            id: "em-concurrent",
+            threadId: "th-concurrent",
+            mailboxIds: ["mb-inbox": true],
+            keywords: [:],
+            receivedAt: now,
+            subject: "Concurrent sync"
+        ))
+        await backend.setEmailState("e2")
+        await backend.scriptChanges(
+            method: "Email/changes",
+            sinceState: "e1",
+            response: ChangesResponse(
+                accountId: "acc-test",
+                oldState: "e1",
+                newState: "e2",
+                hasMoreChanges: false,
+                created: ["em-concurrent"],
+                updated: [],
+                destroyed: []
+            )
+        )
+        await backend.setCustomMethodHandler { call, _ in
+            if call.name == "Email/changes" {
+                try? await Task.sleep(for: .milliseconds(40))
+            }
+            return nil
+        }
+
+        async let first = engine.syncNow()
+        try await Task.sleep(for: .milliseconds(10))
+        async let second = engine.syncNow()
+
+        let (r1, r2) = try await (first, second)
+        // Both callers waited for actual completion (the email is guaranteed to be cached in SQLite when both return!).
+        let cached = try await db.reader.read { db in
+            try EmailRecord.fetchOne(accountId: "acc-test", id: "em-concurrent", in: db)
+        }
+        #expect(cached != nil)
+        #expect(r1.emailsCreatedOrUpdated == 1 || r2.emailsCreatedOrUpdated == 1)
+    }
 }

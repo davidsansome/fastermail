@@ -5,7 +5,7 @@ import Synchronization
 import Testing
 @testable import SyncEngine
 
-@Suite("Compose, Undo/Scheduled Send, Hybrid Search & NSE")
+@Suite("Compose, Undo/Scheduled Send, Hybrid Search & NSE", .serialized)
 struct ComposeAndSearchAndNSETests {
     @Test("Draft sync bundles create-new + destroy-old in one Email/set and updates serverEmailId")
     func draftCreateAndDestroyBatching() async throws {
@@ -421,6 +421,7 @@ struct ComposeAndSearchAndNSETests {
         let mainDB = try AppGroupDatabase.openMainApp(at: dbURL, observesDarwinChanges: false)
         let client = await backend.makeClient()
         defer {
+            mainDB.resume()
             try? mainDB.close()
             Task { await backend.teardown() }
         }
@@ -500,5 +501,339 @@ struct ComposeAndSearchAndNSETests {
         #expect(afterSyncState?.stateToken == "e1")
         #expect(pushedEmail?.needsFtsIndex == true)
         #expect(account?.lastSuccessfulNSEWriteAt == now.timeIntervalSince1970)
+    }
+
+    @Test("Online send persists inFlight row BEFORE execute, catches uncertain drop into needsReconcile, rejects duplicate send, and validates wildcard overrides")
+    func onlineSendCrashSafetyAndWildcardValidation() async throws {
+        let clock = Mutex(Date(timeIntervalSince1970: 1_750_000_000))
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+        await backend.putIdentity(Identity(id: "id-wild", name: "Wild", email: "*@example.com"))
+
+        let db = try AppGroupDatabase.openInMemory()
+        let client = await backend.makeClient()
+        defer { Task { await backend.teardown() } }
+
+        let config = SyncEngineConfiguration(outboxBaseRetryDelay: 0.2, now: { clock.withLock { $0 } })
+        let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
+        _ = try await engine.bootstrap()
+
+        // 1. Strict wildcard validation: reject literal `*` local part and wrong domain, accept matching domain (case-insensitive).
+        #expect(throws: SyncEngineError.self) {
+            _ = try ComposeSubmissionManager.validateFromEmailOverride("*@example.com", against: "*@example.com")
+        }
+        #expect(throws: SyncEngineError.self) {
+            _ = try ComposeSubmissionManager.validateFromEmailOverride("bad*alias@example.com", against: "*@example.com")
+        }
+        #expect(throws: SyncEngineError.self) {
+            _ = try ComposeSubmissionManager.validateFromEmailOverride("spoof@evil.com", against: "*@example.com")
+        }
+        let validWild = try ComposeSubmissionManager.validateFromEmailOverride("billing@EXAMPLE.COM", against: "*@example.com")
+        #expect(validWild == "billing@EXAMPLE.COM")
+
+        // 2. Online send hits `commitThenDrop` -> MUST NOT rethrow, MUST persist `needsReconcile`, and MUST reject a second send for same draft!
+        let draft = LocalDraftRecord(
+            accountId: "acc-test",
+            clientId: "draft-online-drop",
+            identityId: "id-wild",
+            subject: "Online drop safety",
+            toJson: StorageJSON.encode([EmailAddressValue(email: "alice@example.com")]),
+            bodyMarkdown: "Must never double-send",
+            fromEmail: "sales@example.com"
+        )
+        await backend.setCommitThenDropNext(true)
+        let sendResult = try await engine.submissionManager.send(draft: draft, mode: .immediate)
+        guard case .queuedOffline(let mutId) = sendResult.state else {
+            Issue.record("Expected queuedOffline after uncertain online send drop")
+            return
+        }
+
+        // Duplicate send for same draft must be rejected while pending!
+        await #expect(throws: SyncEngineError.self) {
+            _ = try await engine.submissionManager.send(draft: draft, mode: .immediate)
+        }
+
+        let rowState = try await db.reader.read { db in
+            try String.fetchOne(db, sql: "SELECT state FROM pending_mutations WHERE id = ?", arguments: [mutId])
+        }
+        #expect(rowState == PendingMutationState.needsReconcile.rawValue)
+        #expect(await backend.submissions.count == 1)
+
+        // Script EmailSubmission/changes and flush -> reconciles without creating a second submission!
+        let subId = try #require(await backend.submissions.keys.first)
+        let subState = await backend.submissionState
+        await backend.scriptChanges(
+            method: "EmailSubmission/changes",
+            sinceState: "s1",
+            response: ChangesResponse(
+                accountId: "acc-test",
+                oldState: "s1",
+                newState: subState,
+                hasMoreChanges: false,
+                created: [subId],
+                updated: [],
+                destroyed: []
+            )
+        )
+        await backend.clearRecordedRequests()
+        let reconcileFlush = try await engine.flushOutbox()
+        #expect(reconcileFlush.reconciledCount == 1)
+        #expect(await backend.submissions.count == 1)
+    }
+
+    @Test("DraftSyncManager.retireDraft prevents post-send resurrection and saveLocalDraft never overwrites DB serverEmailId")
+    func draftRetireAndServerEmailIdPreservation() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+
+        let db = try AppGroupDatabase.openInMemory()
+        let client = await backend.makeClient()
+        defer { Task { await backend.teardown() } }
+
+        let config = SyncEngineConfiguration(draftAutoSaveDebounce: 0.05, draftRemoteSyncIdleDelay: 60.0, now: { now })
+        let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
+        _ = try await engine.bootstrap()
+
+        let initialDraft = LocalDraftRecord(
+            accountId: "acc-test",
+            clientId: "draft-protect",
+            identityId: "id-1",
+            subject: "First",
+            toJson: StorageJSON.encode([EmailAddressValue(email: "bob@example.com")]),
+            bodyMarkdown: "Body 1",
+            fromEmail: "david@example.com"
+        )
+        _ = try await engine.draftSync.saveLocalDraft(initialDraft)
+        let realServerId = try #require(try await engine.draftSync.syncDraftNow(clientId: "draft-protect"))
+
+        // Caller passes a stale non-nil serverEmailId -> saveLocalDraft MUST preserve `realServerId`!
+        var staleSnapshot = initialDraft
+        staleSnapshot.serverEmailId = "stale-old-id"
+        staleSnapshot.subject = "Updated"
+        let saved = try await engine.draftSync.saveLocalDraft(staleSnapshot)
+        #expect(saved.serverEmailId == realServerId)
+
+        // Schedule debounced auto-save then immediately send (which calls retireDraft) -> auto-save must NOT resurrect local_drafts!
+        await engine.draftSync.scheduleAutoSave(staleSnapshot)
+        _ = try await engine.submissionManager.send(draft: staleSnapshot, mode: .immediate)
+        try await Task.sleep(for: .milliseconds(100))
+
+        let resurrected = try await engine.draftSync.fetchLocalDraft(clientId: "draft-protect")
+        #expect(resurrected == nil, "Retired sent draft must never be resurrected by late debounced auto-save")
+    }
+
+    @Test("Undo Send with maxDelayedSend == 0 falls back to local outbox hold, and cancelOfflineSubmission handles acked and reconciling rows")
+    func undoSendZeroMaxDelayedSendAndOfflineCancelStates() async throws {
+        let clock = Mutex(Date(timeIntervalSince1970: 1_750_000_000))
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+        await backend.setMaxDelayedSend(0)
+
+        let db = try AppGroupDatabase.openInMemory()
+        let client = await backend.makeClient()
+        defer { Task { await backend.teardown() } }
+
+        let config = SyncEngineConfiguration(defaultUndoSendDelaySeconds: 10, undoWindowBufferSeconds: 2, now: { clock.withLock { $0 } })
+        let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
+        _ = try await engine.bootstrap()
+
+        // 1. Server reports maxDelayedSend == 0 -> Undo Send holds locally in outbox instead of sending invalid HOLDFOR!
+        let draftHold = LocalDraftRecord(
+            accountId: "acc-test",
+            clientId: "draft-local-hold",
+            identityId: "id-1",
+            subject: "Local hold undo",
+            toJson: StorageJSON.encode([EmailAddressValue(email: "alice@example.com")]),
+            bodyMarkdown: "Wait 8s"
+        )
+        let resHold = try await engine.submissionManager.send(draft: draftHold, mode: .undoSend(holdForSeconds: 10))
+        guard case .queuedOffline(let holdMutId) = resHold.state else {
+            Issue.record("Expected local outbox hold when maxDelayedSend == 0")
+            return
+        }
+        #expect(resHold.undoWindowExpiresAt != nil)
+        #expect(await backend.submissions.isEmpty)
+
+        // Canceling during local hold window removes it cleanly without hitting server.
+        let cancelHold = try await engine.submissionManager.cancelOfflineSubmission(mutationId: holdMutId)
+        #expect(cancelHold == .canceledOffline)
+
+        // 2. Cancel intent on a `needsReconcile` row prevents reconciliation from resending!
+        let draftCancelReconcile = LocalDraftRecord(
+            accountId: "acc-test",
+            clientId: "draft-cancel-reconcile",
+            identityId: "id-1",
+            subject: "Cancel while reconciling",
+            toJson: StorageJSON.encode([EmailAddressValue(email: "alice@example.com")]),
+            bodyMarkdown: "Do not resend"
+        )
+        await backend.setDropNextBeforeCommit(true)
+        let uncertainRes = try await engine.submissionManager.send(draft: draftCancelReconcile, mode: .immediate)
+        guard case .queuedOffline(let recMutId) = uncertainRes.state else {
+            Issue.record("Expected queuedOffline")
+            return
+        }
+        let cancelRec = try await engine.submissionManager.cancelOfflineSubmission(mutationId: recMutId)
+        #expect(cancelRec == .canceledOffline)
+
+        // Now flush -> reconciliation honors `cancelRequested` and deletes the row without sending!
+        _ = try await engine.flushOutbox()
+        #expect(await backend.submissions.isEmpty)
+        let remaining = try await db.reader.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM pending_mutations WHERE id = ?", arguments: [recMutId]) ?? 0
+        }
+        #expect(remaining == 0)
+    }
+
+    @Test("HybridSearchCoordinator handles duplicate snippets safely, preserves local optimistic EmailRecord, and fetchAndCacheThread caches remote threads")
+    func hybridSearchMergeSafetyAndFetchAndCacheThread() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+
+        await backend.putEmail(Email(
+            id: "em-local-opt",
+            threadId: "th-opt",
+            mailboxIds: ["mb-inbox": true],
+            keywords: [:], // unread on server
+            receivedAt: now.addingTimeInterval(-600),
+            from: [EmailAddress(email: "alice@example.com")],
+            subject: "Optimistic search item",
+            preview: "Preview"
+        ))
+        await backend.putEmail(Email(
+            id: "em-remote-thread-1",
+            threadId: "th-remote-old",
+            mailboxIds: ["mb-archive": true],
+            keywords: ["$seen": true],
+            receivedAt: now.addingTimeInterval(-200 * 86_400),
+            from: [EmailAddress(email: "bob@example.com")],
+            subject: "Ancient remote thread",
+            preview: "Old message",
+            bodyValues: ["t1": EmailBodyValue(value: "Full remote thread body")],
+            textBody: [EmailBodyPart(partId: "t1", type: "text/plain")]
+        ))
+
+        let db = try AppGroupDatabase.openInMemory()
+        let client = await backend.makeClient()
+        defer { Task { await backend.teardown() } }
+
+        let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: SyncEngineConfiguration(now: { now }))
+        _ = try await engine.bootstrap()
+        _ = try await engine.indexAllPendingSearchEntries()
+
+        // Mark `em-local-opt` read optimistically (NOT flushed to server yet).
+        _ = try await engine.outbox.markRead(emailIds: ["em-local-opt"], isRead: true)
+
+        // Inject duplicate SearchSnippet entries for the same emailId -> must NOT crash!
+        await backend.setCustomMethodHandler { call, _ in
+            if call.name == "SearchSnippet/get" {
+                return InvocationResponse(
+                    name: "SearchSnippet/get",
+                    arguments: [
+                        "accountId": .string("acc-test"),
+                        "list": .array([
+                            .object(["emailId": .string("em-local-opt"), "subject": .string("<mark>Optimistic</mark> first")]),
+                            .object(["emailId": .string("em-local-opt"), "subject": .string("<mark>Optimistic</mark> duplicate")]),
+                        ]),
+                    ],
+                    callId: call.callId
+                )
+            }
+            return nil
+        }
+
+        let snap = try await engine.searchCoordinator.searchHybrid(query: "Optimistic")
+        let item = try #require(snap.items.first { $0.email.id == "em-local-opt" })
+        #expect(item.source == .both)
+        #expect(item.highlightedSubject == "<mark>Optimistic</mark> first")
+        #expect(item.email.isUnread == false, "Merge MUST preserve local optimistic EmailRecord rather than overwriting with stale server state")
+
+        // Reset handler and verify fetchAndCacheThread caches remote-only thread into SQLite + summaries!
+        await backend.setCustomMethodHandler(nil)
+        try await engine.fetchAndCacheThread(threadId: "th-remote-old")
+
+        let (cachedEmail, cachedSummary) = try await db.reader.read { db in
+            let em = try EmailRecord.fetchOne(accountId: "acc-test", id: "em-remote-thread-1", in: db)
+            let sum = try ThreadMailboxSummaryRecord.fetchOne(
+                db,
+                sql: "SELECT * FROM thread_mailbox_summaries WHERE accountId = 'acc-test' AND threadId = 'th-remote-old'"
+            )
+            return (em, sum)
+        }
+        #expect(cachedEmail?.bodyFetched == true)
+        #expect(cachedEmail?.textBody == "Full remote thread body")
+        #expect(cachedSummary != nil)
+    }
+
+    @Test("NSESyncHelper uses lastNotifiedReceivedAt so SSE race never suppresses real new-mail alerts, and honors handleExpiration")
+    func nseLastNotifiedWatermarkAndTerminalExpiration() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+
+        await backend.putEmail(Email(
+            id: "em-base",
+            threadId: "th-base",
+            mailboxIds: ["mb-inbox": true],
+            keywords: ["$seen": true],
+            receivedAt: now.addingTimeInterval(-3600),
+            subject: "Base"
+        ))
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("nse-race-\(UUID().uuidString)")
+        let dbURL = tempDir.appendingPathComponent("fastermail.sqlite")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let mainDB = try AppGroupDatabase.openMainApp(at: dbURL, observesDarwinChanges: false)
+        let client = await backend.makeClient()
+        defer {
+            mainDB.resume()
+            try? mainDB.close()
+            Task { await backend.teardown() }
+        }
+
+        let config = SyncEngineConfiguration(now: { now })
+        let engine = SyncEngine(accountId: "acc-test", client: client, database: mainDB, configuration: config)
+        _ = try await engine.bootstrap()
+
+        // New unread email arrives AND main-app SSE/delta sync writes it to SQLite BEFORE NSE runs!
+        let raceEmail = Email(
+            id: "em-sse-race",
+            threadId: "th-sse-race",
+            mailboxIds: ["mb-inbox": true],
+            keywords: [:], // unread!
+            receivedAt: now.addingTimeInterval(-5),
+            from: [EmailAddress(name: "Boss", email: "boss@example.com")],
+            subject: "Urgent message"
+        )
+        await backend.putEmail(raceEmail)
+        try await mainDB.writer.write { db in
+            _ = try SyncRecordMapper.emailRecord(from: raceEmail, accountId: "acc-test")
+                .upsert(in: db, preserveFetchedBody: true, syncMailboxIndex: true)
+        }
+
+        // NSE runs: even though `em-sse-race` is ALREADY in SQLite, `receivedAt > lastNotifiedReceivedAt`,
+        // so NSE MUST still return it in `fetchedEmails` and advance `lastNotifiedReceivedAt`!
+        let nseHelper = NSESyncHelper(accountId: "acc-test", client: client, configuration: config)
+        let res1 = try await nseHelper.syncNewInboxMessages(databaseURL: dbURL)
+        #expect(res1.fetchedEmails.map(\.id) == ["em-sse-race"])
+        #expect(res1.wroteToDatabase == false)
+
+        // Second push with no newer mail -> watermark already advanced, so returns empty!
+        let nseHelper2 = NSESyncHelper(accountId: "acc-test", client: client, configuration: config)
+        let res2 = try await nseHelper2.syncNewInboxMessages(databaseURL: dbURL)
+        #expect(res2.fetchedEmails.isEmpty)
+
+        // Terminal expiration guard: calling handleExpiration() before sync prevents reopening DB!
+        let nseDB = try AppGroupDatabase.openForExtension(at: dbURL)
+        defer { try? nseDB.close() }
+        let expiringHelper = NSESyncHelper(accountId: "acc-test", client: client, configuration: config)
+        expiringHelper.handleExpiration()
+        await #expect(throws: CancellationError.self) {
+            _ = try await expiringHelper.syncNewInboxMessages(using: nseDB)
+        }
+        #expect(nseDB.isTerminallyExpired)
     }
 }
