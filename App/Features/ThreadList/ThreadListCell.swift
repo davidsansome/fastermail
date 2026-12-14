@@ -139,6 +139,8 @@ final class ThreadListCell: UICollectionViewListCell {
 
     private var selectionLeadingWidthConstraint: NSLayoutConstraint?
     private var pillBorderTokens: [(view: UIView, token: ColorToken)] = []
+    private var renderedLabels: [ThreadLabelBadge] = []
+    private var hasRenderedLabels: Bool = false
     private var isActiveRow: Bool = false
     private var isMultiSelected: Bool = false
     private var currentModel: ThreadRowModel?
@@ -309,9 +311,37 @@ final class ThreadListCell: UICollectionViewListCell {
         isMultiSelected = false
     }
 
+    /// Resets cell content cleanly if a diffable snapshot briefly references an evicted thread model.
+    func configurePlaceholder() {
+        currentModel = nil
+        isActiveRow = false
+        isMultiSelected = false
+        selectionImageView.isHidden = true
+        selectionLeadingWidthConstraint?.constant = 0
+        unreadDotView.alpha = 0.0
+        senderLabel.text = nil
+        countBadgeContainer.isHidden = true
+        pinImageView.isHidden = true
+        attachmentImageView.isHidden = true
+        timestampLabel.text = nil
+        subjectLabel.text = nil
+        previewLabel.text = nil
+        previewLabel.isHidden = true
+        configureLabelPills([])
+        accessibilityIdentifier = nil
+        accessibilityLabel = nil
+        setNeedsUpdateConfiguration()
+    }
+
     // MARK: - Label Pills
 
     private func configureLabelPills(_ labels: [ThreadLabelBadge]) {
+        if hasRenderedLabels && labels == renderedLabels {
+            return
+        }
+        renderedLabels = labels
+        hasRenderedLabels = true
+
         for arranged in labelsStackView.arrangedSubviews {
             labelsStackView.removeArrangedSubview(arranged)
             arranged.removeFromSuperview()

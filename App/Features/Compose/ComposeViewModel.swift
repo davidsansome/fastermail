@@ -27,6 +27,7 @@ final class ComposeViewModel {
     var selectedIdentityId: String?
     var wildcardLocalPart: String = ""
     private(set) var appliedSignature: String?
+    private(set) var appliedSignatureRange: NSRange?
 
     // MARK: - Recipients & Autocomplete
 
@@ -58,6 +59,8 @@ final class ComposeViewModel {
 
     private(set) var maxDelayedSendSeconds: Int = 2_592_000 // Default 30 days until session checked
     private(set) var supportsDelayedSend: Bool = true
+    private(set) var maxSizeUploadBytes: Int64 = 50_000_000
+    private(set) var maxSizeAttachmentsPerEmailBytes: Int64 = 50_000_000
 
     // MARK: - Status & Lifecycle
 
@@ -69,6 +72,9 @@ final class ComposeViewModel {
 
     private var hasSavedDraftLocally: Bool = false
     private var suppressDirtyTracking: Bool = true
+    private var isClosed: Bool = false
+    private var autoSaveDebounceTask: Task<Void, Never>?
+    private var autoSaveGeneration: UInt64 = 0
     private var statusBadgeResetTask: Task<Void, Never>?
 
     init(context: ComposeContext) {
@@ -152,10 +158,38 @@ final class ComposeViewModel {
 
     private var bodyWithoutSignatureIsEmpty: Bool {
         var stripped = bodyMarkdown
-        if let sig = appliedSignature, !sig.isEmpty {
-            stripped = stripped.replacingOccurrences(of: sig, with: "")
+        if let sig = appliedSignature,
+           !sig.isEmpty,
+           let sigRange = appliedSignatureRange,
+           let swiftRange = ComposeHelpers.verifiedSignatureRange(sigRange, matching: sig, in: stripped)
+        {
+            stripped.removeSubrange(swiftRange)
         }
         return stripped.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    func updateBodyMarkdown(_ newValue: String, environment: AppEnvironment) {
+        let oldLength = (bodyMarkdown as NSString).length
+        let newLength = (newValue as NSString).length
+        let delta = newLength - oldLength
+        bodyMarkdown = newValue
+
+        if let sig = appliedSignature, let currentRange = appliedSignatureRange {
+            if ComposeHelpers.verifiedSignatureRange(currentRange, matching: sig, in: newValue) != nil {
+                // Edit happened after the signature; tracked range still matches verbatim.
+            } else {
+                let shifted = NSRange(location: currentRange.location + delta, length: currentRange.length)
+                if ComposeHelpers.verifiedSignatureRange(shifted, matching: sig, in: newValue) != nil {
+                    appliedSignatureRange = shifted
+                } else {
+                    // User modified or deleted the signature itself; stop tracking it.
+                    appliedSignature = nil
+                    appliedSignatureRange = nil
+                }
+            }
+        }
+
+        markDirtyAndScheduleAutoSave(environment: environment)
     }
 
     var canSend: Bool {
@@ -182,6 +216,8 @@ final class ComposeViewModel {
             db -> (
                 identities: [IdentityRecord],
                 maxDelayedSend: Int?,
+                maxSizeUpload: Int64?,
+                maxSizeAttachments: Int64?,
                 contacts: [ComposeContactSuggestion]
             ) in
             let ids = try IdentityRecord.fetchAll(
@@ -191,18 +227,27 @@ final class ComposeViewModel {
             )
 
             var dbMaxDelayed: Int?
+            var dbMaxUpload: Int64?
+            var dbMaxAttach: Int64?
             if let limitsJson = try String.fetchOne(
                 db,
                 sql: "SELECT limitsJson FROM accounts WHERE accountId = ?",
                 arguments: [accountId]
             ),
-               let limits = StorageJSON.decode([String: Int64].self, from: limitsJson),
-               let val = limits["maxDelayedSend"] {
-                dbMaxDelayed = Int(val)
+               let limits = StorageJSON.decode([String: Int64].self, from: limitsJson) {
+                if let val = limits["maxDelayedSend"] {
+                    dbMaxDelayed = Int(val)
+                }
+                if let val = limits["maxSizeUpload"], val > 0 {
+                    dbMaxUpload = val
+                }
+                if let val = limits["maxSizeAttachmentsPerEmail"], val > 0 {
+                    dbMaxAttach = val
+                }
             }
 
             let mergedContacts = try Self.buildMergedContacts(accountId: accountId, in: db)
-            return (ids, dbMaxDelayed, mergedContacts)
+            return (ids, dbMaxDelayed, dbMaxUpload, dbMaxAttach, mergedContacts)
         }
 
         if let snapshot {
@@ -212,14 +257,26 @@ final class ComposeViewModel {
                 maxDelayedSendSeconds = dbMax
                 supportsDelayedSend = dbMax > 0
             }
+            if let dbMaxUpload = snapshot.maxSizeUpload {
+                maxSizeUploadBytes = dbMaxUpload
+            }
+            if let dbMaxAttach = snapshot.maxSizeAttachments {
+                maxSizeAttachmentsPerEmailBytes = dbMaxAttach
+            }
         }
 
-        // Prefer live cached JMAPSession maxDelayedSend if available
+        // Prefer live cached JMAPSession limits if available
         if let client = environment.jmapClient,
            let session = await client.currentSession() {
             let sessionMax = session.maxDelayedSend(for: accountId)
             maxDelayedSendSeconds = sessionMax
             supportsDelayedSend = sessionMax > 0
+            if session.maxSizeUpload > 0 {
+                maxSizeUploadBytes = session.maxSizeUpload
+            }
+            if let mailCap = session.mailCapability(for: accountId), mailCap.maxSizeAttachmentsPerEmail > 0 {
+                maxSizeAttachmentsPerEmailBytes = mailCap.maxSizeAttachmentsPerEmail
+            }
         }
 
         // Ensure sensible default identity
@@ -263,9 +320,9 @@ final class ComposeViewModel {
     }
 
     private func applyPrepopulatedContextFields() {
-        toRecipients = context.to.compactMap(ComposeHelpers.parseAddressInput)
-        ccRecipients = context.cc.compactMap(ComposeHelpers.parseAddressInput)
-        bccRecipients = context.bcc.compactMap(ComposeHelpers.parseAddressInput)
+        toRecipients = deduplicateAddresses(context.to.compactMap(ComposeHelpers.parseAddressInput))
+        ccRecipients = deduplicateAddresses(context.cc.compactMap(ComposeHelpers.parseAddressInput))
+        bccRecipients = deduplicateAddresses(context.bcc.compactMap(ComposeHelpers.parseAddressInput))
         if !ccRecipients.isEmpty || !bccRecipients.isEmpty {
             showCcBcc = true
         }
@@ -284,7 +341,7 @@ final class ComposeViewModel {
     private func defaultWildcardLocalPart(accountEmail: String?) -> String {
         if let accountEmail, !accountEmail.isEmpty {
             let local = ComposeHelpers.localPart(of: accountEmail)
-            if ComposeHelpers.isValidLocalPart(local) {
+            if ComposeHelpers.isValidWildcardLocalPart(local) {
                 return local
             }
         }
@@ -296,10 +353,18 @@ final class ComposeViewModel {
               !sig.isEmpty
         else {
             appliedSignature = nil
+            appliedSignatureRange = nil
             return
         }
-        bodyMarkdown = ComposeHelpers.swapSignature(in: bodyMarkdown, previousSignature: nil, newSignature: sig)
+        let swapped = ComposeHelpers.swapSignature(
+            in: bodyMarkdown,
+            previousSignature: nil,
+            previousRange: nil,
+            newSignature: sig
+        )
+        bodyMarkdown = swapped.text
         appliedSignature = sig
+        appliedSignatureRange = swapped.signatureRange
         selectedBodyRange = NSRange(location: 0, length: 0)
     }
 
@@ -340,12 +405,42 @@ final class ComposeViewModel {
 
         threadId = source.threadId
 
-        // 1. Auto-match receiving Identity (exact OR wildcard `*@domain`)
-        let receivingAddresses = source.parsedTo + source.parsedCc + source.parsedFrom
-        if let match = ComposeHelpers.bestMatchingIdentity(in: identities, for: receivingAddresses) {
+        // Determine if this message is the user's own sent mail (belongs to Sent mailbox OR sent from an exact identity).
+        let sentMailboxId = try? await environment.database.reader.read { db in
+            try String.fetchOne(
+                db,
+                sql: "SELECT id FROM mailboxes WHERE accountId = ? AND LOWER(role) = ? LIMIT 1",
+                arguments: [accountId, StorageConstants.MailboxRole.sent]
+            )
+        }
+        let exactOwnEmails = Set(
+            ([environment.accountEmail].compactMap { $0 } + identities.filter { !ComposeHelpers.isWildcard($0) }.map(\.email))
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        )
+        let isInSentMailbox = sentMailboxId.map { source.parsedMailboxIds.contains($0) } ?? false
+        let fromMatchesExactOwn = !source.parsedFrom.isEmpty && source.parsedFrom.allSatisfy {
+            exactOwnEmails.contains($0.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        }
+        let isOwnSentMail = isInSentMailbox || fromMatchesExactOwn
+
+        // 1. Auto-match receiving Identity: ONLY match against To/Cc (never From unless replying to our own sent mail),
+        //    so replying to a colleague at our wildcard domain never spoofs their From address.
+        if let match = ComposeHelpers.bestMatchingReplyIdentity(
+            in: identities,
+            toAndCc: source.parsedTo + source.parsedCc,
+            from: source.parsedFrom,
+            isOwnSentMail: isOwnSentMail
+        ) {
             selectedIdentityId = match.identity.id
             if ComposeHelpers.isWildcard(match.identity) {
-                wildcardLocalPart = ComposeHelpers.localPart(of: match.matchedEmail)
+                if let matchedEmail = match.matchedEmail {
+                    let local = ComposeHelpers.localPart(of: matchedEmail)
+                    wildcardLocalPart = ComposeHelpers.isValidWildcardLocalPart(local)
+                        ? local
+                        : defaultWildcardLocalPart(accountEmail: environment.accountEmail)
+                } else {
+                    wildcardLocalPart = defaultWildcardLocalPart(accountEmail: environment.accountEmail)
+                }
             } else {
                 wildcardLocalPart = ""
             }
@@ -355,6 +450,7 @@ final class ComposeViewModel {
         let ownEmails = Set(
             ([environment.accountEmail].compactMap { $0 } + identities.filter { !ComposeHelpers.isWildcard($0) }.map(\.email) + [effectiveFromEmail])
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty && !$0.hasPrefix("*@") }
         )
         func isSelfAddress(_ addr: EmailAddressValue) -> Bool {
             let lower = addr.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -374,7 +470,7 @@ final class ComposeViewModel {
             let primaryTargets: [EmailAddressValue]
             if !replyToAddrs.isEmpty {
                 primaryTargets = replyToAddrs
-            } else if !fromAddrs.isEmpty, fromAddrs.allSatisfy(isSelfAddress), !toAddrs.isEmpty {
+            } else if !fromAddrs.isEmpty, (fromAddrs.allSatisfy(isSelfAddress) || isInSentMailbox), !toAddrs.isEmpty {
                 // Replying to our own sent message -> reply to its recipients
                 primaryTargets = toAddrs
             } else {
@@ -385,15 +481,7 @@ final class ComposeViewModel {
 
             let bodyText = extractReadableBody(from: source)
             let quotedBlock = formatQuotedReply(source: source, bodyText: bodyText)
-            let sig = selectedIdentity?.textSignature.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if sig.isEmpty {
-                bodyMarkdown = "\n\n\(quotedBlock)"
-                appliedSignature = nil
-            } else {
-                bodyMarkdown = "\n\n\(sig)\n\n\(quotedBlock)"
-                appliedSignature = sig
-            }
-            selectedBodyRange = NSRange(location: 0, length: 0)
+            setInitialBodyWithSignature(trailingBlock: quotedBlock)
 
         case .replyAll:
             inReplyToEmailId = source.id
@@ -402,7 +490,7 @@ final class ComposeViewModel {
             let primaryTargets: [EmailAddressValue]
             if !replyToAddrs.isEmpty {
                 primaryTargets = replyToAddrs
-            } else if !fromAddrs.isEmpty, fromAddrs.allSatisfy(isSelfAddress), !toAddrs.isEmpty {
+            } else if !fromAddrs.isEmpty, (fromAddrs.allSatisfy(isSelfAddress) || isInSentMailbox), !toAddrs.isEmpty {
                 primaryTargets = toAddrs
             } else {
                 primaryTargets = fromAddrs
@@ -430,15 +518,7 @@ final class ComposeViewModel {
 
             let bodyText = extractReadableBody(from: source)
             let quotedBlock = formatQuotedReply(source: source, bodyText: bodyText)
-            let sig = selectedIdentity?.textSignature.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if sig.isEmpty {
-                bodyMarkdown = "\n\n\(quotedBlock)"
-                appliedSignature = nil
-            } else {
-                bodyMarkdown = "\n\n\(sig)\n\n\(quotedBlock)"
-                appliedSignature = sig
-            }
-            selectedBodyRange = NSRange(location: 0, length: 0)
+            setInitialBodyWithSignature(trailingBlock: quotedBlock)
 
         case .forward:
             inReplyToEmailId = nil
@@ -447,17 +527,10 @@ final class ComposeViewModel {
 
             let bodyText = extractReadableBody(from: source)
             let forwardedBlock = formatForwardedBlock(source: source, bodyText: bodyText)
-            let sig = selectedIdentity?.textSignature.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if sig.isEmpty {
-                bodyMarkdown = "\n\n\(forwardedBlock)"
-                appliedSignature = nil
-            } else {
-                bodyMarkdown = "\n\n\(sig)\n\n\(forwardedBlock)"
-                appliedSignature = sig
-            }
-            selectedBodyRange = NSRange(location: 0, length: 0)
+            setInitialBodyWithSignature(trailingBlock: forwardedBlock)
 
-            // Carry forward existing attachments by reusing their `blobId`s directly (zero re-upload!)
+            // Carry forward existing attachments by reusing their `blobId`s directly (zero re-upload!),
+            // preserving disposition/cid and sanitizing filenames.
             let existingAttachments = StorageJSON.decode([EmailAttachmentValue].self, from: source.attachmentsJson) ?? []
             attachments = existingAttachments
                 .filter { att in
@@ -466,13 +539,30 @@ final class ComposeViewModel {
                 }
                 .map { att in
                     ComposeAttachmentItem(
-                        filename: att.name ?? "attachment",
+                        filename: ComposeHelpers.sanitizeAttachmentFilename(att.name ?? "attachment"),
                         mimeType: att.type,
                         byteCount: att.size,
-                        state: .reused(blobId: att.blobId)
+                        state: .reused(blobId: att.blobId),
+                        cid: att.cid,
+                        disposition: att.disposition ?? "attachment"
                     )
                 }
         }
+    }
+
+    private func setInitialBodyWithSignature(trailingBlock: String) {
+        let sig = selectedIdentity?.textSignature.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if sig.isEmpty {
+            bodyMarkdown = "\n\n\(trailingBlock)"
+            appliedSignature = nil
+            appliedSignatureRange = nil
+        } else {
+            let prefix = "\n\n"
+            bodyMarkdown = "\(prefix)\(sig)\n\n\(trailingBlock)"
+            appliedSignature = sig
+            appliedSignatureRange = NSRange(location: (prefix as NSString).length, length: (sig as NSString).length)
+        }
+        selectedBodyRange = NSRange(location: 0, length: 0)
     }
 
     // MARK: - Edit Draft Hydration
@@ -513,9 +603,9 @@ final class ComposeViewModel {
             if let id = draft.identityId, identities.contains(where: { $0.id == id }) {
                 selectedIdentityId = id
             }
-            toRecipients = StorageJSON.parseAddresses(from: draft.toJson)
-            ccRecipients = StorageJSON.parseAddresses(from: draft.ccJson)
-            bccRecipients = StorageJSON.parseAddresses(from: draft.bccJson)
+            toRecipients = deduplicateAddresses(StorageJSON.parseAddresses(from: draft.toJson))
+            ccRecipients = deduplicateAddresses(StorageJSON.parseAddresses(from: draft.ccJson))
+            bccRecipients = deduplicateAddresses(StorageJSON.parseAddresses(from: draft.bccJson))
             if !ccRecipients.isEmpty || !bccRecipients.isEmpty {
                 showCcBcc = true
             }
@@ -524,26 +614,44 @@ final class ComposeViewModel {
             let storedAtts = StorageJSON.decode([EmailAttachmentValue].self, from: draft.attachmentsJson) ?? []
             attachments = storedAtts.map { att in
                 ComposeAttachmentItem(
-                    filename: att.name ?? "attachment",
+                    filename: ComposeHelpers.sanitizeAttachmentFilename(att.name ?? "attachment"),
                     mimeType: att.type,
                     byteCount: att.size,
-                    state: .uploaded(blobId: att.blobId)
+                    state: .uploaded(blobId: att.blobId),
+                    cid: att.cid,
+                    disposition: att.disposition ?? "attachment"
                 )
             }
             detectExistingSignature()
             hasSavedDraftLocally = true
             draftSaveStatus = draft.serverEmailId != nil ? .syncedRemote : .savedLocal
 
-            // Check server email (if present) for wildcard local part restoration
-            if let sId = serverEmailId {
-                await restoreWildcardLocalPartFromServerEmail(emailId: sId, accountId: accountId, environment: environment)
+            // Restore wildcard local part from persisted `local_drafts.fromEmail` first,
+            // falling back to server email (strictly rejecting `*` or invalid local parts).
+            if let identity = selectedIdentity, ComposeHelpers.isWildcard(identity) {
+                if let persistedFrom = draft.fromEmail,
+                   ComposeHelpers.matches(identity, emailAddress: persistedFrom) {
+                    let local = ComposeHelpers.localPart(of: persistedFrom)
+                    if ComposeHelpers.isValidWildcardLocalPart(local) {
+                        wildcardLocalPart = local
+                    }
+                }
+                if wildcardLocalPart.isEmpty, let sId = serverEmailId {
+                    await restoreWildcardLocalPartFromServerEmail(emailId: sId, accountId: accountId, environment: environment)
+                }
+                if !ComposeHelpers.isValidWildcardLocalPart(wildcardLocalPart) {
+                    wildcardLocalPart = defaultWildcardLocalPart(accountEmail: environment.accountEmail)
+                }
             }
+
             if let replyId = inReplyToEmailId {
                 if let parent = try? await environment.database.reader.read({ db in
                     try EmailRecord.fetchOne(accountId: accountId, id: replyId, in: db)
                 }) {
                     threadingContext = await loadThreadingContext(for: parent, accountId: accountId, environment: environment)
                 }
+            } else if let sId = serverEmailId {
+                await restoreThreadingFromServerDraft(emailId: sId, accountId: accountId, environment: environment)
             }
             return
         }
@@ -573,9 +681,9 @@ final class ComposeViewModel {
 
         serverEmailId = draftEmail.id
         threadId = draftEmail.threadId
-        toRecipients = draftEmail.parsedTo
-        ccRecipients = draftEmail.parsedCc
-        bccRecipients = StorageJSON.parseAddresses(from: draftEmail.bccJson)
+        toRecipients = deduplicateAddresses(draftEmail.parsedTo)
+        ccRecipients = deduplicateAddresses(draftEmail.parsedCc)
+        bccRecipients = deduplicateAddresses(StorageJSON.parseAddresses(from: draftEmail.bccJson))
         if !ccRecipients.isEmpty || !bccRecipients.isEmpty {
             showCcBcc = true
         }
@@ -585,19 +693,30 @@ final class ComposeViewModel {
         if let match = ComposeHelpers.bestMatchingIdentity(in: identities, for: draftEmail.parsedFrom) {
             selectedIdentityId = match.identity.id
             if ComposeHelpers.isWildcard(match.identity) {
-                wildcardLocalPart = ComposeHelpers.localPart(of: match.matchedEmail)
+                let local = ComposeHelpers.localPart(of: match.matchedEmail)
+                wildcardLocalPart = ComposeHelpers.isValidWildcardLocalPart(local)
+                    ? local
+                    : defaultWildcardLocalPart(accountEmail: environment.accountEmail)
+            } else {
+                wildcardLocalPart = ""
             }
         }
+
+        // Restore RFC 5322 In-Reply-To & References from the server draft so reply drafts
+        // started on another client preserve conversation threading when synced/sent.
+        await applyRestoredThreading(from: draftEmail, accountId: accountId, environment: environment)
 
         let storedAtts = StorageJSON.decode([EmailAttachmentValue].self, from: draftEmail.attachmentsJson) ?? []
         attachments = storedAtts
             .filter { !($0.disposition?.lowercased() == "inline" && $0.cid != nil) }
             .map { att in
                 ComposeAttachmentItem(
-                    filename: att.name ?? "attachment",
+                    filename: ComposeHelpers.sanitizeAttachmentFilename(att.name ?? "attachment"),
                     mimeType: att.type,
                     byteCount: att.size,
-                    state: .uploaded(blobId: att.blobId)
+                    state: .uploaded(blobId: att.blobId),
+                    cid: att.cid,
+                    disposition: att.disposition ?? "attachment"
                 )
             }
         detectExistingSignature()
@@ -616,19 +735,74 @@ final class ComposeViewModel {
            let fromAddr = email.parsedFrom.first,
            let identity = selectedIdentity,
            ComposeHelpers.matches(identity, emailAddress: fromAddr.email) {
-            wildcardLocalPart = ComposeHelpers.localPart(of: fromAddr.email)
+            let local = ComposeHelpers.localPart(of: fromAddr.email)
+            if ComposeHelpers.isValidWildcardLocalPart(local) {
+                wildcardLocalPart = local
+            }
+        }
+    }
+
+    private func restoreThreadingFromServerDraft(
+        emailId: String,
+        accountId: String,
+        environment: AppEnvironment
+    ) async {
+        guard let draftEmail = try? await environment.database.reader.read({ db in
+            try EmailRecord.fetchOne(accountId: accountId, id: emailId, in: db)
+        }) else { return }
+        await applyRestoredThreading(from: draftEmail, accountId: accountId, environment: environment)
+    }
+
+    private func applyRestoredThreading(
+        from draftEmail: EmailRecord,
+        accountId: String,
+        environment: AppEnvironment
+    ) async {
+        let restoredInReplyTo = draftEmail.parsedInReplyTo
+            .map { SyncRecordMapper.normalizeMessageID($0) }
+            .filter { !$0.isEmpty }
+        let restoredRefs = draftEmail.parsedReferences
+            .map { SyncRecordMapper.normalizeMessageID($0) }
+            .filter { !$0.isEmpty }
+
+        guard !restoredInReplyTo.isEmpty || !restoredRefs.isEmpty else { return }
+
+        threadingContext = ComposeThreadingContext(
+            inReplyTo: restoredInReplyTo,
+            references: restoredRefs
+        )
+
+        // Best-effort locate the parent email row locally so `inReplyToEmailId` is populated too.
+        if let parentMsgId = restoredInReplyTo.first {
+            let parentId = try? await environment.database.reader.read { db in
+                try String.fetchOne(
+                    db,
+                    sql: """
+                        SELECT id FROM emails
+                        WHERE accountId = ?
+                          AND (messageIdHeader = ? OR messageIdHeader = ?)
+                        LIMIT 1
+                    """,
+                    arguments: [accountId, parentMsgId, "<\(parentMsgId)>"]
+                )
+            }
+            if let parentId {
+                inReplyToEmailId = parentId
+            }
         }
     }
 
     private func detectExistingSignature() {
         guard let sig = selectedIdentity?.textSignature.trimmingCharacters(in: .whitespacesAndNewlines),
               !sig.isEmpty,
-              bodyMarkdown.contains(sig)
+              let range = ComposeHelpers.findExistingSignatureRange(of: sig, in: bodyMarkdown)
         else {
             appliedSignature = nil
+            appliedSignatureRange = nil
             return
         }
         appliedSignature = sig
+        appliedSignatureRange = range
     }
 
     private func loadThreadingContext(
@@ -639,30 +813,93 @@ final class ComposeViewModel {
         guard let parentMsgId = parent.messageIdHeader, !parentMsgId.isEmpty else {
             return ComposeThreadingContext()
         }
-        let threadMsgIds = (try? await environment.database.reader.read { db in
-            try String.fetchAll(
-                db,
-                sql: """
-                    SELECT messageIdHeader FROM emails
-                    WHERE accountId = ? AND threadId = ? AND messageIdHeader IS NOT NULL
-                    ORDER BY receivedAt ASC, rowid ASC
-                """,
-                arguments: [accountId, parent.threadId]
-            )
-        }) ?? []
+        let normalizedParent = SyncRecordMapper.normalizeMessageID(parentMsgId)
+        guard !normalizedParent.isEmpty else {
+            return ComposeThreadingContext()
+        }
 
+        // RFC 5322 §3.6.4: `References` = parent's `References` followed by parent's `Message-ID` last.
         var refs: [String] = []
         var seen = Set<String>()
-        for raw in threadMsgIds {
-            let norm = SyncRecordMapper.normalizeMessageID(raw)
-            if !norm.isEmpty && seen.insert(norm).inserted {
-                refs.append(norm)
+
+        let storedParentRefs = parent.parsedReferences
+            .map { SyncRecordMapper.normalizeMessageID($0) }
+            .filter { !$0.isEmpty }
+
+        if !storedParentRefs.isEmpty {
+            for ref in storedParentRefs where ref != normalizedParent {
+                if seen.insert(ref).inserted {
+                    refs.append(ref)
+                }
+            }
+        } else {
+            // Fallback when parent's `References` header wasn't stored: gather only non-draft,
+            // non-scheduled ancestor messages in the thread received at or before the parent.
+            let ancestorMsgIds: [String] = (try? await environment.database.reader.read { db in
+                let excludedMailboxIds = try String.fetchAll(
+                    db,
+                    sql: "SELECT id FROM mailboxes WHERE accountId = ? AND LOWER(role) IN (?, ?)",
+                    arguments: [
+                        accountId,
+                        StorageConstants.MailboxRole.drafts,
+                        StorageConstants.MailboxRole.scheduled,
+                    ]
+                )
+                let excludedSet = Set(excludedMailboxIds)
+
+                let rows = try Row.fetchAll(
+                    db,
+                    sql: """
+                        SELECT id, messageIdHeader, keywordsJson, mailboxIdsJson
+                        FROM emails
+                        WHERE accountId = ?
+                          AND threadId = ?
+                          AND messageIdHeader IS NOT NULL
+                          AND receivedAt <= ?
+                          AND id != ?
+                        ORDER BY receivedAt ASC, rowid ASC
+                    """,
+                    arguments: [accountId, parent.threadId, parent.receivedAt, parent.id]
+                )
+
+                var eligible: [String] = []
+                for row in rows {
+                    let keywordsJson: String = row["keywordsJson"]
+                    let keywords = StorageJSON.parseKeywords(from: keywordsJson)
+                    if keywords[EmailKeyword.draft] == true {
+                        continue
+                    }
+                    let mbJson: String = row["mailboxIdsJson"]
+                    let mbIds = StorageJSON.parseMailboxIDs(from: mbJson)
+                    if !excludedSet.isEmpty && !mbIds.isDisjoint(with: excludedSet) {
+                        continue
+                    }
+                    if let msgId: String = row["messageIdHeader"], !msgId.isEmpty {
+                        eligible.append(msgId)
+                    }
+                }
+                return eligible
+            }) ?? []
+
+            for raw in ancestorMsgIds {
+                let norm = SyncRecordMapper.normalizeMessageID(raw)
+                if !norm.isEmpty && norm != normalizedParent && seen.insert(norm).inserted {
+                    refs.append(norm)
+                }
             }
         }
-        let normalizedParent = SyncRecordMapper.normalizeMessageID(parentMsgId)
-        if !normalizedParent.isEmpty && !seen.contains(normalizedParent) {
-            refs.append(normalizedParent)
+
+        // Always append parent's Message-ID strictly LAST per RFC 5322.
+        refs.append(normalizedParent)
+
+        // Bound `References` length (keep root + last 19 entries including parent) so long threads stay RFC-friendly.
+        let maxReferences = 20
+        if refs.count > maxReferences {
+            let root = refs[0]
+            let tail = Array(refs.suffix(maxReferences - 1))
+            refs = [root] + tail
         }
+
         return ComposeThreadingContext(inReplyTo: [normalizedParent], references: refs)
     }
 
@@ -670,10 +907,11 @@ final class ComposeViewModel {
 
     func selectIdentity(_ identity: IdentityRecord, environment: AppEnvironment) {
         let previousSig = appliedSignature
+        let previousRange = appliedSignatureRange
         selectedIdentityId = identity.id
 
         if ComposeHelpers.isWildcard(identity) {
-            if wildcardLocalPart.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if !ComposeHelpers.isValidWildcardLocalPart(wildcardLocalPart) {
                 wildcardLocalPart = defaultWildcardLocalPart(accountEmail: environment.accountEmail)
             }
         } else {
@@ -681,12 +919,15 @@ final class ComposeViewModel {
         }
 
         let newSig = identity.textSignature.trimmingCharacters(in: .whitespacesAndNewlines)
-        bodyMarkdown = ComposeHelpers.swapSignature(
+        let swapped = ComposeHelpers.swapSignature(
             in: bodyMarkdown,
             previousSignature: previousSig,
+            previousRange: previousRange,
             newSignature: newSig.isEmpty ? nil : newSig
         )
+        bodyMarkdown = swapped.text
         appliedSignature = newSig.isEmpty ? nil : newSig
+        appliedSignatureRange = swapped.signatureRange
         validationError = nil
         markDirtyAndScheduleAutoSave(environment: environment)
     }
@@ -710,12 +951,14 @@ final class ComposeViewModel {
     }
 
     func setInputText(_ value: String, for field: ComposeRecipientFieldKind, environment: AppEnvironment) {
-        // Check if user typed comma, semicolon, or newline to commit a recipient chip immediately
-        if let last = value.last, last == "," || last == ";" || last == "\n" {
+        // Quote-aware delimiter check: do not split `"Doe, John" <j@x.com>` on commas inside quotes/angles.
+        if ComposeHelpers.hasUnquotedTrailingDelimiter(value) {
             let candidate = String(value.dropLast())
             setRawInputText("", for: field)
-            if let parsed = ComposeHelpers.parseAddressInput(candidate) {
-                addRecipient(parsed, to: field, environment: environment)
+            for part in ComposeHelpers.splitAddressList(candidate) {
+                if let parsed = ComposeHelpers.parseAddressInput(part) {
+                    addRecipient(parsed, to: field, environment: environment)
+                }
             }
             return
         }
@@ -743,52 +986,65 @@ final class ComposeViewModel {
         }
     }
 
-    func commitInput(for field: ComposeRecipientFieldKind, environment: AppEnvironment) {
+    func commitInput(
+        for field: ComposeRecipientFieldKind,
+        environment: AppEnvironment,
+        triggerAutoSave: Bool = true
+    ) {
         let raw = inputText(for: field).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return }
 
-        // Split by commas/semicolons in case multiple addresses were pasted
-        let parts = raw
-            .split { $0 == "," || $0 == ";" }
-            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+        // Quote-aware split so `"Doe, John" <j@x.com>, alice@example.com` parses cleanly.
+        let parts = ComposeHelpers.splitAddressList(raw)
 
         setRawInputText("", for: field)
         for part in parts {
             if let parsed = ComposeHelpers.parseAddressInput(part) {
-                addRecipient(parsed, to: field, environment: environment)
+                addRecipient(parsed, to: field, environment: environment, triggerAutoSave: triggerAutoSave)
             }
         }
     }
 
-    func commitAllPendingRecipientInputs(environment: AppEnvironment) {
+    func commitAllPendingRecipientInputs(
+        environment: AppEnvironment,
+        triggerAutoSave: Bool = true
+    ) {
         for field in ComposeRecipientFieldKind.allCases {
-            commitInput(for: field, environment: environment)
+            commitInput(for: field, environment: environment, triggerAutoSave: triggerAutoSave)
         }
     }
 
-    func addRecipient(_ address: EmailAddressValue, to field: ComposeRecipientFieldKind, environment: AppEnvironment) {
-        let key = address.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    func addRecipient(
+        _ address: EmailAddressValue,
+        to field: ComposeRecipientFieldKind,
+        environment: AppEnvironment,
+        triggerAutoSave: Bool = true
+    ) {
+        let trimmedEmail = address.email.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = trimmedEmail.lowercased()
         guard !key.isEmpty else { return }
+        let normalized = EmailAddressValue(name: address.name, email: trimmedEmail)
 
         switch field {
         case .to:
             if !toRecipients.contains(where: { $0.email.lowercased() == key }) {
-                toRecipients.append(address)
+                toRecipients.append(normalized)
             }
         case .cc:
             showCcBcc = true
             if !ccRecipients.contains(where: { $0.email.lowercased() == key }) {
-                ccRecipients.append(address)
+                ccRecipients.append(normalized)
             }
         case .bcc:
             showCcBcc = true
             if !bccRecipients.contains(where: { $0.email.lowercased() == key }) {
-                bccRecipients.append(address)
+                bccRecipients.append(normalized)
             }
         }
         validationError = nil
-        markDirtyAndScheduleAutoSave(environment: environment)
+        if triggerAutoSave {
+            markDirtyAndScheduleAutoSave(environment: environment)
+        }
     }
 
     func removeRecipient(_ address: EmailAddressValue, from field: ComposeRecipientFieldKind, environment: AppEnvironment) {
@@ -863,48 +1119,156 @@ final class ComposeViewModel {
 
     func applyMarkdownAction(_ action: MarkdownFormatAction, environment: AppEnvironment) {
         let result = ComposeHelpers.applyMarkdown(action, to: bodyMarkdown, selectedRange: selectedBodyRange)
-        bodyMarkdown = result.text
         selectedBodyRange = result.newRange
-        markDirtyAndScheduleAutoSave(environment: environment)
+        updateBodyMarkdown(result.text, environment: environment)
     }
 
     // MARK: - Attachments (Files & Photos)
 
-    func attachFiles(urls: [URL], environment: AppEnvironment) {
-        for url in urls {
-            let accessed = url.startAccessingSecurityScopedResource()
-            defer {
-                if accessed { url.stopAccessingSecurityScopedResource() }
+    private var currentTotalAttachmentBytes: Int64 {
+        attachments.reduce(into: Int64(0)) { total, item in
+            if !item.state.isFailed {
+                total += item.byteCount
             }
+        }
+    }
 
-            let filename = url.lastPathComponent.isEmpty ? "attachment" : url.lastPathComponent
+    func attachFiles(urls: [URL], environment: AppEnvironment) {
+        let maxSingle = maxSizeUploadBytes
+        let maxTotal = maxSizeAttachmentsPerEmailBytes
+
+        for url in urls {
+            let filename = ComposeHelpers.sanitizeAttachmentFilename(
+                url.lastPathComponent.isEmpty ? "attachment" : url.lastPathComponent
+            )
             let mimeType = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
 
-            do {
-                let data = try Data(contentsOf: url, options: [.mappedIfSafe])
-                let item = ComposeAttachmentItem(
-                    filename: filename,
-                    mimeType: mimeType,
-                    byteCount: Int64(data.count),
-                    state: .uploading(progress: 0.15),
-                    pendingData: data
-                )
-                attachments.append(item)
-                markDirtyAndScheduleAutoSave(environment: environment)
-                startUpload(itemId: item.id, data: data, filename: filename, mimeType: mimeType, environment: environment)
-            } catch {
-                let item = ComposeAttachmentItem(
-                    filename: filename,
-                    mimeType: mimeType,
-                    byteCount: 0,
-                    state: .failed(message: error.localizedDescription)
-                )
-                attachments.append(item)
+            let placeholder = ComposeAttachmentItem(
+                filename: filename,
+                mimeType: mimeType,
+                byteCount: 0,
+                state: .uploading(progress: 0.08)
+            )
+            let itemId = placeholder.id
+            attachments.append(placeholder)
+
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let existingBytes = self.currentTotalAttachmentBytes
+
+                // Inspect file size and copy to a private temporary file strictly OFF the main actor,
+                // so large files never block UI or hit Jetsam via `Data(contentsOf:)`.
+                let preparationResult: Result<(tempURL: URL, byteCount: Int64), Error> = await Task.detached(
+                    priority: .userInitiated
+                ) {
+                    let accessed = url.startAccessingSecurityScopedResource()
+                    defer {
+                        if accessed { url.stopAccessingSecurityScopedResource() }
+                    }
+                    do {
+                        let resourceValues = try url.resourceValues(forKeys: [.fileSizeKey])
+                        let byteCount = Int64(resourceValues.fileSize ?? 0)
+                        if maxSingle > 0 && byteCount > maxSingle {
+                            let limitText = ByteCountFormatter.string(fromByteCount: maxSingle, countStyle: .file)
+                            throw NSError(
+                                domain: "FastermailCompose",
+                                code: 413,
+                                userInfo: [NSLocalizedDescriptionKey: "File exceeds the \(limitText) upload limit."]
+                            )
+                        }
+                        if maxTotal > 0 && (existingBytes + byteCount) > maxTotal {
+                            let limitText = ByteCountFormatter.string(fromByteCount: maxTotal, countStyle: .file)
+                            throw NSError(
+                                domain: "FastermailCompose",
+                                code: 413,
+                                userInfo: [NSLocalizedDescriptionKey: "Total attachments exceed the \(limitText) limit."]
+                            )
+                        }
+
+                        let tempDir = FileManager.default.temporaryDirectory
+                            .appendingPathComponent("fastermail-compose-uploads", isDirectory: true)
+                        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                        let tempURL = tempDir.appendingPathComponent("\(UUID().uuidString)-\(filename)")
+                        if FileManager.default.fileExists(atPath: tempURL.path) {
+                            try FileManager.default.removeItem(at: tempURL)
+                        }
+                        try FileManager.default.copyItem(at: url, to: tempURL)
+
+                        let finalSize: Int64
+                        if byteCount > 0 {
+                            finalSize = byteCount
+                        } else {
+                            let attrs = try FileManager.default.attributesOfItem(atPath: tempURL.path)
+                            finalSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+                        }
+                        if maxSingle > 0 && finalSize > maxSingle {
+                            try? FileManager.default.removeItem(at: tempURL)
+                            let limitText = ByteCountFormatter.string(fromByteCount: maxSingle, countStyle: .file)
+                            throw NSError(
+                                domain: "FastermailCompose",
+                                code: 413,
+                                userInfo: [NSLocalizedDescriptionKey: "File exceeds the \(limitText) upload limit."]
+                            )
+                        }
+                        if maxTotal > 0 && (existingBytes + finalSize) > maxTotal {
+                            try? FileManager.default.removeItem(at: tempURL)
+                            let limitText = ByteCountFormatter.string(fromByteCount: maxTotal, countStyle: .file)
+                            throw NSError(
+                                domain: "FastermailCompose",
+                                code: 413,
+                                userInfo: [NSLocalizedDescriptionKey: "Total attachments exceed the \(limitText) limit."]
+                            )
+                        }
+                        return .success((tempURL, finalSize))
+                    } catch {
+                        return .failure(error)
+                    }
+                }.value
+
+                guard !self.isClosed else {
+                    if case .success(let prepared) = preparationResult {
+                        try? FileManager.default.removeItem(at: prepared.tempURL)
+                    }
+                    return
+                }
+
+                switch preparationResult {
+                case .success(let prepared):
+                    self.updateAttachment(id: itemId) { item in
+                        item = ComposeAttachmentItem(
+                            id: item.id,
+                            filename: item.filename,
+                            mimeType: item.mimeType,
+                            byteCount: prepared.byteCount,
+                            state: .uploading(progress: 0.25),
+                            pendingFileURL: prepared.tempURL,
+                            cid: item.cid,
+                            disposition: item.disposition
+                        )
+                    }
+                    self.markDirtyAndScheduleAutoSave(environment: environment)
+                    self.startFileUpload(
+                        itemId: itemId,
+                        fileURL: prepared.tempURL,
+                        filename: filename,
+                        mimeType: mimeType,
+                        environment: environment
+                    )
+
+                case .failure(let error):
+                    self.updateAttachment(id: itemId) { item in
+                        item.state = .failed(message: error.localizedDescription)
+                    }
+                    self.validationError = error.localizedDescription
+                }
             }
         }
     }
 
     func attachPhotoItems(_ items: [PhotosPickerItem], environment: AppEnvironment) {
+        let maxSingle = maxSizeUploadBytes
+        let maxTotal = maxSizeAttachmentsPerEmailBytes
+
         for (index, pickerItem) in items.enumerated() {
             let contentType = pickerItem.supportedContentTypes.first ?? .jpeg
             let ext = contentType.preferredFilenameExtension ?? "jpg"
@@ -929,14 +1293,32 @@ final class ComposeViewModel {
                         }
                         return
                     }
+                    let byteCount = Int64(data.count)
+                    if maxSingle > 0 && byteCount > maxSingle {
+                        let limitText = ByteCountFormatter.string(fromByteCount: maxSingle, countStyle: .file)
+                        let msg = "Photo exceeds the \(limitText) upload limit."
+                        self.updateAttachment(id: itemId) { $0.state = .failed(message: msg) }
+                        self.validationError = msg
+                        return
+                    }
+                    if maxTotal > 0 && (self.currentTotalAttachmentBytes + byteCount) > maxTotal {
+                        let limitText = ByteCountFormatter.string(fromByteCount: maxTotal, countStyle: .file)
+                        let msg = "Total attachments exceed the \(limitText) limit."
+                        self.updateAttachment(id: itemId) { $0.state = .failed(message: msg) }
+                        self.validationError = msg
+                        return
+                    }
+                    guard !self.isClosed else { return }
                     self.updateAttachment(id: itemId) { item in
                         item = ComposeAttachmentItem(
                             id: item.id,
                             filename: item.filename,
                             mimeType: item.mimeType,
-                            byteCount: Int64(data.count),
+                            byteCount: byteCount,
                             state: .uploading(progress: 0.35),
-                            pendingData: data
+                            pendingData: data,
+                            cid: item.cid,
+                            disposition: item.disposition
                         )
                     }
                     self.startUpload(
@@ -956,6 +1338,19 @@ final class ComposeViewModel {
     }
 
     func retryAttachment(_ item: ComposeAttachmentItem, environment: AppEnvironment) {
+        if let fileURL = item.pendingFileURL {
+            updateAttachment(id: item.id) { current in
+                current.state = .uploading(progress: 0.2)
+            }
+            startFileUpload(
+                itemId: item.id,
+                fileURL: fileURL,
+                filename: item.filename,
+                mimeType: item.mimeType,
+                environment: environment
+            )
+            return
+        }
         guard let data = item.pendingData else { return }
         updateAttachment(id: item.id) { current in
             current.state = .uploading(progress: 0.2)
@@ -970,8 +1365,63 @@ final class ComposeViewModel {
     }
 
     func removeAttachment(_ item: ComposeAttachmentItem, environment: AppEnvironment) {
+        if let tempURL = item.pendingFileURL {
+            try? FileManager.default.removeItem(at: tempURL)
+        }
         attachments.removeAll { $0.id == item.id }
         markDirtyAndScheduleAutoSave(environment: environment)
+    }
+
+    private func cleanupPendingTempFiles() {
+        for item in attachments {
+            if let tempURL = item.pendingFileURL {
+                try? FileManager.default.removeItem(at: tempURL)
+            }
+        }
+    }
+
+    private func startFileUpload(
+        itemId: UUID,
+        fileURL: URL,
+        filename: String,
+        mimeType: String,
+        environment: AppEnvironment
+    ) {
+        guard let engine = environment.syncEngine else {
+            updateAttachment(id: itemId) { item in
+                item.state = .failed(message: "Not connected")
+            }
+            return
+        }
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.updateAttachment(id: itemId) { item in
+                item.state = .uploading(progress: 0.55)
+            }
+            do {
+                let uploaded = try await engine.draftSync.uploadAttachment(
+                    fileURL: fileURL,
+                    filename: filename,
+                    contentType: mimeType
+                )
+                try? FileManager.default.removeItem(at: fileURL)
+                guard !self.isClosed else { return }
+                self.updateAttachment(id: itemId) { item in
+                    item.state = .uploaded(blobId: uploaded.blobId)
+                    item.pendingFileURL = nil
+                }
+                self.markDirtyAndScheduleAutoSave(environment: environment)
+            } catch {
+                guard !self.isClosed else {
+                    try? FileManager.default.removeItem(at: fileURL)
+                    return
+                }
+                self.updateAttachment(id: itemId) { item in
+                    item.state = .failed(message: error.localizedDescription)
+                }
+            }
+        }
     }
 
     private func startUpload(
@@ -999,12 +1449,14 @@ final class ComposeViewModel {
                     filename: filename,
                     contentType: mimeType
                 )
+                guard !self.isClosed else { return }
                 self.updateAttachment(id: itemId) { item in
                     item.state = .uploaded(blobId: uploaded.blobId)
                     item.pendingData = nil
                 }
                 self.markDirtyAndScheduleAutoSave(environment: environment)
             } catch {
+                guard !self.isClosed else { return }
                 self.updateAttachment(id: itemId) { item in
                     item.state = .failed(message: error.localizedDescription)
                 }
@@ -1020,25 +1472,39 @@ final class ComposeViewModel {
     // MARK: - Local-First Draft Auto-Save
 
     func markDirtyAndScheduleAutoSave(environment: AppEnvironment) {
-        guard !suppressDirtyTracking else { return }
+        guard !suppressDirtyTracking, !isClosed else { return }
         isDirty = true
         guard let accountId = environment.accountId,
               let engine = environment.syncEngine
         else { return }
 
-        let draftRecord = makeLocalDraftRecord(accountId: accountId)
         hasSavedDraftLocally = true
         draftSaveStatus = .saving
 
+        // Single serialized debounced auto-save task with generation counter.
+        // Defers building `LocalDraftRecord` until typing pauses and leaves HTML compilation
+        // to `DraftSyncManager` off the main actor.
+        autoSaveGeneration &+= 1
+        let gen = autoSaveGeneration
         let isOffline = environment.isOffline
-        Task {
+
+        autoSaveDebounceTask?.cancel()
+        autoSaveDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(450))
+            guard !Task.isCancelled,
+                  let self,
+                  !self.isClosed,
+                  self.autoSaveGeneration == gen
+            else { return }
+
+            let draftRecord = self.makeLocalDraftRecord(accountId: accountId)
             await engine.draftSync.scheduleAutoSave(draftRecord)
         }
 
         statusBadgeResetTask?.cancel()
         statusBadgeResetTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(1650))
-            guard !Task.isCancelled, let self else { return }
+            try? await Task.sleep(for: .milliseconds(2100))
+            guard !Task.isCancelled, let self, !self.isClosed else { return }
             if self.draftSaveStatus == .saving {
                 self.draftSaveStatus = isOffline ? .offline : .savedLocal
             }
@@ -1046,7 +1512,9 @@ final class ComposeViewModel {
     }
 
     func saveDraftAndSyncNow(environment: AppEnvironment) async {
-        commitAllPendingRecipientInputs(environment: environment)
+        commitAllPendingRecipientInputs(environment: environment, triggerAutoSave: false)
+        autoSaveDebounceTask?.cancel()
+        autoSaveDebounceTask = nil
         guard let accountId = environment.accountId,
               let engine = environment.syncEngine
         else { return }
@@ -1074,8 +1542,15 @@ final class ComposeViewModel {
     }
 
     func discardDraft(environment: AppEnvironment) async {
+        isClosed = true
+        autoSaveDebounceTask?.cancel()
+        autoSaveDebounceTask = nil
         statusBadgeResetTask?.cancel()
+        statusBadgeResetTask = nil
+        cleanupPendingTempFiles()
         guard let engine = environment.syncEngine else { return }
+
+        await engine.draftSync.retireDraft(clientId: localDraftId)
         if hasSavedDraftLocally || serverEmailId != nil {
             if !hasSavedDraftLocally, let serverEmailId {
                 // Server draft opened without a local_drafts row: delete permanently via outbox
@@ -1088,9 +1563,17 @@ final class ComposeViewModel {
     }
 
     func makeLocalDraftRecord(accountId: String) -> LocalDraftRecord {
-        let compiled = MarkdownToEmailHTML().compile(bodyMarkdown)
         let readyAttachments = attachments.compactMap(\.asEmailAttachmentValue)
+        let resolvedFrom: String? = {
+            guard let identity = selectedIdentity else { return nil }
+            let candidate = effectiveFromEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard ComposeHelpers.isValidEmail(candidate),
+                  ComposeHelpers.matches(identity, emailAddress: candidate)
+            else { return nil }
+            return candidate
+        }()
 
+        // Leave `bodyHtml: nil` so `DraftSyncManager` compiles `bodyMarkdown` lazily off the main actor.
         return LocalDraftRecord(
             accountId: accountId,
             clientId: localDraftId,
@@ -1103,17 +1586,19 @@ final class ComposeViewModel {
             ccJson: StorageJSON.encode(ccRecipients),
             bccJson: StorageJSON.encode(bccRecipients),
             bodyMarkdown: bodyMarkdown,
-            bodyHtml: compiled.html,
+            bodyHtml: nil,
             attachmentsJson: StorageJSON.encode(readyAttachments),
             scheduledSendAt: nil,
-            updatedAt: Date().timeIntervalSince1970
+            updatedAt: Date().timeIntervalSince1970,
+            fromEmail: resolvedFrom
         )
     }
 
     // MARK: - Validation & Send (Undo Send HOLDFOR + Scheduled Send HOLDUNTIL)
 
     func validateForSend(environment: AppEnvironment) -> Bool {
-        commitAllPendingRecipientInputs(environment: environment)
+        // Never trigger auto-save from inside `validateForSend`.
+        commitAllPendingRecipientInputs(environment: environment, triggerAutoSave: false)
 
         let allRecipients = toRecipients + ccRecipients + bccRecipients
         guard !allRecipients.isEmpty else {
@@ -1127,11 +1612,24 @@ final class ComposeViewModel {
             return false
         }
 
-        if let identity = selectedIdentity, ComposeHelpers.isWildcard(identity) {
-            if !ComposeHelpers.isValidLocalPart(wildcardLocalPart) {
-                validationError = "Enter a valid alias name before @\(ComposeHelpers.wildcardDomain(identity) ?? "")."
+        guard let identity = selectedIdentity else {
+            validationError = "Select a sender identity before sending."
+            return false
+        }
+
+        if ComposeHelpers.isWildcard(identity) {
+            if !ComposeHelpers.isValidWildcardLocalPart(wildcardLocalPart) {
+                validationError = "Enter a valid alias name (letters, numbers, ., _, +, -) before @\(ComposeHelpers.wildcardDomain(identity) ?? "")."
                 return false
             }
+        }
+
+        let composedFrom = effectiveFromEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard ComposeHelpers.isValidEmail(composedFrom),
+              ComposeHelpers.matches(identity, emailAddress: composedFrom)
+        else {
+            validationError = "Invalid sender address: \(composedFrom)"
+            return false
         }
 
         if hasUploadingAttachments {
@@ -1162,19 +1660,27 @@ final class ComposeViewModel {
             return
         }
 
+        isClosed = true
         isSending = true
+        autoSaveDebounceTask?.cancel()
+        autoSaveDebounceTask = nil
         statusBadgeResetTask?.cancel()
+        statusBadgeResetTask = nil
+        cleanupPendingTempFiles()
 
         let draftSnapshot = makeLocalDraftRecord(accountId: accountId)
-        let fromOverride = effectiveFromEmail
+        let fromOverride = effectiveFromEmail.trimmingCharacters(in: .whitespacesAndNewlines)
         let threading = threadingContext.inReplyTo.isEmpty ? nil : threadingContext
         let isOffline = environment.isOffline
         let delay = environment.settings.undoSendDelaySeconds
         let bannerDuration = TimeInterval(max(3, delay - 2))
+        let coordinator = SendUndoCoordinator()
 
-        // Kick off submission BEFORE dismissing so Undo can await the result cleanly
+        // Retire any pending draft auto-save/remote-sync timers BEFORE submitting so no stale
+        // draft copy can be written or uploaded after Send.
         let sendTask = Task<SendSubmissionResult, Error> {
-            try await engine.submissionManager.send(
+            await engine.draftSync.retireDraft(clientId: draftSnapshot.clientId)
+            return try await engine.submissionManager.send(
                 draft: draftSnapshot,
                 mode: .undoSend(holdForSeconds: delay),
                 fromEmailOverride: fromOverride.isEmpty ? nil : fromOverride,
@@ -1186,28 +1692,24 @@ final class ComposeViewModel {
         // Dismiss Compose immediately for crisp, zero-lag UX
         dismiss()
 
-        // Monitor failure so if submission rejects (e.g. forbiddenFrom), we restore the draft & notify
+        // Monitor send completion/failure coordinated with Undo so Compose never opens twice.
         Task { @MainActor in
             do {
                 _ = try await sendTask.value
+                await Self.deleteLocalDraftRowIfPresent(
+                    accountId: accountId,
+                    clientId: draftSnapshot.clientId,
+                    database: environment.database
+                )
             } catch {
-                var restored = draftSnapshot
-                restored.updatedAt = Date().timeIntervalSince1970
-                _ = try? await engine.draftSync.saveLocalDraft(restored)
-                router.showUndoBanner(
-                    message: "Couldn't send: \(error.localizedDescription)",
-                    systemImage: "exclamationmark.triangle.fill",
-                    undoTitle: "Edit Draft",
-                    duration: 8.0,
-                    onUndo: {
-                        router.presentCompose(
-                            .editDraft(
-                                localDraftId: restored.clientId,
-                                serverEmailId: restored.serverEmailId,
-                                threadId: restored.threadId
-                            )
-                        )
-                    }
+                guard coordinator.markFailedIfActive() else { return }
+                await Self.handleSendFailure(
+                    error: error,
+                    actionVerb: "send",
+                    originalDraft: draftSnapshot,
+                    engine: engine,
+                    router: router,
+                    coordinator: coordinator
                 )
             }
         }
@@ -1219,12 +1721,19 @@ final class ComposeViewModel {
             undoTitle: "Undo",
             duration: bannerDuration,
             onUndo: {
+                guard coordinator.beginUndo() else { return }
+                router.showUndoBanner(
+                    message: "Canceling send...",
+                    systemImage: "arrow.uturn.backward",
+                    duration: 8.0
+                )
                 Task { @MainActor in
                     await Self.performUndoSend(
                         sendTask: sendTask,
                         originalDraft: draftSnapshot,
                         engine: engine,
-                        router: router
+                        router: router,
+                        coordinator: coordinator
                     )
                 }
             }
@@ -1246,15 +1755,21 @@ final class ComposeViewModel {
             return
         }
 
+        isClosed = true
         isSending = true
+        autoSaveDebounceTask?.cancel()
+        autoSaveDebounceTask = nil
         statusBadgeResetTask?.cancel()
+        statusBadgeResetTask = nil
+        cleanupPendingTempFiles()
 
         var draftSnapshot = makeLocalDraftRecord(accountId: accountId)
         draftSnapshot.scheduledSendAt = date.timeIntervalSince1970
         let capturedDraft = draftSnapshot
-        let fromOverride = effectiveFromEmail
+        let fromOverride = effectiveFromEmail.trimmingCharacters(in: .whitespacesAndNewlines)
         let threading = threadingContext.inReplyTo.isEmpty ? nil : threadingContext
         let isOffline = environment.isOffline
+        let coordinator = SendUndoCoordinator()
 
         let formatter = DateFormatter()
         formatter.dateStyle = .medium
@@ -1262,7 +1777,8 @@ final class ComposeViewModel {
         let formattedWhen = formatter.string(from: date)
 
         let sendTask = Task<SendSubmissionResult, Error> {
-            try await engine.submissionManager.send(
+            await engine.draftSync.retireDraft(clientId: capturedDraft.clientId)
+            return try await engine.submissionManager.send(
                 draft: capturedDraft,
                 mode: .scheduled(sendAt: date),
                 fromEmailOverride: fromOverride.isEmpty ? nil : fromOverride,
@@ -1276,25 +1792,20 @@ final class ComposeViewModel {
         Task { @MainActor in
             do {
                 _ = try await sendTask.value
+                await Self.deleteLocalDraftRowIfPresent(
+                    accountId: accountId,
+                    clientId: capturedDraft.clientId,
+                    database: environment.database
+                )
             } catch {
-                var restored = capturedDraft
-                restored.scheduledSendAt = nil
-                restored.updatedAt = Date().timeIntervalSince1970
-                _ = try? await engine.draftSync.saveLocalDraft(restored)
-                router.showUndoBanner(
-                    message: "Couldn't schedule: \(error.localizedDescription)",
-                    systemImage: "exclamationmark.triangle.fill",
-                    undoTitle: "Edit Draft",
-                    duration: 8.0,
-                    onUndo: {
-                        router.presentCompose(
-                            .editDraft(
-                                localDraftId: restored.clientId,
-                                serverEmailId: restored.serverEmailId,
-                                threadId: restored.threadId
-                            )
-                        )
-                    }
+                guard coordinator.markFailedIfActive() else { return }
+                await Self.handleSendFailure(
+                    error: error,
+                    actionVerb: "schedule",
+                    originalDraft: capturedDraft,
+                    engine: engine,
+                    router: router,
+                    coordinator: coordinator
                 )
             }
         }
@@ -1305,28 +1816,130 @@ final class ComposeViewModel {
             undoTitle: "Undo",
             duration: 6.0,
             onUndo: {
+                guard coordinator.beginUndo() else { return }
+                router.showUndoBanner(
+                    message: "Canceling scheduled send...",
+                    systemImage: "arrow.uturn.backward",
+                    duration: 8.0
+                )
                 Task { @MainActor in
                     await Self.performUndoSend(
                         sendTask: sendTask,
                         originalDraft: capturedDraft,
                         engine: engine,
-                        router: router
+                        router: router,
+                        coordinator: coordinator
                     )
                 }
             }
         )
     }
 
+    private static func deleteLocalDraftRowIfPresent(
+        accountId: String,
+        clientId: String,
+        database: AppGroupDatabase
+    ) async {
+        _ = try? await database.writer.write { db in
+            try db.execute(
+                sql: "DELETE FROM local_drafts WHERE accountId = ? AND clientId = ?",
+                arguments: [accountId, clientId]
+            )
+        }
+    }
+
+    private static func friendlySendErrorMessage(for error: Error) -> String {
+        let raw = error.localizedDescription
+        if raw.localizedCaseInsensitiveContains("blobNotFound") {
+            return "One or more forwarded attachments are no longer available on the server."
+        }
+        return raw
+    }
+
+    private static func handleSendFailure(
+        error: Error,
+        actionVerb: String,
+        originalDraft: LocalDraftRecord,
+        engine: SyncEngine,
+        router: AppRouter,
+        coordinator: SendUndoCoordinator
+    ) async {
+        var restored = originalDraft
+        restored.clientId = UUID().uuidString
+        restored.scheduledSendAt = nil
+        restored.updatedAt = Date().timeIntervalSince1970
+
+        let friendlyError = friendlySendErrorMessage(for: error)
+        do {
+            let saved = try await engine.draftSync.saveLocalDraft(restored)
+            router.showUndoBanner(
+                message: "Couldn't \(actionVerb): \(friendlyError)",
+                systemImage: "exclamationmark.triangle.fill",
+                undoTitle: "Edit Draft",
+                duration: 8.0,
+                onUndo: {
+                    guard coordinator.claimComposePresentation() else { return }
+                    router.presentCompose(
+                        .editDraft(
+                            localDraftId: saved.clientId,
+                            serverEmailId: saved.serverEmailId,
+                            threadId: saved.threadId
+                        )
+                    )
+                }
+            )
+        } catch let saveError {
+            router.showUndoBanner(
+                message: "Couldn't \(actionVerb) or restore draft: \(saveError.localizedDescription)",
+                systemImage: "exclamationmark.triangle.fill",
+                duration: 8.0
+            )
+        }
+    }
+
     /// Executes safe two-step `cancelSubmission`: shows *"Already sent"* if `.alreadySent`,
-    /// or restores the draft (preserving Bcc + metadata) and reopens `ComposeSheetView(.editDraft(...))`!
+    /// or restores the draft (preserving Bcc + `fromEmail` + metadata with a fresh `clientId`)
+    /// and reopens `ComposeSheetView(.editDraft(...))` at most once.
     private static func performUndoSend(
         sendTask: Task<SendSubmissionResult, Error>,
         originalDraft: LocalDraftRecord,
         engine: SyncEngine,
-        router: AppRouter
+        router: AppRouter,
+        coordinator: SendUndoCoordinator
     ) async {
+        let sendResult: SendSubmissionResult
         do {
-            let sendResult = try await sendTask.value
+            sendResult = try await sendTask.value
+        } catch {
+            // The original send failed while Undo was already requested: restore the draft cleanly once
+            // without showing a duplicate failure banner.
+            var restoredDraft = originalDraft
+            restoredDraft.clientId = UUID().uuidString
+            restoredDraft.scheduledSendAt = nil
+            restoredDraft.updatedAt = Date().timeIntervalSince1970
+            coordinator.markUndone()
+            do {
+                let saved = try await engine.draftSync.saveLocalDraft(restoredDraft)
+                if coordinator.claimComposePresentation() {
+                    router.presentCompose(
+                        .editDraft(
+                            localDraftId: saved.clientId,
+                            serverEmailId: saved.serverEmailId,
+                            threadId: saved.threadId
+                        )
+                    )
+                }
+            } catch let saveError {
+                router.showUndoBanner(
+                    message: "Send failed and draft could not be saved: \(saveError.localizedDescription)",
+                    systemImage: "exclamationmark.triangle.fill",
+                    duration: 6.0
+                )
+            }
+            return
+        }
+
+        do {
             let cancelResult: CancelSubmissionResult
             switch sendResult.state {
             case .submittedOnline(let submissionId, _):
@@ -1334,6 +1947,8 @@ final class ComposeViewModel {
             case .queuedOffline(let mutationId):
                 cancelResult = try await engine.submissionManager.cancelOfflineSubmission(mutationId: mutationId)
             }
+
+            coordinator.markUndone()
 
             switch cancelResult {
             case .alreadySent:
@@ -1345,38 +1960,70 @@ final class ComposeViewModel {
 
             case .canceled(let restoredEmailId):
                 var restoredDraft = originalDraft
+                restoredDraft.clientId = UUID().uuidString
                 restoredDraft.serverEmailId = restoredEmailId
                 restoredDraft.scheduledSendAt = nil
                 restoredDraft.updatedAt = Date().timeIntervalSince1970
-                _ = try? await engine.draftSync.saveLocalDraft(restoredDraft)
-
-                router.presentCompose(
-                    .editDraft(
-                        localDraftId: restoredDraft.clientId,
-                        serverEmailId: restoredEmailId,
-                        threadId: restoredDraft.threadId
+                do {
+                    let saved = try await engine.draftSync.saveLocalDraft(restoredDraft)
+                    if coordinator.claimComposePresentation() {
+                        router.presentCompose(
+                            .editDraft(
+                                localDraftId: saved.clientId,
+                                serverEmailId: restoredEmailId,
+                                threadId: saved.threadId
+                            )
+                        )
+                    }
+                } catch let saveError {
+                    router.showUndoBanner(
+                        message: "Canceled send, but local draft save failed: \(saveError.localizedDescription)",
+                        systemImage: "exclamationmark.triangle.fill",
+                        undoTitle: "Open Draft",
+                        duration: 6.0,
+                        onUndo: {
+                            guard coordinator.claimComposePresentation() else { return }
+                            router.presentCompose(
+                                .editDraft(
+                                    localDraftId: nil,
+                                    serverEmailId: restoredEmailId,
+                                    threadId: restoredDraft.threadId
+                                )
+                            )
+                        }
                     )
-                )
+                }
 
             case .canceledOffline:
                 var restoredDraft = originalDraft
+                restoredDraft.clientId = UUID().uuidString
                 restoredDraft.scheduledSendAt = nil
                 restoredDraft.updatedAt = Date().timeIntervalSince1970
-                _ = try? await engine.draftSync.saveLocalDraft(restoredDraft)
-
-                router.presentCompose(
-                    .editDraft(
-                        localDraftId: restoredDraft.clientId,
-                        serverEmailId: restoredDraft.serverEmailId,
-                        threadId: restoredDraft.threadId
+                do {
+                    let saved = try await engine.draftSync.saveLocalDraft(restoredDraft)
+                    if coordinator.claimComposePresentation() {
+                        router.presentCompose(
+                            .editDraft(
+                                localDraftId: saved.clientId,
+                                serverEmailId: saved.serverEmailId,
+                                threadId: saved.threadId
+                            )
+                        )
+                    }
+                } catch let saveError {
+                    router.showUndoBanner(
+                        message: "Canceled queued send, but draft could not be saved: \(saveError.localizedDescription)",
+                        systemImage: "exclamationmark.triangle.fill",
+                        duration: 6.0
                     )
-                )
+                }
             }
         } catch {
+            coordinator.markUndone()
             router.showUndoBanner(
-                message: "Could not undo send",
+                message: "Could not undo send: \(error.localizedDescription)",
                 systemImage: "exclamationmark.circle",
-                duration: 3.5
+                duration: 4.5
             )
         }
     }
@@ -1493,10 +2140,11 @@ final class ComposeViewModel {
         var seen = Set<String>()
         var result: [EmailAddressValue] = []
         for addr in addresses {
-            let key = addr.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let trimmedEmail = addr.email.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = trimmedEmail.lowercased()
             guard !key.isEmpty else { continue }
             if seen.insert(key).inserted {
-                result.append(addr)
+                result.append(EmailAddressValue(name: addr.name, email: trimmedEmail))
             }
         }
         return result
@@ -1582,5 +2230,42 @@ final class ComposeViewModel {
         lines.append("")
         lines.append(bodyText)
         return lines.joined(separator: "\n")
+    }
+}
+
+/// Shared `@MainActor` coordinator state preventing races between the send-failure monitor
+/// and the Undo Send button so Compose is never presented twice and failure banners skip when undone.
+@MainActor
+private final class SendUndoCoordinator {
+    enum Outcome {
+        case active
+        case undoing
+        case undone
+        case failed
+    }
+
+    private(set) var outcome: Outcome = .active
+    private var didPresentCompose = false
+
+    func beginUndo() -> Bool {
+        guard outcome == .active else { return false }
+        outcome = .undoing
+        return true
+    }
+
+    func markUndone() {
+        outcome = .undone
+    }
+
+    func markFailedIfActive() -> Bool {
+        guard outcome == .active else { return false }
+        outcome = .failed
+        return true
+    }
+
+    func claimComposePresentation() -> Bool {
+        guard !didPresentCompose else { return false }
+        didPresentCompose = true
+        return true
     }
 }

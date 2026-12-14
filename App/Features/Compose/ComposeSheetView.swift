@@ -18,6 +18,7 @@ public struct ComposeSheetView: View {
     @State private var isFileImporterPresented: Bool = false
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var isScheduleSheetPresented: Bool = false
+    @State private var pendingScheduledSendDate: Date?
     @State private var isDiscardDialogPresented: Bool = false
 
     public init(context: ComposeContext) {
@@ -191,17 +192,26 @@ public struct ComposeSheetView: View {
                 selectedPhotoItems = []
                 viewModel.attachPhotoItems(captured, environment: environment)
             }
-            .sheet(isPresented: $isScheduleSheetPresented) {
-                ScheduledSendSheet(
-                    maxDelayedSendSeconds: viewModel.maxDelayedSendSeconds,
-                    supportsDelayedSend: viewModel.supportsDelayedSend,
-                    onSchedule: { selectedDate in
+            .sheet(
+                isPresented: $isScheduleSheetPresented,
+                onDismiss: {
+                    if let selectedDate = pendingScheduledSendDate {
+                        pendingScheduledSendDate = nil
                         viewModel.sendScheduled(
                             at: selectedDate,
                             environment: environment,
                             router: router,
                             dismiss: dismiss
                         )
+                    }
+                }
+            ) {
+                ScheduledSendSheet(
+                    maxDelayedSendSeconds: viewModel.maxDelayedSendSeconds,
+                    supportsDelayedSend: viewModel.supportsDelayedSend,
+                    onSchedule: { selectedDate in
+                        // Defer send/dismiss until this child sheet finishes dismissing.
+                        pendingScheduledSendDate = selectedDate
                     }
                 )
                 .presentationDetents([.fraction(0.70), .large])

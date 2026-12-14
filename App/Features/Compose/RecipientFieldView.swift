@@ -100,7 +100,7 @@ private struct RecipientFieldRow: View {
                     .frame(minWidth: 32, alignment: .leading)
 
                 RecipientFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
-                    ForEach(recipients, id: \.email) { recipient in
+                    ForEach(recipients, id: \.normalizedRecipientID) { recipient in
                         RecipientTokenChip(
                             address: recipient,
                             isValid: ComposeHelpers.isValidEmail(recipient.email),
@@ -384,5 +384,11 @@ struct RecipientFlowLayout: Layout {
             currentX += targetWidth + horizontalSpacing
             rowHeight = max(rowHeight, fitted.height)
         }
+    }
+}
+
+private extension EmailAddressValue {
+    var normalizedRecipientID: String {
+        email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 }

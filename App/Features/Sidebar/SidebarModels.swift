@@ -164,8 +164,8 @@ enum SidebarDataLoader {
         let unreadCount: Int
     }
 
-    static func load(accountId: String, from reader: any DatabaseReader) throws -> SidebarSnapshot {
-        try reader.read { db in
+    static func load(accountId: String, from reader: any DatabaseReader) async throws -> SidebarSnapshot {
+        try await reader.read { db in
             let allMailboxes = try MailboxRecord.fetchAll(
                 db,
                 sql: """

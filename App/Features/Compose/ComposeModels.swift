@@ -132,6 +132,8 @@ struct ComposeAttachmentItem: Identifiable, Equatable, Sendable {
     var state: ComposeAttachmentState
     var pendingData: Data?
     var pendingFileURL: URL?
+    var cid: String?
+    var disposition: String?
 
     init(
         id: UUID = UUID(),
@@ -140,15 +142,19 @@ struct ComposeAttachmentItem: Identifiable, Equatable, Sendable {
         byteCount: Int64,
         state: ComposeAttachmentState,
         pendingData: Data? = nil,
-        pendingFileURL: URL? = nil
+        pendingFileURL: URL? = nil,
+        cid: String? = nil,
+        disposition: String? = "attachment"
     ) {
         self.id = id
-        self.filename = filename
+        self.filename = ComposeHelpers.sanitizeAttachmentFilename(filename)
         self.mimeType = mimeType
         self.byteCount = byteCount
         self.state = state
         self.pendingData = pendingData
         self.pendingFileURL = pendingFileURL
+        self.cid = cid
+        self.disposition = disposition
     }
 
     var asEmailAttachmentValue: EmailAttachmentValue? {
@@ -156,11 +162,11 @@ struct ComposeAttachmentItem: Identifiable, Equatable, Sendable {
         return EmailAttachmentValue(
             partId: nil,
             blobId: blobId,
-            name: filename,
+            name: ComposeHelpers.sanitizeAttachmentFilename(filename),
             type: mimeType,
             size: byteCount,
-            cid: nil,
-            disposition: "attachment"
+            cid: cid,
+            disposition: disposition ?? "attachment"
         )
     }
 }
@@ -256,14 +262,13 @@ struct ScheduledSendPreset: Identifiable, Equatable, Sendable {
             bySettingHour: 13, minute: 0, second: 0, of: tomorrowBase
         ) ?? tomorrowBase.addingTimeInterval(5 * 3600)
 
-        // 4. Next week (next Monday 8:00 AM)
+        // 4. Next week (next Monday 8:00 AM using calendar.nextDate for calendar-system safety)
         let nextWeekCandidate: Date = {
-            let weekday = calendar.component(.weekday, from: now)
-            // Gregorian Sunday = 1, Monday = 2
-            let daysUntilMonday = (9 - weekday) % 7
-            let offset = daysUntilMonday == 0 ? 7 : daysUntilMonday
-            let nextMon = calendar.date(byAdding: .day, value: offset, to: now) ?? now.addingTimeInterval(7 * 86400)
-            return calendar.date(bySettingHour: 8, minute: 0, second: 0, of: nextMon) ?? nextMon
+            calendar.nextDate(
+                after: now,
+                matching: DateComponents(hour: 8, minute: 0, second: 0, weekday: 2),
+                matchingPolicy: .nextTime
+            ) ?? now.addingTimeInterval(7 * 86400)
         }()
 
         let specs: [(String, String, String, Date)] = [
@@ -295,37 +300,56 @@ struct ScheduledSendPreset: Identifiable, Equatable, Sendable {
         }
         return results
     }
+
+    /// Recomputes a preset's target date at tap time, always clamped to `[now + 120s, maxDate]`.
+    static func resolvedDate(
+        forPresetId id: String,
+        now: Date = Date(),
+        maxDelayedSendSeconds: Int,
+        calendar: Calendar = .current
+    ) -> Date {
+        let fresh = presets(now: now, maxDelayedSendSeconds: maxDelayedSendSeconds, calendar: calendar)
+        if let matched = fresh.first(where: { $0.id == id }) {
+            return matched.date
+        }
+        let minDate = now.addingTimeInterval(120)
+        if maxDelayedSendSeconds > 0 {
+            return min(minDate, now.addingTimeInterval(TimeInterval(maxDelayedSendSeconds)))
+        }
+        return minDate
+    }
 }
 
 // MARK: - Pure Compose Helpers (Identity, Validation, Signatures, Markdown)
 
 enum ComposeHelpers {
-    static func isWildcard(_ identity: IdentityRecord) -> Bool {
-        identity.email.hasPrefix("*@") && identity.email.count > 2
-    }
-
     static func wildcardDomain(_ identity: IdentityRecord) -> String? {
-        guard isWildcard(identity) else { return nil }
-        let domain = String(identity.email.dropFirst(2))
+        let trimmed = identity.email.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("*@"), trimmed.count > 2 else { return nil }
+        let domain = String(trimmed.dropFirst(2))
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
         return domain.isEmpty ? nil : domain
     }
 
+    static func isWildcard(_ identity: IdentityRecord) -> Bool {
+        wildcardDomain(identity) != nil
+    }
+
     static func matches(_ identity: IdentityRecord, emailAddress: String) -> Bool {
         let candidate = emailAddress.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard let atIdx = candidate.lastIndex(of: "@") else { return false }
-        let local = candidate[..<atIdx]
-        let domain = candidate[candidate.index(after: atIdx)...]
-        guard !local.isEmpty, !domain.isEmpty else { return false }
+        let local = String(candidate[..<atIdx])
+        let domain = String(candidate[candidate.index(after: atIdx)...])
+        guard !local.isEmpty, !domain.isEmpty, local != "*" else { return false }
 
         if let wildcardDomain = wildcardDomain(identity) {
-            return domain == wildcardDomain
+            return domain == wildcardDomain && isValidWildcardLocalPart(local)
         }
         return identity.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == candidate
     }
 
-    /// Finds the best matching identity for a list of receiving addresses,
+    /// Finds the best matching identity for a list of receiving addresses (e.g., server draft `From`),
     /// preferring exact identity matches before wildcard `*@domain` matches.
     static func bestMatchingIdentity(
         in identities: [IdentityRecord],
@@ -350,6 +374,59 @@ enum ComposeHelpers {
         return nil
     }
 
+    /// Reply identity matcher that ONLY inspects `To`/`Cc` for incoming mail (and `From` ONLY when
+    /// replying to the user's own sent message), preventing wildcard identities from spoofing a colleague's
+    /// address at the same domain. When multiple wildcard addresses match in `To`/`Cc`, returns `matchedEmail: nil`
+    /// so the caller falls back to the user's default alias local part.
+    static func bestMatchingReplyIdentity(
+        in identities: [IdentityRecord],
+        toAndCc: [EmailAddressValue],
+        from: [EmailAddressValue],
+        isOwnSentMail: Bool
+    ) -> (identity: IdentityRecord, matchedEmail: String?)? {
+        // Pass 1: Exact non-wildcard identity match in To/Cc
+        for addr in toAndCc {
+            let candidate = addr.email.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !candidate.isEmpty else { continue }
+            if let exact = identities.first(where: { !isWildcard($0) && matches($0, emailAddress: candidate) }) {
+                return (exact, candidate)
+            }
+        }
+
+        // Pass 2: Wildcard `*@domain` match in To/Cc only (check for ambiguity)
+        var matchedWildcardIdentity: IdentityRecord?
+        var distinctMatchedEmails: [String] = []
+        var seenNorms = Set<String>()
+
+        for addr in toAndCc {
+            let candidate = addr.email.trimmingCharacters(in: .whitespacesAndNewlines)
+            let norm = candidate.lowercased()
+            guard !norm.isEmpty else { continue }
+            if let wildcard = identities.first(where: { isWildcard($0) && matches($0, emailAddress: candidate) }) {
+                if matchedWildcardIdentity == nil {
+                    matchedWildcardIdentity = wildcard
+                }
+                if wildcard.id == matchedWildcardIdentity?.id, seenNorms.insert(norm).inserted {
+                    distinctMatchedEmails.append(candidate)
+                }
+            }
+        }
+
+        if let wildcard = matchedWildcardIdentity {
+            let unambiguousEmail = distinctMatchedEmails.count == 1 ? distinctMatchedEmails[0] : nil
+            return (wildcard, unambiguousEmail)
+        }
+
+        // Pass 3: Only inspect `From` when replying to the user's own sent message
+        if isOwnSentMail {
+            if let match = bestMatchingIdentity(in: identities, for: from) {
+                return (match.identity, match.matchedEmail)
+            }
+        }
+
+        return nil
+    }
+
     static func localPart(of email: String) -> String {
         let trimmed = email.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let atIdx = trimmed.lastIndex(of: "@") else { return trimmed }
@@ -364,12 +441,127 @@ enum ComposeHelpers {
         return identity.email
     }
 
+    /// Strict validator for user-chosen wildcard `*@domain` alias local parts:
+    /// restricts to `[A-Za-z0-9._+-]`, rejects `*`, leading/trailing `.`, and `..`.
+    static func isValidWildcardLocalPart(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 64 else { return false }
+        guard !trimmed.hasPrefix("."), !trimmed.hasSuffix("."), !trimmed.contains("..") else { return false }
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._+-")
+        return trimmed.unicodeScalars.allSatisfy { allowed.contains($0) }
+    }
+
     static func isValidLocalPart(_ raw: String) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 64 else { return false }
         guard !trimmed.hasPrefix("."), !trimmed.hasSuffix("."), !trimmed.contains("..") else { return false }
-        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.!#$%&'*+-/=?^_`{|}~")
+        guard !trimmed.contains("*") else { return false }
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.!#$%&'+-/=?^_`{|}~")
         return trimmed.unicodeScalars.allSatisfy { allowed.contains($0) }
+    }
+
+    /// Sanitizes an attachment filename by stripping path separators and control characters.
+    static func sanitizeAttachmentFilename(_ raw: String) -> String {
+        let lastComponent = raw
+            .replacingOccurrences(of: "\\", with: "/")
+            .split(separator: "/")
+            .last
+            .map(String.init) ?? raw
+        let filteredScalars = lastComponent.unicodeScalars.filter { scalar in
+            !CharacterSet.controlCharacters.contains(scalar) && scalar != "/" && scalar != "\\" && scalar != "\0"
+        }
+        let cleaned = String(String.UnicodeScalarView(filteredScalars))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty || cleaned == "." || cleaned == ".." {
+            return "attachment"
+        }
+        return cleaned
+    }
+
+    /// Splits a comma/semicolon/newline-delimited recipient list while respecting quoted display names
+    /// (e.g., `"Doe, John" <j@x.com>, alice@example.com`) and angle-bracketed addresses.
+    static func splitAddressList(_ raw: String) -> [String] {
+        var results: [String] = []
+        var current = ""
+        var inQuotes = false
+        var isEscaped = false
+        var angleDepth = 0
+
+        for ch in raw {
+            if isEscaped {
+                current.append(ch)
+                isEscaped = false
+                continue
+            }
+            if ch == "\\" && inQuotes {
+                current.append(ch)
+                isEscaped = true
+                continue
+            }
+            if ch == "\"" {
+                inQuotes.toggle()
+                current.append(ch)
+                continue
+            }
+            if !inQuotes {
+                if ch == "<" {
+                    angleDepth += 1
+                    current.append(ch)
+                    continue
+                } else if ch == ">", angleDepth > 0 {
+                    angleDepth -= 1
+                    current.append(ch)
+                    continue
+                } else if (ch == "," || ch == ";" || ch == "\n") && angleDepth == 0 {
+                    let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        results.append(trimmed)
+                    }
+                    current = ""
+                    continue
+                }
+            }
+            current.append(ch)
+        }
+
+        let tail = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tail.isEmpty {
+            results.append(tail)
+        }
+        return results
+    }
+
+    /// Returns `true` when `raw` ends with an unquoted, outside-angle-bracket `,`, `;`, or `\n`.
+    static func hasUnquotedTrailingDelimiter(_ raw: String) -> Bool {
+        guard let last = raw.last, last == "," || last == ";" || last == "\n" else {
+            return false
+        }
+        var inQuotes = false
+        var isEscaped = false
+        var angleDepth = 0
+
+        for ch in raw.dropLast() {
+            if isEscaped {
+                isEscaped = false
+                continue
+            }
+            if ch == "\\" && inQuotes {
+                isEscaped = true
+                continue
+            }
+            if ch == "\"" {
+                inQuotes.toggle()
+                continue
+            }
+            if !inQuotes {
+                if ch == "<" {
+                    angleDepth += 1
+                } else if ch == ">", angleDepth > 0 {
+                    angleDepth -= 1
+                }
+            }
+        }
+        return !inQuotes && angleDepth == 0
     }
 
     /// Validates an email address syntax (RFC-aligned local@domain.tld without spaces).
@@ -414,22 +606,25 @@ enum ComposeHelpers {
         return EmailAddressValue(name: nil, email: trimmed)
     }
 
-    /// Cleanly swaps an identity's text signature inside `body` without disturbing user prose or quoted blocks.
+    /// Cleanly swaps an identity's text signature inside `body` using a tracked UTF-16 `NSRange`
+    /// so user prose or quoted blocks that happen to contain the same text are never modified.
     static func swapSignature(
         in body: String,
         previousSignature: String?,
+        previousRange: NSRange?,
         newSignature: String?
-    ) -> String {
+    ) -> (text: String, signatureRange: NSRange?) {
         let oldSig = previousSignature?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let nextSig = newSignature?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
-        var working = body
-
-        // Case 1: Old signature exists verbatim in the body -> replace in place
-        if !oldSig.isEmpty, let range = working.range(of: oldSig, options: .backwards) {
+        // Case 1: Tracked signature range is valid and still matches `oldSig` verbatim -> replace in place
+        if !oldSig.isEmpty,
+           let tracked = previousRange,
+           let swiftRange = verifiedSignatureRange(tracked, matching: oldSig, in: body)
+        {
+            var working = body
             if nextSig.isEmpty {
-                // Remove signature and clean up leading blank separator lines right before it.
-                var removalStart = range.lowerBound
+                var removalStart = swiftRange.lowerBound
                 while removalStart > working.startIndex {
                     let prev = working.index(before: removalStart)
                     if working[prev] == "\n" {
@@ -438,36 +633,75 @@ enum ComposeHelpers {
                         break
                     }
                 }
-                working.removeSubrange(removalStart..<range.upperBound)
-                // If body starts with excess newlines after removal, trim leading blank space gently
+                working.removeSubrange(removalStart..<swiftRange.upperBound)
                 if working.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     working = ""
                 }
+                return (working, nil)
             } else {
-                working.replaceSubrange(range, with: nextSig)
+                let startOffset = NSRange(swiftRange.lowerBound..<swiftRange.lowerBound, in: working).location
+                working.replaceSubrange(swiftRange, with: nextSig)
+                let newRange = NSRange(location: startOffset, length: (nextSig as NSString).length)
+                return (working, newRange)
             }
-            return working
         }
 
-        // Case 2: No previous signature found; insert new signature if non-empty
-        guard !nextSig.isEmpty else { return working }
+        // Case 2: No tracked previous signature; insert new signature if non-empty
+        guard !nextSig.isEmpty else { return (body, nil) }
 
         // If there's a quoted reply or forwarded message block, insert signature right before it.
-        if let insertIdx = findQuoteOrForwardBoundary(in: working) {
-            let prefix = String(working[..<insertIdx]).trimmingCharacters(in: .newlines)
-            let suffix = String(working[insertIdx...]).trimmingCharacters(in: .newlines)
-            if prefix.isEmpty {
-                return "\n\n\(nextSig)\n\n\(suffix)"
-            } else {
-                return "\(prefix)\n\n\(nextSig)\n\n\(suffix)"
-            }
+        if let insertIdx = findQuoteOrForwardBoundary(in: body) {
+            let prefix = String(body[..<insertIdx]).trimmingCharacters(in: .newlines)
+            let suffix = String(body[insertIdx...]).trimmingCharacters(in: .newlines)
+            let leading = prefix.isEmpty ? "\n\n" : "\(prefix)\n\n"
+            let combined = "\(leading)\(nextSig)\n\n\(suffix)"
+            let sigRange = NSRange(location: (leading as NSString).length, length: (nextSig as NSString).length)
+            return (combined, sigRange)
         }
 
-        let trimmedBody = working.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmedBody.isEmpty {
-            return "\n\n\(nextSig)"
+            let leading = "\n\n"
+            let combined = "\(leading)\(nextSig)"
+            let sigRange = NSRange(location: (leading as NSString).length, length: (nextSig as NSString).length)
+            return (combined, sigRange)
         }
-        return "\(working.replacingOccurrences(of: #"\n+$"#, with: "", options: .regularExpression))\n\n\(nextSig)"
+        let cleanedPrefix = body.replacingOccurrences(of: #"\n+$"#, with: "", options: .regularExpression)
+        let leading = "\(cleanedPrefix)\n\n"
+        let combined = "\(leading)\(nextSig)"
+        let sigRange = NSRange(location: (leading as NSString).length, length: (nextSig as NSString).length)
+        return (combined, sigRange)
+    }
+
+    /// Verifies that `nsRange` is in-bounds in `text` and exactly matches `signature`.
+    static func verifiedSignatureRange(_ nsRange: NSRange, matching signature: String, in text: String) -> Range<String.Index>? {
+        let nsText = text as NSString
+        guard nsRange.location >= 0,
+              nsRange.length > 0,
+              nsRange.location + nsRange.length <= nsText.length,
+              let swiftRange = Range(nsRange, in: text),
+              text[swiftRange] == signature
+        else {
+            return nil
+        }
+        return swiftRange
+    }
+
+    /// Finds an existing signature when reopening a draft by checking only the signature slot
+    /// (immediately before a quote/forward boundary, or at the end of the message).
+    static func findExistingSignatureRange(of signature: String, in body: String) -> NSRange? {
+        let sig = signature.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sig.isEmpty else { return nil }
+
+        let searchUpperBound = findQuoteOrForwardBoundary(in: body) ?? body.endIndex
+        let candidateSlice = body[..<searchUpperBound]
+        let trimmedEnd = candidateSlice.lastIndex(where: { !$0.isWhitespace && !$0.isNewline })
+            .map { candidateSlice.index(after: $0) } ?? candidateSlice.startIndex
+        let prefixUpToSigEnd = body[..<trimmedEnd]
+        guard prefixUpToSigEnd.hasSuffix(sig) else { return nil }
+
+        let sigStart = body.index(trimmedEnd, offsetBy: -sig.count)
+        return NSRange(sigStart..<trimmedEnd, in: body)
     }
 
     private static func findQuoteOrForwardBoundary(in text: String) -> String.Index? {

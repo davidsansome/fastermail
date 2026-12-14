@@ -1,5 +1,6 @@
 import DesignSystem
 import GRDB
+import JMAPClient
 import Storage
 import SwiftUI
 import SyncEngine
@@ -44,6 +45,7 @@ struct ScheduledSubmissionsView: View {
     @State private var reschedulingItem: ScheduledSubmissionItem?
     @State private var alertTitle: String?
     @State private var alertMessage: String?
+    @State private var alertDraftContext: ComposeContext?
     @State private var localReloadToken: Int = 0
 
     private static let scheduledDateFormatter: DateFormatter = {
@@ -93,12 +95,28 @@ struct ScheduledSubmissionsView: View {
             alertTitle ?? "Scheduled Send",
             isPresented: Binding(
                 get: { alertMessage != nil },
-                set: { if !$0 { alertMessage = nil; alertTitle = nil } }
+                set: {
+                    if !$0 {
+                        alertMessage = nil
+                        alertTitle = nil
+                        alertDraftContext = nil
+                    }
+                }
             )
         ) {
+            if let draftContext = alertDraftContext {
+                Button("Open Draft") {
+                    let target = draftContext
+                    alertMessage = nil
+                    alertTitle = nil
+                    alertDraftContext = nil
+                    router.presentCompose(target)
+                }
+            }
             Button("OK", role: .cancel) {
                 alertMessage = nil
                 alertTitle = nil
+                alertDraftContext = nil
             }
         } message: {
             if let alertMessage {
@@ -106,7 +124,7 @@ struct ScheduledSubmissionsView: View {
             }
         }
         .task(id: ReloadKey(accountId: environment.accountId, dbRev: environment.dbChangeRevision, localRev: localReloadToken)) {
-            loadScheduledItems()
+            await loadScheduledItems()
         }
         .accessibilityIdentifier("scheduled.root")
     }
@@ -242,13 +260,13 @@ struct ScheduledSubmissionsView: View {
 
     // MARK: - Queries & Actions
 
-    private func loadScheduledItems() {
+    private func loadScheduledItems() async {
         guard let accountId = environment.accountId else {
             items = []
             return
         }
 
-        let loaded = try? environment.database.reader.read { db -> [ScheduledSubmissionItem] in
+        let loaded = try? await environment.database.reader.read { db -> [ScheduledSubmissionItem] in
             let submissions = try EmailSubmissionRecord.fetchAll(
                 db,
                 sql: """
@@ -263,11 +281,14 @@ struct ScheduledSubmissionsView: View {
                 return ScheduledSubmissionItem(submission: sub, email: email)
             }
         }
+        guard !Task.isCancelled else { return }
         items = loaded ?? []
     }
 
     private func cancelToDraft(item: ScheduledSubmissionItem) async {
-        guard let engine = environment.syncEngine else { return }
+        guard let accountId = environment.accountId,
+              let engine = environment.syncEngine
+        else { return }
         activeActionSubmissionId = item.id
         defer { activeActionSubmissionId = nil }
 
@@ -276,25 +297,79 @@ struct ScheduledSubmissionsView: View {
             localReloadToken &+= 1
             switch result {
             case .canceled(let restoredEmailId):
+                let restored = await buildRestoredDraft(
+                    accountId: accountId,
+                    restoredEmailId: restoredEmailId,
+                    item: item,
+                    scheduledSendAt: nil,
+                    engine: engine
+                )
+                var openedLocalDraftId: String? = restored?.draft.clientId
+                if let draftToSave = restored?.draft {
+                    if let saved = try? await engine.draftSync.saveLocalDraft(draftToSave) {
+                        openedLocalDraftId = saved.clientId
+                    }
+                }
+                let threadId = restored?.draft.threadId ?? item.email?.threadId
                 router.showUndoBanner(
                     message: "Moved scheduled message to Drafts",
                     systemImage: "doc.text",
                     undoTitle: "Open Draft",
                     onUndo: {
-                        router.presentCompose(.editDraft(serverEmailId: restoredEmailId, threadId: item.email?.threadId))
+                        router.presentCompose(
+                            .editDraft(
+                                localDraftId: openedLocalDraftId,
+                                serverEmailId: restoredEmailId,
+                                threadId: threadId
+                            )
+                        )
                     }
                 )
             case .canceledOffline:
-                router.showUndoBanner(
-                    message: "Canceled queued message",
-                    systemImage: "doc.text"
+                let restored = await buildRestoredDraft(
+                    accountId: accountId,
+                    restoredEmailId: item.submission.emailId,
+                    item: item,
+                    scheduledSendAt: nil,
+                    engine: engine
                 )
+                var openedLocalDraftId: String? = restored?.draft.clientId
+                if let draftToSave = restored?.draft {
+                    if let saved = try? await engine.draftSync.saveLocalDraft(draftToSave) {
+                        openedLocalDraftId = saved.clientId
+                    }
+                }
+                if let draftId = openedLocalDraftId {
+                    let serverId = restored?.draft.serverEmailId
+                    let threadId = restored?.draft.threadId ?? item.email?.threadId
+                    router.showUndoBanner(
+                        message: "Canceled queued message — saved in Drafts",
+                        systemImage: "doc.text",
+                        undoTitle: "Open Draft",
+                        onUndo: {
+                            router.presentCompose(
+                                .editDraft(
+                                    localDraftId: draftId,
+                                    serverEmailId: serverId,
+                                    threadId: threadId
+                                )
+                            )
+                        }
+                    )
+                } else {
+                    router.showUndoBanner(
+                        message: "Canceled queued message — saved in Drafts",
+                        systemImage: "doc.text"
+                    )
+                }
             case .alreadySent:
+                alertDraftContext = nil
                 alertTitle = "Already Sent"
                 alertMessage = "This message was already released for delivery and could not be canceled."
                 Task { await environment.triggerSync() }
             }
         } catch {
+            alertDraftContext = nil
             alertTitle = "Could Not Cancel"
             alertMessage = error.localizedDescription
         }
@@ -308,69 +383,253 @@ struct ScheduledSubmissionsView: View {
         activeActionSubmissionId = item.id
         defer { activeActionSubmissionId = nil }
 
+        let cancelResult: CancelSubmissionResult
         do {
             // Step 1: Cancel existing scheduled submission via strict two-step protocol.
-            let cancelResult = try await engine.submissionManager.cancelSubmission(submissionId: item.submission.id)
-            switch cancelResult {
-            case .alreadySent:
-                localReloadToken &+= 1
-                alertTitle = "Already Sent"
-                alertMessage = "This message was already sent and can no longer be rescheduled."
-                Task { await environment.triggerSync() }
-                return
-
-            case .canceledOffline:
-                localReloadToken &+= 1
-                return
-
-            case .canceled(let restoredEmailId):
-                // Step 2: Fetch full email body if needed so rescheduling preserves content & attachments.
-                var restoredEmail = try await environment.database.reader.read { db in
-                    try EmailRecord.fetchOne(accountId: accountId, id: restoredEmailId, in: db)
-                }
-                if let current = restoredEmail, !current.bodyFetched {
-                    restoredEmail = (try? await engine.fetchEmailBody(emailId: restoredEmailId)) ?? current
-                }
-                guard let source = restoredEmail ?? item.email else {
-                    alertTitle = "Reschedule Failed"
-                    alertMessage = "The message was moved to Drafts, but its contents could not be loaded for rescheduling."
-                    localReloadToken &+= 1
-                    return
-                }
-
-                let draft = LocalDraftRecord(
-                    accountId: accountId,
-                    serverEmailId: source.id,
-                    threadId: source.threadId,
-                    identityId: item.submission.identityId,
-                    subject: source.subject,
-                    toJson: source.toJson,
-                    ccJson: source.ccJson,
-                    bccJson: source.bccJson,
-                    bodyMarkdown: source.textBody ?? source.plainTextExtracted ?? source.preview,
-                    bodyHtml: source.htmlBody,
-                    attachmentsJson: source.attachmentsJson,
-                    scheduledSendAt: newDate.timeIntervalSince1970
-                )
-
-                let sendResult = try await engine.submissionManager.send(
-                    draft: draft,
-                    mode: .scheduled(sendAt: newDate),
-                    isOffline: environment.isOffline
-                )
-                localReloadToken &+= 1
-
-                let displayDate = sendResult.effectiveScheduledSendAt ?? newDate
-                router.showUndoBanner(
-                    message: "Rescheduled for \(Self.scheduledDateFormatter.string(from: displayDate))",
-                    systemImage: "clock"
-                )
-            }
+            cancelResult = try await engine.submissionManager.cancelSubmission(submissionId: item.submission.id)
         } catch {
             localReloadToken &+= 1
+            alertDraftContext = nil
             alertTitle = "Reschedule Failed"
             alertMessage = error.localizedDescription
+            return
         }
+
+        switch cancelResult {
+        case .alreadySent:
+            localReloadToken &+= 1
+            alertDraftContext = nil
+            alertTitle = "Already Sent"
+            alertMessage = "This message was already sent and can no longer be rescheduled."
+            Task { await environment.triggerSync() }
+            return
+
+        case .canceledOffline:
+            // Never drop the message on `.canceledOffline`: restore local draft and reschedule cleanly.
+            guard let rebuilt = await buildRestoredDraft(
+                accountId: accountId,
+                restoredEmailId: item.submission.emailId,
+                item: item,
+                scheduledSendAt: newDate,
+                engine: engine
+            ) else {
+                localReloadToken &+= 1
+                alertDraftContext = nil
+                alertTitle = "Reschedule Failed"
+                alertMessage = "The queued scheduled send was canceled offline, but the original message could not be loaded to reschedule."
+                return
+            }
+
+            await sendRescheduledDraft(
+                rebuilt: rebuilt,
+                restoredServerEmailId: rebuilt.draft.serverEmailId,
+                newDate: newDate,
+                engine: engine
+            )
+
+        case .canceled(let restoredEmailId):
+            // Step 2: Reconstruct full draft (preferring existing local_drafts row, preserving Bcc, wildcard From, and threading).
+            guard let rebuilt = await buildRestoredDraft(
+                accountId: accountId,
+                restoredEmailId: restoredEmailId,
+                item: item,
+                scheduledSendAt: newDate,
+                engine: engine
+            ) else {
+                localReloadToken &+= 1
+                alertDraftContext = .editDraft(serverEmailId: restoredEmailId, threadId: item.email?.threadId)
+                alertTitle = "Moved to Drafts"
+                alertMessage = "The original scheduled send was canceled and moved to Drafts, but its contents could not be loaded for rescheduling."
+                return
+            }
+
+            await sendRescheduledDraft(
+                rebuilt: rebuilt,
+                restoredServerEmailId: restoredEmailId,
+                newDate: newDate,
+                engine: engine
+            )
+        }
+    }
+
+    private struct RebuiltScheduledDraft {
+        let draft: LocalDraftRecord
+        let fromEmailOverride: String?
+        let threading: ComposeThreadingContext?
+    }
+
+    private func sendRescheduledDraft(
+        rebuilt: RebuiltScheduledDraft,
+        restoredServerEmailId: String?,
+        newDate: Date,
+        engine: SyncEngine
+    ) async {
+        do {
+            let sendResult = try await engine.submissionManager.send(
+                draft: rebuilt.draft,
+                mode: .scheduled(sendAt: newDate),
+                fromEmailOverride: rebuilt.fromEmailOverride,
+                threading: rebuilt.threading,
+                isOffline: environment.isOffline
+            )
+            localReloadToken &+= 1
+
+            let displayDate = sendResult.effectiveScheduledSendAt ?? newDate
+            router.showUndoBanner(
+                message: "Rescheduled for \(Self.scheduledDateFormatter.string(from: displayDate))",
+                systemImage: "clock"
+            )
+        } catch {
+            // Original submission was already canceled — persist reconstructed draft safely in Drafts with Open Draft action.
+            var fallbackDraft = rebuilt.draft
+            fallbackDraft.clientId = UUID().uuidString
+            fallbackDraft.serverEmailId = restoredServerEmailId ?? fallbackDraft.serverEmailId
+            fallbackDraft.scheduledSendAt = nil
+            fallbackDraft.updatedAt = Date().timeIntervalSince1970
+            let savedDraft = (try? await engine.draftSync.saveLocalDraft(fallbackDraft)) ?? fallbackDraft
+
+            localReloadToken &+= 1
+            alertDraftContext = .editDraft(
+                localDraftId: savedDraft.clientId,
+                serverEmailId: savedDraft.serverEmailId ?? restoredServerEmailId,
+                threadId: savedDraft.threadId
+            )
+            alertTitle = "Moved to Drafts"
+            alertMessage = "Could not reschedule (\(error.localizedDescription)). Your message is safely saved in Drafts."
+        }
+    }
+
+    /// Reconstructs a `LocalDraftRecord`, concrete `fromEmailOverride` (preserving wildcard aliases),
+    /// Bcc recipients (reconstructed from `submission.envelopeJson` when stripped from headers),
+    /// and RFC 5322 `inReplyTo`/`references` threading headers.
+    private func buildRestoredDraft(
+        accountId: String,
+        restoredEmailId: String,
+        item: ScheduledSubmissionItem,
+        scheduledSendAt: Date?,
+        engine: SyncEngine
+    ) async -> RebuiltScheduledDraft? {
+        let existingLocalDraft: LocalDraftRecord? = try? await environment.database.reader.read { db in
+            let ids = Array(Set([restoredEmailId, item.submission.emailId])).filter { !$0.isEmpty }
+            for emailId in ids {
+                if let found = try LocalDraftRecord.fetchOne(
+                    db,
+                    sql: "SELECT * FROM local_drafts WHERE accountId = ? AND serverEmailId = ? ORDER BY updatedAt DESC LIMIT 1",
+                    arguments: [accountId, emailId]
+                ) {
+                    return found
+                }
+            }
+            return nil
+        }
+
+        var emailRecord = try? await environment.database.reader.read { db in
+            try EmailRecord.fetchOne(accountId: accountId, id: restoredEmailId, in: db)
+                ?? EmailRecord.fetchOne(accountId: accountId, id: item.submission.emailId, in: db)
+        }
+        if let current = emailRecord, !current.bodyFetched, !environment.isOffline {
+            emailRecord = (try? await engine.fetchEmailBody(emailId: current.id)) ?? current
+        } else if emailRecord == nil, !environment.isOffline, !restoredEmailId.isEmpty {
+            emailRecord = try? await engine.fetchEmailBody(emailId: restoredEmailId)
+        }
+
+        let source = emailRecord ?? item.email
+        let envelope = StorageJSON.decode(Envelope.self, from: item.submission.envelopeJson)
+
+        func concreteEmail(_ raw: String?) -> String? {
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty,
+                  !trimmed.hasPrefix("*@")
+            else { return nil }
+            return trimmed
+        }
+
+        // Preserve concrete From address so wildcard `*@domain` identities never fall back to `*@domain`.
+        let resolvedFromEmail: String? =
+            concreteEmail(existingLocalDraft?.fromEmail)
+            ?? concreteEmail(source?.parsedFrom.first?.email)
+            ?? concreteEmail(envelope?.mailFrom.email)
+
+        // Reconstruct threading headers (`In-Reply-To` / `References`) from the stored EmailRecord.
+        let threading: ComposeThreadingContext? = {
+            guard let source else { return nil }
+            let inReplyTo = source.parsedInReplyTo
+            let references = source.parsedReferences
+            guard !inReplyTo.isEmpty || !references.isEmpty else { return nil }
+            return ComposeThreadingContext(inReplyTo: inReplyTo, references: references)
+        }()
+
+        // Helper to recover Bcc recipients from `submission.envelopeJson` (`rcptTo` minus `To`/`Cc`).
+        func mergedBccJson(toJson: String, ccJson: String, existingBccJson: String) -> String {
+            let toAddresses = StorageJSON.parseAddresses(from: toJson)
+            let ccAddresses = StorageJSON.parseAddresses(from: ccJson)
+            var bccAddresses = StorageJSON.parseAddresses(from: existingBccJson)
+
+            let knownNonBcc = Set(
+                (toAddresses + ccAddresses).map { $0.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            )
+            var seenBcc = Set(
+                bccAddresses.map { $0.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            )
+
+            if let envelope {
+                for rcpt in envelope.rcptTo {
+                    let trimmed = rcpt.email.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let norm = trimmed.lowercased()
+                    guard !norm.isEmpty, !knownNonBcc.contains(norm), seenBcc.insert(norm).inserted else {
+                        continue
+                    }
+                    bccAddresses.append(EmailAddressValue(name: nil, email: trimmed))
+                }
+            }
+            return StorageJSON.encode(bccAddresses)
+        }
+
+        if var local = existingLocalDraft {
+            local.clientId = UUID().uuidString
+            local.serverEmailId = restoredEmailId.isEmpty ? local.serverEmailId : restoredEmailId
+            local.identityId = local.identityId ?? item.submission.identityId
+            local.fromEmail = resolvedFromEmail ?? local.fromEmail
+            local.bccJson = mergedBccJson(toJson: local.toJson, ccJson: local.ccJson, existingBccJson: local.bccJson)
+            local.scheduledSendAt = scheduledSendAt?.timeIntervalSince1970
+            local.updatedAt = Date().timeIntervalSince1970
+            return RebuiltScheduledDraft(
+                draft: local,
+                fromEmailOverride: resolvedFromEmail,
+                threading: threading
+            )
+        }
+
+        guard let source else { return nil }
+
+        let reconstructedBccJson = mergedBccJson(
+            toJson: source.toJson,
+            ccJson: source.ccJson,
+            existingBccJson: source.bccJson
+        )
+        let draft = LocalDraftRecord(
+            accountId: accountId,
+            clientId: UUID().uuidString,
+            serverEmailId: restoredEmailId.isEmpty ? source.id : restoredEmailId,
+            threadId: source.threadId,
+            identityId: item.submission.identityId,
+            inReplyToEmailId: nil,
+            subject: source.subject,
+            toJson: source.toJson,
+            ccJson: source.ccJson,
+            bccJson: reconstructedBccJson,
+            bodyMarkdown: source.textBody ?? source.plainTextExtracted ?? source.preview,
+            bodyHtml: source.htmlBody,
+            attachmentsJson: source.attachmentsJson,
+            scheduledSendAt: scheduledSendAt?.timeIntervalSince1970,
+            updatedAt: Date().timeIntervalSince1970,
+            fromEmail: resolvedFromEmail
+        )
+        return RebuiltScheduledDraft(
+            draft: draft,
+            fromEmailOverride: resolvedFromEmail,
+            threading: threading
+        )
     }
 }
 
@@ -455,7 +714,8 @@ private struct RescheduleSubmissionSheet: View {
 
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Schedule") {
-                        onConfirm(selectedDate)
+                        let clamped = max(selectedDate, Date().addingTimeInterval(120))
+                        onConfirm(clamped)
                         dismiss()
                     }
                     .fontWeight(.semibold)
@@ -468,7 +728,8 @@ private struct RescheduleSubmissionSheet: View {
     }
 
     private func applyPreset(_ date: Date) {
-        onConfirm(date)
+        let clamped = max(date, Date().addingTimeInterval(120))
+        onConfirm(clamped)
         dismiss()
     }
 
@@ -493,9 +754,10 @@ private struct RescheduleSubmissionSheet: View {
     private func nextMondayMorning() -> Date {
         let cal = Calendar.current
         let now = Date()
-        let weekday = cal.component(.weekday, from: now)
-        let daysUntilMonday = ((9 - weekday) % 7) == 0 ? 7 : ((9 - weekday) % 7)
-        let monday = cal.date(byAdding: .day, value: daysUntilMonday, to: now) ?? now.addingTimeInterval(86400 * 7)
-        return cal.date(bySettingHour: 8, minute: 0, second: 0, of: monday) ?? monday
+        return cal.nextDate(
+            after: now,
+            matching: DateComponents(hour: 8, minute: 0, second: 0, weekday: 2),
+            matchingPolicy: .nextTime
+        ) ?? now.addingTimeInterval(86400 * 7)
     }
 }

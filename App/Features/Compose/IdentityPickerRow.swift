@@ -77,7 +77,7 @@ struct IdentityPickerRow: View {
 
             // Inline custom local-part editor when a wildcard `*@domain` identity is active
             if viewModel.isSelectedIdentityWildcard, let domain = viewModel.selectedWildcardDomain {
-                let isValid = ComposeHelpers.isValidLocalPart(viewModel.wildcardLocalPart)
+                let isValid = ComposeHelpers.isValidWildcardLocalPart(viewModel.wildcardLocalPart)
                 HStack(spacing: DesignMetrics.spacingXS) {
                     Text("Alias:")
                         .font(Typography.messageHeaderLabel)

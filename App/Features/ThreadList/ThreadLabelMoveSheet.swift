@@ -9,6 +9,13 @@ struct ThreadLabelMoveTarget: Identifiable, Equatable {
     let id = UUID()
     let threadIds: [String]
     let currentMailboxId: String?
+    let currentMailboxRole: String?
+    let isRealMailbox: Bool
+
+    var isTrashOrJunk: Bool {
+        let role = currentMailboxRole?.lowercased()
+        return role == StorageConstants.MailboxRole.trash || role == StorageConstants.MailboxRole.junk
+    }
 }
 
 /// Fastmail-style Label & Move picker supporting both Labels mode (apply/remove multiple labels
@@ -193,7 +200,7 @@ struct ThreadLabelMoveSheet: View {
                 }
             }
             .task {
-                loadMailboxesAndState()
+                await loadMailboxesAndState()
             }
         }
         .accessibilityIdentifier("labelMoveSheet.root")
@@ -211,9 +218,9 @@ struct ThreadLabelMoveSheet: View {
         return parts.joined(separator: " / ")
     }
 
-    private func loadMailboxesAndState() {
+    private func loadMailboxesAndState() async {
         guard let accountId = environment.accountId else { return }
-        let loaded = try? environment.database.reader.read { db -> ([MailboxRecord], [MailboxRecord], Set<String>) in
+        let loaded = try? await environment.database.reader.read { db -> ([MailboxRecord], [MailboxRecord], Set<String>) in
             let all = try MailboxRecord.fetchAll(
                 db,
                 sql: "SELECT * FROM mailboxes WHERE accountId = ? ORDER BY sortOrder ASC, name COLLATE NOCASE ASC",
@@ -235,16 +242,38 @@ struct ThreadLabelMoveSheet: View {
             }
             let user = all.filter { $0.role == nil || $0.role?.isEmpty == true }
 
+            let trashOrJunkIds = Set(
+                all.filter { $0.isTrashOrJunk }.map(\.id)
+            )
+
             var applied = Set<String>()
             if !target.threadIds.isEmpty {
                 let placeholders = Array(repeating: "?", count: target.threadIds.count).joined(separator: ", ")
-                var args: [any DatabaseValueConvertible] = [accountId]
-                args.append(contentsOf: target.threadIds)
-                let emails = try EmailRecord.fetchAll(
-                    db,
-                    sql: "SELECT * FROM emails WHERE accountId = ? AND threadId IN (\(placeholders))",
-                    arguments: StatementArguments(args)
-                )
+                let emails: [EmailRecord]
+                if target.isTrashOrJunk, let currentId = target.currentMailboxId {
+                    var args: [any DatabaseValueConvertible] = [accountId]
+                    args.append(contentsOf: target.threadIds)
+                    args.append(currentId)
+                    emails = try EmailRecord.fetchAll(
+                        db,
+                        sql: """
+                            SELECT DISTINCT e.*
+                            FROM emails e
+                            JOIN email_mailboxes em
+                              ON em.accountId = e.accountId AND em.emailId = e.id
+                            WHERE e.accountId = ? AND e.threadId IN (\(placeholders)) AND em.mailboxId = ?
+                        """,
+                        arguments: StatementArguments(args)
+                    )
+                } else {
+                    var args: [any DatabaseValueConvertible] = [accountId]
+                    args.append(contentsOf: target.threadIds)
+                    emails = try EmailRecord.fetchAll(
+                        db,
+                        sql: "SELECT * FROM emails WHERE accountId = ? AND threadId IN (\(placeholders))",
+                        arguments: StatementArguments(args)
+                    ).filter { $0.parsedMailboxIds.isDisjoint(with: trashOrJunkIds) }
+                }
                 let userIdSet = Set(user.map(\.id))
                 for email in emails {
                     applied.formUnion(email.parsedMailboxIds.intersection(userIdSet))
@@ -271,11 +300,24 @@ struct ThreadLabelMoveSheet: View {
         defer { isApplying = false }
 
         do {
-            let snapshots = try ThreadListDataLoader.snapshotEmails(
-                accountId: accountId,
-                threadIds: target.threadIds,
-                from: environment.database.reader
-            )
+            // Exclude Trash/Junk messages when labeling from non-Trash/non-Junk views.
+            let snapshots: [EmailMailboxUndoSnapshot]
+            if target.isTrashOrJunk, let currentId = target.currentMailboxId {
+                snapshots = try await ThreadListDataLoader.snapshotEmails(
+                    accountId: accountId,
+                    threadIds: target.threadIds,
+                    inMailboxId: currentId,
+                    from: environment.database.reader
+                )
+            } else {
+                snapshots = try await ThreadListDataLoader.snapshotEmails(
+                    accountId: accountId,
+                    threadIds: target.threadIds,
+                    inMailboxId: nil,
+                    excludingRoles: [StorageConstants.MailboxRole.trash, StorageConstants.MailboxRole.junk],
+                    from: environment.database.reader
+                )
+            }
             let emailIds = snapshots.map(\.emailId)
             guard !emailIds.isEmpty else {
                 dismiss()
@@ -317,9 +359,25 @@ struct ThreadLabelMoveSheet: View {
         defer { isApplying = false }
 
         do {
-            let snapshots = try ThreadListDataLoader.snapshotEmails(
+            let scopedMailboxId: String? = target.isRealMailbox ? target.currentMailboxId : nil
+            let excludedRoles: Set<String>
+            if scopedMailboxId != nil {
+                excludedRoles = []
+            } else {
+                // Without a concrete source mailbox (Smart View / Saved Search), leave Sent/Drafts/Trash/Junk copies intact.
+                excludedRoles = [
+                    StorageConstants.MailboxRole.trash,
+                    StorageConstants.MailboxRole.junk,
+                    StorageConstants.MailboxRole.sent,
+                    StorageConstants.MailboxRole.drafts,
+                ]
+            }
+
+            let snapshots = try await ThreadListDataLoader.snapshotEmails(
                 accountId: accountId,
                 threadIds: target.threadIds,
+                inMailboxId: scopedMailboxId,
+                excludingRoles: excludedRoles,
                 from: environment.database.reader
             )
             let emailIds = snapshots.map(\.emailId)
@@ -330,16 +388,25 @@ struct ThreadLabelMoveSheet: View {
 
             switch destination.role?.lowercased() {
             case StorageConstants.MailboxRole.archive:
-                _ = try await engine.outbox.archive(emailIds: emailIds)
+                if target.currentMailboxRole?.lowercased() == StorageConstants.MailboxRole.inbox {
+                    _ = try await engine.outbox.archive(emailIds: emailIds)
+                } else {
+                    _ = try await engine.outbox.moveToMailbox(
+                        emailIds: emailIds,
+                        toMailboxId: destination.id,
+                        fromMailboxId: scopedMailboxId
+                    )
+                }
             case StorageConstants.MailboxRole.trash:
                 _ = try await engine.outbox.moveToTrash(emailIds: emailIds)
             case StorageConstants.MailboxRole.junk:
                 _ = try await engine.outbox.reportSpam(emailIds: emailIds)
             default:
+                // Pass `fromMailboxId` when viewing a concrete mailbox so Sent/Drafts/Trash copies remain intact.
                 _ = try await engine.outbox.moveToMailbox(
                     emailIds: emailIds,
                     toMailboxId: destination.id,
-                    fromMailboxId: nil
+                    fromMailboxId: scopedMailboxId
                 )
             }
 

@@ -29,8 +29,14 @@ public struct ThreadListView: View {
     @State private var loadedPageLimit: Int = 50
     @State private var isLoadingOlderRemote: Bool = false
     @State private var remoteOlderExhausted: Bool = false
+    @State private var isLoadingLocalPage: Bool = false
     @State private var isRemoteSearchPending: Bool = false
     @State private var savedSearchTask: Task<Void, Never>?
+    @State private var loadOlderMailTask: Task<Void, Never>?
+    @State private var loadGeneration: Int = 0
+    @State private var savedSearchGeneration: Int = 0
+    @State private var lastRemoteSavedSearchId: String?
+    @State private var destinationKey: String = ""
 
     // Multi-select & contextual sheets/confirmations
     @State private var isMultiSelectMode: Bool = false
@@ -59,7 +65,8 @@ public struct ThreadListView: View {
             leading: environment.settings.leadingSwipeAction,
             trailingPrimary: environment.settings.trailingSwipeAction,
             trailingSecondary: environment.settings.trailingSecondarySwipeAction,
-            isTrashOrJunk: resolvedInfo.isTrashOrJunk
+            isTrashOrJunk: resolvedInfo.isTrashOrJunk,
+            canArchive: resolvedInfo.canArchive
         )
     }
 
@@ -130,11 +137,7 @@ public struct ThreadListView: View {
                 pendingConfirmDeleteThreads = []
             }
         } message: {
-            Text(
-                resolvedInfo.isTrashOrJunk
-                    ? "Selected conversations will be permanently deleted."
-                    : "Selected conversations will be moved to Trash."
-            )
+            Text(deleteConfirmationMessage)
         }
         .navigationDestination(
             isPresented: Binding(
@@ -149,13 +152,16 @@ public struct ThreadListView: View {
             ThreadDetailView(threadId: router.selectedThreadID)
         }
         .task(id: DestinationResetKey(accountId: environment.accountId, destination: destination)) {
-            handleDestinationChange()
+            await handleDestinationChange()
         }
         .task(id: ReloadKey(accountId: environment.accountId, destination: destination, dbRev: environment.dbChangeRevision, localRev: localReloadToken)) {
-            reloadCurrentDestination()
+            await reloadCurrentDestination()
         }
         .onDisappear {
             savedSearchTask?.cancel()
+            savedSearchTask = nil
+            loadOlderMailTask?.cancel()
+            loadOlderMailTask = nil
         }
         .accessibilityIdentifier("threadList.root")
     }
@@ -199,6 +205,8 @@ public struct ThreadListView: View {
                         activeThreadId: router.selectedThreadID,
                         isMultiSelectMode: isMultiSelectMode,
                         selectedThreadIds: selectedThreadIds,
+                        isLoadingOlderRemote: isLoadingOlderRemote,
+                        destinationKey: destinationKey,
                         swipeConfig: swipeConfig,
                         callbacks: ThreadListCollectionCallbacks(
                             onSelectThread: { threadId in
@@ -211,14 +219,24 @@ public struct ThreadListView: View {
                                 handleSwipeAction(action, on: model)
                             },
                             onPullToRefresh: { finish in
-                                Task {
-                                    await environment.triggerSync()
+                                Task { @MainActor in
+                                    defer { finish() }
+                                    await withTaskGroup(of: Void.self) { group in
+                                        group.addTask {
+                                            await environment.triggerSync()
+                                        }
+                                        group.addTask {
+                                            try? await Task.sleep(for: .seconds(15))
+                                        }
+                                        await group.next()
+                                        group.cancelAll()
+                                    }
                                     if resolvedInfo.savedSearch != nil {
-                                        startSavedSearchStream()
+                                        lastRemoteSavedSearchId = nil
+                                        startSavedSearchStream(runRemote: true)
                                     } else {
                                         localReloadToken &+= 1
                                     }
-                                    finish()
                                 }
                             },
                             onReachBottom: {
@@ -279,9 +297,23 @@ public struct ThreadListView: View {
     private var deleteConfirmationTitle: String {
         let count = pendingConfirmDeleteThreads.count
         if resolvedInfo.isTrashOrJunk {
-            return count == 1 ? "Delete Conversation Forever?" : "Delete \(count) Conversations Forever?"
+            return count == 1 ? "Delete Conversation Forever?" : "Delete \(count) Visible Conversations Forever?"
         }
-        return count == 1 ? "Move Conversation to Trash?" : "Move \(count) Conversations to Trash?"
+        return count == 1 ? "Move Conversation to Trash?" : "Move \(count) Visible Conversations to Trash?"
+    }
+
+    private var deleteConfirmationMessage: String {
+        let count = pendingConfirmDeleteThreads.count
+        if resolvedInfo.isTrashOrJunk {
+            if count == 1 {
+                return "Messages from this conversation in \(resolvedInfo.title) will be permanently deleted. Copies in other mailboxes will not be affected."
+            }
+            return "Messages from the \(count) selected visible conversations in \(resolvedInfo.title) will be permanently deleted. Copies in other mailboxes will not be affected."
+        }
+        if count == 1 {
+            return "Messages from this conversation in \(resolvedInfo.title) will be moved to Trash."
+        }
+        return "Messages from the \(count) selected visible conversations will be moved to Trash."
     }
 
     private var trashOrJunkActionBar: some View {
@@ -404,15 +436,17 @@ public struct ThreadListView: View {
                 .frame(height: DesignMetrics.hairlineWidth)
 
             HStack(spacing: 0) {
-                bulkToolbarButton(
-                    title: "Archive",
-                    systemImage: "archivebox",
-                    tint: ThemePalette.swipeArchive,
-                    disabled: !hasSelection,
-                    accessibilityID: "threadList.bulk.archive"
-                ) {
-                    let ids = Array(selectedThreadIds)
-                    Task { await executeArchive(threadIds: ids) }
+                if resolvedInfo.canArchive {
+                    bulkToolbarButton(
+                        title: "Archive",
+                        systemImage: "archivebox",
+                        tint: ThemePalette.swipeArchive,
+                        disabled: !hasSelection,
+                        accessibilityID: "threadList.bulk.archive"
+                    ) {
+                        let ids = Array(selectedThreadIds)
+                        Task { await executeArchive(threadIds: ids) }
+                    }
                 }
 
                 bulkToolbarButton(
@@ -459,7 +493,9 @@ public struct ThreadListView: View {
                 ) {
                     labelMoveTarget = ThreadLabelMoveTarget(
                         threadIds: Array(selectedThreadIds),
-                        currentMailboxId: resolvedInfo.mailboxId
+                        currentMailboxId: resolvedInfo.mailboxId,
+                        currentMailboxRole: resolvedInfo.mailboxRole,
+                        isRealMailbox: resolvedInfo.isRealMailbox
                     )
                 }
             }
@@ -601,33 +637,47 @@ public struct ThreadListView: View {
 
     // MARK: - Data Loading & Keyset Pagination
 
-    private func handleDestinationChange() {
+    private func handleDestinationChange() async {
         savedSearchTask?.cancel()
         savedSearchTask = nil
+        loadOlderMailTask?.cancel()
+        loadOlderMailTask = nil
+        loadGeneration &+= 1
+        savedSearchGeneration &+= 1
+        lastRemoteSavedSearchId = nil
+        destinationKey = "\(environment.accountId ?? "")|\(String(describing: destination))"
         isMultiSelectMode = false
         selectedThreadIds.removeAll()
         loadedPageLimit = Self.pageSize
         nextLocalCursor = nil
         hasMoreLocalPages = false
+        isLoadingLocalPage = false
         remoteOlderExhausted = false
         isLoadingOlderRemote = false
         isRemoteSearchPending = false
-        reloadCurrentDestination()
+        await reloadCurrentDestination()
     }
 
-    private func reloadCurrentDestination() {
+    private func reloadCurrentDestination() async {
+        loadGeneration &+= 1
+        let gen = loadGeneration
+
         guard let accountId = environment.accountId else {
             rows = []
             return
         }
 
-        guard let info = try? ThreadListDataLoader.resolveDestination(
-            destination,
-            accountId: accountId,
-            from: environment.database.reader
-        ) else {
+        let info: ResolvedDestinationInfo
+        do {
+            info = try await ThreadListDataLoader.resolveDestination(
+                destination,
+                accountId: accountId,
+                from: environment.database.reader
+            )
+        } catch {
             return
         }
+        guard !Task.isCancelled, loadGeneration == gen else { return }
         resolvedInfo = info
 
         if info.isScheduled {
@@ -635,8 +685,15 @@ public struct ThreadListView: View {
             return
         }
 
-        if info.savedSearch != nil {
-            startSavedSearchStream()
+        if let saved = info.savedSearch {
+            // Only invoke a remote JMAP search when the saved search destination changes (or on pull-to-refresh).
+            // On routine `dbChangeRevision` bumps, re-run only the local FTS5 pass if no remote search is in flight.
+            if lastRemoteSavedSearchId != saved.id {
+                lastRemoteSavedSearchId = saved.id
+                startSavedSearchStream(runRemote: true)
+            } else if !isRemoteSearchPending {
+                startSavedSearchStream(runRemote: false)
+            }
             return
         }
 
@@ -645,22 +702,29 @@ public struct ThreadListView: View {
             return
         }
 
-        // Keyset pagination directly from local SQLite (< 15ms, never blocks on network!).
-        if let page = try? ThreadListDataLoader.fetchPage(
-            accountId: accountId,
-            mailboxId: mailboxId,
-            after: nil,
-            limit: loadedPageLimit,
-            from: environment.database.reader
-        ) {
+        let effectiveLimit = max(loadedPageLimit, rows.count)
+        loadedPageLimit = effectiveLimit
+
+        // Keyset pagination off the main actor (< 15ms, never blocks UI or network).
+        do {
+            let page = try await ThreadListDataLoader.fetchPage(
+                accountId: accountId,
+                mailboxId: mailboxId,
+                after: nil,
+                limit: effectiveLimit,
+                from: environment.database.reader
+            )
+            guard !Task.isCancelled, loadGeneration == gen, resolvedInfo.mailboxId == mailboxId else { return }
             rows = page.rows
             nextLocalCursor = page.nextCursor
             hasMoreLocalPages = page.hasMore
 
             if isMultiSelectMode {
-                let validIds = Set(page.rows.map(\.threadId))
+                let validIds = Set(rows.map(\.threadId))
                 selectedThreadIds = selectedThreadIds.intersection(validIds)
             }
+        } catch {
+            // Keep existing rows intact on transient read error
         }
     }
 
@@ -671,26 +735,41 @@ public struct ThreadListView: View {
               resolvedInfo.savedSearch == nil
         else { return }
 
-        // 1. If more local SQLite pages exist, fetch the next keyset page immediately.
-        if hasMoreLocalPages, let cursor = nextLocalCursor {
-            if let nextPage = try? ThreadListDataLoader.fetchPage(
-                accountId: accountId,
-                mailboxId: mailboxId,
-                after: cursor,
-                limit: Self.pageSize,
-                from: environment.database.reader
-            ) {
-                let existingIds = Set(rows.map(\.threadId))
-                let appended = nextPage.rows.filter { !existingIds.contains($0.threadId) }
-                rows.append(contentsOf: appended)
-                loadedPageLimit = max(loadedPageLimit, rows.count)
-                nextLocalCursor = nextPage.nextCursor
-                hasMoreLocalPages = nextPage.hasMore
-                return
+        let targetMailboxId = mailboxId
+        let gen = loadGeneration
+
+        // 1. If more local SQLite pages exist, fetch the next keyset page off the main actor.
+        if hasMoreLocalPages, let cursor = nextLocalCursor, !isLoadingLocalPage {
+            isLoadingLocalPage = true
+            Task { @MainActor in
+                defer { isLoadingLocalPage = false }
+                do {
+                    let nextPage = try await ThreadListDataLoader.fetchPage(
+                        accountId: accountId,
+                        mailboxId: targetMailboxId,
+                        after: cursor,
+                        limit: Self.pageSize,
+                        from: environment.database.reader
+                    )
+                    guard !Task.isCancelled,
+                          loadGeneration == gen,
+                          resolvedInfo.mailboxId == targetMailboxId
+                    else { return }
+
+                    let existingIds = Set(rows.map(\.threadId))
+                    let appended = nextPage.rows.filter { !existingIds.contains($0.threadId) }
+                    rows.append(contentsOf: appended)
+                    loadedPageLimit = max(loadedPageLimit, rows.count)
+                    nextLocalCursor = nextPage.nextCursor
+                    hasMoreLocalPages = nextPage.hasMore
+                } catch {
+                    // Keep currently displayed pages intact
+                }
             }
+            return
         }
 
-        // 2. Local SQLite pages exhausted: automatically paginate older mail from JMAP server!
+        // 2. Local SQLite pages exhausted: automatically paginate older mail from JMAP server.
         guard resolvedInfo.isRealMailbox,
               !isLoadingOlderRemote,
               !remoteOlderExhausted,
@@ -699,10 +778,20 @@ public struct ThreadListView: View {
         else { return }
 
         isLoadingOlderRemote = true
-        Task {
-            defer { isLoadingOlderRemote = false }
+        loadOlderMailTask?.cancel()
+        loadOlderMailTask = Task { @MainActor in
+            defer {
+                if loadGeneration == gen && resolvedInfo.mailboxId == targetMailboxId {
+                    isLoadingOlderRemote = false
+                }
+            }
             do {
-                let result = try await engine.loadOlderMail(inMailbox: mailboxId, limit: Self.pageSize)
+                let result = try await engine.loadOlderMail(inMailbox: targetMailboxId, limit: Self.pageSize)
+                guard !Task.isCancelled,
+                      loadGeneration == gen,
+                      resolvedInfo.mailboxId == targetMailboxId
+                else { return }
+
                 if !result.hasMore || result.fetchedCount == 0 {
                     remoteOlderExhausted = true
                 }
@@ -716,8 +805,11 @@ public struct ThreadListView: View {
         }
     }
 
-    private func startSavedSearchStream() {
+    private func startSavedSearchStream(runRemote: Bool) {
         savedSearchTask?.cancel()
+        savedSearchGeneration &+= 1
+        let gen = savedSearchGeneration
+
         guard let accountId = environment.accountId,
               let saved = resolvedInfo.savedSearch
         else {
@@ -727,40 +819,53 @@ public struct ThreadListView: View {
         }
 
         let query = saved.query
-        if let engine = environment.syncEngine {
+        let reader = environment.database.reader
+
+        if runRemote, let engine = environment.syncEngine {
             isRemoteSearchPending = true
-            savedSearchTask = Task {
+            savedSearchTask = Task { @MainActor in
                 let stream = engine.searchCoordinator.searchStream(
                     query: query,
                     limit: 100,
                     collapseByThread: true
                 )
                 for await snapshot in stream {
-                    guard !Task.isCancelled else { return }
-                    let mapped = ThreadListDataLoader.rowsFromSearchItems(
+                    guard !Task.isCancelled, savedSearchGeneration == gen else { return }
+                    let mapped = await ThreadListDataLoader.rowsFromSearchItems(
                         snapshot.items,
                         accountId: accountId,
-                        from: environment.database.reader
+                        from: reader
                     )
+                    guard !Task.isCancelled, savedSearchGeneration == gen else { return }
                     rows = mapped
                     isRemoteSearchPending = snapshot.isRemotePending
                 }
+                guard !Task.isCancelled, savedSearchGeneration == gen else { return }
                 isRemoteSearchPending = false
             }
         } else {
-            // Instant local FTS5 fallback if syncEngine is unavailable.
-            let hits = (try? environment.database.reader.read { db in
-                try FTS5Indexer().search(
+            // Local FTS5 pass off the main actor (used on DB change bumps or offline/unconnected state).
+            savedSearchTask = Task { @MainActor in
+                let hits = (try? await reader.read { db in
+                    try FTS5Indexer().search(
+                        accountId: accountId,
+                        query: query,
+                        limit: 100,
+                        sort: .dateDescending,
+                        in: db
+                    )
+                }) ?? []
+                guard !Task.isCancelled, savedSearchGeneration == gen else { return }
+                let items = hits.map { HybridSearchItem(email: $0.email, source: .local, rank: $0.rank) }
+                let mapped = await ThreadListDataLoader.rowsFromSearchItems(
+                    items,
                     accountId: accountId,
-                    query: query,
-                    limit: 100,
-                    sort: .dateDescending,
-                    in: db
+                    from: reader
                 )
-            }) ?? []
-            let items = hits.map { HybridSearchItem(email: $0.email, source: .local, rank: $0.rank) }
-            rows = ThreadListDataLoader.rowsFromSearchItems(items, accountId: accountId, from: environment.database.reader)
-            isRemoteSearchPending = false
+                guard !Task.isCancelled, savedSearchGeneration == gen else { return }
+                rows = mapped
+                isRemoteSearchPending = false
+            }
         }
     }
 
@@ -781,42 +886,79 @@ public struct ThreadListView: View {
         }
     }
 
-    private func handleSwipeAction(_ action: SwipeAction, on model: ThreadRowModel) {
+    /// Returns `true` when the action executes immediately, or `false` when a confirmation dialog is pending.
+    private func handleSwipeAction(_ action: SwipeAction, on model: ThreadRowModel) -> Bool {
         switch action {
         case .archive:
+            guard resolvedInfo.canArchive else { return false }
             Task { await executeArchive(threadIds: [model.threadId]) }
+            return true
         case .delete:
-            Task { await executeDelete(threadIds: [model.threadId], confirmed: false) }
+            let requiresConfirmation = resolvedInfo.isTrashOrJunk || environment.settings.confirmBeforeDelete
+            if requiresConfirmation {
+                pendingConfirmDeleteThreads = [model.threadId]
+                return false
+            }
+            Task { await executeDelete(threadIds: [model.threadId], confirmed: true) }
+            return true
         case .toggleRead:
             Task { await executeSetRead(threadIds: [model.threadId], isRead: model.isUnread) }
+            return true
         case .togglePin:
             Task { await executeSetPinned(threadIds: [model.threadId], isPinned: !model.isPinned) }
+            return true
         case .move:
             labelMoveTarget = ThreadLabelMoveTarget(
                 threadIds: [model.threadId],
-                currentMailboxId: resolvedInfo.mailboxId
+                currentMailboxId: resolvedInfo.mailboxId,
+                currentMailboxRole: resolvedInfo.mailboxRole,
+                isRealMailbox: resolvedInfo.isRealMailbox
             )
+            return true
         case .none:
-            break
+            return false
         }
     }
 
     private func executeArchive(threadIds: [String]) async {
         guard !threadIds.isEmpty,
+              resolvedInfo.canArchive,
+              let currentMailboxId = resolvedInfo.mailboxId,
               let accountId = environment.accountId,
               let engine = environment.syncEngine
         else { return }
 
         do {
-            let snapshots = try ThreadListDataLoader.snapshotEmails(
+            let snapshots = try await ThreadListDataLoader.snapshotEmails(
                 accountId: accountId,
                 threadIds: threadIds,
+                inMailboxId: currentMailboxId,
                 from: environment.database.reader
             )
             let emailIds = snapshots.map(\.emailId)
             guard !emailIds.isEmpty else { return }
 
-            _ = try await engine.outbox.archive(emailIds: emailIds)
+            if resolvedInfo.isInbox {
+                _ = try await engine.outbox.archive(emailIds: emailIds)
+            } else {
+                guard let archiveId = try await ThreadListDataLoader.fetchArchiveMailboxId(
+                    accountId: accountId,
+                    from: environment.database.reader
+                ) else {
+                    router.showUndoBanner(
+                        message: "Archive mailbox not found",
+                        systemImage: "exclamationmark.triangle.fill",
+                        duration: 4.0
+                    )
+                    return
+                }
+                _ = try await engine.outbox.moveToMailbox(
+                    emailIds: emailIds,
+                    toMailboxId: archiveId,
+                    fromMailboxId: currentMailboxId
+                )
+            }
+
             if let active = router.selectedThreadID, threadIds.contains(active) {
                 router.selectedThreadID = nil
             }
@@ -824,10 +966,12 @@ public struct ThreadListView: View {
             localReloadToken &+= 1
 
             let count = threadIds.count
+            let undoGuard = OneShotUndoGuard()
             router.showUndoBanner(
                 message: count == 1 ? "Archived conversation" : "Archived \(count) conversations",
                 systemImage: "archivebox",
                 onUndo: {
+                    guard undoGuard.tryInvoke() else { return }
                     Task {
                         await restoreMailboxes(snapshots: snapshots)
                     }
@@ -837,7 +981,11 @@ public struct ThreadListView: View {
                 _ = try? await engine.flushOutbox()
             }
         } catch {
-            // Keep UI stable
+            router.showUndoBanner(
+                message: "Could not archive: \(error.localizedDescription)",
+                systemImage: "exclamationmark.triangle.fill",
+                duration: 4.5
+            )
         }
     }
 
@@ -854,15 +1002,19 @@ public struct ThreadListView: View {
         }
 
         do {
-            let snapshots = try ThreadListDataLoader.snapshotEmails(
-                accountId: accountId,
-                threadIds: threadIds,
-                from: environment.database.reader
-            )
-            let emailIds = snapshots.map(\.emailId)
-            guard !emailIds.isEmpty else { return }
-
             if resolvedInfo.isTrashOrJunk {
+                // CRITICAL: Always scope permanent deletion strictly to the current Trash/Spam mailbox
+                // so messages from the same conversation living in Inbox, Sent, or Archive are never destroyed.
+                guard resolvedInfo.isRealMailbox, let currentMailboxId = resolvedInfo.mailboxId else { return }
+                let snapshots = try await ThreadListDataLoader.snapshotEmails(
+                    accountId: accountId,
+                    threadIds: threadIds,
+                    inMailboxId: currentMailboxId,
+                    from: environment.database.reader
+                )
+                let emailIds = snapshots.map(\.emailId)
+                guard !emailIds.isEmpty else { return }
+
                 _ = try await engine.outbox.deletePermanently(emailIds: emailIds)
                 if let active = router.selectedThreadID, threadIds.contains(active) {
                     router.selectedThreadID = nil
@@ -877,6 +1029,19 @@ public struct ThreadListView: View {
                     onUndo: nil
                 )
             } else {
+                // Scope move-to-trash to the current mailbox when viewing a concrete mailbox.
+                let scopedMailboxId: String? = resolvedInfo.isRealMailbox ? resolvedInfo.mailboxId : nil
+                let excludedRoles: Set<String> = scopedMailboxId == nil ? [StorageConstants.MailboxRole.trash] : []
+                let snapshots = try await ThreadListDataLoader.snapshotEmails(
+                    accountId: accountId,
+                    threadIds: threadIds,
+                    inMailboxId: scopedMailboxId,
+                    excludingRoles: excludedRoles,
+                    from: environment.database.reader
+                )
+                let emailIds = snapshots.map(\.emailId)
+                guard !emailIds.isEmpty else { return }
+
                 _ = try await engine.outbox.moveToTrash(emailIds: emailIds)
                 if let active = router.selectedThreadID, threadIds.contains(active) {
                     router.selectedThreadID = nil
@@ -885,10 +1050,12 @@ public struct ThreadListView: View {
                 localReloadToken &+= 1
 
                 let count = threadIds.count
+                let undoGuard = OneShotUndoGuard()
                 router.showUndoBanner(
                     message: count == 1 ? "Moved to Trash" : "Moved \(count) conversations to Trash",
                     systemImage: "trash",
                     onUndo: {
+                        guard undoGuard.tryInvoke() else { return }
                         Task {
                             await restoreMailboxes(snapshots: snapshots)
                         }
@@ -900,7 +1067,11 @@ public struct ThreadListView: View {
                 _ = try? await engine.flushOutbox()
             }
         } catch {
-            // Keep UI stable
+            router.showUndoBanner(
+                message: "Could not delete: \(error.localizedDescription)",
+                systemImage: "exclamationmark.triangle.fill",
+                duration: 4.5
+            )
         }
     }
 
@@ -911,9 +1082,15 @@ public struct ThreadListView: View {
         else { return }
 
         do {
-            let snapshots = try ThreadListDataLoader.snapshotEmails(
+            let scopedMailboxId: String? = resolvedInfo.isRealMailbox ? resolvedInfo.mailboxId : nil
+            let excludedRoles: Set<String> = scopedMailboxId == nil
+                ? [StorageConstants.MailboxRole.trash, StorageConstants.MailboxRole.junk]
+                : []
+            let snapshots = try await ThreadListDataLoader.snapshotEmails(
                 accountId: accountId,
                 threadIds: threadIds,
+                inMailboxId: scopedMailboxId,
+                excludingRoles: excludedRoles,
                 from: environment.database.reader
             )
             let emailIds = snapshots.map(\.emailId)
@@ -927,7 +1104,11 @@ public struct ThreadListView: View {
                 _ = try? await engine.flushOutbox()
             }
         } catch {
-            // Keep UI stable
+            router.showUndoBanner(
+                message: "Could not update read status: \(error.localizedDescription)",
+                systemImage: "exclamationmark.triangle.fill",
+                duration: 4.0
+            )
         }
     }
 
@@ -938,9 +1119,15 @@ public struct ThreadListView: View {
         else { return }
 
         do {
-            let snapshots = try ThreadListDataLoader.snapshotEmails(
+            let scopedMailboxId: String? = resolvedInfo.isRealMailbox ? resolvedInfo.mailboxId : nil
+            let excludedRoles: Set<String> = scopedMailboxId == nil
+                ? [StorageConstants.MailboxRole.trash, StorageConstants.MailboxRole.junk]
+                : []
+            let snapshots = try await ThreadListDataLoader.snapshotEmails(
                 accountId: accountId,
                 threadIds: threadIds,
+                inMailboxId: scopedMailboxId,
+                excludingRoles: excludedRoles,
                 from: environment.database.reader
             )
             let emailIds = snapshots.map(\.emailId)
@@ -954,7 +1141,11 @@ public struct ThreadListView: View {
                 _ = try? await engine.flushOutbox()
             }
         } catch {
-            // Keep UI stable
+            router.showUndoBanner(
+                message: "Could not update pin status: \(error.localizedDescription)",
+                systemImage: "exclamationmark.triangle.fill",
+                duration: 4.0
+            )
         }
     }
 
@@ -977,36 +1168,83 @@ public struct ThreadListView: View {
                 _ = try? await engine.flushOutbox()
             }
         } catch {
-            // Keep UI stable
+            router.showUndoBanner(
+                message: "Could not empty mailbox: \(error.localizedDescription)",
+                systemImage: "exclamationmark.triangle.fill",
+                duration: 4.5
+            )
         }
     }
 
-    /// Restores emails back to their exact pre-mutation mailbox memberships for Undo Archive / Undo Trash.
+    /// Restores emails back to their exact pre-mutation mailbox memberships for Undo Archive / Undo Trash,
+    /// batching identical patches and surfacing any error to the user.
     private func restoreMailboxes(snapshots: [EmailMailboxUndoSnapshot]) async {
         guard let accountId = environment.accountId,
               let engine = environment.syncEngine,
               !snapshots.isEmpty
         else { return }
 
-        for snap in snapshots where !snap.previousMailboxIds.isEmpty {
-            let currentIds = (try? await environment.database.reader.read { db -> Set<String> in
-                try EmailRecord.fetchOne(accountId: accountId, id: snap.emailId, in: db)?.parsedMailboxIds ?? []
-            }) ?? []
+        do {
+            let emailIds = snapshots.map(\.emailId)
+            let currentByEmailId: [String: Set<String>] = try await environment.database.reader.read { db in
+                let placeholders = Array(repeating: "?", count: emailIds.count).joined(separator: ", ")
+                var args: [any DatabaseValueConvertible] = [accountId]
+                args.append(contentsOf: emailIds)
+                let rows = try Row.fetchAll(
+                    db,
+                    sql: "SELECT id, mailboxIdsJson FROM emails WHERE accountId = ? AND id IN (\(placeholders))",
+                    arguments: StatementArguments(args)
+                )
+                var result: [String: Set<String>] = [:]
+                for row in rows {
+                    let id: String = row["id"]
+                    let mbJson: String = row["mailboxIdsJson"]
+                    result[id] = StorageJSON.parseMailboxIDs(from: mbJson)
+                }
+                return result
+            }
 
-            var patch = PatchObject()
-            for mb in currentIds where !snap.previousMailboxIds.contains(mb) {
-                patch.setMailbox(mb, included: false)
+            var groupedPatches: [PatchObject: [String]] = [:]
+            for snap in snapshots where !snap.previousMailboxIds.isEmpty {
+                let currentIds = currentByEmailId[snap.emailId] ?? []
+                var patch = PatchObject()
+                for mb in currentIds where !snap.previousMailboxIds.contains(mb) {
+                    patch.setMailbox(mb, included: false)
+                }
+                for mb in snap.previousMailboxIds where !currentIds.contains(mb) {
+                    patch.setMailbox(mb, included: true)
+                }
+                if !patch.isEmpty {
+                    groupedPatches[patch, default: []].append(snap.emailId)
+                }
             }
-            for mb in snap.previousMailboxIds where !currentIds.contains(mb) {
-                patch.setMailbox(mb, included: true)
+
+            for (patch, ids) in groupedPatches {
+                _ = try await engine.outbox.enqueueEmailPatch(emailIds: ids, patch: patch)
             }
-            if !patch.isEmpty {
-                _ = try? await engine.outbox.enqueueEmailPatch(emailIds: [snap.emailId], patch: patch)
+
+            localReloadToken &+= 1
+            Task {
+                _ = try? await engine.flushOutbox()
             }
+        } catch {
+            router.showUndoBanner(
+                message: "Could not undo: \(error.localizedDescription)",
+                systemImage: "exclamationmark.triangle.fill",
+                duration: 4.5
+            )
         }
-        localReloadToken &+= 1
-        Task {
-            _ = try? await engine.flushOutbox()
-        }
+    }
+}
+
+/// Prevents double-invocation of an Undo action (e.g., tapping banner and shaking simultaneously).
+@MainActor
+private final class OneShotUndoGuard {
+    private var invoked = false
+
+    func tryInvoke() -> Bool {
+        guard !invoked else { return false }
+        invoked = true
+        return true
     }
 }

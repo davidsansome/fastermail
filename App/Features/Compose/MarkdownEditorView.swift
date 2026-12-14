@@ -26,8 +26,7 @@ struct MarkdownEditorView: View {
                         text: Binding(
                             get: { viewModel.bodyMarkdown },
                             set: { newValue in
-                                viewModel.bodyMarkdown = newValue
-                                viewModel.markDirtyAndScheduleAutoSave(environment: environment)
+                                viewModel.updateBodyMarkdown(newValue, environment: environment)
                             }
                         ),
                         selectedRange: $viewModel.selectedBodyRange

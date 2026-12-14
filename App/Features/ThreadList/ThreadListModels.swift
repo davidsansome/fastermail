@@ -49,6 +49,7 @@ struct ThreadListSwipeConfig: Equatable, Sendable {
     let trailingPrimary: SwipeAction
     let trailingSecondary: SwipeAction
     let isTrashOrJunk: Bool
+    let canArchive: Bool
 }
 
 /// Resolved metadata for the currently selected `SidebarDestination`.
@@ -60,6 +61,10 @@ struct ResolvedDestinationInfo: Equatable, Sendable {
     let isScheduled: Bool
     let isRealMailbox: Bool
 
+    var isInbox: Bool {
+        mailboxRole?.lowercased() == StorageConstants.MailboxRole.inbox
+    }
+
     var isTrash: Bool {
         mailboxRole?.lowercased() == StorageConstants.MailboxRole.trash
     }
@@ -70,6 +75,20 @@ struct ResolvedDestinationInfo: Equatable, Sendable {
 
     var isTrashOrJunk: Bool {
         isTrash || isJunk
+    }
+
+    /// Archive only applies when viewing a concrete mailbox that is neither Trash/Spam nor Archive/Drafts/Sent.
+    var canArchive: Bool {
+        guard isRealMailbox, mailboxId != nil, !isTrashOrJunk else { return false }
+        switch mailboxRole?.lowercased() {
+        case StorageConstants.MailboxRole.archive,
+             StorageConstants.MailboxRole.drafts,
+             StorageConstants.MailboxRole.sent,
+             StorageConstants.MailboxRole.scheduled:
+            return false
+        default:
+            return true
+        }
     }
 }
 
@@ -123,13 +142,13 @@ enum ThreadDateFormatter {
 enum ThreadListDataLoader {
     private static let projector = ThreadSummaryProjector()
 
-    /// Resolves destination title, backing mailbox ID, role, and SavedSearch record in one fast read.
+    /// Resolves destination title, backing mailbox ID, role, and SavedSearch record off the main actor.
     static func resolveDestination(
         _ destination: SidebarDestination?,
         accountId: String,
         from reader: any DatabaseReader
-    ) throws -> ResolvedDestinationInfo {
-        try reader.read { db in
+    ) async throws -> ResolvedDestinationInfo {
+        try await reader.read { db in
             switch destination {
             case .mailbox(let id):
                 let record = try MailboxRecord.fetchOne(
@@ -212,7 +231,7 @@ enum ThreadListDataLoader {
         }
     }
 
-    /// Fetches a keyset-paginated page of thread summaries directly from local SQLite (< 15ms).
+    /// Fetches a keyset-paginated page of thread summaries off the main actor (< 15ms).
     @MainActor
     static func fetchPage(
         accountId: String,
@@ -220,8 +239,8 @@ enum ThreadListDataLoader {
         after cursor: ThreadPageCursor?,
         limit: Int = 50,
         from reader: any DatabaseReader
-    ) throws -> (rows: [ThreadRowModel], nextCursor: ThreadPageCursor?, hasMore: Bool) {
-        let (page, userMailboxMap) = try reader.read { db -> (ThreadPage, [String: MailboxRecord]) in
+    ) async throws -> (rows: [ThreadRowModel], nextCursor: ThreadPageCursor?, hasMore: Bool) {
+        let (page, userMailboxMap) = try await reader.read { db -> (ThreadPage, [String: MailboxRecord]) in
             let page = try projector.fetchThreadPage(
                 accountId: accountId,
                 mailboxId: mailboxId,
@@ -250,17 +269,17 @@ enum ThreadListDataLoader {
         return (rows, page.nextCursor, page.hasMore)
     }
 
-    /// Converts `HybridSearchItem` results (from Saved Search) into `ThreadRowModel` rows.
+    /// Converts `HybridSearchItem` results (from Saved Search) into `ThreadRowModel` rows off the main actor.
     @MainActor
     static func rowsFromSearchItems(
         _ items: [HybridSearchItem],
         accountId: String,
         from reader: any DatabaseReader
-    ) -> [ThreadRowModel] {
+    ) async -> [ThreadRowModel] {
         guard !items.isEmpty else { return [] }
         let threadIds = Array(Set(items.map(\.email.threadId)))
 
-        let (summaryByThread, userMailboxes) = (try? reader.read { db -> ([String: ThreadMailboxSummaryRecord], [String: MailboxRecord]) in
+        let (summaryByThread, userMailboxes) = (try? await reader.read { db -> ([String: ThreadMailboxSummaryRecord], [String: MailboxRecord]) in
             let userMbs = try MailboxRecord.fetchAll(
                 db,
                 sql: "SELECT * FROM mailboxes WHERE accountId = ? AND (role IS NULL OR role = '')",
@@ -338,15 +357,67 @@ enum ThreadListDataLoader {
         return result
     }
 
-    /// Fetches all email IDs belonging to the specified threads along with their current mailbox memberships.
+    /// Fetches email IDs belonging to `threadIds` along with their current mailbox memberships.
+    ///
+    /// - Parameters:
+    ///   - inMailboxId: When provided, strictly scopes the result via `JOIN email_mailboxes`
+    ///     so mutations (especially permanent delete & move-to-trash) never affect copies in other mailboxes.
+    ///   - excludingRoles: When `inMailboxId` is nil, excludes emails that belong to any mailbox with one of these roles
+    ///     (e.g., excluding Trash/Junk when labeling or acting from Smart Views / Saved Searches).
     static func snapshotEmails(
         accountId: String,
         threadIds: [String],
+        inMailboxId: String? = nil,
+        excludingRoles: Set<String> = [],
         from reader: any DatabaseReader
-    ) throws -> [EmailMailboxUndoSnapshot] {
+    ) async throws -> [EmailMailboxUndoSnapshot] {
         guard !threadIds.isEmpty else { return [] }
-        return try reader.read { db in
+        let normalizedExcludedRoles = Set(excludingRoles.map { $0.lowercased() })
+
+        return try await reader.read { db in
             let placeholders = Array(repeating: "?", count: threadIds.count).joined(separator: ", ")
+
+            if let inMailboxId {
+                var args: [any DatabaseValueConvertible] = [accountId]
+                args.append(contentsOf: threadIds)
+                args.append(inMailboxId)
+                let rows = try Row.fetchAll(
+                    db,
+                    sql: """
+                        SELECT DISTINCT e.id, e.mailboxIdsJson
+                        FROM emails e
+                        JOIN email_mailboxes em
+                          ON em.accountId = e.accountId AND em.emailId = e.id
+                        WHERE e.accountId = ?
+                          AND e.threadId IN (\(placeholders))
+                          AND em.mailboxId = ?
+                    """,
+                    arguments: StatementArguments(args)
+                )
+                return rows.map { row in
+                    let emailId: String = row["id"]
+                    let mbJson: String = row["mailboxIdsJson"]
+                    return EmailMailboxUndoSnapshot(
+                        emailId: emailId,
+                        previousMailboxIds: StorageJSON.parseMailboxIDs(from: mbJson)
+                    )
+                }
+            }
+
+            var excludedMailboxIds = Set<String>()
+            if !normalizedExcludedRoles.isEmpty {
+                let roleList = Array(normalizedExcludedRoles)
+                let rolePlaceholders = Array(repeating: "?", count: roleList.count).joined(separator: ", ")
+                var roleArgs: [any DatabaseValueConvertible] = [accountId]
+                roleArgs.append(contentsOf: roleList)
+                let excludedIds = try String.fetchAll(
+                    db,
+                    sql: "SELECT id FROM mailboxes WHERE accountId = ? AND LOWER(role) IN (\(rolePlaceholders))",
+                    arguments: StatementArguments(roleArgs)
+                )
+                excludedMailboxIds = Set(excludedIds)
+            }
+
             var args: [any DatabaseValueConvertible] = [accountId]
             args.append(contentsOf: threadIds)
             let rows = try Row.fetchAll(
@@ -358,14 +429,32 @@ enum ThreadListDataLoader {
                 """,
                 arguments: StatementArguments(args)
             )
-            return rows.map { row in
+            return rows.compactMap { row in
                 let emailId: String = row["id"]
                 let mbJson: String = row["mailboxIdsJson"]
+                let mailboxIds = StorageJSON.parseMailboxIDs(from: mbJson)
+                if !excludedMailboxIds.isEmpty && !mailboxIds.isDisjoint(with: excludedMailboxIds) {
+                    return nil
+                }
                 return EmailMailboxUndoSnapshot(
                     emailId: emailId,
-                    previousMailboxIds: StorageJSON.parseMailboxIDs(from: mbJson)
+                    previousMailboxIds: mailboxIds
                 )
             }
+        }
+    }
+
+    /// Looks up the account's Archive mailbox ID off the main actor.
+    static func fetchArchiveMailboxId(
+        accountId: String,
+        from reader: any DatabaseReader
+    ) async throws -> String? {
+        try await reader.read { db in
+            try String.fetchOne(
+                db,
+                sql: "SELECT id FROM mailboxes WHERE accountId = ? AND LOWER(role) = ? LIMIT 1",
+                arguments: [accountId, StorageConstants.MailboxRole.archive]
+            )
         }
     }
 

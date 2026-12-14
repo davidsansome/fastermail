@@ -7,7 +7,8 @@ import UIKit
 struct ThreadListCollectionCallbacks {
     let onSelectThread: (String) -> Void
     let onToggleMultiSelect: (String) -> Void
-    let onSwipeAction: (SwipeAction, ThreadRowModel) -> Void
+    /// Returns `true` when the swipe action executed immediately, or `false` when a confirmation dialog is pending.
+    let onSwipeAction: (SwipeAction, ThreadRowModel) -> Bool
     let onPullToRefresh: (@escaping @MainActor () -> Void) -> Void
     let onReachBottom: () -> Void
 }
@@ -30,9 +31,12 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
         leading: .toggleRead,
         trailingPrimary: .archive,
         trailingSecondary: .delete,
-        isTrashOrJunk: false
+        isTrashOrJunk: false,
+        canArchive: true
     )
     private var hasNotifiedBottomForCurrentCount: Int = -1
+    private var wasLoadingOlderRemote: Bool = false
+    private var lastDestinationKey: String = ""
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -110,7 +114,10 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
 
     private func configureDataSource() {
         let cellRegistration = UICollectionView.CellRegistration<ThreadListCell, String> { [weak self] cell, _, threadId in
-            guard let self, let model = self.rowModelsById[threadId] else { return }
+            guard let self, let model = self.rowModelsById[threadId] else {
+                cell.configurePlaceholder()
+                return
+            }
             cell.configure(
                 with: model,
                 isActiveThread: !self.isMultiSelectMode && self.activeThreadId == threadId,
@@ -156,6 +163,8 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
         activeThreadId: String?,
         isMultiSelectMode: Bool,
         selectedThreadIds: Set<String>,
+        isLoadingOlderRemote: Bool,
+        destinationKey: String,
         swipeConfig: ThreadListSwipeConfig,
         callbacks: ThreadListCollectionCallbacks
     ) {
@@ -189,9 +198,13 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
         }
 
         let totalChanged = (nextPinnedIds.count + nextRegularIds.count) != (self.pinnedIds.count + self.regularIds.count)
-        if totalChanged {
+        let loadingFinished = wasLoadingOlderRemote && !isLoadingOlderRemote
+        let destinationChanged = lastDestinationKey != destinationKey
+        if totalChanged || loadingFinished || destinationChanged {
             hasNotifiedBottomForCurrentCount = -1
         }
+        wasLoadingOlderRemote = isLoadingOlderRemote
+        lastDestinationKey = destinationKey
 
         self.rowModelsById = nextMap
         self.pinnedIds = nextPinnedIds
@@ -243,12 +256,29 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
             newSnapshot.reconfigureItems(itemsToReconfigure)
         }
 
+        // Invalidate layout BEFORE applying when pinned section presence toggles so the layout
+        // provider's `headerMode` matches the new snapshot's supplementary items cleanly.
+        if previousHadPinned != nextHadPinned {
+            collectionView.collectionViewLayout.invalidateLayout()
+        }
+
         let animate = !oldSet.isEmpty && UIView.areAnimationsEnabled && previousHadPinned == nextHadPinned
         dataSource.apply(newSnapshot, animatingDifferences: animate)
 
-        // If header visibility or multi-select separator inset toggled, invalidate layout cleanly.
-        if previousHadPinned != nextHadPinned || previousMultiMode != isMultiSelectMode {
+        if previousMultiMode != isMultiSelectMode {
             collectionView.collectionViewLayout.invalidateLayout()
+        }
+
+        // Refresh visible section headers so the Pinned count stays accurate after pin/unpin.
+        let currentSections = dataSource.snapshot().sectionIdentifiers
+        for (sectionIndex, section) in currentSections.enumerated() {
+            if let header = collectionView.supplementaryView(
+                forElementKind: UICollectionView.elementKindSectionHeader,
+                at: IndexPath(item: 0, section: sectionIndex)
+            ) as? ThreadSectionHeaderView {
+                let count = section == .pinned ? self.pinnedIds.count : self.regularIds.count
+                header.configure(section: section, count: count)
+            }
         }
     }
 
@@ -294,9 +324,20 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
 
     // MARK: - Configurable Swipe Actions
 
+    private func isSwipeActionAvailable(_ action: SwipeAction) -> Bool {
+        switch action {
+        case .none:
+            return false
+        case .archive:
+            return swipeConfig.canArchive
+        default:
+            return true
+        }
+    }
+
     private func makeLeadingSwipeConfiguration(for indexPath: IndexPath) -> UISwipeActionsConfiguration? {
         guard !isMultiSelectMode,
-              swipeConfig.leading != .none,
+              isSwipeActionAvailable(swipeConfig.leading),
               let threadId = dataSource.itemIdentifier(for: indexPath),
               let model = rowModelsById[threadId]
         else { return nil }
@@ -314,16 +355,23 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
         else { return nil }
 
         var actions: [UIContextualAction] = []
-        if swipeConfig.trailingPrimary != .none {
+        var firstAction: SwipeAction?
+        if isSwipeActionAvailable(swipeConfig.trailingPrimary) {
             actions.append(makeContextualAction(for: swipeConfig.trailingPrimary, model: model))
+            firstAction = swipeConfig.trailingPrimary
         }
-        if swipeConfig.trailingSecondary != .none && swipeConfig.trailingSecondary != swipeConfig.trailingPrimary {
+        if isSwipeActionAvailable(swipeConfig.trailingSecondary)
+            && swipeConfig.trailingSecondary != swipeConfig.trailingPrimary
+        {
             actions.append(makeContextualAction(for: swipeConfig.trailingSecondary, model: model))
+            if firstAction == nil {
+                firstAction = swipeConfig.trailingSecondary
+            }
         }
         guard !actions.isEmpty else { return nil }
 
         let config = UISwipeActionsConfiguration(actions: actions)
-        config.performsFirstActionWithFullSwipe = swipeConfig.trailingPrimary != .move
+        config.performsFirstActionWithFullSwipe = firstAction != .move && !(firstAction == .delete && swipeConfig.isTrashOrJunk)
         return config
     }
 
@@ -363,9 +411,14 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
             backgroundColor = ThemePalette.UIKit.backgroundSecondary
         }
 
+        let threadId = model.threadId
         let action = UIContextualAction(style: style, title: title) { [weak self] _, _, completion in
-            self?.callbacks?.onSwipeAction(swipeAction, model)
-            completion(true)
+            guard let self, let latestModel = self.rowModelsById[threadId] else {
+                completion(false)
+                return
+            }
+            let performed = self.callbacks?.onSwipeAction(swipeAction, latestModel) ?? false
+            completion(performed)
         }
         action.backgroundColor = backgroundColor
         action.image = UIImage(systemName: symbolName)?.withTintColor(
@@ -383,6 +436,8 @@ struct ThreadListCollectionViewRepresentable: UIViewControllerRepresentable {
     let activeThreadId: String?
     let isMultiSelectMode: Bool
     let selectedThreadIds: Set<String>
+    let isLoadingOlderRemote: Bool
+    let destinationKey: String
     let swipeConfig: ThreadListSwipeConfig
     let callbacks: ThreadListCollectionCallbacks
 
@@ -397,6 +452,8 @@ struct ThreadListCollectionViewRepresentable: UIViewControllerRepresentable {
             activeThreadId: activeThreadId,
             isMultiSelectMode: isMultiSelectMode,
             selectedThreadIds: selectedThreadIds,
+            isLoadingOlderRemote: isLoadingOlderRemote,
+            destinationKey: destinationKey,
             swipeConfig: swipeConfig,
             callbacks: callbacks
         )

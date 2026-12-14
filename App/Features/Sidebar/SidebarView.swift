@@ -16,7 +16,10 @@ public struct SidebarView: View {
     @State private var hasInitializedExpansion = false
     @State private var editorMode: LabelEditorMode?
     @State private var pendingDeleteMailbox: MailboxRecord?
+    @State private var alertTitle: String?
+    @State private var alertMessage: String?
     @State private var localReloadToken: Int = 0
+    @State private var loadGeneration: Int = 0
 
     public init() {}
 
@@ -99,8 +102,24 @@ public struct SidebarView: View {
                 Text("Messages in “\(mailbox.name)” will remain in Archive unless removed separately.")
             }
         }
+        .alert(
+            alertTitle ?? "Error",
+            isPresented: Binding(
+                get: { alertMessage != nil },
+                set: { if !$0 { alertMessage = nil; alertTitle = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) {
+                alertMessage = nil
+                alertTitle = nil
+            }
+        } message: {
+            if let alertMessage {
+                Text(alertMessage)
+            }
+        }
         .task(id: SidebarReloadKey(accountId: environment.accountId, dbRev: environment.dbChangeRevision, localRev: localReloadToken)) {
-            loadSidebar()
+            await loadSidebar()
         }
         .accessibilityIdentifier("sidebar.root")
     }
@@ -337,7 +356,7 @@ public struct SidebarView: View {
             Divider()
 
             Button(role: .destructive) {
-                pendingDeleteMailbox = mailbox
+                requestDeleteMailbox(mailbox)
             } label: {
                 Label("Delete", systemImage: "trash")
             }
@@ -368,7 +387,8 @@ public struct SidebarView: View {
                     let destination = SidebarDestination.savedSearch(id: search.id)
                     NavigationLink(value: destination) {
                         HStack(spacing: DesignMetrics.spacingSM) {
-                            Image(systemName: "bookmark")
+                            let symbolName = search.symbolName?.trimmingCharacters(in: .whitespacesAndNewlines)
+                            Image(systemName: (symbolName?.isEmpty == false) ? symbolName! : "bookmark")
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(ThemePalette.accent)
                                 .frame(width: 22, alignment: .center)
@@ -497,29 +517,48 @@ public struct SidebarView: View {
 
     // MARK: - Data & Mutations
 
-    private func loadSidebar() {
+    private func loadSidebar() async {
+        loadGeneration &+= 1
+        let gen = loadGeneration
         guard let accountId = environment.accountId else {
             snapshot = .empty
             return
         }
-        guard let loaded = try? SidebarDataLoader.load(accountId: accountId, from: environment.database.reader) else {
+        do {
+            let loaded = try await SidebarDataLoader.load(accountId: accountId, from: environment.database.reader)
+            guard !Task.isCancelled, loadGeneration == gen else { return }
+            snapshot = loaded
+
+            if !hasInitializedExpansion && !loaded.userMailboxTree.isEmpty {
+                hasInitializedExpansion = true
+                // Default all parent nodes to expanded so nested labels (e.g., Finance -> Receipts) are immediately visible.
+                var parentIds = Set<String>()
+                func collectParents(_ nodes: [MailboxTreeNode]) {
+                    for node in nodes where !node.children.isEmpty {
+                        parentIds.insert(node.id)
+                        collectParents(node.children)
+                    }
+                }
+                collectParents(loaded.userMailboxTree)
+                expandedParentIds = parentIds
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            // Keep existing sidebar snapshot stable if DB read fails transiently
+        }
+    }
+
+    private func requestDeleteMailbox(_ mailbox: MailboxRecord) {
+        let hasChildren = snapshot.allUserMailboxes.contains { $0.parentId == mailbox.id }
+        if hasChildren {
+            let singular = isFolderMode ? "Folder" : "Label"
+            let plural = isFolderMode ? "sub-folders" : "sub-labels"
+            alertTitle = "Cannot Delete \(singular)"
+            alertMessage = "“\(mailbox.name)” still contains \(plural). Delete or move them before deleting this \(singular.lowercased())."
             return
         }
-        snapshot = loaded
-
-        if !hasInitializedExpansion && !loaded.userMailboxTree.isEmpty {
-            hasInitializedExpansion = true
-            // Default all parent nodes to expanded so nested labels (e.g., Finance -> Receipts) are immediately visible.
-            var parentIds = Set<String>()
-            func collectParents(_ nodes: [MailboxTreeNode]) {
-                for node in nodes where !node.children.isEmpty {
-                    parentIds.insert(node.id)
-                    collectParents(node.children)
-                }
-            }
-            collectParents(loaded.userMailboxTree)
-            expandedParentIds = parentIds
-        }
+        pendingDeleteMailbox = mailbox
     }
 
     private func toggleExpanded(_ id: String) {
@@ -543,9 +582,42 @@ public struct SidebarView: View {
 
     private func deleteMailbox(_ mailbox: MailboxRecord) async {
         defer { pendingDeleteMailbox = nil }
-        guard let engine = environment.syncEngine else { return }
+        guard let accountId = environment.accountId,
+              let engine = environment.syncEngine
+        else { return }
         do {
-            _ = try await engine.outbox.deleteMailbox(mailboxId: mailbox.id)
+            // Re-verify in SQLite that this mailbox has no sub-mailboxes (server rejects with `mailboxHasChild`).
+            let (childCount, memberEmailIds) = try await environment.database.reader.read { db -> (Int, [String]) in
+                let children = try Int.fetchOne(
+                    db,
+                    sql: "SELECT COUNT(*) FROM mailboxes WHERE accountId = ? AND parentId = ?",
+                    arguments: [accountId, mailbox.id]
+                ) ?? 0
+                let emailIds = try String.fetchAll(
+                    db,
+                    sql: "SELECT emailId FROM email_mailboxes WHERE accountId = ? AND mailboxId = ?",
+                    arguments: [accountId, mailbox.id]
+                )
+                return (children, emailIds)
+            }
+
+            if childCount > 0 {
+                let singular = isFolderMode ? "Folder" : "Label"
+                let plural = isFolderMode ? "sub-folders" : "sub-labels"
+                alertTitle = "Cannot Delete \(singular)"
+                alertMessage = "“\(mailbox.name)” still contains \(plural). Delete or move them before deleting this \(singular.lowercased())."
+                return
+            }
+
+            // First remove the label from all member emails so any email whose only mailbox
+            // was this label is cleanly moved to Archive before destroying the mailbox.
+            if !memberEmailIds.isEmpty {
+                _ = try await engine.outbox.removeLabel(emailIds: memberEmailIds, mailboxId: mailbox.id)
+            }
+
+            // Destroy with `onDestroyRemoveEmails: true` so the server won't reject with `mailboxHasEmail`
+            // if any email outside our local 90-day cache still references this mailbox.
+            _ = try await engine.outbox.deleteMailbox(mailboxId: mailbox.id, onDestroyRemoveEmails: true)
             if router.selectedDestination == .mailbox(id: mailbox.id) {
                 if let inbox = snapshot.systemMailboxes.first(where: { $0.role == .inbox }) {
                     router.selectedDestination = inbox.destination
@@ -558,25 +630,31 @@ public struct SidebarView: View {
                 _ = try? await engine.flushOutbox()
             }
         } catch {
-            // Keep UI stable if delete fails
+            alertTitle = "Could Not Delete \(isFolderMode ? "Folder" : "Label")"
+            alertMessage = error.localizedDescription
         }
     }
 
     private func deleteSavedSearch(_ search: SavedSearchRecord) async {
         guard let accountId = environment.accountId else { return }
-        try? await environment.database.writer.write { db in
-            try db.execute(
-                sql: "DELETE FROM saved_searches WHERE accountId = ? AND id = ?",
-                arguments: [accountId, search.id]
-            )
-        }
-        if router.selectedDestination == .savedSearch(id: search.id) {
-            if let inbox = snapshot.systemMailboxes.first(where: { $0.role == .inbox }) {
-                router.selectedDestination = inbox.destination
-            } else {
-                router.selectedDestination = nil
+        do {
+            try await environment.database.writer.write { db in
+                try db.execute(
+                    sql: "DELETE FROM saved_searches WHERE accountId = ? AND id = ?",
+                    arguments: [accountId, search.id]
+                )
             }
+            if router.selectedDestination == .savedSearch(id: search.id) {
+                if let inbox = snapshot.systemMailboxes.first(where: { $0.role == .inbox }) {
+                    router.selectedDestination = inbox.destination
+                } else {
+                    router.selectedDestination = nil
+                }
+            }
+            localReloadToken &+= 1
+        } catch {
+            alertTitle = "Could Not Delete Saved Search"
+            alertMessage = error.localizedDescription
         }
-        localReloadToken &+= 1
     }
 }

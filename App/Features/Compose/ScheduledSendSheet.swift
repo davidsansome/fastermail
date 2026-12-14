@@ -11,7 +11,6 @@ struct ScheduledSendSheet: View {
     let onSchedule: (Date) -> Void
 
     @State private var customDate: Date
-    private let baseNow: Date
 
     init(
         maxDelayedSendSeconds: Int,
@@ -21,7 +20,6 @@ struct ScheduledSendSheet: View {
     ) {
         self.maxDelayedSendSeconds = maxDelayedSendSeconds
         self.supportsDelayedSend = supportsDelayedSend
-        self.baseNow = now
         self.onSchedule = onSchedule
 
         let defaultCustom = now.addingTimeInterval(3600)
@@ -34,19 +32,20 @@ struct ScheduledSendSheet: View {
     }
 
     private var minAllowedDate: Date {
-        baseNow.addingTimeInterval(120)
+        Date().addingTimeInterval(120)
     }
 
     private var maxAllowedDate: Date {
+        let now = Date()
         if maxDelayedSendSeconds > 0 {
-            return baseNow.addingTimeInterval(TimeInterval(maxDelayedSendSeconds))
+            return now.addingTimeInterval(TimeInterval(maxDelayedSendSeconds))
         }
-        return baseNow.addingTimeInterval(30 * 24 * 3600)
+        return now.addingTimeInterval(30 * 24 * 3600)
     }
 
     private var presets: [ScheduledSendPreset] {
         ScheduledSendPreset.presets(
-            now: baseNow,
+            now: Date(),
             maxDelayedSendSeconds: maxDelayedSendSeconds
         )
     }
@@ -91,7 +90,12 @@ struct ScheduledSendSheet: View {
                             VStack(spacing: DesignMetrics.spacingSM) {
                                 ForEach(presets) { preset in
                                     Button {
-                                        onSchedule(preset.date)
+                                        let freshDate = ScheduledSendPreset.resolvedDate(
+                                            forPresetId: preset.id,
+                                            now: Date(),
+                                            maxDelayedSendSeconds: maxDelayedSendSeconds
+                                        )
+                                        onSchedule(freshDate)
                                         dismiss()
                                     } label: {
                                         HStack(spacing: DesignMetrics.spacingMD) {
@@ -158,7 +162,12 @@ struct ScheduledSendSheet: View {
                                 .accessibilityIdentifier("compose.scheduleDatePicker")
 
                                 Button {
-                                    let clamped = min(max(customDate, minAllowedDate), maxAllowedDate)
+                                    let now = Date()
+                                    let minDate = now.addingTimeInterval(120)
+                                    let maxDate = maxDelayedSendSeconds > 0
+                                        ? now.addingTimeInterval(TimeInterval(maxDelayedSendSeconds))
+                                        : now.addingTimeInterval(30 * 24 * 3600)
+                                    let clamped = min(max(customDate, minDate), maxDate)
                                     onSchedule(clamped)
                                     dismiss()
                                 } label: {
