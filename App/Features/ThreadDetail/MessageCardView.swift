@@ -17,6 +17,7 @@ struct MessageCardView: View {
     let isUnsubscribed: Bool
     let forceLightMode: Bool
     let onToggleExpand: () -> Void
+    let onToggleLightMode: () -> Void
     let onMarkUnsubscribed: () -> Void
     let onReply: () -> Void
     let onReplyAll: () -> Void
@@ -27,6 +28,7 @@ struct MessageCardView: View {
     @State private var showQuotedText = false
     @State private var showHeaderDetails = false
     @State private var showTrackerPopover = false
+    @State private var unsubscribeCoordinator = MessageUnsubscribeCoordinator()
     @State private var renderedPayload: RenderedMessagePayload?
     @State private var webViewHeight: CGFloat = 88
     @State private var didReportInitialBodyMeasure = false
@@ -124,6 +126,12 @@ struct MessageCardView: View {
             didReportInitialBodyMeasure = true
             onInitialBodyMeasured?()
         }
+        .messageUnsubscribeAlerts(
+            coordinator: unsubscribeCoordinator,
+            email: email,
+            decision: unsubscribeDecision,
+            onMarkUnsubscribed: onMarkUnsubscribed
+        )
     }
 
     // MARK: - Collapsed Row (Compact Single-Line)
@@ -142,10 +150,6 @@ struct MessageCardView: View {
                 headerDetailsDrawer
             }
 
-            if shouldShowPrivacyOrUnsubscribeStrip {
-                privacyAndUnsubscribeRow
-            }
-
             Rectangle()
                 .fill(ThemePalette.separator)
                 .frame(height: DesignMetrics.hairlineWidth)
@@ -156,125 +160,164 @@ struct MessageCardView: View {
             if !visibleAttachments.isEmpty {
                 attachmentStrip
             }
-
-            perMessageActionBar
         }
         .padding(.vertical, DesignMetrics.spacingMD)
-    }
-
-    private var shouldShowPrivacyOrUnsubscribeStrip: Bool {
-        let hasTrackers = (renderedPayload?.rendered.blockedTrackerCount ?? 0) > 0
-        return hasTrackers || unsubscribeDecision != .unavailable
-    }
-
-    private var privacyAndUnsubscribeRow: some View {
-        HStack(alignment: .center, spacing: DesignMetrics.spacingSM) {
-            if let payload = renderedPayload, payload.rendered.blockedTrackerCount > 0 {
-                trackerPillButton(
-                    count: payload.rendered.blockedTrackerCount,
-                    domains: payload.rendered.blockedDomains
-                )
-            }
-
-            if unsubscribeDecision != .unavailable {
-                UnsubscribeBannerView(
-                    email: email,
-                    decision: unsubscribeDecision,
-                    isUnsubscribed: isUnsubscribed,
-                    onMarkUnsubscribed: onMarkUnsubscribed
-                )
-            }
-
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, DesignMetrics.spacingLG)
-        .padding(.vertical, -DesignMetrics.spacingXS - 2)
     }
 
     // MARK: - Expanded Header
 
     private var expandedHeader: some View {
-        VStack(alignment: .leading, spacing: DesignMetrics.spacingSM) {
-            HStack(alignment: .top, spacing: DesignMetrics.spacingMD) {
-                avatarCircle(size: 38)
-                    .onTapGesture {
-                        if canCollapse {
-                            onToggleExpand()
-                        }
+        HStack(alignment: .center, spacing: DesignMetrics.spacingSM) {
+            avatarCircle(size: 38)
+                .onTapGesture {
+                    if canCollapse {
+                        onToggleExpand()
+                    }
+                }
+
+            VStack(alignment: .leading, spacing: DesignMetrics.spacingXXS) {
+                HStack(spacing: DesignMetrics.spacingXS) {
+                    Text(email.senderDisplayName)
+                        .font(Typography.messageHeaderTitle)
+                        .foregroundStyle(ThemePalette.textPrimary)
+                        .lineLimit(1)
+
+                    if email.isPinned {
+                        PinBadgeView(style: .iconOnly)
                     }
 
-                VStack(alignment: .leading, spacing: DesignMetrics.spacingXXS) {
-                    HStack(spacing: DesignMetrics.spacingXS) {
-                        Text(email.senderDisplayName)
-                            .font(Typography.messageHeaderTitle)
-                            .foregroundStyle(ThemePalette.textPrimary)
+                    Spacer(minLength: DesignMetrics.spacingXS)
+
+                    Text(ThreadFormatting.compactTimestamp(for: email.receivedAt))
+                        .font(Typography.timestamp)
+                        .foregroundStyle(ThemePalette.textTertiary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+
+                HStack(spacing: DesignMetrics.spacingXS) {
+                    let summary = ThreadFormatting.recipientSummary(
+                        to: email.parsedTo,
+                        cc: email.parsedCc,
+                        myEmail: environment.accountEmail
+                    )
+                    if !summary.isEmpty {
+                        Text(summary)
+                            .font(Typography.messageHeaderValue)
+                            .foregroundStyle(ThemePalette.textSecondary)
                             .lineLimit(1)
-
-                        if email.isPinned {
-                            PinBadgeView(style: .iconOnly)
-                        }
-
-                        Spacer(minLength: DesignMetrics.spacingXS)
-
-                        Text(ThreadFormatting.compactTimestamp(for: email.receivedAt))
-                            .font(Typography.timestamp)
-                            .foregroundStyle(ThemePalette.textTertiary)
+                    } else if !email.primarySender.email.isEmpty {
+                        Text(email.primarySender.email)
+                            .font(Typography.messageHeaderValue)
+                            .foregroundStyle(ThemePalette.textSecondary)
                             .lineLimit(1)
                     }
 
-                    HStack(spacing: DesignMetrics.spacingXS) {
-                        let summary = ThreadFormatting.recipientSummary(
-                            to: email.parsedTo,
-                            cc: email.parsedCc,
-                            myEmail: environment.accountEmail
-                        )
-                        if !summary.isEmpty {
-                            Text(summary)
-                                .font(Typography.messageHeaderValue)
-                                .foregroundStyle(ThemePalette.textSecondary)
-                                .lineLimit(1)
-                        } else if !email.primarySender.email.isEmpty {
-                            Text(email.primarySender.email)
-                                .font(Typography.messageHeaderValue)
-                                .foregroundStyle(ThemePalette.textSecondary)
-                                .lineLimit(1)
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            showHeaderDetails.toggle()
                         }
+                    } label: {
+                        HStack(spacing: 2) {
+                            Text(showHeaderDetails ? "Hide" : "Details")
+                                .font(Typography.labelPill)
+                            Image(systemName: showHeaderDetails ? "chevron.up" : "chevron.down")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .foregroundStyle(ThemePalette.accent)
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("threadDetail.detailsToggle.\(email.id)")
 
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                showHeaderDetails.toggle()
-                            }
-                        } label: {
-                            HStack(spacing: 2) {
-                                Text(showHeaderDetails ? "Hide" : "Details")
-                                    .font(Typography.labelPill)
-                                Image(systemName: showHeaderDetails ? "chevron.up" : "chevron.down")
-                                    .font(.caption2.weight(.semibold))
-                            }
-                            .foregroundStyle(ThemePalette.accent)
-                            .padding(.vertical, 2)
-                            .contentShape(Rectangle())
+                    Spacer(minLength: 0)
+
+                    if canCollapse {
+                        Button(action: onToggleExpand) {
+                            Image(systemName: "chevron.up.circle")
+                                .font(.subheadline)
+                                .foregroundStyle(ThemePalette.textTertiary)
                         }
                         .buttonStyle(.plain)
-                        .accessibilityIdentifier("threadDetail.detailsToggle.\(email.id)")
-
-                        Spacer(minLength: 0)
-
-                        if canCollapse {
-                            Button(action: onToggleExpand) {
-                                Image(systemName: "chevron.up.circle")
-                                    .font(.subheadline)
-                                    .foregroundStyle(ThemePalette.textTertiary)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Collapse message")
-                            .accessibilityIdentifier("threadDetail.collapse.\(email.id)")
-                        }
+                        .accessibilityLabel("Collapse message")
+                        .accessibilityIdentifier("threadDetail.collapse.\(email.id)")
                     }
                 }
             }
+
+            messageActionsMenu
         }
-        .padding(.horizontal, DesignMetrics.spacingLG)
+        .padding(.leading, DesignMetrics.spacingLG)
+        .padding(.trailing, DesignMetrics.spacingXS)
+    }
+
+    private var messageActionsMenu: some View {
+        Menu {
+            Button(action: onReply) {
+                Label("Reply", systemImage: "arrowshape.turn.up.left")
+            }
+            .accessibilityIdentifier("threadDetail.message.\(email.id).reply")
+
+            if hasMultipleRecipients {
+                Button(action: onReplyAll) {
+                    Label("Reply All", systemImage: "arrowshape.turn.up.left.2")
+                }
+                .accessibilityIdentifier("threadDetail.message.\(email.id).replyAll")
+            }
+
+            Button(action: onForward) {
+                Label("Forward", systemImage: "arrowshape.turn.up.right")
+            }
+            .accessibilityIdentifier("threadDetail.message.\(email.id).forward")
+
+            if unsubscribeDecision != .unavailable || colorScheme == .dark {
+                Divider()
+            }
+
+            if unsubscribeDecision != .unavailable {
+                if isUnsubscribed {
+                    Button {} label: {
+                        Label("Unsubscribed", systemImage: "checkmark.circle")
+                    }
+                    .disabled(true)
+                    .accessibilityIdentifier("threadDetail.message.\(email.id).unsubscribed")
+                } else if unsubscribeCoordinator.isSubmitting {
+                    Button {} label: {
+                        Label("Unsubscribing…", systemImage: "bell.slash")
+                    }
+                    .disabled(true)
+                } else {
+                    Button {
+                        unsubscribeCoordinator.triggerUnsubscribe(
+                            decision: unsubscribeDecision,
+                            router: router
+                        )
+                    } label: {
+                        Label("Unsubscribe", systemImage: "bell.slash")
+                    }
+                    .accessibilityIdentifier("threadDetail.message.\(email.id).unsubscribe")
+                }
+            }
+
+            if colorScheme == .dark {
+                Button(action: onToggleLightMode) {
+                    Label(
+                        forceLightMode ? "Use Dark Mode" : "View in Light Mode",
+                        systemImage: forceLightMode ? "moon" : "sun.max"
+                    )
+                }
+                .accessibilityIdentifier("threadDetail.message.\(email.id).lightModeToggle")
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.body.weight(.medium))
+                .foregroundStyle(ThemePalette.textSecondary)
+                .frame(minWidth: DesignMetrics.minimumTapTarget, minHeight: DesignMetrics.minimumTapTarget)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Message actions")
+        .accessibilityIdentifier("threadDetail.message.\(email.id).actionsMenu")
     }
 
     private var headerDetailsDrawer: some View {
@@ -293,6 +336,12 @@ struct MessageCardView: View {
                     value: dkimPass ? "DKIM-verified one-click" : "Standard unsubscribe"
                 )
             }
+            if let payload = renderedPayload, payload.rendered.blockedTrackerCount > 0 {
+                trackerDetailRow(
+                    count: payload.rendered.blockedTrackerCount,
+                    domains: payload.rendered.blockedDomains
+                )
+            }
         }
         .padding(DesignMetrics.spacingMD)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -309,7 +358,7 @@ struct MessageCardView: View {
             Text(label)
                 .font(Typography.messageHeaderLabel)
                 .foregroundStyle(ThemePalette.textTertiary)
-                .frame(width: 56, alignment: .trailing)
+                .frame(width: 68, alignment: .trailing)
 
             Text(value)
                 .font(Typography.messageHeaderValue)
@@ -317,6 +366,34 @@ struct MessageCardView: View {
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+
+    private func trackerDetailRow(count: Int, domains: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: DesignMetrics.spacingSM) {
+                Text("Trackers")
+                    .font(Typography.messageHeaderLabel)
+                    .foregroundStyle(ThemePalette.textTertiary)
+                    .frame(width: 68, alignment: .trailing)
+
+                trackerPillButton(count: count, domains: domains)
+            }
+
+            if !domains.isEmpty {
+                HStack(alignment: .top, spacing: DesignMetrics.spacingSM) {
+                    Color.clear
+                        .frame(width: 68, height: 1)
+
+                    Text(domains.joined(separator: ", "))
+                        .font(Typography.monoCaption)
+                        .foregroundStyle(ThemePalette.textSecondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.top, -DesignMetrics.spacingXS)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("threadDetail.details.trackers.\(email.id)")
     }
 
     // MARK: - Tracker Blocked Pill & Popover
@@ -538,68 +615,6 @@ struct MessageCardView: View {
                 .padding(.horizontal, DesignMetrics.spacingLG)
             }
         }
-    }
-
-    // MARK: - Per-Message Quick Actions
-
-    private var perMessageActionBar: some View {
-        HStack(spacing: DesignMetrics.spacingSM) {
-            quickActionButton(
-                title: "Reply",
-                systemImage: "arrowshape.turn.up.left",
-                id: "threadDetail.message.\(email.id).reply",
-                action: onReply
-            )
-
-            if hasMultipleRecipients {
-                quickActionButton(
-                    title: "Reply All",
-                    systemImage: "arrowshape.turn.up.left.2",
-                    id: "threadDetail.message.\(email.id).replyAll",
-                    action: onReplyAll
-                )
-            }
-
-            quickActionButton(
-                title: "Forward",
-                systemImage: "arrowshape.turn.up.right",
-                id: "threadDetail.message.\(email.id).forward",
-                action: onForward
-            )
-
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, DesignMetrics.spacingLG)
-        .padding(.top, DesignMetrics.spacingXS)
-    }
-
-    private func quickActionButton(
-        title: String,
-        systemImage: String,
-        id: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: DesignMetrics.spacingXS) {
-                Image(systemName: systemImage)
-                    .font(.caption.weight(.medium))
-                Text(title)
-                    .font(Typography.messageHeaderLabel)
-            }
-            .foregroundStyle(ThemePalette.textSecondary)
-            .padding(.horizontal, DesignMetrics.spacingMD)
-            .padding(.vertical, DesignMetrics.spacingXS + 3)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(ThemePalette.backgroundSecondary)
-            )
-            .overlay(
-                Capsule(style: .continuous)
-                    .strokeBorder(ThemePalette.borderSubtle, lineWidth: DesignMetrics.hairlineWidth)
-            )
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier(id)
     }
 
     // MARK: - Avatar

@@ -13,6 +13,7 @@ struct LabelFolderPickerSheet: View {
     let threadId: String
     let emails: [EmailRecord]
     let mailboxes: [MailboxRecord]
+    var mode: MailboxMode? = nil
 
     @State private var searchQuery = ""
     @State private var newLabelName = ""
@@ -21,7 +22,7 @@ struct LabelFolderPickerSheet: View {
     @State private var errorMessage: String?
 
     private var mailboxMode: MailboxMode {
-        environment.settings.mailboxMode
+        mode ?? environment.settings.mailboxMode
     }
 
     private var currentThreadMailboxIds: Set<String> {
@@ -129,7 +130,7 @@ struct LabelFolderPickerSheet: View {
             .scrollContentBackground(.hidden)
             .background(ThemePalette.backgroundPrimary)
             .searchable(text: $searchQuery, prompt: mailboxMode == .labels ? "Filter labels" : "Filter folders")
-            .navigationTitle(mailboxMode == .labels ? "Labels" : "Move to Folder")
+            .navigationTitle(mailboxMode == .labels ? "Labels" : "Move to")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {

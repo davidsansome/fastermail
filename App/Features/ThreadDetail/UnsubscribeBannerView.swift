@@ -1,198 +1,22 @@
 import Darwin
 import DesignSystem
 import HTMLRendering
+import Observation
 import Storage
 import SwiftUI
 import UIKit
 
-/// Compact DKIM-gated List-Unsubscribe pill chip displayed inline alongside the tracker pill
-/// in the expanded message header.
-struct UnsubscribeBannerView: View {
-    @Environment(AppEnvironment.self) private var environment
-    @Environment(AppRouter.self) private var router
+/// Coordinates DKIM-gated List-Unsubscribe confirmation dialogs, RFC 8058 one-click POSTs,
+/// `mailto:` compose handoff, and Safari fallback alerts for a single message.
+@MainActor
+@Observable
+final class MessageUnsubscribeCoordinator {
+    var isSubmitting = false
+    var showOneClickConfirm = false
+    var pendingWebLinkURL: URL?
+    var errorMessage: String?
 
-    let email: EmailRecord
-    let decision: UnsubscribeDecision
-    let isUnsubscribed: Bool
-    let onMarkUnsubscribed: () -> Void
-
-    @State private var isSubmitting = false
-    @State private var showOneClickConfirm = false
-    @State private var pendingWebLinkURL: URL?
-    @State private var errorMessage: String?
-
-    var body: some View {
-        switch decision {
-        case .unavailable:
-            EmptyView()
-        case .oneClickPost, .mailtoFallback, .webLinkFallback:
-            chipContent
-        }
-    }
-
-    private var chipContent: some View {
-        Group {
-            if isUnsubscribed {
-                HStack(spacing: DesignMetrics.spacingXS) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(Typography.trackerPill)
-                        .accessibilityHidden(true)
-                    Text("Unsubscribed")
-                        .font(Typography.trackerPill)
-                        .lineLimit(1)
-                }
-                .foregroundStyle(ThemePalette.trackerPillText)
-                .padding(.horizontal, DesignMetrics.spacingSM)
-                .padding(.vertical, DesignMetrics.spacingXS)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(ThemePalette.trackerPillBackground)
-                )
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(ThemePalette.trackerPillText.opacity(0.22), lineWidth: DesignMetrics.hairlineWidth)
-                )
-                .frame(minHeight: DesignMetrics.minimumTapTarget)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Unsubscribed")
-                .accessibilityIdentifier("threadDetail.unsubscribedState")
-            } else if isSubmitting {
-                HStack(spacing: DesignMetrics.spacingXS) {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .tint(ThemePalette.accent)
-                    Text("Unsubscribing…")
-                        .font(Typography.trackerPill)
-                        .lineLimit(1)
-                }
-                .foregroundStyle(ThemePalette.accent)
-                .padding(.horizontal, DesignMetrics.spacingSM)
-                .padding(.vertical, DesignMetrics.spacingXS)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(ThemePalette.accentSubtle)
-                )
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(ThemePalette.accent.opacity(0.28), lineWidth: DesignMetrics.hairlineWidth)
-                )
-                .frame(minHeight: DesignMetrics.minimumTapTarget)
-            } else {
-                Button {
-                    handleUnsubscribeTap()
-                } label: {
-                    HStack(spacing: DesignMetrics.spacingXS) {
-                        Image(systemName: chipIconName)
-                            .font(Typography.trackerPill)
-                            .accessibilityHidden(true)
-                        Text("Unsubscribe")
-                            .font(Typography.trackerPill)
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(ThemePalette.accent)
-                    .padding(.horizontal, DesignMetrics.spacingSM)
-                    .padding(.vertical, DesignMetrics.spacingXS)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(ThemePalette.accentSubtle)
-                    )
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .strokeBorder(ThemePalette.accent.opacity(0.28), lineWidth: DesignMetrics.hairlineWidth)
-                    )
-                    .frame(minHeight: DesignMetrics.minimumTapTarget)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Unsubscribe from \(email.senderDisplayName)")
-                .accessibilityIdentifier("threadDetail.unsubscribeButton")
-            }
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("threadDetail.unsubscribeBanner.\(email.id)")
-        .confirmationDialog(
-            "Unsubscribe from \(email.senderDisplayName)?",
-            isPresented: $showOneClickConfirm,
-            titleVisibility: .visible
-        ) {
-            Button("Unsubscribe", role: .destructive) {
-                if case .oneClickPost(let targetURL, _, _) = decision {
-                    Task {
-                        await performOneClickUnsubscribe(targetURL: targetURL)
-                    }
-                }
-            }
-            .accessibilityIdentifier("threadDetail.unsubscribeConfirmButton")
-
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text(oneClickConfirmationMessage)
-        }
-        .alert(
-            "Open Unsubscribe Page?",
-            isPresented: Binding(
-                get: { pendingWebLinkURL != nil },
-                set: { if !$0 { pendingWebLinkURL = nil } }
-            )
-        ) {
-            Button("Open in Safari") {
-                if let url = pendingWebLinkURL {
-                    UIApplication.shared.open(url)
-                }
-                pendingWebLinkURL = nil
-            }
-            Button("Cancel", role: .cancel) {
-                pendingWebLinkURL = nil
-            }
-        } message: {
-            if let host = pendingWebLinkURL?.host {
-                Text("This sender does not support verified one-click unsubscribe. Open \(host) in Safari to manage your subscription?")
-            } else {
-                Text("Open the sender's unsubscribe page in Safari?")
-            }
-        }
-        .alert(
-            "Unsubscribe Failed",
-            isPresented: Binding(
-                get: { errorMessage != nil },
-                set: { if !$0 { errorMessage = nil } }
-            )
-        ) {
-            Button("OK", role: .cancel) {
-                errorMessage = nil
-            }
-        } message: {
-            if let errorMessage {
-                Text(errorMessage)
-            }
-        }
-    }
-
-    private var chipIconName: String {
-        switch decision {
-        case .oneClickPost:
-            return "bell.slash"
-        case .mailtoFallback:
-            return "envelope.arrow.triangle.branch"
-        case .webLinkFallback:
-            return "safari"
-        case .unavailable:
-            return "bell.slash"
-        }
-    }
-
-    private var oneClickConfirmationMessage: String {
-        if case .oneClickPost(let url, _, _) = decision {
-            let targetHost = url.host ?? "the unsubscribe endpoint"
-            if ThreadProxyFactory.makeRewriter(environment: environment) != nil {
-                return "Fastermail will send a private RFC 8058 one-click unsubscribe request via your proxy to \(targetHost)."
-            }
-            return "Fastermail will send an RFC 8058 one-click unsubscribe request directly to \(targetHost)."
-        }
-        return "Send a one-click unsubscribe request?"
-    }
-
-    private func handleUnsubscribeTap() {
+    func triggerUnsubscribe(decision: UnsubscribeDecision, router: AppRouter) {
         errorMessage = nil
         switch decision {
         case .oneClickPost:
@@ -206,13 +30,33 @@ struct UnsubscribeBannerView: View {
         }
     }
 
-    private func performOneClickUnsubscribe(targetURL: URL) async {
+    func oneClickConfirmationMessage(
+        decision: UnsubscribeDecision,
+        environment: AppEnvironment
+    ) -> String {
+        if case .oneClickPost(let url, _, _) = decision {
+            let targetHost = url.host ?? "the unsubscribe endpoint"
+            if ThreadProxyFactory.makeRewriter(environment: environment) != nil {
+                return "Fastermail will send a private RFC 8058 one-click unsubscribe request via your proxy to \(targetHost)."
+            }
+            return "Fastermail will send an RFC 8058 one-click unsubscribe request directly to \(targetHost)."
+        }
+        return "Send a one-click unsubscribe request?"
+    }
+
+    func performOneClickUnsubscribe(
+        targetURL: URL,
+        email: EmailRecord,
+        environment: AppEnvironment,
+        router: AppRouter,
+        onMarkUnsubscribed: @escaping () -> Void
+    ) async {
         isSubmitting = true
         errorMessage = nil
         defer { isSubmitting = false }
 
         do {
-            var requestURL: URL
+            let requestURL: URL
             if let rewriter = ThreadProxyFactory.makeRewriter(environment: environment),
                let proxied = rewriter.proxiedUnsubscribeURL(for: targetURL) {
                 requestURL = proxied
@@ -221,14 +65,14 @@ struct UnsubscribeBannerView: View {
                     errorMessage = "Invalid unsubscribe URL."
                     return
                 }
-                if Self.isPrivateOrLoopbackHost(host) && !isAllowedDebugLoopback(targetURL) {
+                if Self.isPrivateOrLoopbackHost(host) && !isAllowedDebugLoopback(targetURL, environment: environment) {
                     errorMessage = "Blocked direct unsubscribe request to a private or loopback address."
                     return
                 }
                 requestURL = targetURL
             } else {
                 #if DEBUG
-                if isAllowedDebugLoopback(targetURL) {
+                if isAllowedDebugLoopback(targetURL, environment: environment) {
                     requestURL = targetURL
                 } else {
                     errorMessage = "One-click unsubscribe requires HTTPS or a configured proxy."
@@ -277,7 +121,7 @@ struct UnsubscribeBannerView: View {
         }
     }
 
-    private func isAllowedDebugLoopback(_ targetURL: URL) -> Bool {
+    private func isAllowedDebugLoopback(_ targetURL: URL, environment: AppEnvironment) -> Bool {
         #if DEBUG
         guard let sessionURL = environment.launchConfiguration.jmapSessionURL,
               let sessionHost = sessionURL.host?.lowercased(),
@@ -342,6 +186,102 @@ struct UnsubscribeBannerView: View {
         }
 
         return false
+    }
+}
+
+/// Attaches the confirmation dialog, Safari web-link alert, and error alert for List-Unsubscribe
+/// actions triggered from a message's header menu.
+private struct MessageUnsubscribeAlertsModifier: ViewModifier {
+    @Environment(AppEnvironment.self) private var environment
+    @Environment(AppRouter.self) private var router
+
+    @Bindable var coordinator: MessageUnsubscribeCoordinator
+    let email: EmailRecord
+    let decision: UnsubscribeDecision
+    let onMarkUnsubscribed: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .confirmationDialog(
+                "Unsubscribe from \(email.senderDisplayName)?",
+                isPresented: $coordinator.showOneClickConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Unsubscribe", role: .destructive) {
+                    if case .oneClickPost(let targetURL, _, _) = decision {
+                        Task {
+                            await coordinator.performOneClickUnsubscribe(
+                                targetURL: targetURL,
+                                email: email,
+                                environment: environment,
+                                router: router,
+                                onMarkUnsubscribed: onMarkUnsubscribed
+                            )
+                        }
+                    }
+                }
+                .accessibilityIdentifier("threadDetail.unsubscribeConfirmButton")
+
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text(coordinator.oneClickConfirmationMessage(decision: decision, environment: environment))
+            }
+            .alert(
+                "Open Unsubscribe Page?",
+                isPresented: Binding(
+                    get: { coordinator.pendingWebLinkURL != nil },
+                    set: { if !$0 { coordinator.pendingWebLinkURL = nil } }
+                )
+            ) {
+                Button("Open in Safari") {
+                    if let url = coordinator.pendingWebLinkURL {
+                        UIApplication.shared.open(url)
+                    }
+                    coordinator.pendingWebLinkURL = nil
+                }
+                Button("Cancel", role: .cancel) {
+                    coordinator.pendingWebLinkURL = nil
+                }
+            } message: {
+                if let host = coordinator.pendingWebLinkURL?.host {
+                    Text("This sender does not support verified one-click unsubscribe. Open \(host) in Safari to manage your subscription?")
+                } else {
+                    Text("Open the sender's unsubscribe page in Safari?")
+                }
+            }
+            .alert(
+                "Unsubscribe Failed",
+                isPresented: Binding(
+                    get: { coordinator.errorMessage != nil },
+                    set: { if !$0 { coordinator.errorMessage = nil } }
+                )
+            ) {
+                Button("OK", role: .cancel) {
+                    coordinator.errorMessage = nil
+                }
+            } message: {
+                if let errorMessage = coordinator.errorMessage {
+                    Text(errorMessage)
+                }
+            }
+    }
+}
+
+extension View {
+    func messageUnsubscribeAlerts(
+        coordinator: MessageUnsubscribeCoordinator,
+        email: EmailRecord,
+        decision: UnsubscribeDecision,
+        onMarkUnsubscribed: @escaping () -> Void
+    ) -> some View {
+        modifier(
+            MessageUnsubscribeAlertsModifier(
+                coordinator: coordinator,
+                email: email,
+                decision: decision,
+                onMarkUnsubscribed: onMarkUnsubscribed
+            )
+        )
     }
 }
 

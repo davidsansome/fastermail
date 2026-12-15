@@ -14,7 +14,6 @@ public struct ThreadDetailView: View {
     @Environment(AppEnvironment.self) private var environment
     @Environment(AppRouter.self) private var router
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @Environment(\.colorScheme) private var colorScheme
 
     public let threadId: String?
 
@@ -29,9 +28,28 @@ public struct ThreadDetailView: View {
     @State private var autoMarkedReadThreadId: String?
     @State private var fetchingBodyIds: Set<String> = []
     @State private var unsubscribedEmailIds: Set<String> = []
-    @State private var forceLightMode = false
+    @State private var forceLightModeEmailIds: Set<String> = []
 
-    @State private var isLabelPickerPresented = false
+    private enum PickerSheetMode: Identifiable {
+        case labels
+        case moveTo
+
+        var id: String {
+            switch self {
+            case .labels: return "labels"
+            case .moveTo: return "moveTo"
+            }
+        }
+
+        var mailboxMode: MailboxMode {
+            switch self {
+            case .labels: return .labels
+            case .moveTo: return .folders
+            }
+        }
+    }
+
+    @State private var activePickerSheet: PickerSheetMode?
     @State private var showDeleteConfirmation = false
     @State private var suspiciousLinkWarning: SuspiciousLinkWarning?
     @State private var observationCancellable: AnyDatabaseCancellable?
@@ -51,6 +69,10 @@ public struct ThreadDetailView: View {
         return raw.isEmpty ? "(No Subject)" : raw
     }
 
+    private var isThreadUnread: Bool {
+        emails.contains(where: \.isUnread)
+    }
+
     private var isThreadPinned: Bool {
         emails.contains(where: \.isPinned)
     }
@@ -65,13 +87,8 @@ public struct ThreadDetailView: View {
         return !emails.isEmpty && emails.allSatisfy { $0.isInTrash(mailboxesById: lookup) }
     }
 
-    /// Target message for bottom toolbar Reply / Reply All / Forward actions:
-    /// prefers the latest currently expanded message, falling back to the newest message in the thread.
-    private var primaryActionEmail: EmailRecord? {
-        if let latestExpanded = emails.last(where: { expandedEmailIds.contains($0.id) }) {
-            return latestExpanded
-        }
-        return emails.last
+    private var isPermanentDeleteContext: Bool {
+        isThreadInTrash || isThreadInJunk
     }
 
     /// Label/folder pills displayed under the thread subject.
@@ -119,38 +136,34 @@ public struct ThreadDetailView: View {
         }
         .background(ThemePalette.backgroundPrimary)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            if threadId != nil, !emails.isEmpty {
-                topNavigationToolbar
-            }
-        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if threadId != nil, !emails.isEmpty {
                 bottomActionToolbar
             }
         }
-        .sheet(isPresented: $isLabelPickerPresented) {
+        .sheet(item: $activePickerSheet) { sheetMode in
             if let threadId {
                 LabelFolderPickerSheet(
                     threadId: threadId,
                     emails: emails,
-                    mailboxes: mailboxes
+                    mailboxes: mailboxes,
+                    mode: sheetMode.mailboxMode
                 )
                 .presentationDetents([.medium, .large])
             }
         }
         .confirmationDialog(
-            isThreadInTrash ? "Delete Conversation Forever?" : "Move Conversation to Trash?",
+            isPermanentDeleteContext ? "Delete Conversation Forever?" : "Move Conversation to Trash?",
             isPresented: $showDeleteConfirmation,
             titleVisibility: .visible
         ) {
-            Button(isThreadInTrash ? "Delete Forever" : "Move to Trash", role: .destructive) {
+            Button(isPermanentDeleteContext ? "Delete Forever" : "Move to Trash", role: .destructive) {
                 performDelete()
             }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text(
-                isThreadInTrash
+                isPermanentDeleteContext
                     ? "This conversation will be permanently removed from your account."
                     : "All messages in this conversation will be moved to Trash."
             )
@@ -283,9 +296,18 @@ public struct ThreadDetailView: View {
                                     isExpanded: true,
                                     isLoadingBody: fetchingBodyIds.contains(email.id),
                                     isUnsubscribed: unsubscribedEmailIds.contains(email.id),
-                                    forceLightMode: forceLightMode,
+                                    forceLightMode: forceLightModeEmailIds.contains(email.id),
                                     onToggleExpand: {
                                         toggleExpansion(for: email)
+                                    },
+                                    onToggleLightMode: {
+                                        withAnimation(.easeInOut(duration: 0.2)) {
+                                            if forceLightModeEmailIds.contains(email.id) {
+                                                forceLightModeEmailIds.remove(email.id)
+                                            } else {
+                                                forceLightModeEmailIds.insert(email.id)
+                                            }
+                                        }
                                     },
                                     onMarkUnsubscribed: {
                                         unsubscribedEmailIds.insert(email.id)
@@ -395,7 +417,7 @@ public struct ThreadDetailView: View {
 
                         ForEach(displayedThreadLabels) { item in
                             Button {
-                                isLabelPickerPresented = true
+                                activePickerSheet = .labels
                             } label: {
                                 LabelPillView(
                                     title: item.mailbox.name,
@@ -413,103 +435,6 @@ public struct ThreadDetailView: View {
         .padding(.bottom, DesignMetrics.spacingXS)
     }
 
-    // MARK: - Top Navigation Toolbar (Overflow Menu)
-
-    @ToolbarContentBuilder
-    private var topNavigationToolbar: some ToolbarContent {
-        ToolbarItem(placement: .topBarTrailing) {
-            Menu {
-                Button {
-                    performTogglePin()
-                } label: {
-                    Label(
-                        isThreadPinned ? "Unpin" : "Pin",
-                        systemImage: isThreadPinned ? "pin.slash" : "pin"
-                    )
-                }
-                .accessibilityIdentifier("threadDetail.more.pin")
-
-                Button {
-                    isLabelPickerPresented = true
-                } label: {
-                    Label(
-                        environment.settings.mailboxMode == .labels ? "Labels" : "Move",
-                        systemImage: environment.settings.mailboxMode == .labels ? "tag" : "folder"
-                    )
-                }
-                .accessibilityIdentifier("threadDetail.more.labels")
-
-                Divider()
-
-                Button {
-                    performMarkUnread()
-                } label: {
-                    Label("Mark Unread", systemImage: "envelope.badge")
-                }
-                .accessibilityIdentifier("threadDetail.more.markUnread")
-
-                if isThreadInJunk {
-                    Button {
-                        performMarkNotSpam()
-                    } label: {
-                        Label("Mark Not Spam", systemImage: "checkmark.shield")
-                    }
-                    .accessibilityIdentifier("threadDetail.more.markNotSpam")
-                } else {
-                    Button(role: .destructive) {
-                        performReportSpam()
-                    } label: {
-                        Label("Report Spam", systemImage: "exclamationmark.octagon")
-                    }
-                    .accessibilityIdentifier("threadDetail.more.reportSpam")
-                }
-
-                if colorScheme == .dark {
-                    Divider()
-
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            forceLightMode.toggle()
-                        }
-                    } label: {
-                        Label(
-                            forceLightMode ? "Use Dark Mode" : "View in Light Mode",
-                            systemImage: forceLightMode ? "moon.fill" : "sun.max"
-                        )
-                    }
-                    .accessibilityIdentifier("threadDetail.more.lightModeToggle")
-                }
-
-                if emails.count > 1 {
-                    Divider()
-
-                    let allExpanded = expandedEmailIds.count >= emails.count
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            if allExpanded, let last = emails.last {
-                                expandedEmailIds = [last.id]
-                            } else {
-                                expandedEmailIds = Set(emails.map(\.id))
-                                triggerMissingBodyFetches(for: emails)
-                            }
-                        }
-                    } label: {
-                        Label(
-                            allExpanded ? "Collapse Earlier Messages" : "Expand All Messages",
-                            systemImage: allExpanded ? "rectangle.compress.vertical" : "rectangle.expand.vertical"
-                        )
-                    }
-                    .accessibilityIdentifier("threadDetail.more.toggleExpandAll")
-                }
-            } label: {
-                Image(systemName: "ellipsis.circle")
-                    .foregroundStyle(ThemePalette.accent)
-            }
-            .accessibilityLabel("More actions")
-            .accessibilityIdentifier("threadDetail.action.more")
-        }
-    }
-
     // MARK: - Bottom Fastmail Action Toolbar
 
     private var bottomActionToolbar: some View {
@@ -520,6 +445,28 @@ public struct ThreadDetailView: View {
 
             HStack(spacing: 0) {
                 toolbarActionItem(
+                    title: "Labels",
+                    systemImage: "tag",
+                    tint: ThemePalette.textPrimary,
+                    id: "threadDetail.action.labels"
+                ) {
+                    activePickerSheet = .labels
+                }
+
+                toolbarActionItem(
+                    title: "Delete",
+                    systemImage: "trash",
+                    tint: ThemePalette.destructive,
+                    id: "threadDetail.action.delete"
+                ) {
+                    if environment.settings.confirmBeforeDelete || isPermanentDeleteContext {
+                        showDeleteConfirmation = true
+                    } else {
+                        performDelete()
+                    }
+                }
+
+                toolbarActionItem(
                     title: "Archive",
                     systemImage: "archivebox",
                     tint: ThemePalette.textPrimary,
@@ -528,51 +475,7 @@ public struct ThreadDetailView: View {
                     performArchive()
                 }
 
-                toolbarActionItem(
-                    title: isThreadInTrash ? "Delete" : "Trash",
-                    systemImage: "trash",
-                    tint: ThemePalette.destructive,
-                    id: "threadDetail.action.delete"
-                ) {
-                    if environment.settings.confirmBeforeDelete || isThreadInTrash {
-                        showDeleteConfirmation = true
-                    } else {
-                        performDelete()
-                    }
-                }
-
-                toolbarActionItem(
-                    title: "Reply",
-                    systemImage: "arrowshape.turn.up.left",
-                    tint: ThemePalette.accent,
-                    id: "threadDetail.action.reply"
-                ) {
-                    if let target = primaryActionEmail {
-                        router.presentCompose(.reply(emailId: target.id, threadId: target.threadId))
-                    }
-                }
-
-                toolbarActionItem(
-                    title: "Reply All",
-                    systemImage: "arrowshape.turn.up.left.2",
-                    tint: ThemePalette.textPrimary,
-                    id: "threadDetail.action.replyAll"
-                ) {
-                    if let target = primaryActionEmail {
-                        router.presentCompose(.replyAll(emailId: target.id, threadId: target.threadId))
-                    }
-                }
-
-                toolbarActionItem(
-                    title: "Forward",
-                    systemImage: "arrowshape.turn.up.right",
-                    tint: ThemePalette.textPrimary,
-                    id: "threadDetail.action.forward"
-                ) {
-                    if let target = primaryActionEmail {
-                        router.presentCompose(.forward(emailId: target.id, threadId: target.threadId))
-                    }
-                }
+                bottomMoreMenu
             }
             .padding(.horizontal, DesignMetrics.spacingSM)
             .padding(.top, DesignMetrics.spacingXS)
@@ -581,6 +484,97 @@ public struct ThreadDetailView: View {
         .background(ThemePalette.backgroundElevated)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("threadDetail.bottomToolbar")
+    }
+
+    private var bottomMoreMenu: some View {
+        Menu {
+            Button {
+                activePickerSheet = .moveTo
+            } label: {
+                Label("Move to…", systemImage: "folder")
+            }
+            .accessibilityIdentifier("threadDetail.more.moveTo")
+
+            if isThreadUnread {
+                Button {
+                    performMarkRead()
+                } label: {
+                    Label("Mark read", systemImage: "envelope.open")
+                }
+                .accessibilityIdentifier("threadDetail.more.markRead")
+            } else {
+                Button {
+                    performMarkUnread()
+                } label: {
+                    Label("Mark unread", systemImage: "envelope.badge")
+                }
+                .accessibilityIdentifier("threadDetail.more.markUnread")
+            }
+
+            Button {
+                performTogglePin()
+            } label: {
+                Label(
+                    isThreadPinned ? "Unpin" : "Pin",
+                    systemImage: isThreadPinned ? "pin.slash" : "pin"
+                )
+            }
+            .accessibilityIdentifier("threadDetail.more.pin")
+
+            Divider()
+
+            if isThreadInJunk {
+                Button {
+                    performMarkNotSpam()
+                } label: {
+                    Label("Mark Not Spam", systemImage: "checkmark.shield")
+                }
+                .accessibilityIdentifier("threadDetail.more.markNotSpam")
+            } else {
+                Button(role: .destructive) {
+                    performReportSpam()
+                } label: {
+                    Label("Report Spam", systemImage: "exclamationmark.octagon")
+                }
+                .accessibilityIdentifier("threadDetail.more.reportSpam")
+            }
+
+            if emails.count > 1 {
+                Divider()
+
+                let allExpanded = expandedEmailIds.count >= emails.count
+                Button {
+                    userInteractedWithExpansion = true
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        if allExpanded, let last = emails.last {
+                            expandedEmailIds = [last.id]
+                        } else {
+                            expandedEmailIds = Set(emails.map(\.id))
+                            triggerMissingBodyFetches(for: emails)
+                        }
+                    }
+                } label: {
+                    Label(
+                        allExpanded ? "Collapse All" : "Expand All",
+                        systemImage: allExpanded ? "rectangle.compress.vertical" : "rectangle.expand.vertical"
+                    )
+                }
+                .accessibilityIdentifier("threadDetail.more.toggleExpandAll")
+            }
+        } label: {
+            VStack(spacing: DesignMetrics.spacingXXS + 1) {
+                Image(systemName: "ellipsis.circle")
+                    .font(.body.weight(.medium))
+                Text("More")
+                    .font(Typography.labelPill)
+                    .lineLimit(1)
+            }
+            .foregroundStyle(ThemePalette.textPrimary)
+            .frame(maxWidth: .infinity, minHeight: DesignMetrics.minimumTapTarget)
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel("More")
+        .accessibilityIdentifier("threadDetail.action.more")
     }
 
     private func toolbarActionItem(
@@ -622,7 +616,7 @@ public struct ThreadDetailView: View {
             postBodyAutoScrolledThreadId = nil
             userInteractedWithExpansion = false
             autoMarkedReadThreadId = nil
-            forceLightMode = false
+            forceLightModeEmailIds = []
             hasLoadedOnce = false
             return
         }
@@ -635,7 +629,7 @@ public struct ThreadDetailView: View {
             userInteractedWithExpansion = false
             autoMarkedReadThreadId = nil
             fetchingBodyIds = []
-            forceLightMode = false
+            forceLightModeEmailIds = []
             hasLoadedOnce = false
         }
 
@@ -799,7 +793,7 @@ public struct ThreadDetailView: View {
     private func performDelete() {
         guard let threadId, let engine = environment.syncEngine else { return }
 
-        if isThreadInTrash {
+        if isPermanentDeleteContext {
             let ids = emails.map(\.id)
             Task {
                 _ = try? await engine.outbox.deletePermanently(emailIds: ids)
@@ -844,6 +838,25 @@ public struct ThreadDetailView: View {
                 onUndo: {
                     Task {
                         _ = try? await engine.outbox.setThreadPinned(threadId: threadId, isPinned: !nextPinned)
+                        _ = try? await engine.flushOutbox()
+                    }
+                }
+            )
+            _ = try? await engine.flushOutbox()
+        }
+    }
+
+    private func performMarkRead() {
+        guard let threadId, let engine = environment.syncEngine else { return }
+
+        Task {
+            _ = try? await engine.outbox.markThreadRead(threadId: threadId, isRead: true)
+            router.showUndoBanner(
+                message: "Marked as read",
+                systemImage: "envelope.open",
+                onUndo: {
+                    Task {
+                        _ = try? await engine.outbox.markThreadRead(threadId: threadId, isRead: false)
                         _ = try? await engine.flushOutbox()
                     }
                 }
