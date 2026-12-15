@@ -33,7 +33,9 @@ public struct ClosureAuthProvider: JMAPAuthProvider {
 
 /// Configuration for `JMAPClient`.
 public struct JMAPClientConfiguration: Sendable, Equatable {
-    public static let defaultFastmailSessionURL = URL(string: "https://api.fastmail.com/.well-known/jmap")!
+    /// Fastmail's canonical JMAP session endpoint (avoids the 302 redirect from `/.well-known/jmap`
+    /// where `URLSession` strips `Authorization` by default).
+    public static let defaultFastmailSessionURL = URL(string: "https://api.fastmail.com/jmap/session")!
 
     public let sessionURL: URL
     public let userAgent: String
@@ -365,8 +367,12 @@ public actor JMAPClient {
     func performDataRequest(_ urlRequest: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let data: Data
         let response: URLResponse
+        let redirectDelegate = SameOriginAuthRedirectDelegate(
+            originURL: urlRequest.url,
+            authorizationHeader: urlRequest.value(forHTTPHeaderField: "Authorization")
+        )
         do {
-            (data, response) = try await urlSession.data(for: urlRequest)
+            (data, response) = try await urlSession.data(for: urlRequest, delegate: redirectDelegate)
         } catch {
             throw JMAPError.transportError(error.localizedDescription)
         }
@@ -434,5 +440,60 @@ public actor JMAPClient {
             reconnectPolicy: reconnectPolicy,
             userAgent: configuration.userAgent
         )
+    }
+}
+
+/// Preserves the `Authorization` header ONLY across same-origin (`scheme + host + port`) redirects,
+/// matching RFC 8620 `/.well-known/jmap` -> `/jmap/session` discovery without ever leaking bearer
+/// tokens to a different host or downgraded scheme.
+final class SameOriginAuthRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    private let originScheme: String?
+    private let originHost: String?
+    private let originPort: Int?
+    private let authorizationHeader: String?
+
+    init(originURL: URL?, authorizationHeader: String?) {
+        self.originScheme = originURL?.scheme?.lowercased()
+        self.originHost = originURL?.host?.lowercased()
+        self.originPort = Self.normalizedPort(for: originURL)
+        self.authorizationHeader = authorizationHeader
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest
+    ) async -> URLRequest? {
+        var redirected = request
+        if let authorizationHeader,
+           let nextURL = redirected.url,
+           isSameOrigin(nextURL) {
+            redirected.setValue(authorizationHeader, forHTTPHeaderField: "Authorization")
+        } else {
+            redirected.setValue(nil, forHTTPHeaderField: "Authorization")
+        }
+        return redirected
+    }
+
+    func isSameOrigin(_ url: URL) -> Bool {
+        guard let originScheme, let originHost,
+              let scheme = url.scheme?.lowercased(),
+              let host = url.host?.lowercased() else {
+            return false
+        }
+        return scheme == originScheme
+            && host == originHost
+            && Self.normalizedPort(for: url) == originPort
+    }
+
+    private static func normalizedPort(for url: URL?) -> Int? {
+        guard let url else { return nil }
+        if let port = url.port { return port }
+        switch url.scheme?.lowercased() {
+        case "https": return 443
+        case "http": return 80
+        default: return nil
+        }
     }
 }

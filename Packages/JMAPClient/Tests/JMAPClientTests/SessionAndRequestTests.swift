@@ -87,6 +87,23 @@ struct SessionAndRequestTests {
         #expect(transport.requests[0].header("Authorization") == "Bearer secret-tok")
     }
 
+    @Test("Default Fastmail session URL avoids redirect and same-origin redirect preserves Authorization")
+    func defaultFastmailURLAndSameOriginRedirectAuth() throws {
+        #expect(JMAPClientConfiguration.defaultFastmailSessionURL.absoluteString == "https://api.fastmail.com/jmap/session")
+
+        let delegate = SameOriginAuthRedirectDelegate(
+            originURL: URL(string: "https://api.fastmail.com/.well-known/jmap"),
+            authorizationHeader: "Bearer tok-123"
+        )
+        #expect(delegate.isSameOrigin(URL(string: "https://api.fastmail.com/jmap/session")!))
+        #expect(delegate.isSameOrigin(URL(string: "https://api.fastmail.com:443/jmap/session")!))
+        #expect(!delegate.isSameOrigin(URL(string: "http://api.fastmail.com/jmap/session")!))
+        #expect(!delegate.isSameOrigin(URL(string: "https://evil.example/jmap/session")!))
+
+        let err: Error = JMAPError.unauthorized(message: nil)
+        #expect(err.localizedDescription.contains("401"))
+    }
+
     @Test("Batched request encodes #resultReference back-references and #creationId client IDs")
     func batchedRequestWithResultReferenceAndCreationId() async throws {
         let transport = MockTransport()

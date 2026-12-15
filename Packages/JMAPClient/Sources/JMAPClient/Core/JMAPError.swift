@@ -43,6 +43,47 @@ public enum JMAPError: Error, Sendable, Equatable {
     case transportError(String)
 }
 
+extension JMAPError: LocalizedError {
+    public var errorDescription: String? {
+        switch self {
+        case .unauthorized(let message):
+            if let message, !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return "Unauthorized (HTTP 401): \(message)"
+            }
+            return "Unauthorized (HTTP 401). Check that your Fastmail API token is valid and has Mail access."
+        case .rateLimited(let retryAfter):
+            if let retryAfter {
+                return "Rate limited by Fastmail (HTTP 429). Retry after \(Int(ceil(retryAfter)))s."
+            }
+            return "Rate limited by Fastmail (HTTP 429). Please try again shortly."
+        case .requestProblem(let problem):
+            return problem.detail ?? problem.title ?? "JMAP request error: \(problem.type)"
+        case .httpStatus(let code, let body):
+            if let body, !body.isEmpty {
+                return "Server returned HTTP \(code): \(body)"
+            }
+            return "Server returned HTTP \(code)."
+        case .methodError(let err):
+            return err.description ?? "JMAP method error: \(err.type.rawValue)"
+        case .setErrors(let notCreated, let notUpdated, let notDestroyed):
+            let first = notCreated.values.first ?? notUpdated.values.first ?? notDestroyed.values.first
+            return first?.description ?? "JMAP update failed (\(first?.type.rawValue ?? "unknown"))."
+        case .unsupportedCapability(let capability):
+            return "Server does not support required capability: \(capability)"
+        case .missingAccount(let capability):
+            return "No account available for capability: \(capability)"
+        case .missingMethodResponse(_, let expectedMethod):
+            return "Server response was missing expected \(expectedMethod) data."
+        case .invalidRequest(let detail):
+            return detail
+        case .codingError(let detail):
+            return "Failed to parse JMAP response: \(detail)"
+        case .transportError(let detail):
+            return detail
+        }
+    }
+}
+
 /// RFC 7807 Problem Details object returned for JMAP request-level HTTP errors (RFC 8620 §3.6.1).
 public struct JMAPProblemDetails: Sendable, Equatable, Codable {
     public let type: String
