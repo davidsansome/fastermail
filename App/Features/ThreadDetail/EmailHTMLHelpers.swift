@@ -4,7 +4,8 @@ import HTMLRendering
 
 // MARK: - Quoted Text Detection & Collapse
 
-/// Result of detecting and separating quoted reply history from an email body.
+/// Thin adapter preserving the view-layer `QuotedTextExtraction` shape while delegating
+/// all quote detection and trailing-only collapsing to `HTMLRendering.QuotedTextCollapser`.
 struct QuotedTextExtraction: Sendable, Equatable {
     let hasQuotedText: Bool
     let collapsedBody: String
@@ -12,129 +13,46 @@ struct QuotedTextExtraction: Sendable, Equatable {
 }
 
 enum QuotedTextProcessor {
-    /// Detects quoted reply blocks (`<blockquote>`, `.gmail_quote`, `.yahoo_quoted`, `On ... wrote:`)
-    /// inside an HTML body and returns both collapsed and full HTML versions.
-    static func processHTML(_ rawHTML: String) -> QuotedTextExtraction {
-        guard !rawHTML.isEmpty else {
-            return QuotedTextExtraction(hasQuotedText: false, collapsedBody: rawHTML, expandedBody: rawHTML)
-        }
-
-        let ns = rawHTML as NSString
-        let fullRange = NSRange(location: 0, length: ns.length)
-
-        // 1. Check for known quoted container markers (`.gmail_quote`, `.yahoo_quoted`, `blockquote`).
-        let containerPatterns: [String] = [
-            #"(?is)<div\b[^>]*class\s*=\s*["'][^"']*(?:gmail_quote|yahoo_quoted|AppleOriginalContents|moz-cite-prefix)[^"']*["'][^>]*>[\s\S]*$"#,
-            #"(?is)(?:<(?:div|p|span)[^>]*>\s*On\b[^<]{4,180}\bwrote:\s*</(?:div|p|span)>\s*)?<blockquote\b[^>]*>[\s\S]*?</blockquote>"#,
-        ]
-
-        var stripped = rawHTML
-        var foundQuote = false
-
-        for pattern in containerPatterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
-            let currentNS = stripped as NSString
-            let currentRange = NSRange(location: 0, length: currentNS.length)
-            if regex.firstMatch(in: stripped, range: currentRange) != nil {
-                // Ensure we don't accidentally strip the entire message body leaving nothing visible.
-                let candidate = regex.stringByReplacingMatches(
-                    in: stripped,
-                    range: currentRange,
-                    withTemplate: ""
-                )
-                if hasMeaningfulVisibleContent(inHTML: candidate) {
-                    stripped = candidate
-                    foundQuote = true
-                }
-            }
-        }
-
-        // 2. Check for trailing "On ... wrote:" line followed by remaining content.
-        if !foundQuote {
-            let wrotePattern = #"(?is)(?:<br\s*/?>\s*|<p[^>]*>\s*|<div[^>]*>\s*)On\s+.{4,160}?\bwrote:\s*(?:</p>|</div>|<br\s*/?>)[\s\S]*$"#
-            if let regex = try? NSRegularExpression(pattern: wrotePattern),
-               let match = regex.firstMatch(in: rawHTML, range: fullRange) {
-                let candidate = ns.substring(to: match.range.location)
-                if hasMeaningfulVisibleContent(inHTML: candidate) {
-                    stripped = candidate
-                    foundQuote = true
-                }
-            }
-        }
-
-        guard foundQuote else {
-            return QuotedTextExtraction(hasQuotedText: false, collapsedBody: rawHTML, expandedBody: rawHTML)
-        }
-
+    static func processHTML(
+        _ rawHTML: String,
+        subject: String? = nil,
+        senderEmail: String? = nil,
+        hasReplyHeader: Bool = false,
+        priorMessages: [PriorThreadMessage] = []
+    ) -> QuotedTextExtraction {
+        let result = QuotedTextCollapser.collapseHTML(
+            rawHTML,
+            subject: subject,
+            senderEmail: senderEmail,
+            hasReplyHeader: hasReplyHeader,
+            priorMessages: priorMessages
+        )
         return QuotedTextExtraction(
-            hasQuotedText: true,
-            collapsedBody: stripped,
-            expandedBody: rawHTML
+            hasQuotedText: result.hasQuotedText,
+            collapsedBody: result.collapsedHTML ?? rawHTML,
+            expandedBody: result.expandedHTML ?? rawHTML
         )
     }
 
-    /// Detects quoted reply lines (`> ...` or `On ... wrote:`) inside a plain-text body.
-    static func processPlainText(_ rawText: String) -> QuotedTextExtraction {
-        let normalized = rawText
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-        let lines = normalized.components(separatedBy: "\n")
-        guard lines.count >= 2 else {
-            return QuotedTextExtraction(hasQuotedText: false, collapsedBody: normalized, expandedBody: normalized)
-        }
-
-        let wroteRegex = try? NSRegularExpression(pattern: #"^On\s+.{4,160}\bwrote:\s*$"#, options: [.caseInsensitive])
-        let origRegex = try? NSRegularExpression(pattern: #"^-{2,}\s*Original Message\s*-{2,}\s*$"#, options: [.caseInsensitive])
-
-        var splitIndex: Int?
-        for idx in 1..<lines.count {
-            let trimmed = lines[idx].trimmingCharacters(in: .whitespaces)
-            let range = NSRange(location: 0, length: (trimmed as NSString).length)
-            if wroteRegex?.firstMatch(in: trimmed, range: range) != nil
-                || origRegex?.firstMatch(in: trimmed, range: range) != nil {
-                splitIndex = idx
-                break
-            }
-            if trimmed.hasPrefix(">") {
-                splitIndex = idx
-                break
-            }
-        }
-
-        guard let splitIndex else {
-            return QuotedTextExtraction(hasQuotedText: false, collapsedBody: normalized, expandedBody: normalized)
-        }
-
-        let visiblePart = lines[..<splitIndex]
-            .joined(separator: "\n")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-
-        guard !visiblePart.isEmpty else {
-            return QuotedTextExtraction(hasQuotedText: false, collapsedBody: normalized, expandedBody: normalized)
-        }
-
+    static func processPlainText(
+        _ rawText: String,
+        subject: String? = nil,
+        senderEmail: String? = nil,
+        hasReplyHeader: Bool = false,
+        priorMessages: [PriorThreadMessage] = []
+    ) -> QuotedTextExtraction {
+        let result = QuotedTextCollapser.collapsePlainText(
+            rawText,
+            subject: subject,
+            senderEmail: senderEmail,
+            hasReplyHeader: hasReplyHeader,
+            priorMessages: priorMessages
+        )
         return QuotedTextExtraction(
-            hasQuotedText: true,
-            collapsedBody: visiblePart,
-            expandedBody: normalized
+            hasQuotedText: result.hasQuotedText,
+            collapsedBody: result.collapsedPlainText ?? rawText,
+            expandedBody: result.expandedPlainText ?? rawText
         )
-    }
-
-    private static func hasMeaningfulVisibleContent(inHTML html: String) -> Bool {
-        // Strip <style> and <head> blocks and tags to inspect whether readable content or images remain.
-        let withoutHead = html.replacingOccurrences(
-            of: #"(?is)<(?:head|style)(?:\s[^>]*)?>[\s\S]*?</(?:head|style)>"#,
-            with: "",
-            options: .regularExpression
-        )
-        if withoutHead.range(of: #"(?i)<img\b"#, options: .regularExpression) != nil {
-            return true
-        }
-        let textOnly = withoutHead
-            .replacingOccurrences(of: #"<[^>]+>"#, with: " ", options: .regularExpression)
-            .replacingOccurrences(of: "&nbsp;", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return !textOnly.isEmpty
     }
 }
 
@@ -362,12 +280,46 @@ struct EmailRenderInput: Sendable, Equatable {
     let htmlBody: String?
     let textBody: String?
     let preview: String
+    let subject: String
+    let senderEmail: String?
+    let hasReplyHeader: Bool
+    let priorMessages: [PriorThreadMessage]
     let isDarkMode: Bool
     let forceLightMode: Bool
     let showQuotedText: Bool
     let trackerBlockingEnabled: Bool
     let loadRemoteImages: Bool
     let imageProxyRewriter: ImageProxyRewriter?
+
+    init(
+        htmlBody: String?,
+        textBody: String?,
+        preview: String,
+        subject: String = "",
+        senderEmail: String? = nil,
+        hasReplyHeader: Bool = false,
+        priorMessages: [PriorThreadMessage] = [],
+        isDarkMode: Bool,
+        forceLightMode: Bool,
+        showQuotedText: Bool,
+        trackerBlockingEnabled: Bool,
+        loadRemoteImages: Bool,
+        imageProxyRewriter: ImageProxyRewriter?
+    ) {
+        self.htmlBody = htmlBody
+        self.textBody = textBody
+        self.preview = preview
+        self.subject = subject
+        self.senderEmail = senderEmail
+        self.hasReplyHeader = hasReplyHeader
+        self.priorMessages = priorMessages
+        self.isDarkMode = isDarkMode
+        self.forceLightMode = forceLightMode
+        self.showQuotedText = showQuotedText
+        self.trackerBlockingEnabled = trackerBlockingEnabled
+        self.loadRemoteImages = loadRemoteImages
+        self.imageProxyRewriter = imageProxyRewriter
+    }
 }
 
 enum EmailBodyDocumentBuilder {
@@ -444,7 +396,13 @@ enum EmailBodyDocumentBuilder {
         let hasQuotedText: Bool
 
         if let htmlBody = input.htmlBody, !htmlBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let extraction = QuotedTextProcessor.processHTML(htmlBody)
+            let extraction = QuotedTextProcessor.processHTML(
+                htmlBody,
+                subject: input.subject,
+                senderEmail: input.senderEmail,
+                hasReplyHeader: input.hasReplyHeader,
+                priorMessages: input.priorMessages
+            )
             hasQuotedText = extraction.hasQuotedText
             let selectedHTML = input.showQuotedText ? extraction.expandedBody : extraction.collapsedBody
             rawHTML = injectBaseCSS(baseCSS, into: selectedHTML)
@@ -457,7 +415,13 @@ enum EmailBodyDocumentBuilder {
             } else {
                 textSource = "(No message content)"
             }
-            let extraction = QuotedTextProcessor.processPlainText(textSource)
+            let extraction = QuotedTextProcessor.processPlainText(
+                textSource,
+                subject: input.subject,
+                senderEmail: input.senderEmail,
+                hasReplyHeader: input.hasReplyHeader,
+                priorMessages: input.priorMessages
+            )
             hasQuotedText = extraction.hasQuotedText
             let selectedText = input.showQuotedText ? extraction.expandedBody : extraction.collapsedBody
             rawHTML = plainTextToHTML(selectedText, baseCSS: baseCSS)

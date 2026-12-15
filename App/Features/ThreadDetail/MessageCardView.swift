@@ -11,6 +11,8 @@ struct MessageCardView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     let email: EmailRecord
+    let priorMessages: [PriorThreadMessage]
+    let hasReplyHeader: Bool
     let canCollapse: Bool
     let isExpanded: Bool
     let isLoadingBody: Bool
@@ -65,6 +67,7 @@ struct MessageCardView: View {
         let bodyFetched: Bool
         let htmlLength: Int
         let textLength: Int
+        let priorContextHash: Int
         let isDarkMode: Bool
         let forceLightMode: Bool
         let showQuotedText: Bool
@@ -75,12 +78,25 @@ struct MessageCardView: View {
         let proxyKeyFingerprint: String
     }
 
+    private var priorContextHash: Int {
+        var hasher = Hasher()
+        hasher.combine(hasReplyHeader)
+        hasher.combine(priorMessages.count)
+        for prior in priorMessages {
+            hasher.combine(prior.id)
+            hasher.combine(prior.htmlBody?.utf8.count ?? 0)
+            hasher.combine(prior.textBody?.utf8.count ?? 0)
+        }
+        return hasher.finalize()
+    }
+
     private var renderKey: RenderTriggerKey {
         RenderTriggerKey(
             emailId: email.id,
             bodyFetched: email.bodyFetched,
-            htmlLength: email.htmlBody?.count ?? 0,
-            textLength: email.textBody?.count ?? 0,
+            htmlLength: email.htmlBody?.utf8.count ?? 0,
+            textLength: email.textBody?.utf8.count ?? 0,
+            priorContextHash: priorContextHash,
             isDarkMode: colorScheme == .dark,
             forceLightMode: forceLightMode,
             showQuotedText: showQuotedText,
@@ -644,6 +660,10 @@ struct MessageCardView: View {
             htmlBody: email.htmlBody,
             textBody: email.textBody,
             preview: email.preview,
+            subject: email.subject,
+            senderEmail: email.primarySender.email.isEmpty ? nil : email.primarySender.email,
+            hasReplyHeader: hasReplyHeader,
+            priorMessages: priorMessages,
             isDarkMode: colorScheme == .dark,
             forceLightMode: forceLightMode,
             showQuotedText: showQuotedText,

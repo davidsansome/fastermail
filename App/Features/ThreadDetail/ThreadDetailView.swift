@@ -18,6 +18,7 @@ public struct ThreadDetailView: View {
     public let threadId: String?
 
     @State private var emails: [EmailRecord] = []
+    @State private var priorMessagesByEmailId: [String: [PriorThreadMessage]] = [:]
     @State private var mailboxes: [MailboxRecord] = []
     @State private var hasLoadedOnce = false
     @State private var expandedEmailIds: Set<String> = []
@@ -290,8 +291,11 @@ public struct ThreadDetailView: View {
                                     toggleExpansion(for: email)
                                 }
                             case .expanded(let email):
+                                let priorMessages = priorMessagesByEmailId[email.id] ?? []
                                 MessageCardView(
                                     email: email,
+                                    priorMessages: priorMessages,
+                                    hasReplyHeader: !priorMessages.isEmpty,
                                     canCollapse: emails.count > 1,
                                     isExpanded: true,
                                     isLoadingBody: fetchingBodyIds.contains(email.id),
@@ -682,6 +686,22 @@ public struct ThreadDetailView: View {
         threadId: String
     ) {
         self.emails = loadedEmails
+        var priorsMap: [String: [PriorThreadMessage]] = Dictionary(minimumCapacity: loadedEmails.count)
+        var runningPriors: [PriorThreadMessage] = []
+        runningPriors.reserveCapacity(loadedEmails.count)
+        for email in loadedEmails {
+            priorsMap[email.id] = runningPriors
+            runningPriors.append(
+                PriorThreadMessage(
+                    id: email.id,
+                    textBody: email.textBody ?? (email.preview.isEmpty ? nil : email.preview),
+                    htmlBody: email.htmlBody,
+                    senderEmail: email.primarySender.email.isEmpty ? nil : email.primarySender.email,
+                    subject: email.subject
+                )
+            )
+        }
+        self.priorMessagesByEmailId = priorsMap
         self.mailboxes = loadedMailboxes
         self.hasLoadedOnce = true
 
