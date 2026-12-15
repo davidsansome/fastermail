@@ -1,0 +1,77 @@
+# Storage, Sync Engine, Outbox & Offline Search
+
+Fastermail's core performance invariant is that **the UI reads exclusively from SQLite via GRDB `ValueObservation` and never awaits network calls**. All network activity happens asynchronously inside `SyncEngine` actors and writes into the shared App Group SQLite WAL database.
+
+---
+
+## Shared SQLite WAL Database (`Packages/Storage`)
+
+- **Location:** App Group container `group.com.davidsansome.fastermail` → `fastermail.sqlite` (configured in `AppGroupDatabase.swift` + `StorageConstants.swift`).
+- **Concurrency Mode:** GRDB `DatabasePool` with SQLite **WAL mode** (`journal_mode = WAL`) so the main app and Notification Service Extension (NSE) can read concurrently and write safely without blocking UI reads.
+- **Multi-Account Scoping:** Every table is strictly partitioned by `accountId` in its primary/unique keys so multiple accounts never collide and sign-out cleanup is exact.
+- **Schema Versioning (`Migrations.currentSchemaVersion = 2`):**
+  - Both v1 (`v1_initial`) and v2 (`v2_schema_updates`) explicitly set `PRAGMA user_version`.
+  - **Why:** The NSE opens the shared database **without** running migrations (preventing migration lock contention and `0xdead10cc` watchdog crashes). Before writing, the NSE checks `PRAGMA user_version == Migrations.currentSchemaVersion`; on mismatch it skips DB writes and falls back to its DB-free notification fetch path.
+
+### Schema Tables (v2 — 14 Tables)
+
+| # | Table | Purpose & Key Invariants |
+| --- | --- | --- |
+| 1 | `accounts` | Account metadata, JMAP endpoints, capabilities/limits JSON, `mailboxMode` (`labels` \| `folders`), `lastFullSyncAt`, `lastSuccessfulNSEWriteAt`, `lastNotifiedReceivedAt` (v2) |
+| 2 | `sync_states` | Per-`(accountId, dataType)` JMAP state tokens (`Mailbox`, `Thread`, `Email`, `EmailSubmission`, `Identity`) + `oldestEagerSyncDate` |
+| 3 | `mailboxes` | JMAP mailboxes/labels, `parentId`, `role`, `sortOrder`, counts, `localColor`, `isSubscribed` |
+| 4 | `emails` | Full email metadata + bodies (`textBody`, `htmlBody`, `plainTextExtracted`), attachments/inline parts JSON, `inReplyToJson` & `referencesJson` (v2), `listUnsubscribeJson`, `listUnsubscribePost`, `dkimPass`, `bodyFetched`, `needsFtsIndex`. Uses **`rowid INTEGER PRIMARY KEY AUTOINCREMENT` + `UNIQUE(accountId, id)`** so `ON CONFLICT DO UPDATE` preserves `rowid` stability for FTS5! |
+| 5 | `email_mailboxes` | Many-to-many join `(accountId, emailId, mailboxId, receivedAt)` for fast mailbox membership queries |
+| 6 | `thread_mailbox_summaries` | **Pre-projected UI read model** keyed by `(accountId, mailboxId, threadId)` (including virtual `smart:unread`, `smart:pinned`, `smart:attachments` mailboxes!). Indexed on `(accountId, mailboxId, isPinned DESC, latestReceivedAt DESC, threadId DESC)` for O(1) keyset pagination and 120 Hz list rendering |
+| 7 | `emails_fts` | Contentless FTS5 virtual table (`content=''`, `contentless_delete=1`, `unicode61 remove_diacritics 2`) keyed by `emails.rowid`, with an `AFTER DELETE ON emails` trigger so deleted emails are always purged from the index |
+| 8 | `identities` | JMAP `Identity` records (including wildcard `*@domain` identities, `replyTo`, `bcc`, text/HTML signatures) |
+| 9 | `contacts_cache` | Locally harvested + JMAP Contacts (`ContactCard`) recipient cache ranked by `(frequency DESC, lastUsedAt DESC)` for instant offline compose autocomplete |
+| 10 | `email_submissions` | Tracks `EmailSubmission` records (`sendAt`, `undoStatus`: `pending` / `final` / `canceled`, `deliveryStatusJson`) powering the Scheduled view and Undo Send |
+| 11 | `local_drafts` | Offline-first drafts keyed by `clientId` with optional `serverEmailId`, `fromEmail` (v2), `bodyMarkdown`, `bodyHtml`, attachments, and `scheduledSendAt` |
+| 12 | `id_mappings` | Maps offline `clientId`s to server-assigned IDs (`Email`, `Mailbox`, `EmailSubmission`) so chained offline mutations resolve cleanly |
+| 13 | `saved_searches` | Local saved search queries with `name`, `query`, `sortOrder`, and `symbolName` (v2) |
+| 14 | `pending_mutations` | Durable offline mutation queue (`state IN ('queued', 'inFlight', 'needsReconcile', 'acked', 'failed')`) with `messageIdHeader`, `preRequestState`, `ackedNewState`, `dependsOnClientId`, retry backoff, and `attemptId` |
+
+### Keychain, Cache & Cross-Process Signals
+- **`SharedKeychain.swift`**: Stores API tokens, RFC 8291 private/auth keys, App Attest key IDs, and per-device proxy `deviceKey` in the App Group Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` so the NSE and background tasks can access credentials while the device is locked after first unlock).
+- **`AttachmentDiskCache.swift`**: LRU disk cache inside the App Group container (default 500 MB cap, configurable in Settings) storing downloaded attachment blobs by `blobId`.
+- **`DarwinNotifier.swift`**: Posts `com.davidsansome.fastermail.dbDidChange` Darwin notifications so writes made by the NSE immediately trigger UI refresh when the main app is active/resumed.
+
+---
+
+## Pre-Projected Thread Summaries (`ThreadSummaryProjector.swift`)
+
+Why maintain `thread_mailbox_summaries` instead of running `GROUP BY threadId` queries from the thread list?
+- In Labels mode, a thread can span multiple mailboxes, contain pinned + unpinned messages, and change unread counts on every optimistic action.
+- Running aggregate SQL joins across thousands of emails on every `ValueObservation` update causes main-thread frame drops during 120 Hz scrolling.
+- `ThreadSummaryProjector` incrementally recomputes affected `(accountId, mailboxId, threadId)` rows (including `smart:unread`, `smart:pinned`, and `smart:attachments`) inside the **same SQLite write transaction** as any sync write or optimistic mutation.
+- Result: `ThreadListCollectionViewController` executes a single covering-index query with zero joins.
+
+---
+
+## Sync Engine (`Packages/SyncEngine`)
+
+### Bootstrap & Delta Sync (`DeltaSyncCoordinator.swift`)
+1. **Bootstrap:** Fetches `Mailbox/get`, `Identity/get`, optional `ContactCard/get`, and the initial Inbox / rolling-window `Email/query` + `Thread/get` + `Email/get` (chunked strictly within server `maxObjectsInGet`).
+2. **Steady-State Delta Sync:** Uses `Mailbox/changes`, `Thread/changes`, `Email/changes`, and `EmailSubmission/changes` with stored `sync_states`. If the server returns `cannotCalculateChanges`, automatically falls back to a safe state reset & windowed resync.
+3. **Eager vs. On-Demand Body Hydration:** Recent threads in the rolling window have bodies eagerly hydrated in background batches; opening any thread whose bodies aren't yet cached triggers `fetchEmailBody(emailId:)` prioritizing expanded messages first.
+4. **Realtime SSE:** `JMAPEventSource` listens for Fastmail `StateChange` events while foregrounded and triggers debounced delta syncs.
+
+### Offline Mutation Outbox & Crash-Safe Send (`MutationOutbox.swift`, `ComposeSubmissionManager.swift`, `DraftSyncManager.swift`)
+Every user action (archive, delete, mark read/unread, pin, add/remove label, move, report spam, label CRUD, draft save, send, undo send, reschedule) writes **optimistically to SQLite first** and enqueues a row in `pending_mutations`.
+
+Key reliability guarantees hardened during Claude code review (`23fe001`, `3674d1c`):
+- **Mailbox-Scoped Actions:** Archive, Move, and Delete properly scope mailbox membership changes (preserving other labels in Labels mode, moving all thread messages to Trash on Delete, and permanently destroying only from Trash/Spam).
+- **Commit-Then-Drop Crash Safety:** Before sending a mutating JMAP request (`Email/set`, `EmailSubmission/set`), the outbox marks the mutation `inFlight` with `preRequestState` and a unique `messageIdHeader` (for sends). If the network drops *after* the server committed the mutation (before the client receives the HTTP response), the mutation transitions to `needsReconcile`:
+  - For sends, reconciliation queries `Email/query` by `header:Message-ID` so we **never duplicate-send an email**!
+  - For state mutations, reconciliation checks current server state before replaying.
+- **Dependency Chaining (`dependsOnClientId`):** Offline-created drafts or labels receive a `clientId` recorded in `id_mappings`; subsequent mutations (e.g., attaching a file or sending that draft, or applying a newly created label) block on `dependsOnClientId` and substitute the server ID once resolved.
+- **Undo & Scheduled Send (`FUTURERELEASE`):** Sends create an `EmailSubmission` with `holdFor` (Undo Send window, e.g. 5–10s) or `holdUntil` (Scheduled Send). Tapping Undo cancels the submission via `EmailSubmission/set` (`undoStatus: "canceled"`) and restores the draft cleanly without losing Bcc recipients or custom alias/wildcard `fromEmail`.
+
+### Hybrid Search (`HybridSearchCoordinator.swift`)
+- Parses user queries into structured `SearchOperator` tokens (`from:`, `to:`, `subject:`, `in:`, `has:attachment`, `is:unread`, `is:pinned`, free text).
+- Immediately returns local FTS5 results in milliseconds while firing a parallel JMAP `Email/query` + `SearchSnippet/get` request against Fastmail so older emails outside the local rolling window merge seamlessly into the result list and are cached locally.
+
+### Background Pre-Fetching (`BackgroundSyncScheduler.swift`, `PushAndBackgroundCoordinator.swift`)
+- Schedules `BGAppRefreshTask` (short delta sync) and `BGProcessingTask` (longer body hydration + FTS5 indexing while charging) via `BGTaskScheduler`.
+- Combined with Worker-coalesced silent background pushes (`POST /push/sync/:channelId`), new mail is typically already in SQLite before the user opens the app.

@@ -1,0 +1,91 @@
+# Zero-Knowledge Push Notifications & Cloudflare Worker
+
+Fastermail delivers rich, real-time push notifications and safe remote image/unsubscribe proxying via a lightweight Cloudflare Worker (`cloud/fastermail-worker/`, deployed at `https://fastermail-worker.davidsansome.workers.dev`) paired with an iOS Notification Service Extension (`App/Extensions/NotificationService/`).
+
+---
+
+## Zero-Knowledge Security Model
+
+The Worker is intentionally **blind to user mail and credentials**:
+
+- **Never stores** Fastmail API tokens, JMAP session credentials, email plaintext, sender/subject metadata, or RFC 8291 private/auth decryption keys.
+- Fastmail pushes JMAP WebPush notifications (RFC 8291 `aes128gcm` encrypted `StateChange` / `PushVerification` payloads) to the Worker's unguessable per-device webhook URLs.
+- The Worker forwards the **opaque ciphertext** directly inside the APNs payload (`userInfo`). Only Fastermail's on-device Notification Service Extension (NSE) holds the RFC 8291 P-256 private key + auth secret in the App Group Keychain to decrypt it.
+- Per-device proxy HMAC keys are derived statelessly via `deviceKey = HMAC-SHA256(FASTERMAIL_MASTER_SECRET, deviceId)` — zero database lookup on `/img` or `/unsub` requests.
+
+---
+
+## Cloudflare Worker Architecture (`cloud/fastermail-worker/`)
+
+### Durable Objects (SQLite-backed v1 migrations)
+1. **`PushChannelDO` (`src/pushChannelDO.ts`)** — keyed by a 192-bit high-entropy `channelId`:
+   - Stores APNs device token, runtime-derived `apnsEnvironment` (`production` | `sandbox`), channel verification state (`pendingVerification` → `active`), alert rate-limit counters, trailing-edge sync coalescing state, and APNs health/backoff metadata.
+   - **Two-step verification:** While `pendingVerification`, incoming Fastmail `PushVerification` ciphertexts are buffered in the DO without alerting APNs. The iOS app polls `GET /push/verification/:channelId`, decrypts the `verificationCode` on-device, completes `PushSubscription/set` with Fastmail, and calls `POST /push/activate` to activate live APNs delivery and purge buffered payloads.
+   - **Alert webhook (`POST /push/alert/:channelId`):** Sends `apns-push-type: alert`, `apns-priority: 10`, `mutable-content: 1` (waking the NSE) with a 10/min rate cap and payload size cap (returns `413` on oversized bodies).
+   - **Sync webhook (`POST /push/sync/:channelId`):** Sends silent background pushes (`apns-push-type: background`, `apns-priority: 5`, `content-available: 1`) coalesced via Durable Object `alarm()` to **at most 1 push per 2 minutes** per channel without ever dropping the final trailing update.
+   - **APNs feedback handling:** Automatically deletes channel state on APNs `410 Unregistered` / `BadDeviceToken` and backs off exponentially on `429`.
+2. **`ApnsTokenDO` (`src/apnsTokenDO.ts`)** — global singleton (`"singleton"`):
+   - Imports Apple's PKCS#8 `.p8` key (`FASTERMAIL_APNS_PRIVATE_KEY_P8`) via WebCrypto, signs `ES256` APNs provider JWTs (`kid: APNS_KEY_ID`, `iss: APNS_TEAM_ID`), and caches the token for **30 minutes** across all Worker isolates so APNs `429 TooManyProviderTokenUpdates` is never triggered.
+
+### Apple App Attest Authentication (`src/appAttest.ts`, `AppAttestProvider.swift`)
+Control endpoints (`/push/register`, `/push/verification/:channelId`, `/push/activate`, `/push/status/:channelId`, `DELETE /push/channel/:channelId`) require **Apple App Attest** (`DCAppAttestService`):
+1. App fetches a single-use 5-minute server challenge from `POST /push/attest/challenge`.
+2. App generates/attests a hardware-backed key and submits the CBOR attestation object to `POST /push/attest`.
+3. Worker verifies the x5c certificate chain against the official **Apple App Attestation Root CA SPKI** (`APP_ATTEST_ROOT_CA_SPKI_BASE64` in `wrangler.toml`), Apple nonce OID, AAGUID, `APP_ATTEST_APP_ID` (`7B2GP77Y4A.com.davidsansome.fastermail`), and `keyId == SHA256(pubKey)`, binding a server-derived `deviceId`.
+4. Subsequent control requests sign assertions with that attested key. On app reinstall (Keychain persisted vs. fresh App Attest state), `PushSubscriptionManager` handles clean re-attestation automatically (`dd88f17`).
+5. **Dev bypass:** Only active when `DEV_MODE = "true"` (never in production, where `DEV_MODE = "false"` fails closed).
+
+### Safe Image Proxy & Unsubscribe Proxy (`src/imageProxy.ts`, `src/unsubProxy.ts`, `src/ssrf.ts`)
+- **`GET /img?did=&u=&exp=&sig=`**:
+  - Verifies `HMAC-SHA256(deviceKey, "v1|" + u + "|" + exp)` (canonical 43-char unpadded base64url; 64-char hex fallback) and `now <= exp <= now + 14 days`.
+  - **SSRF protection (`ssrf.ts`):** Blocks private/loopback/link-local/CGNAT/IPv6-mapped IP ranges, non-HTTP(S) schemes, credentials in URLs, redirect loops, and self-requests to `WORKER_HOSTNAMES`.
+  - Enforces **raster-image MIME types only** (rejecting SVG/HTML/JS), streams with a **10 MB cap**, strips upstream cookies/tracking headers, and caches in Cloudflare `caches.default`.
+- **`POST /unsub`**:
+  - Verifies `HMAC-SHA256(deviceKey, "v1|unsub|" + u + "|" + exp)` and SSRF guards, then sends an RFC 8058 `POST` (`List-Unsubscribe=One-Click`) on the user's behalf so the user's IP address is never leaked to senders.
+
+---
+
+## iOS Notification Service Extension & Push Lifecycle
+
+### Files
+- `App/Extensions/NotificationService/NotificationService.swift` — NSE entry point
+- `App/Services/PushAndBackground/RFC8291Crypto.swift` — Pure-Swift CryptoKit RFC 8291 (`aes128gcm`) decryption
+- `App/Services/PushAndBackground/NSEPushPayloadVerifier.swift` — Validates push payload integrity & guards against truncated/forged notifications
+- `App/Services/PushAndBackground/PushSubscriptionManager.swift` — Manages two-step Worker registration, JMAP `PushSubscription/set` (separate alert + sync subscriptions), cold-launch APNs token rotation, 401 auth retry, rollback on partial failure, and **sign-out cleanup BEFORE wiping Keychain**
+- `App/Services/PushAndBackground/NotificationActionHandler.swift` — Enqueues notification quick actions (Archive, Mark Read, Delete) directly into `MutationOutbox`
+- `Packages/SyncEngine/Sources/SyncEngine/NSESyncHelper.swift` — Short-deadline JMAP delta fetch inside the NSE
+
+### Critical NSE Safety Mechanisms
+1. **RFC 8291 Decryption:** Decrypts the opaque ciphertext from APNs `userInfo` using keys from `SharedKeychain`. Undecryptable/malformed payloads are safely ignored.
+2. **Short Delta Sync + Rich Content:** Uses `NSESyncHelper` to fetch the new email's sender, subject, and preview directly from Fastmail JMAP, writes to SQLite WAL (only if `PRAGMA user_version == Migrations.currentSchemaVersion`), updates `accounts.lastNotifiedReceivedAt`, posts `com.davidsansome.fastermail.dbDidChange`, and populates the rich `UNMutableNotificationContent`.
+3. **DB-Free Fallback:** If SQLite schema version mismatches (e.g. during an app upgrade before main app launches) or DB open fails, `NSESyncHelper` still fetches the email over JMAP and delivers the rich notification without touching SQLite!
+4. **`0xdead10cc` Watchdog Protection:** When iOS calls `serviceExtensionTimeWillExpire()`, `NSESyncHelper.handleExpiration()` immediately cancels in-flight work and posts GRDB's `Database.suspendNotification` so SQLite releases all file locks before the OS suspends the extension (preventing `0xdead10cc` termination).
+
+---
+
+## Cloudflare Worker Deployment & Configuration
+
+### Non-Secret Vars (`cloud/fastermail-worker/wrangler.toml`)
+- `workers_dev = true` — Required because the Worker is accessed directly at `https://fastermail-worker.davidsansome.workers.dev` (no custom domain).
+- `preview_urls = false` — Disables public per-version preview URLs to keep the attack surface minimal.
+- `APNS_TOPIC = "com.davidsansome.fastermail"`
+- `APNS_KEY_ID = "JW9GB6Y82Q"`
+- `APNS_TEAM_ID = "7B2GP77Y4A"`
+- `APP_ATTEST_APP_ID = "7B2GP77Y4A.com.davidsansome.fastermail"`
+- `APP_ATTEST_ROOT_CA_SPKI_BASE64` — Official Apple App Attestation Root CA SPKI
+- `WORKER_HOSTNAMES = "fastermail-worker.davidsansome.workers.dev"`
+- `DEV_MODE = "false"`
+
+### Secrets (Prefixed with `FASTERMAIL_*`!)
+All Wrangler secrets are prefixed with `FASTERMAIL_` (`FASTERMAIL_MASTER_SECRET`, `FASTERMAIL_APNS_PRIVATE_KEY_P8`, plus optional `FASTERMAIL_DEV_ATTEST_BYPASS_SECRET`, `FASTERMAIL_APNS_FORWARDER_URL`, `FASTERMAIL_APNS_FORWARDER_AUTH`, `FASTERMAIL_DENIED_DEVICE_IDS`) for clarity in the Cloudflare dashboard.
+
+### Deploying with Wrangler v4 (Node v26 Requirement!)
+> **Important Toolchain Gotcha:** `wrangler@4` requires Node.js `v26+` (running on Node `v23.7.0` fails with `createZstdDecompress is not a function`). On macOS with nvm:
+
+```bash
+export PATH="$HOME/.nvm/versions/node/v26.15.0/bin:$PATH"
+cd cloud/fastermail-worker
+npm run typecheck
+npm test
+npx wrangler deploy
+```

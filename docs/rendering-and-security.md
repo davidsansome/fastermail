@@ -1,0 +1,111 @@
+# Email Rendering, Security, Attachments & Quoted Reply Collapsing
+
+Untrusted HTML email is one of the highest-risk surfaces in any mail client. Fastermail processes every email off the main thread through a pure-Swift defense-in-depth pipeline (`Packages/HTMLRendering`) before anything ever reaches WebKit.
+
+---
+
+## HTML Rendering & Security Pipeline (`Packages/HTMLRendering`)
+
+Executed inside `EmailBodyDocumentBuilder.render(_:)` (`App/Features/ThreadDetail/EmailHTMLHelpers.swift`) on a background `Task.detached(priority: .userInitiated)`:
+
+```text
+Raw Email HTML / Plain Text
+  │
+  ├─► 1. QuotedTextCollapser          (trailing-only Option A collapse when !showQuotedText)
+  ├─► 2. Base Layout CSS Injection    (responsive img/table, typography, blockquote styling)
+  ├─► 3. HTMLSanitizer                (HTMLTokenizer-based allowlist, mXSS & CSS escape defense, CSP-first <head>)
+  ├─► 4. TrackerStripper              (known tracker domains + 1x1/2x2/hidden/opacity:0 spy pixels)
+  ├─► 5. CIDSchemeHandler rewriting   (cid: → fastermail-cid: safe custom scheme)
+  ├─► 6. ImageProxyRewriter           (remote images → HMAC-signed Worker /img URLs, never re-signing untrusted /img URLs)
+  ├─► 7. DarkModeStyler               (preserves native @media dark CSS; injects non-destructive adaptation using ThemePalette tokens; respects per-email forceLightMode)
+  └─► 8. WebViewPool                  (sandboxed WKWebView, JS disabled, nonPersistent store, fail-closed WKContentRuleList)
+```
+
+### Key Hardening Guarantees (Verified by 54 Unit Tests)
+- **Pure-Swift HTML5 Tokenizer (`HTMLTokenizer.swift`):** Handles single/double/unquoted/boolean attributes, quoted values containing `>` or `/`, raw-text elements (`<script>`, `<style>`, `<iframe>`, `<title>`, `<textarea>`), foreign-content roots (`<svg>`, `<math>`), and entity decoding (including legacy semicolon-less numeric entities like `&#106avascript:`).
+- **mXSS & Active Content Stripping (`HTMLSanitizer.swift`):**
+  - Strips `<script>`, `<iframe>`, `<object>`, `<embed>`, `<form>`, `<base>`, `<meta http-equiv="refresh">`, `<link rel="stylesheet">`, `ping`, `on*` event handlers, and `<svg>`/`<math>` foreign-content mXSS vectors.
+  - Blocks `javascript:`, `vbscript:`, entity/control-char-obfuscated URLs, and `data:text/html`.
+  - Strips CSS `@import` (including comment and hex-escape bypasses), `expression()`, dangerous `url()`, and blocks CSS escape breakouts into `</style>`.
+  - **Canonical CSP-first `<head>`:** Always emits `<!DOCTYPE html>` and prepends the strict Content-Security-Policy `<meta>` as the **very first element inside `<head>`** even when author HTML puts content before `<head>`.
+- **Fail-Closed `WebViewPool.swift` & `ContentRuleListBuilder.swift`:**
+  - Pre-warms sandboxed `WKWebView` instances with `WKWebsiteDataStore.nonPersistent()` and JavaScript completely disabled (`allowsContentJavaScript = false`).
+  - Installs a compiled default-deny `WKContentRuleList` allowing only `about:`, `fastermail-cid:`, raster `data:` URIs, and the configured image proxy host. **Fail-closed:** `WebViewPool` queues HTML loads until the `WKContentRuleList` finishes compiling and installing—never loading untrusted HTML without active network blocking.
+  - Recovers cleanly on WebKit content-process termination (`webViewWebContentProcessDidTerminate`).
+- **Tracker Protection (`TrackerStripper.swift`):**
+  - Strips known tracker domains and heuristic spy pixels (`1x1`, `2x2`, `display:none`, `opacity:0`, `/open`, `/pixel`, `/track`, `/beacon`) across `<img src>`, `srcset`, `background`, `poster`, and `<input src>`.
+  - Reports blocked count and deduplicated domains, displayed cleanly inside the message **Details** drawer with a compact popover (`TrackerBlockedPillView`).
+- **Stateless Image Proxy (`ImageProxyRewriter.swift`):**
+  - Rewrites safe remote image URLs to `GET /img?did=<deviceId>&u=<base64url>&exp=<nextWeekBucket>&sig=<hmac>` using `HMAC-SHA256(deviceKey, "v1|" + u + "|" + exp)`.
+  - Uses weekly expiry buckets (`exp` pinned to next-week boundary, >= 7d / <= 14d) so Cloudflare `caches.default` gets high cache hit rates across reloads.
+  - **Never passes through attacker-supplied `/img` URLs:** unwraps or strips inbound `/img` URLs before tracker checks and re-signs only verified safe targets.
+- **DKIM-Verified One-Click Unsubscribe (`DKIMUnsubscribeValidator.swift`):**
+  - Trusts **only** the topmost Fastmail `Authentication-Results` header matching Fastmail's `authserv-id`.
+  - Requires `dkim=pass`, matching `header.d` and `header.b`/`header.s`, and a matching `DKIM-Signature` that covers **both** `List-Unsubscribe` and `List-Unsubscribe-Post` (rejecting prefix collisions and cross-signature spoofing).
+  - Only allows RFC 8058 one-click `POST` (via Worker `/unsub`) when verified; otherwise falls back safely to `mailto:`.
+- **Anti-Phishing Link Inspector (`LinkPhishingInspector` in `EmailHTMLHelpers.swift`):**
+  - Compares visible anchor text against actual destination URL host before opening links in Safari, alerting the user on spoofed lookalike URLs.
+
+---
+
+## Native Read-Only Attachments & Recursive `.eml` (`App/Features/Attachments/` + `Packages/MIMEParser`)
+
+- **PDF (`PDFAttachmentView.swift`):** Native `PDFKit` viewer with live in-document text search and match navigation.
+- **Office Documents (`QuickLookAttachmentView.swift`):** Read-only `QLPreviewController` rendering for `.doc`, `.docx`, `.xls`, and `.xlsx` (cached locally in `AttachmentDiskCache` before presenting so QuickLook works offline).
+- **Images (`ImageAttachmentView.swift`):** Zoomable viewer supporting raster images and animated GIFs.
+- **Recursive `.eml` Viewer (`EMLPopupView.swift` + `Packages/MIMEParser`):**
+  - Pure-Swift RFC 5322 / RFC 2047 / MIME multipart parser (`MIMEParser`, `HeaderParser`, `MultipartSplitter`, `ContentTransferDecoder`, `CharsetDecoder`, `AddressParser`, `RFC5322DateParser`, `SecurityHeaderParser`) with adversarial/fuzz tests.
+  - Opens `.eml` attachments offline in a sheet with a unified `ScrollView` (so the subject/from/to header scrolls smoothly with the rendered message body) and supports opening nested `.eml` attachments recursively.
+
+---
+
+## Trailing-Only Quoted Reply Collapsing (`QuotedTextCollapser.swift`)
+
+Implemented in `Packages/HTMLRendering/Sources/HTMLRendering/QuotedTextCollapser.swift` and validated to **100/100** across a real 100-email Fastmail corpus (both HTML and plain text) plus 18 synthetic unit tests in `QuotedTextCollapserTests.swift`.
+
+### Design: Option A (Trailing-Only Collapse) + Thread-Aware + Balanced DOM
+
+Why **Option A (trailing-only)** instead of collapsing mid-message quotes?
+- Collapsing quotes in the middle of an email destroys interleaved inline replies (`> Question 1` → `Answer 1` → `> Question 2` → `Answer 2`), making conversations unreadable.
+- Option A guarantees we **only** collapse quoted history at the tail of a message where no new reply prose follows.
+
+### Lightweight Balanced DOM Tree
+- Built directly from `HTMLTokenizer.tokenize(_:)` (proper void elements, HTML5 implicit `<p>`/`<li>`/`<tr>`/`<td>` closing, exact tag/attribute serialization).
+- **DoS / Stack-Overflow Protection:** `DOMBuilder.build` enforces `maxNestingDepth = 256` (iteratively breaking child links before returning `nil`), failing closed safely (`hasQuotedText = false`) on pathological input (tested with 50,000 nested `<div>` tags in ~44 ms).
+- **Strict O(N) Complexity:**
+  - Non-leaf container `decodedText` is capped at 1,024 UTF-8 bytes during `computeMetrics` (leaf text nodes keep full text; no caller inspects > 800 bytes of a container).
+  - Caches `indexInParent` (O(1)), `cachedContainerKind`, `hasBlockDescendant`, `hasBRDescendant`, and `blockDescendantCount` once in `computeMetrics`.
+  - Precomputes anchor matches and O(N) suffix match counts once in Stage 1; caps prior-message anchor indexing (200 lines/message, 600 anchors total).
+  - `Patterns.fromHeaderAnywhereRegex` and all regexes are hoisted as `private static let`.
+
+### 4-Stage Pipeline & Precedence
+
+1. **Forward Guard (outermost subject prefix `Fwd:` / `FW:` / localized):**
+   - If `priorMessages.isEmpty` (**standalone forward**): returns `hasQuotedText = false` immediately.
+   - If `!priorMessages.isEmpty` (**forward inside an existing thread**): skips Stages 2–4 and **only** allows Stage 1 if the forwarded body genuinely duplicates a prior message already visible in the same thread (never collapsing a freshly forwarded external email!).
+2. **Pass A — Outermost Structural Cut (earliest in document order across Stage 2 & Stage 3):**
+   - **Stage 2 (Balanced Client Containers):**
+     - *Wrapper containers* (following siblings are OUTSIDE the quote — strict trailing-only check): `.gmail_quote`, `.gmail_extra`, `.gmail_quote_container`, `blockquote[type="cite"]`, `.AppleOriginalContents`, Fastmail `#qt`/`.qt` (with forward guard), `#mail-editor-reference-message-container`, `.yahoo_quoted*`, `.protonmail_quote`, `.spark-quote`, `.zmail_extra`, `.elided-text`, `.front-blockquote`.
+     - *Divider-prefix markers* (the quoted body follows as subsequent siblings, often outside an enclosing wrapper `<div>`!): `#divRplyFwdMsg`, `#OLK_SRC_BODY_SECTION`, `.moz-cite-prefix`, and Outlook desktop `border-top` `<div>`/`<p>` elements verified to contain a mail header block (`From:` + `Sent:`/`Date:`/`To:`/`Subject:`).
+   - **Stage 3 (Header Blocks & Tag-Stripped Attribution Lines):**
+     - `From:` + `Sent:`/`Date:` (or 3+ mail header lines) across sibling blocks or `<br>`-separated runs.
+     - `-----Original Message-----` (replies only).
+     - Multilingual `On … wrote:` / `Am … schrieb …:` / `Le … a écrit :` / `El … escribió:` / `Il … ha scritto:` / `Op … schreef …:` / `Em … escreveu:` / `Den … skrev …:` / `W dniu … napisał:` evaluated on entity-decoded, tag-stripped text (so `<a href="mailto:">` inside the line never breaks matching) with a date/time/email cue requirement so normal prose never triggers.
+   - Picking the **earliest valid document-order cut** across Stage 2 and Stage 3 ensures mixed-client threads (e.g. Samsung Mail `-------- Original message --------` replying to an email containing a nested `.gmail_quote`) always cut at the **outermost** boundary.
+3. **Pass B — Stage 1 (Thread-Aware Content Matching):**
+   - Indexes normalized non-signature body lines from earlier `PriorThreadMessage`s in the thread (stopping each prior message at its own first quote boundary so `isNearEnd` accurately protects that sender's signature, and tagging sign-offs, corporate disclaimers, unsubscribe footers, contact lines, and 1–2 word greetings/names as non-triggering).
+   - Catches custom/unusual clients that insert no standard quote container or header.
+   - Only overrides an earlier structural cut when it finds a **strong non-signature body match** strictly earlier in document order (so repeated same-sender corporate signatures/footers above the real quote divider never cut early!).
+   - Enforces strict Option A on the flat path: rejects any cut if fresh unquoted reply prose follows the matched prior block (even inside the same parent `<div>`).
+4. **Stage 4 — Reply-Only Trailing `<blockquote>` Fallback:**
+   - Only runs when `isLikelyReply && !subjectIsForward`; collapses a strictly trailing `<blockquote>` (never standalone newsletter/GitHub PR `<blockquote>`s).
+5. **Backward Expansion & Safety Valve:**
+   - Walks backward across preceding siblings (and climbs out of empty wrapper `<div>`s) to absorb preceding `<hr>`, `#appendonsend`, `On … wrote:`, `From:/Sent:` headers, and horizontal divider lines, then trims trailing empty `<br>`/`<div>` spacers so there's no blank gap above the `•••` pill.
+   - **Safety valve:** Rejects any cut that would leave zero meaningful visible text or non-tracking images before the cut point.
+
+### Real-World Quirks Discovered & Fixed During the 100-Email Audit
+1. **Fastmail `id="qt"` wraps BOTH replies AND forwards:** Blindly collapsing `#qt` broke 9/10 forwards; fixed with the standalone-forward + `Original message` forward guard.
+2. **Repeated same-sender corporate signatures & unsubscribe footers:** Multi-line Outlook/Exclaimer signatures (8–15 lines) and unsubscribe footers matched earlier messages by the same sender above the real quote boundary; fixed by stopping prior-message indexing at its own first quote divider, tagging sign-offs/disclaimers/contact lines, and letting explicit structural boundaries beat weak Stage 1 matches.
+3. **Outlook Word HTML & Samsung Mail wrapper `<div>`s around headers:** Both wrap `border-top` `From:/Sent:` or `-------- Original message --------` inside a `<div>` and place the quoted body as following siblings *outside* `</div>`; fixed by distinguishing `.dividerPrefix` document split points from `.wrapper` containers while still guarding against interleaved `<blockquote>` replies (`isFollowedByNonTrailingBlockquote`) and multi-column layout tables (`isInsideTableCellWithFollowingContent`).
+4. **Exchange/OWA `id="appendonsend"` sits ABOVE the sender's signature:** Exchange injects the user's signature *after* `#appendonsend` and *before* `#divRplyFwdMsg`. `#appendonsend` must NEVER be classified as a quote divider—only tidied up as an ignorable marker if immediately adjacent to `#divRplyFwdMsg`.
+5. **Fastmail HTML-to-text bare `**` and `<https://...>` lines inside `>` blocks:** Fastmail's generated `text/plain` omits `>` on wrapped markdown `**` and bare URL lines inside quoted blocks, which initially fooled the plain-text inline-reply guard; fixed in `hasNonQuotedPlainTextAfter`.
