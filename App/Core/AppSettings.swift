@@ -63,6 +63,7 @@ public final class AppSettings {
     public static let attachmentCacheLimitRangeMB: ClosedRange<Int> = 50...2048
     public static let defaultUndoSendDelaySeconds = 10
     public static let defaultAttachmentCacheLimitMB = 500
+    public static let defaultWorkerBaseURLString = "https://fastermail-worker.davidsansome.workers.dev"
 
     private let defaults: UserDefaults
     private var isApplyingDetectedMailboxMode = false
@@ -173,7 +174,7 @@ public final class AppSettings {
             ?? Self.defaultAttachmentCacheLimitMB
         self.attachmentCacheLimitMB = Self.clamp(storedCacheMB, to: Self.attachmentCacheLimitRangeMB)
 
-        self.workerBaseURLString = resolvedDefaults.string(forKey: Keys.workerBaseURL) ?? ""
+        self.workerBaseURLString = resolvedDefaults.string(forKey: Keys.workerBaseURL) ?? Self.defaultWorkerBaseURLString
         // Purge any legacy plaintext secret from UserDefaults; keep strictly in Keychain.
         resolvedDefaults.removeObject(forKey: Keys.deviceProxyKey)
         self.deviceProxyKey = ""
@@ -244,7 +245,7 @@ public final class AppSettings {
         imageProxyEnabled = true
         loadRemoteImagesAutomatically = true
         attachmentCacheLimitMB = Self.defaultAttachmentCacheLimitMB
-        workerBaseURLString = ""
+        workerBaseURLString = Self.defaultWorkerBaseURLString
         deviceProxyKey = ""
         defaults.removeObject(forKey: Keys.deviceProxyKey)
         notificationsEnabled = true
