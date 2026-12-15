@@ -13,7 +13,8 @@ public struct SidebarView: View {
 
     @State private var snapshot: SidebarSnapshot = .empty
     @State private var expandedParentIds: Set<String> = []
-    @State private var hasInitializedExpansion = false
+    @State private var knownParentIds: Set<String> = []
+    @State private var loadedAccountId: String?
     @State private var editorMode: LabelEditorMode?
     @State private var pendingDeleteMailbox: MailboxRecord?
     @State private var alertTitle: String?
@@ -537,26 +538,38 @@ public struct SidebarView: View {
         let gen = loadGeneration
         guard let accountId = environment.accountId else {
             snapshot = .empty
+            loadedAccountId = nil
+            expandedParentIds = []
+            knownParentIds = []
             return
         }
         do {
             let loaded = try await SidebarDataLoader.load(accountId: accountId, from: environment.database.reader)
             guard !Task.isCancelled, loadGeneration == gen else { return }
+            if loadedAccountId != accountId {
+                loadedAccountId = accountId
+                expandedParentIds = []
+                knownParentIds = []
+            }
             snapshot = loaded
 
-            if !hasInitializedExpansion && !loaded.userMailboxTree.isEmpty {
-                hasInitializedExpansion = true
-                // Default all parent nodes to expanded so nested labels (e.g., Finance -> Receipts) are immediately visible.
-                var parentIds = Set<String>()
-                func collectParents(_ nodes: [MailboxTreeNode]) {
-                    for node in nodes where !node.children.isEmpty {
-                        parentIds.insert(node.id)
-                        collectParents(node.children)
-                    }
+            // Default any newly-seen parent nodes to expanded so nested labels
+            // (e.g., Finance -> Receipts) are immediately visible without overriding
+            // parents the user explicitly collapsed.
+            var currentParentIds = Set<String>()
+            func collectParents(_ nodes: [MailboxTreeNode]) {
+                for node in nodes where !node.children.isEmpty {
+                    currentParentIds.insert(node.id)
+                    collectParents(node.children)
                 }
-                collectParents(loaded.userMailboxTree)
-                expandedParentIds = parentIds
             }
+            collectParents(loaded.userMailboxTree)
+            let newlyDiscoveredParents = currentParentIds.subtracting(knownParentIds)
+            if !newlyDiscoveredParents.isEmpty {
+                expandedParentIds.formUnion(newlyDiscoveredParents)
+            }
+            knownParentIds = currentParentIds
+            expandedParentIds.formIntersection(currentParentIds)
         } catch is CancellationError {
             return
         } catch {

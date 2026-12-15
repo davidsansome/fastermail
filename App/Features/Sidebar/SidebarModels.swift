@@ -233,19 +233,38 @@ enum SidebarDataLoader {
                 arguments: [accountId]
             )
 
-            // Partition system mailboxes vs subscribed user labels/folders.
+            // Partition system mailboxes vs non-system user labels/folders.
+            // Keep every subscribed user mailbox plus every cycle-safe ancestor of a
+            // subscribed user mailbox so parent labels with subscribed sub-labels remain
+            // visible in the hierarchy instead of vanishing and orphaning their children.
             var systemByRole: [SystemMailboxRoleOrder: MailboxRecord] = [:]
-            var userMailboxes: [MailboxRecord] = []
+            var allNonSystemMailboxes: [MailboxRecord] = []
 
             for mailbox in allMailboxes {
                 if let sysRole = SystemMailboxRoleOrder.from(role: mailbox.role),
                    systemByRole[sysRole] == nil
                 {
                     systemByRole[sysRole] = mailbox
-                } else if mailbox.isSubscribed {
-                    userMailboxes.append(mailbox)
+                } else {
+                    allNonSystemMailboxes.append(mailbox)
                 }
             }
+
+            let nonSystemById = Dictionary(
+                allNonSystemMailboxes.map { ($0.id, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            var visibleUserIds = Set<String>()
+            for mailbox in allNonSystemMailboxes where mailbox.isSubscribed {
+                var currentId: String? = mailbox.id
+                while let id = currentId,
+                      let record = nonSystemById[id],
+                      visibleUserIds.insert(id).inserted
+                {
+                    currentId = record.parentId
+                }
+            }
+            let userMailboxes = allNonSystemMailboxes.filter { visibleUserIds.contains($0.id) }
 
             // Build system mailboxes in strict Fastmail web order.
             var systemItems: [SystemMailboxRowItem] = []
@@ -419,7 +438,11 @@ enum SidebarDataLoader {
                 if lhs.sortOrder != rhs.sortOrder {
                     return lhs.sortOrder < rhs.sortOrder
                 }
-                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+                let cmp = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
+                if cmp != .orderedSame {
+                    return cmp == .orderedAscending
+                }
+                return lhs.id < rhs.id
             }
         }
 
