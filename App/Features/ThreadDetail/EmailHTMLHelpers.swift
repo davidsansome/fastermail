@@ -10,6 +10,19 @@ struct QuotedTextExtraction: Sendable, Equatable {
     let hasQuotedText: Bool
     let collapsedBody: String
     let expandedBody: String
+    let quotedBody: String?
+
+    init(
+        hasQuotedText: Bool,
+        collapsedBody: String,
+        expandedBody: String,
+        quotedBody: String? = nil
+    ) {
+        self.hasQuotedText = hasQuotedText
+        self.collapsedBody = collapsedBody
+        self.expandedBody = expandedBody
+        self.quotedBody = quotedBody
+    }
 }
 
 enum QuotedTextProcessor {
@@ -30,7 +43,8 @@ enum QuotedTextProcessor {
         return QuotedTextExtraction(
             hasQuotedText: result.hasQuotedText,
             collapsedBody: result.collapsedHTML ?? rawHTML,
-            expandedBody: result.expandedHTML ?? rawHTML
+            expandedBody: result.expandedHTML ?? rawHTML,
+            quotedBody: result.quotedHTML
         )
     }
 
@@ -51,7 +65,8 @@ enum QuotedTextProcessor {
         return QuotedTextExtraction(
             hasQuotedText: result.hasQuotedText,
             collapsedBody: result.collapsedPlainText ?? rawText,
-            expandedBody: result.expandedPlainText ?? rawText
+            expandedBody: result.expandedPlainText ?? rawText,
+            quotedBody: result.quotedPlainText
         )
     }
 }
@@ -455,6 +470,195 @@ enum EmailBodyDocumentBuilder {
             rendered: rendered,
             hasQuotedText: hasQuotedText,
             anchorTexts: anchorTexts
+        )
+    }
+
+    /// Output of rendering a single email body for embedding inside Declarative Shadow DOM
+    /// (`<template shadowrootmode="open">`) in the single-WebView thread document.
+    struct ShadowDOMRenderedEmail: Sendable, Equatable {
+        let mainShadowHTML: String
+        let quotedShadowHTML: String?
+        let hasQuotedText: Bool
+        let hasRemoteImages: Bool
+        let blockedTrackerCount: Int
+        let blockedDomains: [String]
+        let supportsNativeDarkMode: Bool
+        let darkModeStrategy: DarkModeStrategy
+        let contentSecurityPolicy: String
+        let anchorTexts: [String: [String]]
+    }
+
+    /// Runs Fastermail's full sanitization, tracker-stripping, image-proxy, and dark-mode pipeline
+    /// and prepares isolated Shadow DOM fragments for the main body and optional collapsible quoted body.
+    static func renderForShadowDOM(_ input: EmailRenderInput) -> ShadowDOMRenderedEmail {
+        let baseLightText = ThemePalette.Tokens.textPrimary.light.hexString
+        let baseLightSecondary = ThemePalette.Tokens.textSecondary.light.hexString
+        let baseLightLink = ThemePalette.Tokens.accent.light.hexString
+        let baseLightBorder = ThemePalette.Tokens.borderSubtle.light.hexString
+
+        let baseCSS = """
+        <style id="fastermail-base-layout">
+          :host, html, body, .fm-email-root {
+            margin: 0;
+            padding: 0;
+            height: auto !important;
+            min-height: 0 !important;
+            font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+            font-size: 15px;
+            line-height: 1.5;
+            color: \(baseLightText);
+            background-color: transparent;
+            -webkit-text-size-adjust: 100%;
+            overflow-wrap: break-word;
+            word-wrap: break-word;
+          }
+          :host {
+            display: block;
+          }
+          .fm-email-root {
+            display: flow-root;
+          }
+          .fm-email-root > :first-child {
+            margin-top: 0;
+          }
+          .fm-email-root > :last-child {
+            margin-bottom: 0;
+          }
+          img {
+            max-width: 100%;
+            height: auto;
+          }
+          table {
+            max-width: 100%;
+          }
+          a {
+            color: \(baseLightLink);
+          }
+          blockquote {
+            margin: 10px 0 10px 4px;
+            padding: 2px 0 2px 12px;
+            border-left: 3px solid \(baseLightBorder);
+            color: \(baseLightSecondary);
+          }
+          pre, code {
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+            font-size: 13px;
+            white-space: pre-wrap;
+            word-break: break-word;
+          }
+        </style>
+        """
+
+        let mainRawHTML: String
+        let quotedRawHTML: String?
+        let hasQuotedText: Bool
+
+        if let htmlBody = input.htmlBody, !htmlBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let extraction = QuotedTextProcessor.processHTML(
+                htmlBody,
+                subject: input.subject,
+                senderEmail: input.senderEmail,
+                hasReplyHeader: input.hasReplyHeader,
+                priorMessages: input.priorMessages
+            )
+            hasQuotedText = extraction.hasQuotedText
+            mainRawHTML = injectBaseCSS(baseCSS, into: extraction.collapsedBody)
+            if extraction.hasQuotedText, let quoted = extraction.quotedBody, !quoted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                quotedRawHTML = injectBaseCSS(baseCSS, into: quoted)
+            } else {
+                quotedRawHTML = nil
+            }
+        } else {
+            let textSource: String
+            if let textBody = input.textBody, !textBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                textSource = textBody
+            } else if !input.preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                textSource = input.preview
+            } else {
+                textSource = "(No message content)"
+            }
+            let extraction = QuotedTextProcessor.processPlainText(
+                textSource,
+                subject: input.subject,
+                senderEmail: input.senderEmail,
+                hasReplyHeader: input.hasReplyHeader,
+                priorMessages: input.priorMessages
+            )
+            hasQuotedText = extraction.hasQuotedText
+            mainRawHTML = plainTextToHTML(extraction.collapsedBody, baseCSS: baseCSS)
+            if extraction.hasQuotedText, let quoted = extraction.quotedBody, !quoted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                quotedRawHTML = plainTextToHTML(quoted, baseCSS: baseCSS)
+            } else {
+                quotedRawHTML = nil
+            }
+        }
+
+        let options = HTMLRenderOptions(
+            isDarkMode: input.isDarkMode,
+            forceLightMode: input.forceLightMode,
+            loadRemoteImages: input.loadRemoteImages,
+            injectViewportMeta: false
+        )
+
+        func runPipeline(_ html: String) -> RenderedEmailHTML {
+            if input.trackerBlockingEnabled {
+                let pipeline = HTMLRenderingPipeline(
+                    imageProxyRewriter: input.imageProxyRewriter,
+                    trackerStripper: TrackerStripper(),
+                    darkModeStyler: themeDarkModeStyler
+                )
+                return pipeline.render(html, options: options)
+            } else {
+                return renderWithoutTrackerStripping(
+                    html,
+                    rewriter: input.imageProxyRewriter,
+                    options: options
+                )
+            }
+        }
+
+        let mainRendered = runPipeline(mainRawHTML)
+        let quotedRendered = quotedRawHTML.map(runPipeline)
+
+        let mainShadow = HTMLRenderingPipeline.extractShadowRootFragment(
+            from: mainRendered.html,
+            isDarkMode: input.isDarkMode,
+            forceLightMode: input.forceLightMode
+        )
+        let quotedShadow = quotedRendered.map {
+            HTMLRenderingPipeline.extractShadowRootFragment(
+                from: $0.html,
+                isDarkMode: input.isDarkMode,
+                forceLightMode: input.forceLightMode
+            )
+        }
+
+        var mergedAnchors = LinkPhishingInspector.extractAnchorTexts(from: mainRendered.html)
+        if let quotedHTML = quotedRendered?.html {
+            let quotedAnchors = LinkPhishingInspector.extractAnchorTexts(from: quotedHTML)
+            for (k, v) in quotedAnchors {
+                mergedAnchors[k, default: []].append(contentsOf: v)
+            }
+        }
+
+        var domains = mainRendered.blockedDomains
+        if let qDomains = quotedRendered?.blockedDomains {
+            for d in qDomains where !domains.contains(d) {
+                domains.append(d)
+            }
+        }
+
+        return ShadowDOMRenderedEmail(
+            mainShadowHTML: mainShadow,
+            quotedShadowHTML: quotedShadow,
+            hasQuotedText: hasQuotedText && quotedShadow != nil,
+            hasRemoteImages: mainRendered.hasRemoteImages || (quotedRendered?.hasRemoteImages ?? false),
+            blockedTrackerCount: mainRendered.blockedTrackerCount + (quotedRendered?.blockedTrackerCount ?? 0),
+            blockedDomains: domains,
+            supportsNativeDarkMode: mainRendered.supportsNativeDarkMode,
+            darkModeStrategy: mainRendered.darkModeStrategy,
+            contentSecurityPolicy: mainRendered.contentSecurityPolicy,
+            anchorTexts: mergedAnchors
         )
     }
 

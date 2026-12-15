@@ -37,6 +37,9 @@ public final class PooledWebView: Identifiable {
     /// Invoked when the user taps an external link (`<a href="...">`) inside the email body.
     public var onLinkActivated: (@MainActor (URL) -> Void)?
 
+    /// Invoked when the user taps a Fastermail thread-chrome action link (`fastermail-action://...`).
+    public var onActionLinkActivated: (@MainActor (URL) -> Void)?
+
     /// Invoked if fail-closed rule-list compilation fails and rendering cannot proceed safely.
     public var onContentRuleListError: (@MainActor (Error) -> Void)?
 
@@ -104,6 +107,7 @@ public final class PooledWebView: Identifiable {
         cidSchemeHandler.setProvider(nil)
         onContentProcessDidTerminate = nil
         onLinkActivated = nil
+        onActionLinkActivated = nil
         onContentRuleListError = nil
         pendingHTML = nil
         ruleListError = nil
@@ -422,9 +426,12 @@ internal final class WebViewNavigationProxy: NSObject, WKNavigationDelegate {
 
         if navigationAction.navigationType == .linkActivated {
             if let url = navigationAction.request.url,
-               let scheme = url.scheme?.lowercased(),
-               scheme == "https" || scheme == "http" || scheme == "mailto" || scheme == "tel" {
-                owner?.onLinkActivated?(url)
+               let scheme = url.scheme?.lowercased() {
+                if scheme == "fastermail-action" {
+                    owner?.onActionLinkActivated?(url)
+                } else if scheme == "https" || scheme == "http" || scheme == "mailto" || scheme == "tel" {
+                    owner?.onLinkActivated?(url)
+                }
             }
             return (.cancel, preferences)
         }

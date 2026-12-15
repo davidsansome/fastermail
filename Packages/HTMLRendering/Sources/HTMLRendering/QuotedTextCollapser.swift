@@ -69,8 +69,10 @@ public struct QuotedTextCollapseResult: Sendable, Equatable {
     public let hasQuotedText: Bool
     public let collapsedHTML: String?
     public let expandedHTML: String?
+    public let quotedHTML: String?
     public let collapsedPlainText: String?
     public let expandedPlainText: String?
+    public let quotedPlainText: String?
     public let strategy: QuoteDetectionStrategy
     /// Short diagnostic snippet around the detected cut point (for testing/auditing).
     public let matchedSnippet: String?
@@ -79,16 +81,20 @@ public struct QuotedTextCollapseResult: Sendable, Equatable {
         hasQuotedText: Bool,
         collapsedHTML: String?,
         expandedHTML: String?,
+        quotedHTML: String? = nil,
         collapsedPlainText: String?,
         expandedPlainText: String?,
+        quotedPlainText: String? = nil,
         strategy: QuoteDetectionStrategy,
         matchedSnippet: String? = nil
     ) {
         self.hasQuotedText = hasQuotedText
         self.collapsedHTML = collapsedHTML
         self.expandedHTML = expandedHTML
+        self.quotedHTML = quotedHTML
         self.collapsedPlainText = collapsedPlainText
         self.expandedPlainText = expandedPlainText
+        self.quotedPlainText = quotedPlainText
         self.strategy = strategy
         self.matchedSnippet = matchedSnippet
     }
@@ -201,11 +207,13 @@ public enum QuotedTextCollapser {
         // Apply exclusion cleanly on the DOM tree.
         applyCut(cut, within: bodyRoot)
         let collapsed = root.serializeExcludingCut()
+        let quotedOnly = bodyRoot.serializeCutOnly()
 
         return QuotedTextCollapseResult(
             hasQuotedText: true,
             collapsedHTML: collapsed,
             expandedHTML: rawHTML,
+            quotedHTML: quotedOnly.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : quotedOnly,
             collapsedPlainText: nil,
             expandedPlainText: nil,
             strategy: cut.strategy,
@@ -251,12 +259,16 @@ public enum QuotedTextCollapser {
                 .joined(separator: "\n")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if !visiblePart.isEmpty {
+                let quotedPart = lines[splitIdx...]
+                    .joined(separator: "\n")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
                 return QuotedTextCollapseResult(
                     hasQuotedText: true,
                     collapsedHTML: nil,
                     expandedHTML: nil,
                     collapsedPlainText: visiblePart,
                     expandedPlainText: normalized,
+                    quotedPlainText: quotedPart.isEmpty ? nil : quotedPart,
                     strategy: decision.strategy,
                     matchedSnippet: decision.snippet
                 )
@@ -728,6 +740,46 @@ private final class DOMNode {
         var tokens: [HTMLToken] = []
         collectTokens(into: &tokens)
         return HTMLTokenizer.serialize(tokens)
+    }
+
+    /// Serializes only the excluded (quoted) subtrees in document order so callers can render
+    /// quoted replies inside an inline collapsible container without duplicating the main body.
+    func serializeCutOnly() -> String {
+        var tokens: [HTMLToken] = []
+        collectCutTokens(into: &tokens, insideCut: false)
+        return HTMLTokenizer.serialize(tokens)
+    }
+
+    private func collectCutTokens(into tokens: inout [HTMLToken], insideCut: Bool) {
+        let nowInside = insideCut || excluded
+        if !nowInside {
+            for child in children {
+                child.collectCutTokens(into: &tokens, insideCut: false)
+            }
+            return
+        }
+        switch kind {
+        case .document:
+            for child in children {
+                child.collectCutTokens(into: &tokens, insideCut: true)
+            }
+        case .doctype(let raw):
+            tokens.append(.doctype(raw))
+        case .comment(let body):
+            tokens.append(.comment(body))
+        case .text(let t):
+            tokens.append(.text(t))
+        case .rawTextElement(let name, let attrs, let content):
+            tokens.append(.rawTextElement(name: name, attributes: attrs, content: content))
+        case .element(let name, let attrs, let selfClosing):
+            tokens.append(.startTag(name: name, attributes: attrs, selfClosing: selfClosing))
+            if !DOMBuilder.voidTags.contains(name) && !selfClosing {
+                for child in children {
+                    child.collectCutTokens(into: &tokens, insideCut: true)
+                }
+                tokens.append(.endTag(name: name))
+            }
+        }
     }
 
     private func collectTokens(into tokens: inout [HTMLToken]) {

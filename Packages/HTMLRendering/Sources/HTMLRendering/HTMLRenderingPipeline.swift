@@ -170,6 +170,146 @@ public struct HTMLRenderingPipeline: Sendable {
         return render(html, options: options)
     }
 
+    /// Extracts `<style>` blocks and `<body>` inner content from a sanitized email document so it
+    /// can be safely embedded inside Declarative Shadow DOM (`<template shadowrootmode="open">`).
+    /// Strips any `<template>` / `</template>` tags so untrusted email HTML cannot break out of
+    /// the shadow root into surrounding thread chrome.
+    public static func extractShadowRootFragment(
+        from sanitizedDocument: String,
+        isDarkMode: Bool,
+        forceLightMode: Bool
+    ) -> String {
+        let tokens = HTMLTokenizer.tokenize(sanitizedDocument)
+        var headStyles: [HTMLToken] = []
+        var bodyTokens: [HTMLToken] = []
+        var bodyAttrs: [HTMLAttribute] = []
+        var insideHead = false
+        var sawBodyTag = false
+
+        for token in tokens {
+            switch token {
+            case .doctype:
+                continue
+            case .startTag(let name, let attrs, let selfClosing):
+                if name == "html" { continue }
+                if name == "head" {
+                    insideHead = !selfClosing
+                    continue
+                }
+                if name == "body" {
+                    sawBodyTag = true
+                    bodyAttrs = attrs
+                    continue
+                }
+                if name == "meta" { continue }
+                if insideHead { continue }
+                if name == "template" { continue }
+                bodyTokens.append(token)
+            case .endTag(let name):
+                if name == "html" { continue }
+                if name == "head" { insideHead = false; continue }
+                if name == "body" { continue }
+                if name == "template" { continue }
+                if insideHead { continue }
+                bodyTokens.append(token)
+            case .rawTextElement(let name, let attrs, let content) where name == "style":
+                let isDarkStyle = attrs.contains { $0.name == "id" && $0.value == "fastermail-dark-mode" }
+                var adjustedCSS = isDarkStyle
+                    ? content
+                        .replacingOccurrences(of: ":root {", with: ":host, .fm-email-root {")
+                        .replacingOccurrences(of: "html, body {", with: ":host, .fm-email-root {")
+                    : rewriteRootSelectorsForShadowDOM(content)
+                adjustedCSS = neutralizeTemplateClose(adjustedCSS, forCSS: true)
+                let styleToken = HTMLToken.rawTextElement(name: "style", attributes: attrs, content: adjustedCSS)
+                if insideHead || !sawBodyTag {
+                    headStyles.append(styleToken)
+                } else {
+                    bodyTokens.append(styleToken)
+                }
+            default:
+                if insideHead { continue }
+                bodyTokens.append(token)
+            }
+        }
+
+        // Map legacy `<body bgcolor="..." text="...">` and `style` onto `.fm-email-root` inline style
+        // so newsletters styling `<body>` render faithfully inside Declarative Shadow DOM.
+        var rootAttrs: [HTMLAttribute] = [HTMLAttribute(name: "class", value: "fm-email-root")]
+        var legacyBodyStyleParts: [String] = []
+        var existingBodyStyle: String? = nil
+        for attr in bodyAttrs {
+            switch attr.name {
+            case "dir":
+                rootAttrs.append(attr)
+            case "bgcolor":
+                if let val = attr.value?.trimmingCharacters(in: .whitespacesAndNewlines), !val.isEmpty {
+                    legacyBodyStyleParts.append("background-color: \(val)")
+                }
+            case "text":
+                if let val = attr.value?.trimmingCharacters(in: .whitespacesAndNewlines), !val.isEmpty {
+                    legacyBodyStyleParts.append("color: \(val)")
+                }
+            case "style":
+                if let val = attr.value?.trimmingCharacters(in: .whitespacesAndNewlines), !val.isEmpty {
+                    existingBodyStyle = val
+                }
+            default:
+                break
+            }
+        }
+        if let existingBodyStyle {
+            legacyBodyStyleParts.append(existingBodyStyle)
+        }
+        if !legacyBodyStyleParts.isEmpty {
+            rootAttrs.append(HTMLAttribute(name: "style", value: legacyBodyStyleParts.joined(separator: "; ")))
+        }
+
+        var outputTokens: [HTMLToken] = headStyles
+        if isDarkMode && forceLightMode {
+            outputTokens.append(
+                .rawTextElement(
+                    name: "style",
+                    attributes: [HTMLAttribute(name: "id", value: "fastermail-shadow-light")],
+                    content: ":host, .fm-email-root { color-scheme: only light !important; background-color: #ffffff !important; color: #161b22 !important; }"
+                )
+            )
+        }
+        outputTokens.append(.startTag(name: "div", attributes: rootAttrs, selfClosing: false))
+        outputTokens.append(contentsOf: bodyTokens)
+        outputTokens.append(.endTag(name: "div"))
+
+        return neutralizeTemplateClose(HTMLTokenizer.serialize(outputTokens), forCSS: false)
+    }
+
+    /// Rewrites standalone `html` and `body` CSS type selectors to `.fm-email-root` so author
+    /// `<style>` rules targeting `body { ... }` apply faithfully inside Declarative Shadow DOM.
+    private static func rewriteRootSelectorsForShadowDOM(_ css: String) -> String {
+        guard css.range(of: #"(?i)\b(?:html|body)\b"#, options: .regularExpression) != nil else {
+            return css
+        }
+        // Match `html` or `body` only when preceded by start-of-string, `{`, `}`, `,`, `;`, or whitespace
+        // (never `.body`, `#body`, `tbody`, or `body-text`) and followed by selector punctuation/whitespace.
+        return css.replacingOccurrences(
+            of: #"(?i)(^|[{},;\s])(?:html|body)(?=[\s{,.:#\[])"#,
+            with: "$1.fm-email-root",
+            options: .regularExpression
+        )
+    }
+
+    /// Escapes `<` in any `</template` or `<template` sequence (looping until stable) so nested
+    /// reassembly payloads like `</tem</template>plate>` can never break out of `<template shadowrootmode="open">`.
+    private static func neutralizeTemplateClose(_ raw: String, forCSS: Bool) -> String {
+        let pattern = #"(?i)<(\s*/?\s*template\b)"#
+        let replacement = forCSS ? "\\\\3c $1" : "&lt;$1"
+        var current = raw
+        while current.range(of: pattern, options: .regularExpression) != nil {
+            let next = current.replacingOccurrences(of: pattern, with: replacement, options: .regularExpression)
+            if next == current { break }
+            current = next
+        }
+        return current
+    }
+
     // MARK: - Helpers
 
     private static func containsRemoteImageURLs(_ html: String) -> Bool {

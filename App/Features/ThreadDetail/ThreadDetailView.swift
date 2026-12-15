@@ -14,6 +14,7 @@ public struct ThreadDetailView: View {
     @Environment(AppEnvironment.self) private var environment
     @Environment(AppRouter.self) private var router
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.colorScheme) private var colorScheme
 
     public let threadId: String?
 
@@ -22,14 +23,31 @@ public struct ThreadDetailView: View {
     @State private var mailboxes: [MailboxRecord] = []
     @State private var hasLoadedOnce = false
     @State private var expandedEmailIds: Set<String> = []
+    @State private var quotedOpenEmailIds: Set<String> = []
+    @State private var recipientsOpenEmailIds: Set<String> = []
+    @State private var loadRemoteImagesEmailIds: Set<String> = []
     @State private var initializedExpansionThreadId: String?
     @State private var autoScrolledThreadId: String?
-    @State private var postBodyAutoScrolledThreadId: String?
     @State private var userInteractedWithExpansion = false
     @State private var autoMarkedReadThreadId: String?
     @State private var fetchingBodyIds: Set<String> = []
     @State private var unsubscribedEmailIds: Set<String> = []
     @State private var forceLightModeEmailIds: Set<String> = []
+
+    @State private var webViewController = ThreadWebViewController()
+    @State private var renderedDocument: RenderedThreadDocument?
+    @State private var renderedDocumentKey: DocumentBuildKey?
+    @State private var renderedBodySignatures: [String: BodyContentSignature] = [:]
+    @State private var inPlaceUpdateGenerationByEmailId: [String: Int] = [:]
+    @State private var inPlaceUpdateTasksByEmailId: [String: Task<Void, Never>] = [:]
+    @State private var webViewRenderFailure: String?
+    @State private var webViewReloadGeneration: Int = 0
+    @State private var terminationRetryCount: Int = 0
+    @State private var terminationRetryTask: Task<Void, Never>?
+
+    @State private var unsubscribeCoordinator = MessageUnsubscribeCoordinator()
+    @State private var activeUnsubscribeEmailId: String?
+    @State private var trackerSheetInfo: TrackerSheetInfo?
 
     private enum PickerSheetMode: Identifiable {
         case labels
@@ -120,6 +138,101 @@ public struct ThreadDetailView: View {
         }
     }
 
+    private struct BodyContentSignature: Equatable {
+        let bodyFetched: Bool
+        let htmlLength: Int
+        let textLength: Int
+    }
+
+    private struct TrackerSheetInfo: Identifiable, Equatable {
+        let id: String
+        let blockedCount: Int
+        let blockedDomains: [String]
+    }
+
+    private struct DocumentBuildKey: Hashable {
+        let threadId: String?
+        let emailIds: [String]
+        let subject: String
+        let labelSignature: String
+        let attachmentSignature: String
+        let unsubscribeBannerTitle: String?
+        let isDarkMode: Bool
+        let isCompactWidth: Bool
+        let trackerBlockingEnabled: Bool
+        let loadRemoteImagesAutomatically: Bool
+        let needsRemoteProxyCSP: Bool
+        let workerBaseURL: String
+        let proxyKeyFingerprint: String
+        let reloadGeneration: Int
+    }
+
+    private var activeUnsubscribeEmail: EmailRecord? {
+        if let id = activeUnsubscribeEmailId, let match = emails.first(where: { $0.id == id }) {
+            return match
+        }
+        return emails.last(where: { evaluateUnsubscribeDecision(for: $0) != .unavailable })
+    }
+
+    private var threadUnsubscribeBannerTitle: String? {
+        guard let candidate = emails.last(where: {
+            !unsubscribedEmailIds.contains($0.id) && evaluateUnsubscribeDecision(for: $0) != .unavailable
+        }) else {
+            return nil
+        }
+        return "From \(candidate.senderDisplayName)"
+    }
+
+    private var mergedInlineCIDParts: [EmailAttachmentValue] {
+        var seen = Set<String>()
+        var merged: [EmailAttachmentValue] = []
+        for email in emails {
+            for part in email.allInlineCIDParts {
+                guard let rawCID = part.cid?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !rawCID.isEmpty else { continue }
+                let normalized = CIDURLUtility.normalizeContentID(rawCID).lowercased()
+                if seen.insert(normalized).inserted {
+                    merged.append(part)
+                }
+            }
+        }
+        return merged
+    }
+
+    private var documentBuildKey: DocumentBuildKey {
+        let labelSig = displayedThreadLabels.map { "\($0.mailbox.id):\($0.mailbox.name):\($0.mailbox.localColor ?? "")" }.joined(separator: "|")
+        let attSig = emails.map { "\($0.id):\($0.visibleAttachments.count)" }.joined(separator: ",")
+        let needsRemoteProxy = environment.settings.loadRemoteImagesAutomatically || !loadRemoteImagesEmailIds.isEmpty
+        return DocumentBuildKey(
+            threadId: threadId,
+            emailIds: emails.map(\.id),
+            subject: threadSubject,
+            labelSignature: labelSig,
+            attachmentSignature: attSig,
+            unsubscribeBannerTitle: threadUnsubscribeBannerTitle,
+            isDarkMode: colorScheme == .dark,
+            isCompactWidth: isFullWidthCompact,
+            trackerBlockingEnabled: environment.settings.trackerBlockingEnabled,
+            loadRemoteImagesAutomatically: environment.settings.loadRemoteImagesAutomatically,
+            needsRemoteProxyCSP: needsRemoteProxy,
+            workerBaseURL: environment.settings.workerBaseURLString,
+            proxyKeyFingerprint: ThreadProxyFactory.proxyKeyFingerprint(environment: environment),
+            reloadGeneration: webViewReloadGeneration
+        )
+    }
+
+    private func evaluateUnsubscribeDecision(for email: EmailRecord) -> UnsubscribeDecision {
+        #if DEBUG
+        let debugSessionURL = environment.launchConfiguration.jmapSessionURL
+        #else
+        let debugSessionURL: URL? = nil
+        #endif
+        return ThreadUnsubscribeEvaluator.evaluate(
+            email: email,
+            debugLoopbackSessionURL: debugSessionURL
+        )
+    }
+
     // MARK: - Body
 
     public var body: some View {
@@ -193,12 +306,87 @@ public struct ThreadDetailView: View {
                 Text("\(warning.reason)\n\nFull URL:\n\(warning.destinationURL.absoluteString)")
             }
         }
+        .sheet(item: $trackerSheetInfo) { info in
+            NavigationStack {
+                VStack(alignment: .leading, spacing: DesignMetrics.spacingMD) {
+                    HStack(spacing: DesignMetrics.spacingSM) {
+                        Image(systemName: "shield.lefthalf.filled.badge.checkmark")
+                            .font(.headline)
+                            .foregroundStyle(ThemePalette.trackerPillText)
+                        Text(TrackerBlockedPillView.formattedLabel(for: info.blockedCount))
+                            .font(Typography.messageHeaderTitle)
+                            .foregroundStyle(ThemePalette.textPrimary)
+                    }
+
+                    Text("Fastermail stripped tracking pixels before loading this message so the sender cannot see when you opened it.")
+                        .font(Typography.messageHeaderValue)
+                        .foregroundStyle(ThemePalette.textSecondary)
+
+                    if !info.blockedDomains.isEmpty {
+                        VStack(alignment: .leading, spacing: DesignMetrics.spacingXS + 2) {
+                            Text("BLOCKED DOMAINS")
+                                .font(Typography.sectionHeader)
+                                .foregroundStyle(ThemePalette.textTertiary)
+
+                            ForEach(info.blockedDomains, id: \.self) { domain in
+                                HStack(spacing: DesignMetrics.spacingSM) {
+                                    Image(systemName: "nosign")
+                                        .font(.caption2)
+                                        .foregroundStyle(ThemePalette.destructive)
+                                    Text(domain)
+                                        .font(Typography.monoCaption)
+                                        .foregroundStyle(ThemePalette.textPrimary)
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.horizontal, DesignMetrics.spacingSM)
+                                .padding(.vertical, DesignMetrics.spacingXS + 2)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(ThemePalette.backgroundSecondary.opacity(0.75))
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(minLength: 0)
+                }
+                .padding(DesignMetrics.spacingLG)
+                .navigationTitle("Blocked Trackers")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Done") { trackerSheetInfo = nil }
+                    }
+                }
+            }
+            .presentationDetents([.medium])
+            .accessibilityIdentifier("threadDetail.trackerSheet.\(info.id)")
+        }
+        .modifier(OptionalUnsubscribeAlertsModifier(
+            coordinator: unsubscribeCoordinator,
+            email: activeUnsubscribeEmail,
+            decision: activeUnsubscribeEmail.map { evaluateUnsubscribeDecision(for: $0) } ?? .unavailable,
+            onMarkUnsubscribed: { emailId in
+                unsubscribedEmailIds.insert(emailId)
+            }
+        ))
+        .onAppear {
+            if observationCancellable == nil {
+                startObservingThread()
+            }
+        }
         .task(id: ObservationKey(accountId: environment.accountId, threadId: threadId)) {
             startObservingThread()
+        }
+        .task(id: documentBuildKey) {
+            await rebuildThreadDocumentOffMainThread()
         }
         .onDisappear {
             observationCancellable?.cancel()
             observationCancellable = nil
+            terminationRetryTask?.cancel()
+            terminationRetryTask = nil
+            cancelAllInPlaceUpdates()
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("threadDetail.root")
@@ -207,12 +395,6 @@ public struct ThreadDetailView: View {
     private struct ObservationKey: Equatable {
         let accountId: String?
         let threadId: String?
-    }
-
-    private struct AutoScrollKey: Equatable {
-        let threadId: String?
-        let initializedThreadId: String?
-        let emailCount: Int
     }
 
     private var isFullWidthCompact: Bool {
@@ -243,177 +425,624 @@ public struct ThreadDetailView: View {
                 .background(ThemePalette.backgroundPrimary)
                 .accessibilityIdentifier("threadDetail.loading")
             }
+        } else if let renderFailure = webViewRenderFailure {
+            VStack(spacing: DesignMetrics.spacingMD) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.title2)
+                    .foregroundStyle(ThemePalette.warning)
+                Text("Conversation couldn’t be displayed")
+                    .font(Typography.messageHeaderTitle)
+                    .foregroundStyle(ThemePalette.textPrimary)
+                Text(renderFailure)
+                    .font(Typography.messageHeaderValue)
+                    .foregroundStyle(ThemePalette.textSecondary)
+                    .multilineTextAlignment(.center)
+                Button("Reload Conversation") {
+                    webViewRenderFailure = nil
+                    terminationRetryCount = 0
+                    terminationRetryTask?.cancel()
+                    terminationRetryTask = nil
+                    webViewReloadGeneration += 1
+                }
+                .font(Typography.labelPill)
+                .foregroundStyle(ThemePalette.accent)
+            }
+            .padding(DesignMetrics.spacingXL)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(ThemePalette.backgroundPrimary)
+            .accessibilityIdentifier("threadDetail.webViewFallback")
+        } else if let document = renderedDocument {
+            ThreadWebView(
+                threadId: threadId,
+                documentKey: renderedDocumentKey ?? documentBuildKey,
+                actionNonce: document.actionNonce,
+                html: document.html,
+                inlineParts: mergedInlineCIDParts,
+                webViewPool: environment.webViewPool,
+                attachmentCache: environment.attachmentCache,
+                syncEngine: environment.syncEngine,
+                controller: webViewController,
+                onAction: { action in
+                    handleThreadWebAction(action)
+                },
+                onExternalLink: { url in
+                    handleExternalLinkTap(url)
+                },
+                onBuildMessageMenu: { emailId in
+                    buildNativeMessageMenu(for: emailId)
+                },
+                onDocumentLoaded: {
+                    terminationRetryCount = 0
+                    performInitialAutoScrollIfNeeded(for: threadId)
+                },
+                onNeedsRebuild: {
+                    handleWebContentTerminationRecovery()
+                },
+                onRenderFailed: { message in
+                    webViewRenderFailure = message
+                }
+            )
+            .id(webViewReloadGeneration)
+            .background(ThemePalette.backgroundPrimary)
+            .accessibilityIdentifier("threadDetail.scrollView")
         } else {
-            ScrollViewReader { scrollProxy in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
-                        threadHeader
-                            .padding(.horizontal, DesignMetrics.spacingLG)
-                            .padding(.bottom, DesignMetrics.spacingMD)
+            VStack(spacing: DesignMetrics.spacingMD) {
+                ProgressView()
+                    .tint(ThemePalette.accent)
+                Text("Loading conversation…")
+                    .font(Typography.emptyStateBody)
+                    .foregroundStyle(ThemePalette.textSecondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(ThemePalette.backgroundPrimary)
+            .accessibilityIdentifier("threadDetail.loading")
+        }
+    }
 
-                        ForEach(Array(emails.enumerated()), id: \.element.id) { index, email in
-                            let isExpanded = expandedEmailIds.contains(email.id)
-                            let prevCollapsed = index > 0 && !expandedEmailIds.contains(emails[index - 1].id)
-                            let nextCollapsed = index < emails.count - 1 && !expandedEmailIds.contains(emails[index + 1].id)
-                            let connectsToPrevious = !isExpanded && prevCollapsed
-                            let connectsToNext = !isExpanded && nextCollapsed
-                            let priorMessages = priorMessagesByEmailId[email.id] ?? []
+    // MARK: - Single-WebView Document Building & In-Place DOM Updates
 
-                            MessageCardView(
-                                email: email,
-                                priorMessages: priorMessages,
-                                hasReplyHeader: !priorMessages.isEmpty,
-                                canCollapse: emails.count > 1,
-                                isExpanded: isExpanded,
-                                isFullWidth: isFullWidthCompact,
-                                connectsToPreviousCollapsed: connectsToPrevious,
-                                connectsToNextCollapsed: connectsToNext,
-                                isLoadingBody: fetchingBodyIds.contains(email.id),
-                                isUnsubscribed: unsubscribedEmailIds.contains(email.id),
-                                forceLightMode: forceLightModeEmailIds.contains(email.id),
-                                onToggleExpand: {
-                                    toggleExpansion(for: email)
-                                },
-                                onToggleLightMode: {
-                                    withAnimation(.easeInOut(duration: 0.2)) {
-                                        if forceLightModeEmailIds.contains(email.id) {
-                                            forceLightModeEmailIds.remove(email.id)
-                                        } else {
-                                            forceLightModeEmailIds.insert(email.id)
-                                        }
-                                    }
-                                },
-                                onMarkUnsubscribed: {
-                                    unsubscribedEmailIds.insert(email.id)
-                                },
-                                onReply: {
-                                    router.presentCompose(.reply(emailId: email.id, threadId: email.threadId))
-                                },
-                                onReplyAll: {
-                                    router.presentCompose(.replyAll(emailId: email.id, threadId: email.threadId))
-                                },
-                                onForward: {
-                                    router.presentCompose(.forward(emailId: email.id, threadId: email.threadId))
-                                },
-                                onSuspiciousLink: { warning in
-                                    suspiciousLinkWarning = warning
-                                },
-                                onInitialBodyMeasured: {
-                                    guard postBodyAutoScrolledThreadId != threadId,
-                                          !userInteractedWithExpansion,
-                                          initializedExpansionThreadId == threadId,
-                                          let firstExpandedIndex = emails.firstIndex(where: { expandedEmailIds.contains($0.id) }),
-                                          firstExpandedIndex > 0,
-                                          emails[firstExpandedIndex].id == email.id else {
-                                        return
-                                    }
-                                    postBodyAutoScrolledThreadId = threadId
-                                    let anchorEmailId = emails[firstExpandedIndex - 1].id
-                                    Task { @MainActor in
-                                        await Task.yield()
-                                        scrollProxy.scrollTo(anchorEmailId, anchor: .top)
-                                    }
-                                }
-                            )
-                            .padding(
-                                .top,
-                                index == 0
-                                    ? 0
-                                    : (connectsToPrevious
-                                        ? (isFullWidthCompact ? 0 : -DesignMetrics.hairlineWidth)
-                                        : DesignMetrics.spacingMD)
-                            )
-                            .padding(.horizontal, isFullWidthCompact ? 0 : DesignMetrics.spacingLG)
-                            .id(email.id)
-                        }
-                    }
-                    .padding(.top, DesignMetrics.spacingMD)
-                    .padding(.bottom, DesignMetrics.spacingXL)
-                }
-                .background(ThemePalette.backgroundPrimary)
-                .accessibilityIdentifier("threadDetail.scrollView")
-                .task(
-                    id: AutoScrollKey(
-                        threadId: threadId,
-                        initializedThreadId: initializedExpansionThreadId,
-                        emailCount: emails.count
+    private func buildRenderItems() -> [ThreadMessageRenderItem] {
+        let isDark = colorScheme == .dark
+        return emails.map { email in
+            buildRenderItem(for: email, isDarkMode: isDark)
+        }
+    }
+
+    private func buildRenderItem(for email: EmailRecord, isDarkMode: Bool) -> ThreadMessageRenderItem {
+        let priorMessages = priorMessagesByEmailId[email.id] ?? []
+        let senderToken = ThemePalette.labelColor(for: email.senderDisplayName)
+        let avatarBg = isDarkMode ? senderToken.background.dark.hexString : senderToken.background.light.hexString
+        let avatarFg = isDarkMode ? senderToken.foreground.dark.hexString : senderToken.foreground.light.hexString
+
+        let toDisplay = email.parsedTo.isEmpty ? nil : ThreadFormatting.formattedAddressList(email.parsedTo)
+        let ccDisplay = email.parsedCc.isEmpty ? nil : ThreadFormatting.formattedAddressList(email.parsedCc)
+        let summary = ThreadFormatting.recipientSummary(
+            to: email.parsedTo,
+            cc: email.parsedCc,
+            myEmail: environment.accountEmail
+        )
+        let recipientSummary = !summary.isEmpty ? summary : email.primarySender.email
+
+        let attachments = email.visibleAttachments.map { att in
+            ThreadAttachmentItem(
+                blobId: att.blobId,
+                filename: att.name ?? "Attachment",
+                byteCount: att.size,
+                mimeType: att.type,
+                isDownloaded: environment.attachmentCache.contains(blobId: att.blobId)
+            )
+        }
+
+        return ThreadMessageRenderItem(
+            emailId: email.id,
+            senderName: email.senderDisplayName,
+            senderEmail: email.primarySender.email,
+            senderInitials: email.senderInitials,
+            avatarBackgroundHex: avatarBg,
+            avatarTextHex: avatarFg,
+            recipientSummary: recipientSummary,
+            toDisplay: toDisplay,
+            ccDisplay: ccDisplay,
+            fullDateDisplay: ThreadFormatting.fullTimestamp(for: email.receivedAt),
+            compactTimestamp: ThreadFormatting.compactTimestamp(for: email.receivedAt),
+            collapsedSnippet: email.collapsedSnippet,
+            isUnread: email.isUnread,
+            isPinned: email.isPinned,
+            isExpanded: expandedEmailIds.contains(email.id),
+            canCollapse: emails.count > 1,
+            isLoadingBody: fetchingBodyIds.contains(email.id) && !email.bodyFetched,
+            bodyFetched: email.bodyFetched,
+            forceLightMode: forceLightModeEmailIds.contains(email.id),
+            showQuotedText: quotedOpenEmailIds.contains(email.id),
+            loadRemoteImages: environment.settings.loadRemoteImagesAutomatically || loadRemoteImagesEmailIds.contains(email.id),
+            htmlBody: email.htmlBody,
+            textBody: email.textBody,
+            preview: email.preview,
+            subject: email.subject,
+            hasReplyHeader: !priorMessages.isEmpty,
+            attachments: attachments,
+            isRecipientsOpen: recipientsOpenEmailIds.contains(email.id)
+        )
+    }
+
+    private func makeDocumentRenderInput() -> (
+        input: ThreadDocumentRenderInput,
+        signatures: [String: BodyContentSignature],
+        buildKey: DocumentBuildKey
+    )? {
+        guard threadId != nil, !emails.isEmpty else { return nil }
+        let isDark = colorScheme == .dark
+        let badges: [ThreadHTMLBadge] = displayedThreadLabels.map { item in
+            let token = item.pillColor
+            return ThreadHTMLBadge(
+                name: item.mailbox.name,
+                backgroundHex: isDark ? token.background.dark.hexString : token.background.light.hexString,
+                textHex: isDark ? token.foreground.dark.hexString : token.foreground.light.hexString
+            )
+        }
+        let items = buildRenderItems()
+        let rewriter = ThreadProxyFactory.makeRewriter(environment: environment)
+        let input = ThreadDocumentRenderInput(
+            subject: threadSubject,
+            labels: badges,
+            unsubscribeBannerTitle: threadUnsubscribeBannerTitle,
+            isDarkMode: isDark,
+            isCompactWidth: isFullWidthCompact,
+            trackerBlockingEnabled: environment.settings.trackerBlockingEnabled,
+            imageProxyRewriter: rewriter,
+            messages: items
+        )
+        let signatures = Dictionary(
+            uniqueKeysWithValues: emails.map { email in
+                (
+                    email.id,
+                    BodyContentSignature(
+                        bodyFetched: email.bodyFetched,
+                        htmlLength: email.htmlBody?.utf8.count ?? 0,
+                        textLength: email.textBody?.utf8.count ?? 0
                     )
-                ) {
-                    guard autoScrolledThreadId != threadId,
-                          !userInteractedWithExpansion,
-                          initializedExpansionThreadId == threadId,
-                          !emails.isEmpty else {
-                        return
-                    }
-                    autoScrolledThreadId = threadId
+                )
+            }
+        )
+        return (input, signatures, documentBuildKey)
+    }
 
-                    guard let firstExpandedIndex = emails.firstIndex(where: { expandedEmailIds.contains($0.id) }),
-                          firstExpandedIndex > 0 else {
-                        return
-                    }
+    private func renderInitialThreadDocumentSynchronouslyIfSmall() {
+        guard renderedDocument == nil, emails.count <= 10 else { return }
+        let combinedBodyBytes = emails.reduce(0) { acc, email in
+            acc + (email.htmlBody?.utf8.count ?? 0) + (email.textBody?.utf8.count ?? 0)
+        }
+        guard combinedBodyBytes <= 64_000,
+              let prepared = makeDocumentRenderInput() else { return }
+        let doc = ThreadHTMLDocumentBuilder.render(prepared.input)
+        webViewRenderFailure = nil
+        renderedDocument = doc
+        renderedDocumentKey = prepared.buildKey
+        renderedBodySignatures = prepared.signatures
+    }
 
-                    // Position the immediately preceding collapsed row at the top (~52pt above the first
-                    // expanded message) so collapsed context peeks visibly above it.
-                    let anchorEmailId = emails[firstExpandedIndex - 1].id
-                    await Task.yield()
-                    try? await Task.sleep(for: .milliseconds(60))
-                    guard !Task.isCancelled, !userInteractedWithExpansion else { return }
-                    scrollProxy.scrollTo(anchorEmailId, anchor: .top)
-                }
+    private func rebuildThreadDocumentOffMainThread() async {
+        guard let prepared = makeDocumentRenderInput() else {
+            renderedDocument = nil
+            renderedDocumentKey = nil
+            renderedBodySignatures = [:]
+            return
+        }
+        if renderedDocument != nil, renderedDocumentKey == prepared.buildKey {
+            return
+        }
+
+        let input = prepared.input
+        let targetThreadId = prepared.buildKey.threadId
+        let doc = await Task.detached(priority: .userInitiated) {
+            ThreadHTMLDocumentBuilder.render(input)
+        }.value
+
+        guard !Task.isCancelled, self.threadId == targetThreadId else { return }
+        cancelAllInPlaceUpdates()
+        webViewRenderFailure = nil
+        renderedDocument = doc
+        renderedDocumentKey = prepared.buildKey
+        renderedBodySignatures = prepared.signatures
+
+        // Reconcile any email whose body hydrated while this full document rebuild was in flight.
+        for email in emails {
+            let currentSig = BodyContentSignature(
+                bodyFetched: email.bodyFetched,
+                htmlLength: email.htmlBody?.utf8.count ?? 0,
+                textLength: email.textBody?.utf8.count ?? 0
+            )
+            if let builtSig = prepared.signatures[email.id], builtSig != currentSig {
+                renderedBodySignatures[email.id] = currentSig
+                updateSingleMessageBodyInPlace(for: email)
             }
         }
     }
 
-    // MARK: - Thread Subject & Label Pills Header
+    private func cancelAllInPlaceUpdates() {
+        for task in inPlaceUpdateTasksByEmailId.values {
+            task.cancel()
+        }
+        inPlaceUpdateTasksByEmailId.removeAll()
+        inPlaceUpdateGenerationByEmailId.removeAll()
+    }
 
-    private var threadHeader: some View {
-        VStack(alignment: .leading, spacing: DesignMetrics.spacingSM) {
-            HStack(alignment: .top, spacing: DesignMetrics.spacingSM) {
-                Text(threadSubject)
-                    .font(Typography.messageSubject)
-                    .foregroundStyle(ThemePalette.textPrimary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityIdentifier("threadDetail.subject")
+    private static let maxWebContentTerminationRetries: Int = 2
 
-                if emails.count > 1 {
-                    UnreadCountBadgeView(
-                        count: emails.count,
-                        kind: .messageCount,
-                        accessibilityIdentifier: "threadDetail.messageCountBadge"
-                    )
-                    .padding(.top, 3)
+    private func handleWebContentTerminationRecovery() {
+        guard terminationRetryCount < Self.maxWebContentTerminationRetries else {
+            terminationRetryTask?.cancel()
+            terminationRetryTask = nil
+            webViewRenderFailure = "This conversation couldn’t be displayed because the renderer stopped repeatedly."
+            return
+        }
+        terminationRetryCount += 1
+        let delayMs = terminationRetryCount == 1 ? 250 : 750
+        let expectedThreadId = threadId
+        terminationRetryTask?.cancel()
+        terminationRetryTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            guard !Task.isCancelled, self.threadId == expectedThreadId else { return }
+            self.webViewReloadGeneration += 1
+        }
+    }
+
+    private func updateSingleMessageBodyInPlace(for email: EmailRecord) {
+        let isDark = colorScheme == .dark
+        let item = buildRenderItem(for: email, isDarkMode: isDark)
+        let priors = priorMessagesByEmailId[email.id] ?? []
+        let trackerBlocking = environment.settings.trackerBlockingEnabled
+        let rewriter = ThreadProxyFactory.makeRewriter(environment: environment)
+        let isForceLightCard = isDark && forceLightModeEmailIds.contains(email.id)
+        let showQuoted = quotedOpenEmailIds.contains(email.id)
+        let emailId = email.id
+        let expectedThreadId = threadId
+        let generation = (inPlaceUpdateGenerationByEmailId[emailId] ?? 0) + 1
+        inPlaceUpdateGenerationByEmailId[emailId] = generation
+        inPlaceUpdateTasksByEmailId[emailId]?.cancel()
+
+        inPlaceUpdateTasksByEmailId[emailId] = Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                ThreadHTMLDocumentBuilder.renderSingleMessageShadowBodies(
+                    item,
+                    priorMessages: priors,
+                    isDarkMode: isDark,
+                    trackerBlockingEnabled: trackerBlocking,
+                    imageProxyRewriter: rewriter
+                )
+            }.value
+
+            await MainActor.run {
+                guard !Task.isCancelled,
+                      self.threadId == expectedThreadId,
+                      self.inPlaceUpdateGenerationByEmailId[emailId] == generation else {
+                    return
                 }
+                self.inPlaceUpdateTasksByEmailId.removeValue(forKey: emailId)
+                var bannersInnerHTML: String? = nil
+                if let existing = renderedDocument {
+                    var updatedMeta = existing.messageMeta
+                    updatedMeta[emailId] = result.meta
+                    renderedDocument = RenderedThreadDocument(
+                        html: existing.html,
+                        actionNonce: existing.actionNonce,
+                        contentSecurityPolicy: existing.contentSecurityPolicy,
+                        messageMeta: updatedMeta
+                    )
+                    bannersInnerHTML = ThreadHTMLDocumentBuilder.renderBannersInnerHTML(
+                        emailId: emailId,
+                        actionNonce: existing.actionNonce,
+                        meta: result.meta,
+                        loadRemoteImages: item.loadRemoteImages,
+                        isDarkMode: isDark,
+                        forceLightMode: forceLightModeEmailIds.contains(emailId)
+                    )
+                }
+                webViewController.updateMessageBody(
+                    emailId: emailId,
+                    mainBodyShadowHTML: result.mainShadowHTML,
+                    quotedBodyShadowHTML: result.quotedShadowHTML,
+                    hasQuotedText: result.meta.hasQuotedText,
+                    showQuotedText: showQuoted,
+                    isForceLightCard: isForceLightCard,
+                    bannersInnerHTML: bannersInnerHTML
+                )
+            }
+        }
+    }
+
+    private func performInitialAutoScrollIfNeeded(for threadId: String) {
+        guard autoScrolledThreadId != threadId,
+              !userInteractedWithExpansion,
+              initializedExpansionThreadId == threadId,
+              !emails.isEmpty else {
+            return
+        }
+        autoScrolledThreadId = threadId
+
+        guard let firstExpandedIndex = emails.firstIndex(where: { expandedEmailIds.contains($0.id) }),
+              firstExpandedIndex > 0 else {
+            return
+        }
+        let anchorEmailId = emails[firstExpandedIndex - 1].id
+        webViewController.scrollToMessage(emailId: anchorEmailId, animated: false)
+    }
+
+    // MARK: - Web Action Dispatch & Native UIMenu
+
+    private func handleThreadWebAction(_ action: ThreadWebAction) {
+        switch action {
+        case .toggleMessage(let emailId):
+            guard let email = emails.first(where: { $0.id == emailId }) else { return }
+            toggleExpansion(for: email)
+
+        case .toggleQuote(let emailId):
+            let nextOpen = !quotedOpenEmailIds.contains(emailId)
+            if nextOpen {
+                quotedOpenEmailIds.insert(emailId)
+            } else {
+                quotedOpenEmailIds.remove(emailId)
+            }
+            webViewController.toggleQuoted(emailId: emailId, expanded: nextOpen)
+
+        case .toggleRecipients(let emailId):
+            let nextOpen = !recipientsOpenEmailIds.contains(emailId)
+            if nextOpen {
+                recipientsOpenEmailIds.insert(emailId)
+            } else {
+                recipientsOpenEmailIds.remove(emailId)
+            }
+            webViewController.toggleRecipients(emailId: emailId, expanded: nextOpen)
+
+        case .reply(let emailId):
+            guard let email = emails.first(where: { $0.id == emailId }) else { return }
+            router.presentCompose(.reply(emailId: email.id, threadId: email.threadId))
+
+        case .menu(let emailId):
+            presentFallbackMenu(for: emailId)
+
+        case .loadImages(let emailId):
+            guard let email = emails.first(where: { $0.id == emailId }) else { return }
+            let hadRemoteCSP = documentBuildKey.needsRemoteProxyCSP
+            loadRemoteImagesEmailIds.insert(emailId)
+            if hadRemoteCSP {
+                updateSingleMessageBodyInPlace(for: email)
+            }
+            // If CSP didn't allow proxy yet, changing `loadRemoteImagesEmailIds` flips
+            // `documentBuildKey.needsRemoteProxyCSP` and rebuilds the document with proxy img-src.
+
+        case .showTrackers(let emailId):
+            if let meta = renderedDocument?.messageMeta[emailId], meta.blockedTrackerCount > 0 {
+                trackerSheetInfo = TrackerSheetInfo(
+                    id: emailId,
+                    blockedCount: meta.blockedTrackerCount,
+                    blockedDomains: meta.blockedDomains
+                )
             }
 
-            if isThreadPinned || !displayedThreadLabels.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: DesignMetrics.spacingXS + 2) {
-                        if isThreadPinned {
-                            PinBadgeView(
-                                style: .pill(title: "Pinned"),
-                                accessibilityIdentifier: "threadDetail.pinnedBadge"
-                            )
-                        }
+        case .toggleLightMode(let emailId):
+            guard let email = emails.first(where: { $0.id == emailId }) else { return }
+            toggleLightMode(for: email)
 
-                        ForEach(displayedThreadLabels) { item in
-                            Button {
-                                activePickerSheet = .labels
-                            } label: {
-                                LabelPillView(
-                                    title: item.mailbox.name,
-                                    color: item.pillColor,
-                                    systemImage: item.isSystemMailbox ? item.systemImage : nil,
-                                    accessibilityIdentifier: "threadDetail.labelPill.\(item.mailbox.id)"
-                                )
-                            }
-                            .buttonStyle(.plain)
-                        }
+        case .attachment(let emailId, let blobId):
+            guard let email = emails.first(where: { $0.id == emailId }),
+                  let attachment = email.visibleAttachments.first(where: { $0.blobId == blobId }) else {
+                return
+            }
+            let displayName = attachment.name ?? "Attachment"
+            let localURL = environment.attachmentCache.url(forBlobId: attachment.blobId)
+            router.presentAttachment(
+                AttachmentPresentation(
+                    blobId: attachment.blobId,
+                    filename: displayName,
+                    mimeType: attachment.type,
+                    size: attachment.size,
+                    localURL: localURL
+                )
+            )
+
+        case .unsubscribe:
+            if let email = emails.last(where: {
+                !unsubscribedEmailIds.contains($0.id) && evaluateUnsubscribeDecision(for: $0) != .unavailable
+            }) {
+                triggerUnsubscribe(for: email)
+            }
+        }
+    }
+
+    private func toggleLightMode(for email: EmailRecord) {
+        if forceLightModeEmailIds.contains(email.id) {
+            forceLightModeEmailIds.remove(email.id)
+        } else {
+            forceLightModeEmailIds.insert(email.id)
+        }
+        updateSingleMessageBodyInPlace(for: email)
+    }
+
+    private func triggerUnsubscribe(for email: EmailRecord) {
+        let decision = evaluateUnsubscribeDecision(for: email)
+        guard decision != .unavailable else { return }
+        activeUnsubscribeEmailId = email.id
+        unsubscribeCoordinator.triggerUnsubscribe(decision: decision, router: router)
+    }
+
+    private func handleExternalLinkTap(_ url: URL) {
+        guard let scheme = url.scheme?.lowercased() else { return }
+
+        if scheme == "mailto" {
+            _ = router.handleURL(url)
+            return
+        }
+        if scheme == "tel" {
+            UIApplication.shared.open(url)
+            return
+        }
+        if scheme == "http" || scheme == "https" {
+            var mergedAnchorTexts: [String: [String]] = [:]
+            if let metas = renderedDocument?.messageMeta.values {
+                for meta in metas {
+                    for (key, texts) in meta.anchorTexts {
+                        mergedAnchorTexts[key, default: []].append(contentsOf: texts)
                     }
                 }
             }
+            if let warning = LinkPhishingInspector.inspect(url: url, anchorTextMap: mergedAnchorTexts) {
+                suspiciousLinkWarning = warning
+            } else {
+                UIApplication.shared.open(url)
+            }
         }
-        .padding(.bottom, DesignMetrics.spacingXS)
+    }
+
+    private func buildNativeMessageMenu(for emailId: String) -> UIMenu? {
+        guard let email = emails.first(where: { $0.id == emailId }) else { return nil }
+        let hasMultipleRecipients = (email.parsedTo.count + email.parsedCc.count) > 1
+        let unsubscribeDecision = evaluateUnsubscribeDecision(for: email)
+        let isUnsubscribed = unsubscribedEmailIds.contains(email.id)
+        let isForceLight = forceLightModeEmailIds.contains(email.id)
+
+        var replyGroup: [UIMenuElement] = [
+            UIAction(title: "Reply", image: UIImage(systemName: "arrowshape.turn.up.left")) { _ in
+                router.presentCompose(.reply(emailId: email.id, threadId: email.threadId))
+            }
+        ]
+        if hasMultipleRecipients {
+            replyGroup.append(
+                UIAction(title: "Reply All", image: UIImage(systemName: "arrowshape.turn.up.left.2")) { _ in
+                    router.presentCompose(.replyAll(emailId: email.id, threadId: email.threadId))
+                }
+            )
+        }
+        replyGroup.append(
+            UIAction(title: "Forward", image: UIImage(systemName: "arrowshape.turn.up.right")) { _ in
+                router.presentCompose(.forward(emailId: email.id, threadId: email.threadId))
+            }
+        )
+
+        var statusGroup: [UIMenuElement] = [
+            UIAction(
+                title: isThreadPinned ? "Unpin" : "Pin",
+                image: UIImage(systemName: isThreadPinned ? "pin.slash" : "pin")
+            ) { _ in
+                performTogglePin()
+            },
+            UIAction(
+                title: isThreadUnread ? "Mark Read" : "Mark Unread",
+                image: UIImage(systemName: isThreadUnread ? "envelope.open" : "envelope.badge")
+            ) { _ in
+                if isThreadUnread {
+                    performMarkRead()
+                } else {
+                    performMarkUnread()
+                }
+            },
+        ]
+
+        if colorScheme == .dark {
+            statusGroup.append(
+                UIAction(
+                    title: isForceLight ? "Use Dark Mode" : "View in Light Mode",
+                    image: UIImage(systemName: isForceLight ? "moon" : "sun.max")
+                ) { _ in
+                    toggleLightMode(for: email)
+                }
+            )
+        }
+
+        if unsubscribeDecision != .unavailable {
+            let unsubAction = UIAction(
+                title: isUnsubscribed ? "Unsubscribed" : "Unsubscribe",
+                image: UIImage(systemName: isUnsubscribed ? "checkmark.circle" : "bell.slash"),
+                attributes: isUnsubscribed ? [.disabled] : []
+            ) { _ in
+                triggerUnsubscribe(for: email)
+            }
+            statusGroup.append(unsubAction)
+        }
+
+        let destructiveGroup: [UIMenuElement] = [
+            UIAction(
+                title: isPermanentDeleteContext ? "Delete Forever" : "Delete",
+                image: UIImage(systemName: "trash"),
+                attributes: .destructive
+            ) { _ in
+                if environment.settings.confirmBeforeDelete || isPermanentDeleteContext {
+                    showDeleteConfirmation = true
+                } else {
+                    performDelete()
+                }
+            }
+        ]
+
+        return UIMenu(children: [
+            UIMenu(options: .displayInline, children: replyGroup),
+            UIMenu(options: .displayInline, children: statusGroup),
+            UIMenu(options: .displayInline, children: destructiveGroup),
+        ])
+    }
+
+    private func presentFallbackMenu(for emailId: String) {
+        guard let email = emails.first(where: { $0.id == emailId }) else { return }
+        let hasMultipleRecipients = (email.parsedTo.count + email.parsedCc.count) > 1
+        let unsubscribeDecision = evaluateUnsubscribeDecision(for: email)
+        let isUnsubscribed = unsubscribedEmailIds.contains(email.id)
+        let isForceLight = forceLightModeEmailIds.contains(email.id)
+
+        var actions: [UIAlertAction] = [
+            UIAlertAction(title: "Reply", style: .default) { _ in
+                router.presentCompose(.reply(emailId: email.id, threadId: email.threadId))
+            }
+        ]
+        if hasMultipleRecipients {
+            actions.append(
+                UIAlertAction(title: "Reply All", style: .default) { _ in
+                    router.presentCompose(.replyAll(emailId: email.id, threadId: email.threadId))
+                }
+            )
+        }
+        actions.append(
+            UIAlertAction(title: "Forward", style: .default) { _ in
+                router.presentCompose(.forward(emailId: email.id, threadId: email.threadId))
+            }
+        )
+        actions.append(
+            UIAlertAction(title: isThreadPinned ? "Unpin" : "Pin", style: .default) { _ in
+                performTogglePin()
+            }
+        )
+        actions.append(
+            UIAlertAction(title: isThreadUnread ? "Mark Read" : "Mark Unread", style: .default) { _ in
+                if isThreadUnread { performMarkRead() } else { performMarkUnread() }
+            }
+        )
+        if colorScheme == .dark {
+            actions.append(
+                UIAlertAction(title: isForceLight ? "Use Dark Mode" : "View in Light Mode", style: .default) { _ in
+                    toggleLightMode(for: email)
+                }
+            )
+        }
+        if unsubscribeDecision != .unavailable && !isUnsubscribed {
+            actions.append(
+                UIAlertAction(title: "Unsubscribe", style: .default) { _ in
+                    triggerUnsubscribe(for: email)
+                }
+            )
+        }
+        actions.append(
+            UIAlertAction(
+                title: isPermanentDeleteContext ? "Delete Forever" : "Delete",
+                style: .destructive
+            ) { _ in
+                if environment.settings.confirmBeforeDelete || isPermanentDeleteContext {
+                    showDeleteConfirmation = true
+                } else {
+                    performDelete()
+                }
+            }
+        )
+
+        webViewController.presentFallbackActionSheet(for: emailId, title: email.senderDisplayName, actions: actions)
     }
 
     // MARK: - Bottom Fastmail Action Toolbar
@@ -526,12 +1155,20 @@ public struct ThreadDetailView: View {
                 let allExpanded = expandedEmailIds.count >= emails.count
                 Button {
                     userInteractedWithExpansion = true
-                    withAnimation(.snappy(duration: 0.28, extraBounce: 0)) {
-                        if allExpanded, let last = emails.last {
-                            expandedEmailIds = [last.id]
-                        } else {
-                            expandedEmailIds = Set(emails.map(\.id))
-                            triggerMissingBodyFetches(for: emails)
+                    let targetIds: Set<String>
+                    if allExpanded, let last = emails.last {
+                        targetIds = [last.id]
+                    } else {
+                        targetIds = Set(emails.map(\.id))
+                        triggerMissingBodyFetches(for: emails)
+                    }
+                    let previousIds = expandedEmailIds
+                    expandedEmailIds = targetIds
+                    for email in emails {
+                        let wasExpanded = previousIds.contains(email.id)
+                        let isNowExpanded = targetIds.contains(email.id)
+                        if wasExpanded != isNowExpanded {
+                            webViewController.toggleMessageExpanded(emailId: email.id, expanded: isNowExpanded)
                         }
                     }
                 } label: {
@@ -592,25 +1229,44 @@ public struct ThreadDetailView: View {
             emails = []
             mailboxes = []
             expandedEmailIds = []
+            quotedOpenEmailIds = []
+            recipientsOpenEmailIds = []
+            loadRemoteImagesEmailIds = []
             initializedExpansionThreadId = nil
             autoScrolledThreadId = nil
-            postBodyAutoScrolledThreadId = nil
             userInteractedWithExpansion = false
             autoMarkedReadThreadId = nil
             forceLightModeEmailIds = []
+            renderedDocument = nil
+            renderedDocumentKey = nil
+            renderedBodySignatures = [:]
+            terminationRetryCount = 0
+            terminationRetryTask?.cancel()
+            terminationRetryTask = nil
+            cancelAllInPlaceUpdates()
             hasLoadedOnce = false
             return
         }
 
         if initializedExpansionThreadId != threadId {
             expandedEmailIds = []
+            quotedOpenEmailIds = []
+            recipientsOpenEmailIds = []
+            loadRemoteImagesEmailIds = []
             initializedExpansionThreadId = nil
             autoScrolledThreadId = nil
-            postBodyAutoScrolledThreadId = nil
             userInteractedWithExpansion = false
             autoMarkedReadThreadId = nil
             fetchingBodyIds = []
             forceLightModeEmailIds = []
+            renderedDocument = nil
+            renderedDocumentKey = nil
+            renderedBodySignatures = [:]
+            terminationRetryCount = 0
+            terminationRetryTask?.cancel()
+            terminationRetryTask = nil
+            cancelAllInPlaceUpdates()
+            webViewRenderFailure = nil
             hasLoadedOnce = false
         }
 
@@ -714,6 +1370,25 @@ public struct ThreadDetailView: View {
 
         // 3. Kick off non-blocking background body fetch for any message with `bodyFetched == false`.
         triggerMissingBodyFetches(for: loadedEmails)
+
+        // 4. Synchronously render small threads on Frame 0 so WKWebView starts parsing & painting
+        // during the NavigationStack push transition (eliminating the post-push blank gap).
+        if renderedDocument == nil {
+            renderInitialThreadDocumentSynchronouslyIfSmall()
+        } else {
+            // Hydrate any newly fetched bodies in-place without reloading the entire thread WebView.
+            for email in loadedEmails {
+                let sig = BodyContentSignature(
+                    bodyFetched: email.bodyFetched,
+                    htmlLength: email.htmlBody?.utf8.count ?? 0,
+                    textLength: email.textBody?.utf8.count ?? 0
+                )
+                if let previousSig = renderedBodySignatures[email.id], previousSig != sig {
+                    renderedBodySignatures[email.id] = sig
+                    updateSingleMessageBodyInPlace(for: email)
+                }
+            }
+        }
     }
 
     private func triggerMissingBodyFetches(for loadedEmails: [EmailRecord]) {
@@ -745,16 +1420,16 @@ public struct ThreadDetailView: View {
 
     private func toggleExpansion(for email: EmailRecord) {
         userInteractedWithExpansion = true
-        withAnimation(.snappy(duration: 0.28, extraBounce: 0)) {
-            if expandedEmailIds.contains(email.id) {
-                if emails.count > 1 {
-                    expandedEmailIds.remove(email.id)
-                }
-            } else {
-                expandedEmailIds.insert(email.id)
-                if !email.bodyFetched {
-                    triggerMissingBodyFetches(for: [email])
-                }
+        if expandedEmailIds.contains(email.id) {
+            if emails.count > 1 {
+                expandedEmailIds.remove(email.id)
+                webViewController.toggleMessageExpanded(emailId: email.id, expanded: false)
+            }
+        } else {
+            expandedEmailIds.insert(email.id)
+            webViewController.toggleMessageExpanded(emailId: email.id, expanded: true)
+            if !email.bodyFetched {
+                triggerMissingBodyFetches(for: [email])
             }
         }
     }
@@ -968,5 +1643,27 @@ public struct ThreadDetailView: View {
             }
         }
         _ = try? await engine.flushOutbox()
+    }
+}
+
+private struct OptionalUnsubscribeAlertsModifier: ViewModifier {
+    let coordinator: MessageUnsubscribeCoordinator
+    let email: EmailRecord?
+    let decision: UnsubscribeDecision
+    let onMarkUnsubscribed: (String) -> Void
+
+    func body(content: Content) -> some View {
+        if let email {
+            content.messageUnsubscribeAlerts(
+                coordinator: coordinator,
+                email: email,
+                decision: decision,
+                onMarkUnsubscribed: {
+                    onMarkUnsubscribed(email.id)
+                }
+            )
+        } else {
+            content
+        }
     }
 }

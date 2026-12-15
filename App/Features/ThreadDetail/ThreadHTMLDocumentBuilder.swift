@@ -1,0 +1,1086 @@
+import DesignSystem
+import Foundation
+import HTMLRendering
+import Security
+
+// MARK: - Typed Thread Chrome Actions (`fastermail-action://`)
+
+/// Typed user interaction intercepted from `fastermail-action://` links inside the single-WebView thread document.
+enum ThreadWebAction: Sendable, Equatable {
+    case toggleMessage(emailId: String)
+    case toggleQuote(emailId: String)
+    case toggleRecipients(emailId: String)
+    case reply(emailId: String)
+    case menu(emailId: String)
+    case loadImages(emailId: String)
+    case showTrackers(emailId: String)
+    case toggleLightMode(emailId: String)
+    case attachment(emailId: String, blobId: String)
+    case unsubscribe
+}
+
+// MARK: - Render Input & Output Models
+
+struct ThreadHTMLBadge: Sendable, Equatable {
+    let name: String
+    let backgroundHex: String
+    let textHex: String
+}
+
+struct ThreadAttachmentItem: Sendable, Equatable {
+    let blobId: String
+    let filename: String
+    let byteCount: Int64
+    let mimeType: String
+    let isDownloaded: Bool
+}
+
+struct ThreadMessageRenderItem: Sendable, Equatable {
+    let emailId: String
+    let senderName: String
+    let senderEmail: String
+    let senderInitials: String
+    let avatarBackgroundHex: String
+    let avatarTextHex: String
+    let recipientSummary: String
+    let toDisplay: String?
+    let ccDisplay: String?
+    let fullDateDisplay: String
+    let compactTimestamp: String
+    let collapsedSnippet: String
+    let isUnread: Bool
+    let isPinned: Bool
+    let isExpanded: Bool
+    let canCollapse: Bool
+    let isLoadingBody: Bool
+    let bodyFetched: Bool
+    let forceLightMode: Bool
+    let showQuotedText: Bool
+    let loadRemoteImages: Bool
+    let htmlBody: String?
+    let textBody: String?
+    let preview: String
+    let subject: String
+    let hasReplyHeader: Bool
+    let attachments: [ThreadAttachmentItem]
+    var isRecipientsOpen: Bool = false
+}
+
+struct ThreadDocumentRenderInput: Sendable, Equatable {
+    let subject: String
+    let labels: [ThreadHTMLBadge]
+    let unsubscribeBannerTitle: String?
+    let isDarkMode: Bool
+    let isCompactWidth: Bool
+    let trackerBlockingEnabled: Bool
+    let imageProxyRewriter: ImageProxyRewriter?
+    let messages: [ThreadMessageRenderItem]
+}
+
+struct RenderedThreadMessageMeta: Sendable, Equatable {
+    let emailId: String
+    let hasQuotedText: Bool
+    let hasRemoteImages: Bool
+    let blockedTrackerCount: Int
+    let blockedDomains: [String]
+    let supportsNativeDarkMode: Bool
+    let anchorTexts: [String: [String]]
+}
+
+struct RenderedThreadDocument: Sendable, Equatable {
+    let html: String
+    let actionNonce: String
+    let contentSecurityPolicy: String
+    let messageMeta: [String: RenderedThreadMessageMeta]
+}
+
+// MARK: - Single-WebView Thread HTML Document Builder
+
+/// Builds a single self-contained, zero-JS HTML document representing an entire email thread
+/// for Fastermail's Single-WebView Thread Architecture (`allowsContentJavaScript = false`).
+///
+/// Key properties:
+/// - Strict `<meta http-equiv="Content-Security-Policy">` as the very first element in `<head>`.
+/// - Every email body is sanitized via ``EmailBodyDocumentBuilder/renderForShadowDOM(_:)`` and isolated
+///   inside Declarative Shadow DOM (`<template shadowrootmode="open">`) so email `<style>` rules never
+///   leak into sibling messages or Fastermail chrome.
+/// - All expand/collapse transitions (messages, quoted text, recipient details) run on pure CSS
+///   `grid-template-rows: 0fr -> 1fr` animations toggled via synchronous `.defaultClient` JS helpers.
+/// - Interactive chrome uses `fastermail-action://` links intercepted in `WKNavigationDelegate`.
+enum ThreadHTMLDocumentBuilder {
+    static let actionScheme = "fastermail-action"
+
+    // MARK: - Document Rendering
+
+    static func render(_ input: ThreadDocumentRenderInput) -> RenderedThreadDocument {
+        let actionNonce = generateActionNonce()
+        let allowRemoteProxy = input.imageProxyRewriter != nil
+            && input.messages.contains(where: { $0.loadRemoteImages })
+        let sanitizer = HTMLSanitizer(
+            proxyBaseURL: allowRemoteProxy ? input.imageProxyRewriter?.proxyBaseURL : nil
+        )
+        let cspMetaTag = sanitizer.cspMetaTag
+
+        var priorMessages: [PriorThreadMessage] = []
+        priorMessages.reserveCapacity(input.messages.count)
+        var messageMeta: [String: RenderedThreadMessageMeta] = [:]
+        messageMeta.reserveCapacity(input.messages.count)
+        var messageSections: [String] = []
+        messageSections.reserveCapacity(input.messages.count)
+
+        for item in input.messages {
+            let (mainShadow, quotedShadow, meta) = renderSingleMessageShadowBodies(
+                item,
+                priorMessages: priorMessages,
+                isDarkMode: input.isDarkMode,
+                trackerBlockingEnabled: input.trackerBlockingEnabled,
+                imageProxyRewriter: input.imageProxyRewriter
+            )
+            messageMeta[item.emailId] = meta
+            messageSections.append(
+                renderMessageSectionHTML(
+                    item: item,
+                    mainShadowHTML: mainShadow,
+                    quotedShadowHTML: quotedShadow,
+                    meta: meta,
+                    actionNonce: actionNonce,
+                    isDarkMode: input.isDarkMode
+                )
+            )
+            priorMessages.append(
+                PriorThreadMessage(
+                    id: item.emailId,
+                    textBody: item.textBody,
+                    htmlBody: item.htmlBody,
+                    senderEmail: item.senderEmail,
+                    subject: item.subject
+                )
+            )
+        }
+
+        let headerHTML = renderThreadHeaderHTML(
+            subject: input.subject,
+            labels: input.labels,
+            unsubscribeBannerTitle: input.unsubscribeBannerTitle,
+            actionNonce: actionNonce
+        )
+        let chromeCSS = buildThreadChromeCSS(isDarkMode: input.isDarkMode, isCompactWidth: input.isCompactWidth)
+        let colorScheme = input.isDarkMode ? "dark" : "light"
+        let rootClass = input.isCompactWidth ? "fm-thread fm-compact" : "fm-thread fm-regular"
+
+        let html = """
+        <!DOCTYPE html>
+        <html>
+        <head>\(cspMetaTag)<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"><meta name="color-scheme" content="\(colorScheme)"><style id="fastermail-thread-chrome">\(chromeCSS)</style></head>
+        <body>
+          <main class="\(rootClass)">
+            \(headerHTML)
+            <div class="fm-messages">
+              \(messageSections.joined(separator: "\n"))
+            </div>
+          </main>
+        </body>
+        </html>
+        """
+
+        return RenderedThreadDocument(
+            html: html,
+            actionNonce: actionNonce,
+            contentSecurityPolicy: sanitizer.contentSecurityPolicy,
+            messageMeta: messageMeta
+        )
+    }
+
+    /// Renders a single message's Shadow DOM main & quoted bodies plus metadata (for both initial build
+    /// and live in-place body updates via `updateMessageBodyJS`).
+    static func renderSingleMessageShadowBodies(
+        _ item: ThreadMessageRenderItem,
+        priorMessages: [PriorThreadMessage],
+        isDarkMode: Bool,
+        trackerBlockingEnabled: Bool,
+        imageProxyRewriter: ImageProxyRewriter?
+    ) -> (mainShadowHTML: String, quotedShadowHTML: String?, meta: RenderedThreadMessageMeta) {
+        let renderInput = EmailRenderInput(
+            htmlBody: item.htmlBody,
+            textBody: item.textBody,
+            preview: item.preview,
+            subject: item.subject,
+            senderEmail: item.senderEmail,
+            hasReplyHeader: item.hasReplyHeader,
+            priorMessages: priorMessages,
+            isDarkMode: isDarkMode,
+            forceLightMode: item.forceLightMode,
+            showQuotedText: false,
+            trackerBlockingEnabled: trackerBlockingEnabled,
+            loadRemoteImages: item.loadRemoteImages,
+            imageProxyRewriter: imageProxyRewriter
+        )
+        let shadow = EmailBodyDocumentBuilder.renderForShadowDOM(renderInput)
+        let meta = RenderedThreadMessageMeta(
+            emailId: item.emailId,
+            hasQuotedText: shadow.hasQuotedText,
+            hasRemoteImages: shadow.hasRemoteImages,
+            blockedTrackerCount: shadow.blockedTrackerCount,
+            blockedDomains: shadow.blockedDomains,
+            supportsNativeDarkMode: shadow.supportsNativeDarkMode,
+            anchorTexts: shadow.anchorTexts
+        )
+        return (shadow.mainShadowHTML, shadow.quotedShadowHTML, meta)
+    }
+
+    // MARK: - Action URL Parsing (Per-Render Nonce Validated)
+
+    /// Parses a `fastermail-action://<nonce>/<verb>/<id>[/<extra>]` URL, rejecting any URL
+    /// whose host does not match the current rendered document's cryptographic `expectedNonce`.
+    static func parseActionURL(_ url: URL, expectedNonce: String) -> ThreadWebAction? {
+        guard !expectedNonce.isEmpty,
+              url.scheme?.lowercased() == actionScheme,
+              let host = url.host,
+              host.lowercased() == expectedNonce.lowercased(),
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+
+        // Split `percentEncodedPath` on `/` and decode each segment exactly once (no double-decoding).
+        let segments = components.percentEncodedPath
+            .split(separator: "/", omittingEmptySubsequences: true)
+            .map { String($0).removingPercentEncoding ?? String($0) }
+        guard let verb = segments.first?.lowercased() else { return nil }
+        let args = Array(segments.dropFirst())
+
+        switch verb {
+        case "toggle-message":
+            guard let id = args.first, !id.isEmpty else { return nil }
+            return .toggleMessage(emailId: id)
+        case "toggle-quote":
+            guard let id = args.first, !id.isEmpty else { return nil }
+            return .toggleQuote(emailId: id)
+        case "toggle-recipients":
+            guard let id = args.first, !id.isEmpty else { return nil }
+            return .toggleRecipients(emailId: id)
+        case "reply":
+            guard let id = args.first, !id.isEmpty else { return nil }
+            return .reply(emailId: id)
+        case "menu":
+            guard let id = args.first, !id.isEmpty else { return nil }
+            return .menu(emailId: id)
+        case "load-images":
+            guard let id = args.first, !id.isEmpty else { return nil }
+            return .loadImages(emailId: id)
+        case "show-trackers":
+            guard let id = args.first, !id.isEmpty else { return nil }
+            return .showTrackers(emailId: id)
+        case "toggle-light-mode":
+            guard let id = args.first, !id.isEmpty else { return nil }
+            return .toggleLightMode(emailId: id)
+        case "attachment":
+            guard args.count >= 2, !args[0].isEmpty, !args[1].isEmpty else { return nil }
+            return .attachment(emailId: args[0], blobId: args[1])
+        case "unsubscribe":
+            return .unsubscribe
+        default:
+            return nil
+        }
+    }
+
+    // MARK: - Synchronous `.defaultClient` JS Helpers
+
+    static func toggleMessageExpandedJS(emailId: String, expanded: Bool) -> String {
+        let idLit = jsStringLiteral(emailId)
+        let flag = expanded ? "true" : "false"
+        return """
+        (function() {
+          var el = document.querySelector('[data-fm-email-id="' + CSS.escape(\(idLit)) + '"]');
+          if (!el) return false;
+          el.classList.toggle('is-expanded', \(flag));
+          return true;
+        })();
+        """
+    }
+
+    static func toggleQuotedJS(emailId: String, expanded: Bool) -> String {
+        let idLit = jsStringLiteral(emailId)
+        let flag = expanded ? "true" : "false"
+        return """
+        (function() {
+          var el = document.querySelector('[data-fm-email-id="' + CSS.escape(\(idLit)) + '"]');
+          if (!el) return false;
+          el.classList.toggle('is-quoted-open', \(flag));
+          return true;
+        })();
+        """
+    }
+
+    static func toggleRecipientsJS(emailId: String, expanded: Bool) -> String {
+        let idLit = jsStringLiteral(emailId)
+        let flag = expanded ? "true" : "false"
+        return """
+        (function() {
+          var el = document.querySelector('[data-fm-email-id="' + CSS.escape(\(idLit)) + '"]');
+          if (!el) return false;
+          el.classList.toggle('is-recipients-open', \(flag));
+          return true;
+        })();
+        """
+    }
+
+    /// Renders the inner HTML for `.fm-banners` (remote-images banner, tracker pill, force-light pill)
+    /// for both initial document builds and in-place `updateMessageBodyJS` refreshes.
+    static func renderBannersInnerHTML(
+        emailId: String,
+        actionNonce: String,
+        meta: RenderedThreadMessageMeta,
+        loadRemoteImages: Bool,
+        isDarkMode: Bool,
+        forceLightMode: Bool
+    ) -> String {
+        let encodedId = encodeActionSegment(emailId)
+        var banners: [String] = []
+        if meta.hasRemoteImages && !loadRemoteImages {
+            banners.append("""
+            <div class="fm-banner">
+              <span>Remote images blocked</span>
+              <a class="fm-banner-action" href="\(actionScheme)://\(actionNonce)/load-images/\(encodedId)">Load images</a>
+            </div>
+            """)
+        }
+        var pills: [String] = []
+        if meta.blockedTrackerCount > 0 {
+            let label = meta.blockedTrackerCount == 1 ? "1 tracker blocked" : "\(meta.blockedTrackerCount) trackers blocked"
+            pills.append("<a class=\"fm-status-pill\" href=\"\(actionScheme)://\(actionNonce)/show-trackers/\(encodedId)\">\(Self.shieldIconSVG)<span>\(escapeHTML(label))</span></a>")
+        }
+        if isDarkMode && forceLightMode {
+            pills.append("<a class=\"fm-status-pill\" href=\"\(actionScheme)://\(actionNonce)/toggle-light-mode/\(encodedId)\">\(Self.sunIconSVG)<span>Light mode · Switch to dark</span></a>")
+        }
+        if !pills.isEmpty {
+            banners.append("<div class=\"fm-status-pills\">\(pills.joined(separator: ""))</div>")
+        }
+        return banners.joined(separator: "")
+    }
+
+    static func updateMessageBodyJS(
+        emailId: String,
+        mainBodyShadowHTML: String,
+        quotedBodyShadowHTML: String?,
+        hasQuotedText: Bool,
+        showQuotedText: Bool,
+        isForceLightCard: Bool,
+        bannersInnerHTML: String? = nil
+    ) -> String {
+        let idLit = jsStringLiteral(emailId)
+        let mainLit = jsStringLiteral(mainBodyShadowHTML)
+        let quotedLit = jsStringLiteral(quotedBodyShadowHTML ?? "")
+        let hasQuoteFlag = (hasQuotedText && quotedBodyShadowHTML != nil) ? "true" : "false"
+        let openQuoteFlag = showQuotedText ? "true" : "false"
+        let forceLightFlag = isForceLightCard ? "true" : "false"
+        let updateBannersSnippet: String
+        if let bannersInnerHTML {
+            let bannersLit = jsStringLiteral(bannersInnerHTML)
+            updateBannersSnippet = """
+            var bannersEl = el.querySelector('.fm-banners');
+            if (bannersEl) { bannersEl.innerHTML = \(bannersLit); }
+            """
+        } else {
+            updateBannersSnippet = ""
+        }
+        return """
+        (function() {
+          var el = document.querySelector('[data-fm-email-id="' + CSS.escape(\(idLit)) + '"]');
+          if (!el) return false;
+          var mainHost = el.querySelector('.fm-body-host-main');
+          if (mainHost) {
+            var sr = mainHost.shadowRoot || mainHost.attachShadow({ mode: 'open' });
+            sr.innerHTML = \(mainLit);
+          }
+          var card = el.querySelector('.fm-body-surface');
+          if (card) {
+            card.classList.toggle('is-force-light', \(forceLightFlag));
+          }
+          var quoteHost = el.querySelector('.fm-body-host-quote');
+          if (quoteHost) {
+            var qsr = quoteHost.shadowRoot || quoteHost.attachShadow({ mode: 'open' });
+            qsr.innerHTML = \(quotedLit);
+          }
+          \(updateBannersSnippet)
+          el.classList.toggle('has-quoted-text', \(hasQuoteFlag));
+          el.classList.toggle('is-quoted-open', \(openQuoteFlag));
+          var loader = el.querySelector('.fm-body-loading');
+          if (loader) loader.style.display = 'none';
+          return true;
+        })();
+        """
+    }
+
+    /// Returns `[x, y, width, height]` in WebView viewport coordinates for anchoring a native `UIMenu`.
+    static func menuButtonRectJS(emailId: String) -> String {
+        let idLit = jsStringLiteral(emailId)
+        return """
+        (function() {
+          var btn = document.querySelector('[data-fm-menu-id="' + CSS.escape(\(idLit)) + '"]');
+          if (!btn) return null;
+          var r = btn.getBoundingClientRect();
+          return [r.left, r.top, r.width, r.height];
+        })();
+        """
+    }
+
+    /// Scrolls the specified message into view cleanly.
+    static func scrollToMessageJS(emailId: String, animated: Bool = false) -> String {
+        let idLit = jsStringLiteral(emailId)
+        let behavior = animated ? "smooth" : "auto"
+        return """
+        (function() {
+          var el = document.querySelector('[data-fm-email-id="' + CSS.escape(\(idLit)) + '"]');
+          if (!el) return false;
+          el.scrollIntoView({ behavior: '\(behavior)', block: 'start' });
+          return true;
+        })();
+        """
+    }
+
+    // MARK: - Private HTML Builders
+
+    private static func renderThreadHeaderHTML(
+        subject: String,
+        labels: [ThreadHTMLBadge],
+        unsubscribeBannerTitle: String?,
+        actionNonce: String
+    ) -> String {
+        let displaySubject = subject.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "(No subject)"
+            : subject
+        var labelsHTML = ""
+        if !labels.isEmpty {
+            let pills: String = labels.map { badge -> String in
+                "<span class=\"fm-label-pill\" style=\"background:\(escapeAttr(badge.backgroundHex));color:\(escapeAttr(badge.textHex));\">\(escapeHTML(badge.name))</span>"
+            }.joined(separator: "")
+            labelsHTML = "<div class=\"fm-labels\">\(pills)</div>"
+        }
+        var unsubHTML = ""
+        if let title = unsubscribeBannerTitle, !title.isEmpty {
+            unsubHTML = """
+            <div class="fm-unsub-banner">
+              <span class="fm-unsub-text">\(escapeHTML(title))</span>
+              <a class="fm-unsub-btn" href="\(actionScheme)://\(actionNonce)/unsubscribe">Unsubscribe</a>
+            </div>
+            """
+        }
+        return """
+        <header class="fm-thread-header">
+          <h1 class="fm-subject">\(escapeHTML(displaySubject))</h1>
+          \(labelsHTML)
+          \(unsubHTML)
+        </header>
+        """
+    }
+
+    private static func renderMessageSectionHTML(
+        item: ThreadMessageRenderItem,
+        mainShadowHTML: String,
+        quotedShadowHTML: String?,
+        meta: RenderedThreadMessageMeta,
+        actionNonce: String,
+        isDarkMode: Bool
+    ) -> String {
+        let encodedId = encodeActionSegment(item.emailId)
+        let escapedId = escapeAttr(item.emailId)
+
+        var classes = ["fm-msg"]
+        if item.isExpanded { classes.append("is-expanded") }
+        if item.isUnread { classes.append("is-unread") }
+        if meta.hasQuotedText { classes.append("has-quoted-text") }
+        if item.showQuotedText { classes.append("is-quoted-open") }
+        if item.isRecipientsOpen { classes.append("is-recipients-open") }
+
+        let avatarStyle = "background:\(escapeAttr(item.avatarBackgroundHex));color:\(escapeAttr(item.avatarTextHex));"
+        let pinChip = item.isPinned ? "<span class=\"fm-pin-dot\" aria-label=\"Pinned\">\(Self.pinIconSVG)</span>" : ""
+        let attIcon = item.attachments.isEmpty ? "" : "<span class=\"fm-att-dot\" aria-label=\"Has attachments\">\(Self.paperclipIconSVG)</span>"
+
+        // Collapsed single-line header row
+        let collapsedHeader = """
+        <div class="fm-collapsed-header">
+          <a class="fm-collapsed-link" href="\(actionScheme)://\(actionNonce)/toggle-message/\(encodedId)">
+            <span class="fm-avatar fm-avatar-sm" style="\(avatarStyle)">\(escapeHTML(item.senderInitials))</span>
+            <span class="fm-collapsed-main">
+              <span class="fm-collapsed-top">
+                <span class="fm-sender">\(escapeHTML(item.senderName))</span>
+                \(pinChip)\(attIcon)
+                <span class="fm-time">\(escapeHTML(item.compactTimestamp))</span>
+              </span>
+              <span class="fm-snippet">\(escapeHTML(item.collapsedSnippet))</span>
+            </span>
+          </a>
+        </div>
+        """
+
+        // Expanded header + collapsible recipients drawer
+        let senderToggleOpen = item.canCollapse
+            ? "<a class=\"fm-expanded-toggle\" href=\"\(actionScheme)://\(actionNonce)/toggle-message/\(encodedId)\">"
+            : "<div class=\"fm-expanded-toggle\">"
+        let senderToggleClose = item.canCollapse ? "</a>" : "</div>"
+
+        let recipientLineText = item.recipientSummary.isEmpty ? item.senderEmail : item.recipientSummary
+
+        var detailRows: [String] = []
+        detailRows.append("<div class=\"fm-detail-row\"><span class=\"fm-detail-k\">From</span><span class=\"fm-detail-v\">\(escapeHTML(item.senderName)) &lt;\(escapeHTML(item.senderEmail))&gt;</span></div>")
+        if let to = item.toDisplay, !to.isEmpty {
+            detailRows.append("<div class=\"fm-detail-row\"><span class=\"fm-detail-k\">To</span><span class=\"fm-detail-v\">\(escapeHTML(to))</span></div>")
+        }
+        if let cc = item.ccDisplay, !cc.isEmpty {
+            detailRows.append("<div class=\"fm-detail-row\"><span class=\"fm-detail-k\">Cc</span><span class=\"fm-detail-v\">\(escapeHTML(cc))</span></div>")
+        }
+        detailRows.append("<div class=\"fm-detail-row\"><span class=\"fm-detail-k\">Date</span><span class=\"fm-detail-v\">\(escapeHTML(item.fullDateDisplay))</span></div>")
+
+        let expandedHeader = """
+        <div class="fm-expanded-header">
+          <div class="fm-expanded-row">
+            \(senderToggleOpen)
+              <span class="fm-avatar fm-avatar-md" style="\(avatarStyle)">\(escapeHTML(item.senderInitials))</span>
+              <span class="fm-expanded-meta">
+                <span class="fm-expanded-top">
+                  <span class="fm-sender">\(escapeHTML(item.senderName))</span>
+                  \(pinChip)
+                </span>
+                <span class="fm-recipient-line">\(escapeHTML(recipientLineText))</span>
+              </span>
+            \(senderToggleClose)
+            <div class="fm-header-actions">
+              <span class="fm-time">\(escapeHTML(item.compactTimestamp))</span>
+              <a class="fm-icon-btn" href="\(actionScheme)://\(actionNonce)/reply/\(encodedId)" aria-label="Reply">\(Self.replyIconSVG)</a>
+              <a class="fm-icon-btn fm-menu-btn" data-fm-menu-id="\(escapedId)" href="\(actionScheme)://\(actionNonce)/menu/\(encodedId)" aria-label="More actions">\(Self.ellipsisIconSVG)</a>
+            </div>
+          </div>
+          <div class="fm-details-trigger-row">
+            <a class="fm-details-btn" href="\(actionScheme)://\(actionNonce)/toggle-recipients/\(encodedId)">
+              <span class="fm-details-show">Details ▾</span>
+              <span class="fm-details-hide">Hide ▴</span>
+            </a>
+          </div>
+          <div class="fm-recipients-wrap">
+            <div class="fm-recipients-inner">
+              <div class="fm-recipients-box">
+                \(detailRows.joined(separator: "\n"))
+              </div>
+            </div>
+          </div>
+        </div>
+        """
+
+        // Status banners container (always present so `updateMessageBodyJS` can refresh in place)
+        let bannersInner = renderBannersInnerHTML(
+            emailId: item.emailId,
+            actionNonce: actionNonce,
+            meta: meta,
+            loadRemoteImages: item.loadRemoteImages,
+            isDarkMode: isDarkMode,
+            forceLightMode: item.forceLightMode
+        )
+        let bannersHTML = "<div class=\"fm-banners\">\(bannersInner)</div>"
+
+        // Loading indicator when body is still fetching from server
+        let loadingHTML = (!item.bodyFetched && item.isLoadingBody)
+            ? "<div class=\"fm-body-loading\">Loading full message…</div>"
+            : ""
+
+        // Body surface (Declarative Shadow DOM for main body + inline collapsible quoted body)
+        let forceLightClass = (isDarkMode && item.forceLightMode) ? " is-force-light" : ""
+        let quoteTemplateInner = quotedShadowHTML ?? ""
+        let quotedBlockHTML = """
+        <div class="fm-quote-section">
+          <div class="fm-quote-wrap">
+            <div class="fm-quote-inner">
+              <div class="fm-body-host fm-body-host-quote"><template shadowrootmode="open">\(quoteTemplateInner)</template></div>
+            </div>
+          </div>
+          <a class="fm-quote-btn" href="\(actionScheme)://\(actionNonce)/toggle-quote/\(encodedId)" aria-label="Toggle quoted text">
+            <span class="fm-quote-dots">•••</span>
+            <span class="fm-quote-hide">Hide quoted</span>
+          </a>
+        </div>
+        """
+
+        // Attachment chips
+        var attachmentsHTML = ""
+        if !item.attachments.isEmpty {
+            let countLabel = item.attachments.count == 1 ? "1 ATTACHMENT" : "\(item.attachments.count) ATTACHMENTS"
+            let chips: String = item.attachments.map { att -> String in
+                let encodedBlob = encodeActionSegment(att.blobId)
+                let sizeText = formatBytes(att.byteCount)
+                let check = att.isDownloaded ? " ✓" : ""
+                return """
+                <a class="fm-att-chip" href="\(actionScheme)://\(actionNonce)/attachment/\(encodedId)/\(encodedBlob)">
+                  <span class="fm-att-name">\(escapeHTML(att.filename))</span>
+                  <span class="fm-att-size">\(escapeHTML(sizeText))\(check)</span>
+                </a>
+                """
+            }.joined(separator: "")
+            attachmentsHTML = """
+            <div class="fm-attachments">
+              <div class="fm-att-header">\(countLabel)</div>
+              <div class="fm-att-strip">\(chips)</div>
+            </div>
+            """
+        }
+
+        return """
+        <section class="\(classes.joined(separator: " "))" data-fm-email-id="\(escapedId)">
+          \(collapsedHeader)
+          \(expandedHeader)
+          <div class="fm-body-wrap">
+            <div class="fm-body-inner">
+              <div class="fm-divider"></div>
+              \(bannersHTML)
+              \(loadingHTML)
+              <div class="fm-body-surface\(forceLightClass)">
+                <div class="fm-body-host fm-body-host-main"><template shadowrootmode="open">\(mainShadowHTML)</template></div>
+              </div>
+              \(quotedBlockHTML)
+              \(attachmentsHTML)
+            </div>
+          </div>
+        </section>
+        """
+    }
+
+    // MARK: - Thread Chrome CSS
+
+    private static func buildThreadChromeCSS(isDarkMode: Bool, isCompactWidth: Bool) -> String {
+        let bgPrimary = isDarkMode ? ThemePalette.Tokens.backgroundPrimary.dark.hexString : ThemePalette.Tokens.backgroundPrimary.light.hexString
+        let bgSecondary = isDarkMode ? ThemePalette.Tokens.backgroundSecondary.dark.hexString : ThemePalette.Tokens.backgroundSecondary.light.hexString
+        let bgElevated = isDarkMode ? ThemePalette.Tokens.backgroundElevated.dark.hexString : ThemePalette.Tokens.backgroundElevated.light.hexString
+        let textPrimary = isDarkMode ? ThemePalette.Tokens.textPrimary.dark.hexString : ThemePalette.Tokens.textPrimary.light.hexString
+        let textSecondary = isDarkMode ? ThemePalette.Tokens.textSecondary.dark.hexString : ThemePalette.Tokens.textSecondary.light.hexString
+        let textTertiary = isDarkMode ? ThemePalette.Tokens.textTertiary.dark.hexString : ThemePalette.Tokens.textTertiary.light.hexString
+        let accent = isDarkMode ? ThemePalette.Tokens.accent.dark.hexString : ThemePalette.Tokens.accent.light.hexString
+        let borderSubtle = isDarkMode ? ThemePalette.Tokens.borderSubtle.dark.hexString : ThemePalette.Tokens.borderSubtle.light.hexString
+        let separator = isDarkMode ? ThemePalette.Tokens.separator.dark.hexString : ThemePalette.Tokens.separator.light.hexString
+        let pinHighlight = isDarkMode ? ThemePalette.Tokens.pinHighlight.dark.hexString : ThemePalette.Tokens.pinHighlight.light.hexString
+
+        let cardLayoutCSS = isCompactWidth
+            ? """
+            .fm-messages { display: flex; flex-direction: column; gap: 8px; }
+            .fm-msg {
+              background: \(bgElevated);
+              border-top: 0.5px solid \(borderSubtle);
+              border-bottom: 0.5px solid \(borderSubtle);
+              border-radius: 0;
+              margin: 0;
+            }
+            """
+            : """
+            .fm-messages { display: flex; flex-direction: column; gap: 12px; padding: 0 16px; }
+            .fm-msg {
+              background: \(bgElevated);
+              border: 0.5px solid \(borderSubtle);
+              border-radius: 12px;
+              overflow: hidden;
+            }
+            """
+
+        return """
+        *, *::before, *::after { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+        html, body {
+          margin: 0;
+          padding: 0;
+          background: \(bgPrimary);
+          color: \(textPrimary);
+          font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+          font-size: 15px;
+          line-height: 1.45;
+          -webkit-text-size-adjust: 100%;
+        }
+        a { color: inherit; text-decoration: none; }
+        .fm-thread { padding-bottom: 32px; }
+        .fm-thread-header { padding: 14px 16px 12px; }
+        .fm-subject {
+          margin: 0;
+          font-size: 20px;
+          font-weight: 700;
+          line-height: 1.28;
+          color: \(textPrimary);
+          word-wrap: break-word;
+        }
+        .fm-labels { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+        .fm-label-pill {
+          font-size: 12px;
+          font-weight: 600;
+          padding: 2px 8px;
+          border-radius: 6px;
+          line-height: 1.4;
+        }
+        .fm-unsub-banner {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+          margin-top: 10px;
+          padding: 8px 12px;
+          border-radius: 10px;
+          background: \(bgSecondary);
+          border: 0.5px solid \(borderSubtle);
+          font-size: 13px;
+          color: \(textSecondary);
+        }
+        .fm-unsub-btn {
+          font-weight: 600;
+          color: \(accent);
+          white-space: nowrap;
+        }
+        \(cardLayoutCSS)
+        .fm-msg.is-unread {
+          border-top-color: \(accent);
+        }
+
+        /* Collapsed Header */
+        .fm-collapsed-header { display: block; }
+        .fm-msg.is-expanded .fm-collapsed-header { display: none; }
+        .fm-collapsed-link {
+          display: flex;
+          align-items: center;
+          gap: 10px;
+          padding: 12px 16px;
+          min-height: 58px;
+        }
+        .fm-collapsed-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+        .fm-collapsed-top { display: flex; align-items: center; gap: 6px; }
+        .fm-sender {
+          font-size: 15px;
+          font-weight: 600;
+          color: \(textPrimary);
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+        .fm-msg.is-unread .fm-sender { font-weight: 700; }
+        .fm-time {
+          margin-left: auto;
+          font-size: 12px;
+          color: \(textTertiary);
+          white-space: nowrap;
+          flex-shrink: 0;
+        }
+        .fm-snippet {
+          font-size: 13px;
+          color: \(textSecondary);
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+        .fm-pin-dot { color: \(pinHighlight); display: inline-flex; align-items: center; flex-shrink: 0; }
+        .fm-att-dot { color: \(textTertiary); display: inline-flex; align-items: center; flex-shrink: 0; }
+        .fm-status-pill {
+          display: inline-flex;
+          align-items: center;
+          gap: 5px;
+          font-size: 12px;
+          font-weight: 600;
+          color: \(textSecondary);
+          background: \(bgSecondary);
+          border: 0.5px solid \(borderSubtle);
+          border-radius: 999px;
+          padding: 4px 10px;
+        }
+
+        /* Avatars (unified size across collapsed and expanded states) */
+        .fm-avatar {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          width: 36px;
+          height: 36px;
+          border-radius: 50%;
+          font-size: 13px;
+          font-weight: 700;
+          flex-shrink: 0;
+          letter-spacing: -0.02em;
+        }
+        .fm-avatar-sm, .fm-avatar-md { width: 36px; height: 36px; font-size: 13px; }
+
+        /* Expanded Header */
+        .fm-expanded-header { display: none; padding: 12px 16px 8px; }
+        .fm-msg.is-expanded .fm-expanded-header { display: block; }
+        .fm-expanded-row { display: flex; align-items: center; gap: 10px; }
+        .fm-expanded-toggle {
+          display: flex;
+          align-items: center;
+          gap: 10px;
+          flex: 1;
+          min-width: 0;
+        }
+        .fm-expanded-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+        .fm-expanded-top { display: flex; align-items: center; gap: 5px; }
+        .fm-recipient-line {
+          font-size: 13px;
+          color: \(textSecondary);
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+        .fm-header-actions {
+          display: flex;
+          align-items: center;
+          gap: 4px;
+          flex-shrink: 0;
+        }
+        .fm-icon-btn {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          min-width: 34px;
+          min-height: 34px;
+          border-radius: 17px;
+          color: \(textSecondary);
+          font-size: 15px;
+          font-weight: 600;
+          letter-spacing: 0.5px;
+        }
+        .fm-details-trigger-row { padding-left: 46px; margin-top: 2px; }
+        .fm-details-btn {
+          display: inline-block;
+          font-size: 12px;
+          font-weight: 600;
+          color: \(accent);
+          padding: 2px 0;
+        }
+        .fm-details-hide { display: none; }
+        .fm-msg.is-recipients-open .fm-details-show { display: none; }
+        .fm-msg.is-recipients-open .fm-details-hide { display: inline; }
+
+        /* Recipients Drawer (pure CSS grid transition) */
+        .fm-recipients-wrap {
+          display: grid;
+          grid-template-rows: 0fr;
+          transition: grid-template-rows 0.22s cubic-bezier(0.2, 0.9, 0.3, 1);
+        }
+        .fm-msg.is-recipients-open .fm-recipients-wrap { grid-template-rows: 1fr; }
+        .fm-recipients-inner { overflow: hidden; min-height: 0; }
+        .fm-recipients-box {
+          margin-top: 8px;
+          padding: 10px 12px;
+          border-radius: 10px;
+          background: \(bgSecondary);
+          font-size: 13px;
+          display: flex;
+          flex-direction: column;
+          gap: 4px;
+        }
+        .fm-detail-row { display: flex; gap: 8px; }
+        .fm-detail-k { color: \(textTertiary); min-width: 40px; flex-shrink: 0; }
+        .fm-detail-v { color: \(textPrimary); word-break: break-word; }
+
+        /* Collapsible Message Body (pure CSS grid transition — 60/120fps, zero height jump) */
+        .fm-body-wrap {
+          display: grid;
+          grid-template-rows: 0fr;
+          opacity: 0;
+          visibility: hidden;
+          transition: grid-template-rows 0.28s cubic-bezier(0.2, 0.9, 0.3, 1), opacity 0.2s ease, visibility 0s linear 0.28s;
+        }
+        .fm-msg.is-expanded .fm-body-wrap {
+          grid-template-rows: 1fr;
+          opacity: 1;
+          visibility: visible;
+          transition: grid-template-rows 0.28s cubic-bezier(0.2, 0.9, 0.3, 1), opacity 0.2s ease, visibility 0s linear 0s;
+        }
+        .fm-body-inner { overflow: hidden; min-height: 0; }
+        .fm-divider {
+          height: 0.5px;
+          background: \(separator);
+          margin: 4px 16px 12px;
+        }
+        .fm-banners { padding: 0 16px 10px; display: flex; flex-direction: column; gap: 8px; }
+        .fm-banners:empty { display: none; padding: 0; }
+        .fm-banner {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          padding: 8px 12px;
+          border-radius: 8px;
+          background: \(bgSecondary);
+          border: 0.5px solid \(borderSubtle);
+          font-size: 13px;
+          color: \(textSecondary);
+        }
+        .fm-banner-action { color: \(accent); font-weight: 600; }
+        .fm-status-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+        .fm-body-loading {
+          padding: 0 16px 10px;
+          font-size: 13px;
+          color: \(textTertiary);
+        }
+        .fm-body-surface {
+          padding: 0 16px 14px;
+          contain: layout paint;
+          isolation: isolate;
+          position: relative;
+        }
+        .fm-body-surface.is-force-light {
+          margin: 0 16px 14px;
+          padding: 12px;
+          border-radius: 10px;
+          background: #ffffff;
+          border: 0.5px solid \(borderSubtle);
+        }
+        .fm-body-host {
+          display: block;
+          width: 100%;
+          overflow-x: auto;
+          -webkit-overflow-scrolling: touch;
+        }
+
+        /* Inline Collapsible Quoted Text (pure CSS grid transition + 36pt/44pt pill) */
+        .fm-quote-section { display: none; padding: 0 16px 14px; }
+        .fm-msg.has-quoted-text .fm-quote-section { display: block; }
+        .fm-quote-wrap {
+          display: grid;
+          grid-template-rows: 0fr;
+          opacity: 0;
+          transition: grid-template-rows 0.28s cubic-bezier(0.2, 0.9, 0.3, 1), opacity 0.2s ease;
+        }
+        .fm-msg.is-quoted-open .fm-quote-wrap {
+          grid-template-rows: 1fr;
+          opacity: 1;
+          margin-bottom: 10px;
+        }
+        .fm-quote-inner {
+          overflow: hidden;
+          min-height: 0;
+          contain: layout paint;
+          isolation: isolate;
+          position: relative;
+        }
+        .fm-quote-btn {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          gap: 6px;
+          min-width: 56px;
+          min-height: 36px;
+          padding: 0 16px;
+          border-radius: 999px;
+          background: \(bgSecondary);
+          border: 0.5px solid \(borderSubtle);
+          color: \(textSecondary);
+          font-size: 13px;
+          font-weight: 600;
+          margin: 4px 0;
+        }
+        .fm-quote-dots { letter-spacing: 1px; font-size: 14px; }
+        .fm-quote-hide { display: none; }
+        .fm-msg.is-quoted-open .fm-quote-hide { display: inline; }
+
+        /* Attachments Strip */
+        .fm-attachments { padding: 4px 16px 16px; }
+        .fm-att-header {
+          font-size: 11px;
+          font-weight: 700;
+          letter-spacing: 0.04em;
+          color: \(textTertiary);
+          margin-bottom: 8px;
+        }
+        .fm-att-strip {
+          display: flex;
+          flex-wrap: nowrap;
+          overflow-x: auto;
+          gap: 8px;
+          -webkit-overflow-scrolling: touch;
+        }
+        .fm-att-chip {
+          display: inline-flex;
+          flex-direction: column;
+          gap: 2px;
+          padding: 8px 12px;
+          border-radius: 10px;
+          background: \(bgSecondary);
+          border: 0.5px solid \(borderSubtle);
+          max-width: 220px;
+          flex-shrink: 0;
+        }
+        .fm-att-name {
+          font-size: 13px;
+          font-weight: 600;
+          color: \(textPrimary);
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+        .fm-att-size { font-size: 11px; color: \(textTertiary); }
+        """
+    }
+
+    // MARK: - Monochrome Inline SVG Icons (trusted thread chrome only)
+
+    private static let replyIconSVG = """
+    <svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 5L3 10l5 5"/><path d="M3 10h8.5a5.5 5.5 0 0 1 5.5 5.5V16"/></svg>
+    """
+
+    private static let ellipsisIconSVG = """
+    <svg width="17" height="17" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><circle cx="4.5" cy="10" r="1.5"/><circle cx="10" cy="10" r="1.5"/><circle cx="15.5" cy="10" r="1.5"/></svg>
+    """
+
+    private static let pinIconSVG = """
+    <svg width="12" height="12" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M10 2.5l2.3 4.7 5.2.7-3.8 3.7.9 5.2-4.6-2.4-4.6 2.4.9-5.2L2.5 7.9l5.2-.7L10 2.5z"/></svg>
+    """
+
+    private static let paperclipIconSVG = """
+    <svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.5 6.5l-6.3 6.3a2.2 2.2 0 1 1-3.1-3.1l7.1-7.1a3.6 3.6 0 1 1 5.1 5.1l-7.1 7.1a5 5 0 0 1-7.1-7.1l6.4-6.4"/></svg>
+    """
+
+    private static let shieldIconSVG = """
+    <svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 2.5l6 2.5v4.5c0 4-2.6 6.8-6 8-3.4-1.2-6-4-6-8V5l6-2.5z"/></svg>
+    """
+
+    private static let sunIconSVG = """
+    <svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="3.5"/><path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4"/></svg>
+    """
+
+    // MARK: - Escaping & Formatting Helpers
+
+    private static func generateActionNonce() -> String {
+        var bytes = [UInt8](repeating: 0, count: 16)
+        if SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess {
+            return bytes.map { String(format: "%02x", $0) }.joined()
+        }
+        return String(format: "%016llx%016llx", UInt64.random(in: 0...UInt64.max), UInt64.random(in: 0...UInt64.max))
+    }
+
+    private static func encodeActionSegment(_ raw: String) -> String {
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/?#%")
+        return raw.addingPercentEncoding(withAllowedCharacters: allowed) ?? raw
+    }
+
+    private static func escapeHTML(_ raw: String) -> String {
+        raw
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+    }
+
+    private static func escapeAttr(_ raw: String) -> String {
+        escapeHTML(raw)
+            .replacingOccurrences(of: "\"", with: "&quot;")
+            .replacingOccurrences(of: "'", with: "&#39;")
+    }
+
+    static func jsStringLiteral(_ raw: String) -> String {
+        if let data = try? JSONSerialization.data(withJSONObject: [raw], options: []),
+           let jsonArray = String(data: data, encoding: .utf8),
+           jsonArray.count >= 2 {
+            // Strip surrounding `[` and `]` to obtain a valid JSON/JS double-quoted string literal.
+            return String(jsonArray.dropFirst().dropLast())
+        }
+        let escaped = raw
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: "\\n")
+            .replacingOccurrences(of: "\r", with: "\\r")
+        return "\"\(escaped)\""
+    }
+
+    private static func formatBytes(_ bytes: Int64) -> String {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        return formatter.string(fromByteCount: max(0, bytes))
+    }
+}

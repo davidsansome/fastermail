@@ -940,6 +940,63 @@ struct DarkModeStylerTests {
         #expect(lower.contains("color: #f0f3f6"))
         #expect(lower.contains("table, td, th {\n  color: inherit;\n}"))
     }
+
+    @Test("Extracts Shadow DOM fragments safely without </template> breakout and strips fastermail-action:// in untrusted HTML")
+    func extractsShadowDOMFragmentSafelyAndBlocksActionSpoofing() {
+        let pipeline = HTMLRenderingPipeline()
+        let malicious = """
+        <html><head><style>.x { color: #222; }</style></head>
+        <body>
+          <p>Hello</p>
+          <a href="fastermail-action://menu/em-1">Spoofed Action</a>
+          <a href="fasterm&#9;ail-action://nonce/menu/em-1">Obfuscated Action</a>
+          <map name="m"><area href="fastermail-action://nonce/reply/em-1" alt="area"></map>
+          <svg><a href="fastermail-action://nonce/unsubscribe" xlink:href="fastermail-action://nonce/unsubscribe">svg</a></svg>
+          <form action="fastermail-action://nonce/unsubscribe"><button>Go</button></form>
+          </template><a href="fastermail-action://unsubscribe">Breakout</a>
+          </tem</template>plate><p>Reassembly attempt</p>
+        </body><p>Trailing after body</p></html>
+        """
+        let rendered = pipeline.render(malicious, options: HTMLRenderOptions(isDarkMode: true))
+        let shadow = HTMLRenderingPipeline.extractShadowRootFragment(
+            from: rendered.html,
+            isDarkMode: true,
+            forceLightMode: false
+        )
+        let lower = shadow.lowercased()
+        #expect(!lower.contains("fastermail-action:"))
+        #expect(!lower.contains("fasterm&#9;ail-action:"))
+        #expect(!lower.contains("</template"))
+        #expect(lower.contains(":host, .fm-email-root"))
+        #expect(lower.contains("<div class=\"fm-email-root\""))
+        #expect(lower.contains("<p>hello</p>"))
+        #expect(lower.contains("<p>trailing after body</p>"))
+
+        // Verify author `body { ... }` rules and `<body bgcolor=... text=...>` map cleanly onto `.fm-email-root`.
+        let styledBody = """
+        <html><head><style>body { padding: 8px; font-family: Georgia; }</style></head>
+        <body bgcolor="#f4f4f4" text="#222222"><p>Styled newsletter</p></body></html>
+        """
+        let styledRendered = pipeline.render(styledBody, options: HTMLRenderOptions(isDarkMode: false))
+        let styledShadow = HTMLRenderingPipeline.extractShadowRootFragment(
+            from: styledRendered.html,
+            isDarkMode: false,
+            forceLightMode: false
+        ).lowercased()
+        #expect(styledShadow.contains(".fm-email-root { padding: 8px; font-family: georgia; }"))
+        #expect(styledShadow.contains("background-color: #f4f4f4"))
+        #expect(styledShadow.contains("color: #222222"))
+
+        // Verify QuotedTextCollapser also returns the extracted quotedHTML / quotedPlainText slice.
+        let replyHTML = """
+        <div>Sounds good!</div><div class="gmail_quote"><div>On Mon, Alice wrote:</div><blockquote>Prior message</blockquote></div>
+        """
+        let collapsed = QuotedTextCollapser.collapseHTML(replyHTML, hasReplyHeader: true)
+        #expect(collapsed.hasQuotedText == true)
+        #expect(collapsed.quotedHTML?.contains("Prior message") == true)
+        #expect(collapsed.collapsedHTML?.contains("Sounds good!") == true)
+        #expect(collapsed.collapsedHTML?.contains("Prior message") == false)
+    }
 }
 
 // MARK: - 7. WebViewPool Tests
