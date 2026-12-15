@@ -215,43 +215,8 @@ public struct ThreadDetailView: View {
         let emailCount: Int
     }
 
-    /// Groups consecutive collapsed messages into unified zero-gap stacked containers,
-    /// while keeping each expanded message as a standalone card with stable identity.
-    private enum ThreadRenderBlock: Identifiable {
-        case collapsedRun([EmailRecord])
-        case expanded(EmailRecord)
-
-        var id: String {
-            switch self {
-            case .collapsedRun(let run):
-                return "collapsed-\(run.first?.id ?? "")"
-            case .expanded(let email):
-                return "expanded-\(email.id)"
-            }
-        }
-    }
-
-    private var threadRenderBlocks: [ThreadRenderBlock] {
-        var blocks: [ThreadRenderBlock] = []
-        var pendingCollapsed: [EmailRecord] = []
-
-        for email in emails {
-            if expandedEmailIds.contains(email.id) {
-                if !pendingCollapsed.isEmpty {
-                    blocks.append(.collapsedRun(pendingCollapsed))
-                    pendingCollapsed.removeAll(keepingCapacity: true)
-                }
-                blocks.append(.expanded(email))
-            } else {
-                pendingCollapsed.append(email)
-            }
-        }
-
-        if !pendingCollapsed.isEmpty {
-            blocks.append(.collapsedRun(pendingCollapsed))
-        }
-
-        return blocks
+    private var isFullWidthCompact: Bool {
+        horizontalSizeClass == .compact
     }
 
     // MARK: - Thread Content
@@ -281,75 +246,87 @@ public struct ThreadDetailView: View {
         } else {
             ScrollViewReader { scrollProxy in
                 ScrollView {
-                    VStack(alignment: .leading, spacing: DesignMetrics.spacingMD) {
+                    VStack(alignment: .leading, spacing: 0) {
                         threadHeader
+                            .padding(.horizontal, DesignMetrics.spacingLG)
+                            .padding(.bottom, DesignMetrics.spacingMD)
 
-                        ForEach(threadRenderBlocks) { block in
-                            switch block {
-                            case .collapsedRun(let collapsedEmails):
-                                CollapsedMessageStackView(emails: collapsedEmails) { email in
+                        ForEach(Array(emails.enumerated()), id: \.element.id) { index, email in
+                            let isExpanded = expandedEmailIds.contains(email.id)
+                            let prevCollapsed = index > 0 && !expandedEmailIds.contains(emails[index - 1].id)
+                            let nextCollapsed = index < emails.count - 1 && !expandedEmailIds.contains(emails[index + 1].id)
+                            let connectsToPrevious = !isExpanded && prevCollapsed
+                            let connectsToNext = !isExpanded && nextCollapsed
+                            let priorMessages = priorMessagesByEmailId[email.id] ?? []
+
+                            MessageCardView(
+                                email: email,
+                                priorMessages: priorMessages,
+                                hasReplyHeader: !priorMessages.isEmpty,
+                                canCollapse: emails.count > 1,
+                                isExpanded: isExpanded,
+                                isFullWidth: isFullWidthCompact,
+                                connectsToPreviousCollapsed: connectsToPrevious,
+                                connectsToNextCollapsed: connectsToNext,
+                                isLoadingBody: fetchingBodyIds.contains(email.id),
+                                isUnsubscribed: unsubscribedEmailIds.contains(email.id),
+                                forceLightMode: forceLightModeEmailIds.contains(email.id),
+                                onToggleExpand: {
                                     toggleExpansion(for: email)
-                                }
-                            case .expanded(let email):
-                                let priorMessages = priorMessagesByEmailId[email.id] ?? []
-                                MessageCardView(
-                                    email: email,
-                                    priorMessages: priorMessages,
-                                    hasReplyHeader: !priorMessages.isEmpty,
-                                    canCollapse: emails.count > 1,
-                                    isExpanded: true,
-                                    isLoadingBody: fetchingBodyIds.contains(email.id),
-                                    isUnsubscribed: unsubscribedEmailIds.contains(email.id),
-                                    forceLightMode: forceLightModeEmailIds.contains(email.id),
-                                    onToggleExpand: {
-                                        toggleExpansion(for: email)
-                                    },
-                                    onToggleLightMode: {
-                                        withAnimation(.easeInOut(duration: 0.2)) {
-                                            if forceLightModeEmailIds.contains(email.id) {
-                                                forceLightModeEmailIds.remove(email.id)
-                                            } else {
-                                                forceLightModeEmailIds.insert(email.id)
-                                            }
-                                        }
-                                    },
-                                    onMarkUnsubscribed: {
-                                        unsubscribedEmailIds.insert(email.id)
-                                    },
-                                    onReply: {
-                                        router.presentCompose(.reply(emailId: email.id, threadId: email.threadId))
-                                    },
-                                    onReplyAll: {
-                                        router.presentCompose(.replyAll(emailId: email.id, threadId: email.threadId))
-                                    },
-                                    onForward: {
-                                        router.presentCompose(.forward(emailId: email.id, threadId: email.threadId))
-                                    },
-                                    onSuspiciousLink: { warning in
-                                        suspiciousLinkWarning = warning
-                                    },
-                                    onInitialBodyMeasured: {
-                                        guard postBodyAutoScrolledThreadId != threadId,
-                                              !userInteractedWithExpansion,
-                                              initializedExpansionThreadId == threadId,
-                                              let firstExpandedIndex = emails.firstIndex(where: { expandedEmailIds.contains($0.id) }),
-                                              firstExpandedIndex > 0,
-                                              emails[firstExpandedIndex].id == email.id else {
-                                            return
-                                        }
-                                        postBodyAutoScrolledThreadId = threadId
-                                        let anchorEmailId = emails[firstExpandedIndex - 1].id
-                                        Task { @MainActor in
-                                            await Task.yield()
-                                            scrollProxy.scrollTo(anchorEmailId, anchor: .top)
+                                },
+                                onToggleLightMode: {
+                                    withAnimation(.easeInOut(duration: 0.2)) {
+                                        if forceLightModeEmailIds.contains(email.id) {
+                                            forceLightModeEmailIds.remove(email.id)
+                                        } else {
+                                            forceLightModeEmailIds.insert(email.id)
                                         }
                                     }
-                                )
-                                .id(email.id)
-                            }
+                                },
+                                onMarkUnsubscribed: {
+                                    unsubscribedEmailIds.insert(email.id)
+                                },
+                                onReply: {
+                                    router.presentCompose(.reply(emailId: email.id, threadId: email.threadId))
+                                },
+                                onReplyAll: {
+                                    router.presentCompose(.replyAll(emailId: email.id, threadId: email.threadId))
+                                },
+                                onForward: {
+                                    router.presentCompose(.forward(emailId: email.id, threadId: email.threadId))
+                                },
+                                onSuspiciousLink: { warning in
+                                    suspiciousLinkWarning = warning
+                                },
+                                onInitialBodyMeasured: {
+                                    guard postBodyAutoScrolledThreadId != threadId,
+                                          !userInteractedWithExpansion,
+                                          initializedExpansionThreadId == threadId,
+                                          let firstExpandedIndex = emails.firstIndex(where: { expandedEmailIds.contains($0.id) }),
+                                          firstExpandedIndex > 0,
+                                          emails[firstExpandedIndex].id == email.id else {
+                                        return
+                                    }
+                                    postBodyAutoScrolledThreadId = threadId
+                                    let anchorEmailId = emails[firstExpandedIndex - 1].id
+                                    Task { @MainActor in
+                                        await Task.yield()
+                                        scrollProxy.scrollTo(anchorEmailId, anchor: .top)
+                                    }
+                                }
+                            )
+                            .padding(
+                                .top,
+                                index == 0
+                                    ? 0
+                                    : (connectsToPrevious
+                                        ? (isFullWidthCompact ? 0 : -DesignMetrics.hairlineWidth)
+                                        : DesignMetrics.spacingMD)
+                            )
+                            .padding(.horizontal, isFullWidthCompact ? 0 : DesignMetrics.spacingLG)
+                            .id(email.id)
                         }
                     }
-                    .padding(.horizontal, DesignMetrics.spacingLG)
                     .padding(.top, DesignMetrics.spacingMD)
                     .padding(.bottom, DesignMetrics.spacingXL)
                 }
@@ -549,7 +526,7 @@ public struct ThreadDetailView: View {
                 let allExpanded = expandedEmailIds.count >= emails.count
                 Button {
                     userInteractedWithExpansion = true
-                    withAnimation(.easeInOut(duration: 0.2)) {
+                    withAnimation(.snappy(duration: 0.28, extraBounce: 0)) {
                         if allExpanded, let last = emails.last {
                             expandedEmailIds = [last.id]
                         } else {
@@ -768,7 +745,7 @@ public struct ThreadDetailView: View {
 
     private func toggleExpansion(for email: EmailRecord) {
         userInteractedWithExpansion = true
-        withAnimation(.easeInOut(duration: 0.22)) {
+        withAnimation(.snappy(duration: 0.28, extraBounce: 0)) {
             if expandedEmailIds.contains(email.id) {
                 if emails.count > 1 {
                     expandedEmailIds.remove(email.id)

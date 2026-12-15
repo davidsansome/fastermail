@@ -15,6 +15,9 @@ struct MessageCardView: View {
     let hasReplyHeader: Bool
     let canCollapse: Bool
     let isExpanded: Bool
+    let isFullWidth: Bool
+    let connectsToPreviousCollapsed: Bool
+    let connectsToNextCollapsed: Bool
     let isLoadingBody: Bool
     let isUnsubscribed: Bool
     let forceLightMode: Bool
@@ -32,7 +35,9 @@ struct MessageCardView: View {
     @State private var showTrackerPopover = false
     @State private var unsubscribeCoordinator = MessageUnsubscribeCoordinator()
     @State private var renderedPayload: RenderedMessagePayload?
-    @State private var webViewHeight: CGFloat = 88
+    @State private var webViewHeight: CGFloat = 0
+    @State private var lastMeasuredWebViewHeight: CGFloat?
+    @State private var hasMeasuredCurrentWebView = false
     @State private var didReportInitialBodyMeasure = false
     @State private var renderFailureMessage: String?
     @State private var webViewReloadGeneration: Int = 0
@@ -108,39 +113,108 @@ struct MessageCardView: View {
         )
     }
 
+    private var cardBorderColor: Color {
+        email.isUnread ? ThemePalette.accent.opacity(0.35) : ThemePalette.borderSubtle
+    }
+
+    private var cardShape: UnevenRoundedRectangle {
+        if isFullWidth {
+            return UnevenRoundedRectangle(
+                topLeadingRadius: 0,
+                bottomLeadingRadius: 0,
+                bottomTrailingRadius: 0,
+                topTrailingRadius: 0,
+                style: .continuous
+            )
+        }
+        let topRadius: CGFloat = connectsToPreviousCollapsed ? 0 : DesignMetrics.radiusMD
+        let bottomRadius: CGFloat = connectsToNextCollapsed ? 0 : DesignMetrics.radiusMD
+        return UnevenRoundedRectangle(
+            topLeadingRadius: topRadius,
+            bottomLeadingRadius: bottomRadius,
+            bottomTrailingRadius: bottomRadius,
+            topTrailingRadius: topRadius,
+            style: .continuous
+        )
+    }
+
+    private var resolvedWebViewHeight: CGFloat {
+        if webViewHeight > 0 {
+            return webViewHeight
+        }
+        return lastMeasuredWebViewHeight ?? 88
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if isExpanded {
-                expandedContent
+                expandedHeader
+                    .padding(.top, DesignMetrics.spacingMD)
+                    .transition(.identity)
             } else {
                 collapsedRow
+                    .transition(.identity)
+            }
+
+            if isExpanded {
+                expandedBodyContainer
+                    .transition(.opacity)
             }
         }
         .background(
-            RoundedRectangle(cornerRadius: DesignMetrics.radiusMD, style: .continuous)
+            cardShape
                 .fill(ThemePalette.backgroundElevated)
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: DesignMetrics.radiusMD, style: .continuous)
-                .strokeBorder(
-                    email.isUnread ? ThemePalette.accent.opacity(0.35) : ThemePalette.borderSubtle,
-                    lineWidth: DesignMetrics.hairlineWidth
-                )
-        )
-        .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.radiusMD, style: .continuous))
+        .overlay {
+            if isFullWidth {
+                VStack(spacing: 0) {
+                    Rectangle()
+                        .fill(connectsToPreviousCollapsed ? ThemePalette.separator : cardBorderColor)
+                        .frame(height: DesignMetrics.hairlineWidth)
+                    Spacer(minLength: 0)
+                    if !connectsToNextCollapsed {
+                        Rectangle()
+                            .fill(cardBorderColor)
+                            .frame(height: DesignMetrics.hairlineWidth)
+                    }
+                }
+                .allowsHitTesting(false)
+            } else {
+                cardShape
+                    .strokeBorder(cardBorderColor, lineWidth: DesignMetrics.hairlineWidth)
+                    .allowsHitTesting(false)
+            }
+        }
+        .clipShape(cardShape)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("threadDetail.message.\(email.id)")
         .task(id: isExpanded ? renderKey : nil) {
             guard isExpanded else { return }
             await renderBodyOffMainThread()
         }
+        .onChange(of: renderKey) { _, _ in
+            lastMeasuredWebViewHeight = nil
+        }
+        .onChange(of: isExpanded) { _, expanded in
+            if !expanded {
+                hasMeasuredCurrentWebView = false
+                webViewHeight = 0
+            }
+        }
         .onChange(of: webViewHeight) { _, newHeight in
             guard isExpanded,
                   renderedPayload != nil,
-                  !didReportInitialBodyMeasure,
                   newHeight > 0 else { return }
-            didReportInitialBodyMeasure = true
-            onInitialBodyMeasured?()
+            lastMeasuredWebViewHeight = newHeight
+            if !hasMeasuredCurrentWebView {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    hasMeasuredCurrentWebView = true
+                }
+            }
+            if !didReportInitialBodyMeasure {
+                didReportInitialBodyMeasure = true
+                onInitialBodyMeasured?()
+            }
         }
         .messageUnsubscribeAlerts(
             coordinator: unsubscribeCoordinator,
@@ -153,15 +227,17 @@ struct MessageCardView: View {
     // MARK: - Collapsed Row (Compact Single-Line)
 
     private var collapsedRow: some View {
-        CollapsedMessageRowView(email: email, onExpand: onToggleExpand)
+        CollapsedMessageRowView(
+            email: email,
+            horizontalPadding: isFullWidth ? DesignMetrics.spacingLG : DesignMetrics.spacingMD,
+            onExpand: onToggleExpand
+        )
     }
 
-    // MARK: - Expanded Card
+    // MARK: - Expanded Card Body
 
-    private var expandedContent: some View {
+    private var expandedBodyContainer: some View {
         VStack(alignment: .leading, spacing: DesignMetrics.spacingMD) {
-            expandedHeader
-
             if showHeaderDetails {
                 headerDetailsDrawer
             }
@@ -177,7 +253,8 @@ struct MessageCardView: View {
                 attachmentStrip
             }
         }
-        .padding(.vertical, DesignMetrics.spacingMD)
+        .padding(.top, DesignMetrics.spacingMD)
+        .padding(.bottom, DesignMetrics.spacingMD)
     }
 
     // MARK: - Expanded Header
@@ -505,43 +582,53 @@ struct MessageCardView: View {
                         .fill(ThemePalette.backgroundSecondary)
                 )
                 .accessibilityIdentifier("threadDetail.webViewFallback.\(email.id)")
-            } else if let payload = renderedPayload {
-                let webView = MessageBodyWebView(
-                    emailId: email.id,
-                    html: payload.rendered.html,
-                    inlineParts: email.allInlineCIDParts,
-                    forceLightMode: forceLightMode,
-                    webViewPool: environment.webViewPool,
-                    attachmentCache: environment.attachmentCache,
-                    syncEngine: environment.syncEngine,
-                    dynamicHeight: $webViewHeight,
-                    onLinkActivated: { url in
-                        handleLinkTap(url, anchorTexts: payload.anchorTexts)
-                    },
-                    onRenderFailed: { message in
-                        renderFailureMessage = message
+            } else {
+                ZStack(alignment: .topLeading) {
+                    if !hasMeasuredCurrentWebView {
+                        plainTextPlaceholder
                     }
-                )
-                .id(webViewReloadGeneration)
-                .frame(height: webViewHeight)
-                .accessibilityIdentifier("threadDetail.webView.\(email.id)")
 
-                if colorScheme == .dark && forceLightMode {
-                    webView
-                        .padding(DesignMetrics.spacingMD)
-                        .background(
-                            RoundedRectangle(cornerRadius: DesignMetrics.radiusSM, style: .continuous)
-                                .fill(ThemePalette.Tokens.backgroundElevated.color(for: .light))
+                    if let payload = renderedPayload {
+                        let webView = MessageBodyWebView(
+                            emailId: email.id,
+                            html: payload.rendered.html,
+                            inlineParts: email.allInlineCIDParts,
+                            forceLightMode: forceLightMode,
+                            webViewPool: environment.webViewPool,
+                            attachmentCache: environment.attachmentCache,
+                            syncEngine: environment.syncEngine,
+                            dynamicHeight: $webViewHeight,
+                            onLinkActivated: { url in
+                                handleLinkTap(url, anchorTexts: payload.anchorTexts)
+                            },
+                            onRenderFailed: { message in
+                                renderFailureMessage = message
+                            }
                         )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: DesignMetrics.radiusSM, style: .continuous)
-                                .strokeBorder(ThemePalette.borderSubtle, lineWidth: DesignMetrics.hairlineWidth)
-                        )
-                } else {
-                    webView
+                        .id(webViewReloadGeneration)
+                        .frame(height: hasMeasuredCurrentWebView ? webViewHeight : resolvedWebViewHeight)
+                        .opacity(hasMeasuredCurrentWebView ? 1 : 0)
+                        .accessibilityIdentifier("threadDetail.webView.\(email.id)")
+
+                        if colorScheme == .dark && forceLightMode {
+                            webView
+                                .padding(DesignMetrics.spacingMD)
+                                .background(
+                                    RoundedRectangle(cornerRadius: DesignMetrics.radiusSM, style: .continuous)
+                                        .fill(ThemePalette.Tokens.backgroundElevated.color(for: .light))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: DesignMetrics.radiusSM, style: .continuous)
+                                        .strokeBorder(ThemePalette.borderSubtle, lineWidth: DesignMetrics.hairlineWidth)
+                                )
+                        } else {
+                            webView
+                        }
+                    }
                 }
+                .animation(.snappy(duration: 0.2, extraBounce: 0), value: webViewHeight)
 
-                if payload.hasQuotedText {
+                if let payload = renderedPayload, payload.hasQuotedText {
                     Button {
                         withAnimation(.easeInOut(duration: 0.2)) {
                             showQuotedText.toggle()
@@ -571,27 +658,30 @@ struct MessageCardView: View {
                     .accessibilityLabel(showQuotedText ? "Hide quoted text" : "Show quoted text")
                     .accessibilityIdentifier("threadDetail.quotedTextToggle.\(email.id)")
                 }
-            } else {
-                VStack(alignment: .leading, spacing: DesignMetrics.spacingSM) {
-                    Text(email.textBody ?? email.preview)
-                        .font(.body)
-                        .foregroundStyle(ThemePalette.textPrimary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                    if isLoadingBody {
-                        HStack(spacing: DesignMetrics.spacingSM) {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(ThemePalette.accent)
-                            Text("Loading full message…")
-                                .font(Typography.messageHeaderValue)
-                                .foregroundStyle(ThemePalette.textTertiary)
-                        }
-                    }
-                }
             }
         }
         .padding(.horizontal, DesignMetrics.spacingLG)
+    }
+
+    private var plainTextPlaceholder: some View {
+        VStack(alignment: .leading, spacing: DesignMetrics.spacingSM) {
+            Text(email.textBody ?? email.preview)
+                .font(.body)
+                .foregroundStyle(ThemePalette.textPrimary)
+                .lineLimit(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            if isLoadingBody {
+                HStack(spacing: DesignMetrics.spacingSM) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(ThemePalette.accent)
+                    Text("Loading full message…")
+                        .font(Typography.messageHeaderValue)
+                        .foregroundStyle(ThemePalette.textTertiary)
+                }
+            }
+        }
     }
 
     // MARK: - Attachment Strip
@@ -704,52 +794,13 @@ struct MessageCardView: View {
     }
 }
 
-// MARK: - Stacked Compact Single-Line Collapsed Messages
-
-/// Renders one or more adjacent collapsed messages inside a single unified stacked card
-/// with zero vertical gap and crisp hairline dividers, matching Fastmail web.
-struct CollapsedMessageStackView: View {
-    let emails: [EmailRecord]
-    let onExpand: (EmailRecord) -> Void
-
-    private var hasUnread: Bool {
-        emails.contains(where: \.isUnread)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(emails.enumerated()), id: \.element.id) { index, email in
-                if index > 0 {
-                    Rectangle()
-                        .fill(ThemePalette.separator)
-                        .frame(height: DesignMetrics.hairlineWidth)
-                }
-
-                CollapsedMessageRowView(email: email) {
-                    onExpand(email)
-                }
-                .id(email.id)
-            }
-        }
-        .background(
-            RoundedRectangle(cornerRadius: DesignMetrics.radiusMD, style: .continuous)
-                .fill(ThemePalette.backgroundElevated)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: DesignMetrics.radiusMD, style: .continuous)
-                .strokeBorder(
-                    hasUnread ? ThemePalette.accent.opacity(0.35) : ThemePalette.borderSubtle,
-                    lineWidth: DesignMetrics.hairlineWidth
-                )
-        )
-        .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.radiusMD, style: .continuous))
-    }
-}
+// MARK: - Compact Single-Line Collapsed Message Row
 
 /// Compact single-line collapsed message row: 22pt avatar, sender name, elided snippet,
 /// optional attachment paperclip, and compact date on one horizontal line.
 struct CollapsedMessageRowView: View {
     let email: EmailRecord
+    var horizontalPadding: CGFloat = DesignMetrics.spacingMD
     let onExpand: () -> Void
 
     private var senderColor: LabelColorToken {
@@ -813,7 +864,7 @@ struct CollapsedMessageRowView: View {
                     .fixedSize(horizontal: true, vertical: false)
                     .layoutPriority(2)
             }
-            .padding(.horizontal, DesignMetrics.spacingMD)
+            .padding(.horizontal, horizontalPadding)
             .padding(.vertical, 9)
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())

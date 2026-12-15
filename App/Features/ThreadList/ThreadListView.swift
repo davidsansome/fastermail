@@ -23,6 +23,8 @@ public struct ThreadListView: View {
         isScheduled: false,
         isRealMailbox: false
     )
+    @State private var resolvedInfoKey: String = ""
+    @State private var destinationInfoCache = DestinationInfoCache()
     @State private var rows: [ThreadRowModel] = []
     @State private var nextLocalCursor: ThreadPageCursor?
     @State private var hasMoreLocalPages: Bool = false
@@ -60,13 +62,32 @@ public struct ThreadListView: View {
         rows.filter { !$0.isPinned }
     }
 
+    private var currentDestinationKey: String {
+        Self.makeDestinationKey(accountId: environment.accountId, destination: destination)
+    }
+
+    /// Always returns up-to-date metadata for `destination` on the very first render frame,
+    /// memoized per `currentDestinationKey` so a synchronous SQLite lookup runs at most once
+    /// per destination change while preventing any flash of the previous mailbox/label title.
+    private var displayInfo: ResolvedDestinationInfo {
+        if resolvedInfoKey == currentDestinationKey {
+            return resolvedInfo
+        }
+        return destinationInfoCache.resolve(
+            key: currentDestinationKey,
+            destination: destination,
+            accountId: environment.accountId,
+            reader: environment.database.reader
+        )
+    }
+
     private var swipeConfig: ThreadListSwipeConfig {
         ThreadListSwipeConfig(
             leading: environment.settings.leadingSwipeAction,
             trailingPrimary: environment.settings.trailingSwipeAction,
             trailingSecondary: environment.settings.trailingSecondarySwipeAction,
-            isTrashOrJunk: resolvedInfo.isTrashOrJunk,
-            canArchive: resolvedInfo.canArchive
+            isTrashOrJunk: displayInfo.isTrashOrJunk,
+            canArchive: displayInfo.canArchive
         )
     }
 
@@ -86,19 +107,20 @@ public struct ThreadListView: View {
         @Bindable var bindableRouter = router
 
         Group {
-            if resolvedInfo.isScheduled {
+            if displayInfo.isScheduled {
                 ScheduledSubmissionsView()
             } else {
                 threadListContent
             }
         }
         .background(ThemePalette.backgroundPrimary)
-        .navigationTitle(resolvedInfo.title)
+        .navigationTitle(displayInfo.title)
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             threadListToolbar
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if isMultiSelectMode && !resolvedInfo.isScheduled {
+            if isMultiSelectMode && !displayInfo.isScheduled {
                 bulkActionToolbar
             }
         }
@@ -118,7 +140,7 @@ public struct ThreadListView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("All messages in \(resolvedInfo.title) will be permanently deleted. This cannot be undone.")
+            Text("All messages in \(displayInfo.title) will be permanently deleted. This cannot be undone.")
         }
         .confirmationDialog(
             deleteConfirmationTitle,
@@ -128,7 +150,7 @@ public struct ThreadListView: View {
             ),
             titleVisibility: .visible
         ) {
-            Button(resolvedInfo.isTrashOrJunk ? "Delete Forever" : "Move to Trash", role: .destructive) {
+            Button(displayInfo.isTrashOrJunk ? "Delete Forever" : "Move to Trash", role: .destructive) {
                 let ids = pendingConfirmDeleteThreads
                 pendingConfirmDeleteThreads = []
                 Task { await executeDelete(threadIds: ids, confirmed: true) }
@@ -183,11 +205,11 @@ public struct ThreadListView: View {
     @ViewBuilder
     private var threadListContent: some View {
         VStack(spacing: 0) {
-            if let savedSearch = resolvedInfo.savedSearch {
+            if let savedSearch = displayInfo.savedSearch {
                 savedSearchHeader(savedSearch)
             }
 
-            if resolvedInfo.isTrashOrJunk && !rows.isEmpty && !isMultiSelectMode {
+            if displayInfo.isTrashOrJunk && !rows.isEmpty && !isMultiSelectMode {
                 trashOrJunkActionBar
             }
 
@@ -196,7 +218,7 @@ public struct ThreadListView: View {
             }
 
             ZStack(alignment: .bottom) {
-                if rows.isEmpty && !isRemoteSearchPending {
+                if rows.isEmpty && !isRemoteSearchPending && destinationKey == currentDestinationKey {
                     emptyStateView
                 } else {
                     ThreadListCollectionViewRepresentable(
@@ -210,6 +232,9 @@ public struct ThreadListView: View {
                         swipeConfig: swipeConfig,
                         callbacks: ThreadListCollectionCallbacks(
                             onSelectThread: { threadId in
+                                if router.isSidebarDrawerOpen {
+                                    router.closeSidebarDrawer()
+                                }
                                 router.selectedThreadID = threadId
                             },
                             onToggleMultiSelect: { threadId in
@@ -293,16 +318,16 @@ public struct ThreadListView: View {
     }
 
     private var emptyMailboxActionTitle: String {
-        resolvedInfo.isTrash ? "Empty Trash" : "Empty Spam"
+        displayInfo.isTrash ? "Empty Trash" : "Empty Spam"
     }
 
     private var emptyMailboxDialogTitle: String {
-        resolvedInfo.isTrash ? "Empty Trash?" : "Empty Spam?"
+        displayInfo.isTrash ? "Empty Trash?" : "Empty Spam?"
     }
 
     private var deleteConfirmationTitle: String {
         let count = pendingConfirmDeleteThreads.count
-        if resolvedInfo.isTrashOrJunk {
+        if displayInfo.isTrashOrJunk {
             return count == 1 ? "Delete Conversation Forever?" : "Delete \(count) Visible Conversations Forever?"
         }
         return count == 1 ? "Move Conversation to Trash?" : "Move \(count) Visible Conversations to Trash?"
@@ -310,26 +335,26 @@ public struct ThreadListView: View {
 
     private var deleteConfirmationMessage: String {
         let count = pendingConfirmDeleteThreads.count
-        if resolvedInfo.isTrashOrJunk {
+        if displayInfo.isTrashOrJunk {
             if count == 1 {
-                return "Messages from this conversation in \(resolvedInfo.title) will be permanently deleted. Copies in other mailboxes will not be affected."
+                return "Messages from this conversation in \(displayInfo.title) will be permanently deleted. Copies in other mailboxes will not be affected."
             }
-            return "Messages from the \(count) selected visible conversations in \(resolvedInfo.title) will be permanently deleted. Copies in other mailboxes will not be affected."
+            return "Messages from the \(count) selected visible conversations in \(displayInfo.title) will be permanently deleted. Copies in other mailboxes will not be affected."
         }
         if count == 1 {
-            return "Messages from this conversation in \(resolvedInfo.title) will be moved to Trash."
+            return "Messages from this conversation in \(displayInfo.title) will be moved to Trash."
         }
         return "Messages from the \(count) selected visible conversations will be moved to Trash."
     }
 
     private var trashOrJunkActionBar: some View {
         HStack(spacing: DesignMetrics.spacingMD) {
-            Image(systemName: resolvedInfo.isTrash ? "trash" : "exclamationmark.octagon")
+            Image(systemName: displayInfo.isTrash ? "trash" : "exclamationmark.octagon")
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(ThemePalette.destructive)
 
             Text(
-                resolvedInfo.isTrash
+                displayInfo.isTrash
                     ? "Messages in Trash can be cleared permanently."
                     : "Spam messages can be cleared permanently."
             )
@@ -442,7 +467,7 @@ public struct ThreadListView: View {
                 .frame(height: DesignMetrics.hairlineWidth)
 
             HStack(spacing: 0) {
-                if resolvedInfo.canArchive {
+                if displayInfo.canArchive {
                     bulkToolbarButton(
                         title: "Archive",
                         systemImage: "archivebox",
@@ -456,7 +481,7 @@ public struct ThreadListView: View {
                 }
 
                 bulkToolbarButton(
-                    title: resolvedInfo.isTrashOrJunk ? "Delete" : "Trash",
+                    title: displayInfo.isTrashOrJunk ? "Delete" : "Trash",
                     systemImage: "trash",
                     tint: ThemePalette.destructive,
                     disabled: !hasSelection,
@@ -541,8 +566,23 @@ public struct ThreadListView: View {
 
     @ToolbarContentBuilder
     private var threadListToolbar: some ToolbarContent {
+        if horizontalSizeClass == .compact && !isMultiSelectMode {
+            ToolbarItem(placement: .topBarLeading) {
+                Button {
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
+                        router.openSidebarDrawer()
+                    }
+                } label: {
+                    Image(systemName: "sidebar.left")
+                        .foregroundStyle(ThemePalette.textPrimary)
+                }
+                .accessibilityLabel("Sidebar")
+                .accessibilityIdentifier("threadList.sidebarButton")
+            }
+        }
+
         ToolbarItemGroup(placement: .topBarTrailing) {
-            if !resolvedInfo.isScheduled && !rows.isEmpty {
+            if !displayInfo.isScheduled && !rows.isEmpty {
                 Button {
                     withAnimation(.easeInOut(duration: 0.18)) {
                         if isMultiSelectMode {
@@ -586,28 +626,28 @@ public struct ThreadListView: View {
 
     @ViewBuilder
     private var emptyStateView: some View {
-        if let savedSearch = resolvedInfo.savedSearch {
+        if let savedSearch = displayInfo.savedSearch {
             EmptyMailboxView.noSearchResults(
                 query: savedSearch.query,
                 accessibilityIdentifier: "threadList.empty.savedSearch"
             )
-        } else if resolvedInfo.mailboxRole == StorageConstants.MailboxRole.inbox {
+        } else if displayInfo.mailboxRole == StorageConstants.MailboxRole.inbox {
             EmptyMailboxView.inboxZero(accessibilityIdentifier: "threadList.empty.inbox")
-        } else if resolvedInfo.isArchive {
+        } else if displayInfo.isArchive {
             EmptyMailboxView(
                 systemImage: "archivebox",
                 title: "No messages in All Mail",
                 message: "Archived and stored conversations will appear here.",
                 accessibilityIdentifier: "threadList.empty.allMail"
             )
-        } else if resolvedInfo.isTrash {
+        } else if displayInfo.isTrash {
             EmptyMailboxView(
                 systemImage: "trash",
                 title: "Trash is empty",
                 message: "Deleted conversations appear here before permanent removal.",
                 accessibilityIdentifier: "threadList.empty.trash"
             )
-        } else if resolvedInfo.isJunk {
+        } else if displayInfo.isJunk {
             EmptyMailboxView(
                 systemImage: "checkmark.shield",
                 title: "No spam",
@@ -641,7 +681,7 @@ public struct ThreadListView: View {
         } else {
             EmptyMailboxView(
                 systemImage: "folder",
-                title: "No messages in \(resolvedInfo.title)",
+                title: "No messages in \(displayInfo.title)",
                 message: "Conversations assigned to this mailbox will appear here.",
                 accessibilityIdentifier: "threadList.empty.generic"
             )
@@ -692,6 +732,10 @@ public struct ThreadListView: View {
         let targetKey = Self.makeDestinationKey(accountId: environment.accountId, destination: destination)
 
         guard let accountId = environment.accountId else {
+            let fallback = ThreadListDataLoader.fallbackDestinationInfo(for: destination)
+            resolvedInfo = fallback
+            resolvedInfoKey = targetKey
+            destinationInfoCache.update(key: targetKey, info: fallback)
             rows = []
             destinationKey = targetKey
             return
@@ -705,10 +749,21 @@ public struct ThreadListView: View {
                 from: environment.database.reader
             )
         } catch {
+            guard !Task.isCancelled, loadGeneration == gen else { return }
+            let fallback = ThreadListDataLoader.fallbackDestinationInfo(for: destination)
+            resolvedInfo = fallback
+            resolvedInfoKey = targetKey
+            destinationInfoCache.update(key: targetKey, info: fallback)
+            if destinationKey != targetKey {
+                rows = []
+            }
+            destinationKey = targetKey
             return
         }
         guard !Task.isCancelled, loadGeneration == gen else { return }
         resolvedInfo = info
+        resolvedInfoKey = targetKey
+        destinationInfoCache.update(key: targetKey, info: info)
 
         if info.isScheduled {
             rows = []
@@ -761,7 +816,11 @@ public struct ThreadListView: View {
                 selectedThreadIds = selectedThreadIds.intersection(validIds)
             }
         } catch {
-            // Keep existing rows intact on transient read error
+            guard !Task.isCancelled, loadGeneration == gen else { return }
+            if !isSameDestination {
+                rows = []
+            }
+            destinationKey = targetKey
         }
     }
 
@@ -1287,5 +1346,37 @@ private final class OneShotUndoGuard {
         guard !invoked else { return false }
         invoked = true
         return true
+    }
+}
+
+/// Non-observable memoizer ensuring synchronous destination metadata resolution runs
+/// at most once per destination key change before the async reload task completes.
+@MainActor
+private final class DestinationInfoCache {
+    private var lastKey: String = ""
+    private var lastInfo: ResolvedDestinationInfo?
+
+    func resolve(
+        key: String,
+        destination: SidebarDestination?,
+        accountId: String?,
+        reader: any DatabaseReader
+    ) -> ResolvedDestinationInfo {
+        if lastKey == key, let lastInfo {
+            return lastInfo
+        }
+        let info = ThreadListDataLoader.resolveDestinationSync(
+            destination,
+            accountId: accountId,
+            from: reader
+        )
+        lastKey = key
+        lastInfo = info
+        return info
+    }
+
+    func update(key: String, info: ResolvedDestinationInfo) {
+        lastKey = key
+        lastInfo = info
     }
 }

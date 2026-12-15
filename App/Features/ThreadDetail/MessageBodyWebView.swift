@@ -371,25 +371,35 @@ struct MessageBodyWebView: UIViewRepresentable {
         }
 
         /// Evaluates a read-only layout measurement in `.defaultClient` (isolated from page JS & CSP)
-        /// using `documentElement.scrollHeight` and `body.scrollHeight` plus pending image count
-        /// so late-loading images resize smoothly while `100vh` feedback loops are detected and halted.
+        /// using intrinsic `body` content bounds (excluding `documentElement.scrollHeight`, which
+        /// expands to `window.innerHeight` and would otherwise prevent shrinking) scaled by the
+        /// active `WKScrollView.zoomScale` so shrink-to-fit emails never leave blank space at the bottom.
         private func measureExactDocumentHeight(in webView: WKWebView) async -> DocumentMeasurement? {
             let maxLimit = Int(Self.maxDynamicHeight)
             let script = """
             (function() {
               if (!document.body) return [0, 0];
               var body = document.body;
-              var docEl = document.documentElement;
+              var scrollY = window.scrollY || window.pageYOffset || 0;
+              var bodyRect = body.getBoundingClientRect();
               var maxBottom = Math.max(
-                body.scrollHeight || 0,
                 body.offsetHeight || 0,
-                docEl ? (docEl.scrollHeight || 0) : 0
+                bodyRect ? Math.ceil(bodyRect.height) : 0
               );
               var children = body.children;
               var limit = Math.min(children.length, 250);
               for (var i = 0; i < limit; i++) {
-                var r = children[i].getBoundingClientRect();
-                if (r.bottom > maxBottom && r.bottom < 1000000) maxBottom = r.bottom;
+                var child = children[i];
+                var cs = window.getComputedStyle(child);
+                if (cs && (cs.display === "none" || cs.visibility === "hidden")) continue;
+                var r = child.getBoundingClientRect();
+                if (r.height <= 0 && r.width <= 0 && (child.scrollHeight || 0) <= 0) continue;
+                var bottom = r.bottom + scrollY;
+                if (cs && cs.overflowY !== "hidden" && cs.overflowY !== "clip" && child.scrollHeight > r.height) {
+                  var overflowBottom = r.top + scrollY + child.scrollHeight;
+                  if (overflowBottom > bottom) bottom = overflowBottom;
+                }
+                if (bottom > maxBottom && bottom < 1000000) maxBottom = bottom;
               }
               var pending = 0;
               var imgs = document.images;
@@ -402,18 +412,22 @@ struct MessageBodyWebView: UIViewRepresentable {
               return [Math.min(Math.ceil(maxBottom), \(maxLimit)), pending];
             })();
             """
+            let zoomScale = webView.scrollView.zoomScale
+            let effectiveScale: CGFloat = (zoomScale.isFinite && zoomScale > 0.05 && zoomScale < 1.0) ? zoomScale : 1.0
             do {
                 let value = try await webView.evaluateJavaScript(script, in: nil, contentWorld: .defaultClient)
                 if let array = value as? [NSNumber], array.count >= 2 {
-                    let h = CGFloat(array[0].doubleValue)
+                    let cssHeight = CGFloat(array[0].doubleValue)
                     let pending = max(0, array[1].intValue)
-                    if h.isFinite && h > 0 {
-                        return DocumentMeasurement(height: min(h, Self.maxDynamicHeight), pendingImages: pending)
+                    if cssHeight.isFinite && cssHeight > 0 {
+                        let scaledHeight = ceil(cssHeight * effectiveScale)
+                        return DocumentMeasurement(height: min(scaledHeight, Self.maxDynamicHeight), pendingImages: pending)
                     }
                 } else if let num = value as? NSNumber {
-                    let h = CGFloat(num.doubleValue)
-                    if h.isFinite && h > 0 {
-                        return DocumentMeasurement(height: min(h, Self.maxDynamicHeight), pendingImages: 0)
+                    let cssHeight = CGFloat(num.doubleValue)
+                    if cssHeight.isFinite && cssHeight > 0 {
+                        let scaledHeight = ceil(cssHeight * effectiveScale)
+                        return DocumentMeasurement(height: min(scaledHeight, Self.maxDynamicHeight), pendingImages: 0)
                     }
                 }
             } catch {

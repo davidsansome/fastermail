@@ -1,8 +1,48 @@
 import DesignSystem
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
+
+#if canImport(UIKit)
+@MainActor
+final class FastermailAppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
+    ) {
+        PushAndBackgroundCoordinator.active?.didRegisterForRemoteNotifications(deviceToken: deviceToken)
+    }
+
+    func application(
+        _ application: UIApplication,
+        didFailToRegisterForRemoteNotificationsWithError error: Error
+    ) {
+        PushAndBackgroundCoordinator.active?.didFailToRegisterForRemoteNotifications(error: error)
+    }
+
+    func application(
+        _ application: UIApplication,
+        didReceiveRemoteNotification userInfo: [AnyHashable: Any],
+        fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
+    ) {
+        guard let coordinator = PushAndBackgroundCoordinator.active else {
+            completionHandler(.noData)
+            return
+        }
+        Task { @MainActor in
+            let result = await coordinator.handleRemoteNotification(userInfo: userInfo)
+            completionHandler(result)
+        }
+    }
+}
+#endif
 
 @main
 struct FastermailApp: App {
+    #if canImport(UIKit)
+    @UIApplicationDelegateAdaptor(FastermailAppDelegate.self) private var appDelegate
+    #endif
     @Environment(\.scenePhase) private var scenePhase
     @State private var environment: AppEnvironment
 
@@ -31,9 +71,13 @@ struct FastermailApp: App {
             .environment(environment.settings)
             .tint(ThemePalette.accent)
             .onAppear {
+                Self.applyAppearanceModeToWindows(environment.settings.appearanceMode)
                 if environment.fatalStorageErrorMessage == nil {
                     environment.start()
                 }
+            }
+            .onChange(of: environment.settings.appearanceMode) { _, newMode in
+                Self.applyAppearanceModeToWindows(newMode)
             }
             .onChange(of: scenePhase) { _, newPhase in
                 if environment.fatalStorageErrorMessage == nil {
@@ -46,5 +90,18 @@ struct FastermailApp: App {
                 }
             }
         }
+    }
+
+    @MainActor
+    private static func applyAppearanceModeToWindows(_ mode: AppearanceMode) {
+        #if canImport(UIKit)
+        let style = mode.uiUserInterfaceStyle
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows {
+                window.overrideUserInterfaceStyle = style
+            }
+        }
+        #endif
     }
 }

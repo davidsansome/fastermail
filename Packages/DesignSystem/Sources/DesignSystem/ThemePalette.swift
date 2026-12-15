@@ -696,7 +696,7 @@ public enum ThemePalette: Sendable {
         labelColors.first { $0.id == id }
     }
 
-    // MARK: - Complete Token Registry (for ThemePreviewView & Exhaustive Verification)
+    // MARK: - Complete Token Registry (for Exhaustive Verification)
 
     /// Ordered list of every semantic color token exposed by `ThemePalette`.
     public static let allSemanticTokens: [NamedColorToken] = [

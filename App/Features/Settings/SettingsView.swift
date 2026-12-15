@@ -3,26 +3,24 @@ import GRDB
 import Storage
 import SwiftUI
 import SyncEngine
-import UserNotifications
 
-/// Full Settings sheet covering Account, Push/NSE Health, Mailbox Mode, Swipe Gestures,
-/// Sending & Privacy, Offline Cache & Storage, and Theme & Palette inspection.
+/// Full Settings sheet covering Account, Notifications, Mailbox Mode, Swipe Gestures,
+/// Sending & Privacy, Offline Cache & Storage, and Appearance.
 public struct SettingsView: View {
     @Environment(AppEnvironment.self) private var environment
     @Environment(AppSettings.self) private var settings
     @Environment(\.dismiss) private var dismiss
 
     @State private var storageStats: SettingsStorageStats = .empty
-    @State private var notificationAuthStatus: UNAuthorizationStatus = .notDetermined
-    @State private var isWorkerConfigExpanded: Bool = false
     @State private var isSignOutConfirmationPresented: Bool = false
     @State private var isClearCacheConfirmationPresented: Bool = false
     @State private var isSyncingNow: Bool = false
-    @State private var workerURLDraft: String = ""
-    @State private var workerURLDebounceTask: Task<Void, Never>?
     @State private var cacheTrimTask: Task<Void, Never>?
     @State private var hasPendingCacheTrim: Bool = false
     @State private var pushToggleTask: Task<Void, Never>?
+    @State private var pendingPushToggleDesiredState: Bool?
+    @State private var lastAppliedPushState: Bool?
+    @State private var isNotificationsDeniedAlertPresented: Bool = false
     @State private var mailboxModeTask: Task<Void, Never>?
     @State private var isRevertingMailboxMode: Bool = false
     @State private var settingsErrorMessage: String?
@@ -37,7 +35,7 @@ public struct SettingsView: View {
         NavigationStack {
             List {
                 accountSection
-                pushHealthSection
+                notificationsSection
                 mailboxModeSection
                 swipeGesturesSection
                 sendingAndPrivacySection
@@ -91,31 +89,32 @@ public struct SettingsView: View {
             } message: {
                 Text(settingsErrorMessage ?? "")
             }
+            .alert("Notifications Disabled", isPresented: $isNotificationsDeniedAlertPresented) {
+                Button("Cancel", role: .cancel) {}
+                #if canImport(UIKit)
+                Button("Open Settings") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        UIApplication.shared.open(url)
+                    }
+                }
+                #endif
+            } message: {
+                Text("Allow notifications for Fastermail in iOS Settings to enable push alerts.")
+            }
             .task(id: environment.dbChangeRevision) {
                 await refreshStorageStats()
             }
             .task {
-                workerURLDraft = settings.workerBaseURLString
-                await refreshNotificationStatus()
+                lastAppliedPushState = settings.notificationsEnabled
                 await refreshStorageStats()
             }
-            .onChange(of: settings.workerBaseURLString) { _, newValue in
-                if workerURLDraft != newValue && workerURLDebounceTask == nil {
-                    workerURLDraft = newValue
-                }
-            }
             .onDisappear {
-                workerURLDebounceTask?.cancel()
-                workerURLDebounceTask = nil
-                let pendingURL = workerURLDraft
                 let pendingTrim = hasPendingCacheTrim
                 hasPendingCacheTrim = false
                 let targetCacheBytes = settings.attachmentCacheLimitBytes
                 let env = environment
-                let appSettings = settings
-                Task { @MainActor in
-                    await Self.applyWorkerURLIfChanged(pendingURL, settings: appSettings, environment: env)
-                    if pendingTrim {
+                if pendingTrim {
+                    Task { @MainActor in
                         await SettingsStorageStats.enforceAttachmentCacheLimit(
                             env.attachmentCache,
                             maxBytes: targetCacheBytes
@@ -265,123 +264,31 @@ public struct SettingsView: View {
         }
     }
 
-    // MARK: - 2. Push & Background Sync Health
+    // MARK: - 2. Notifications
 
-    private var pushHealthSection: some View {
+    private var notificationsSection: some View {
         @Bindable var bindableSettings = settings
 
         return Section {
-            HStack(spacing: DesignMetrics.spacingSM) {
-                Image(systemName: pushHealthPresentation.icon)
-                    .font(.subheadline)
-                    .foregroundStyle(pushHealthPresentation.color)
-                    .frame(width: 22)
-
-                VStack(alignment: .leading, spacing: DesignMetrics.spacingXXS) {
+            Toggle(isOn: $bindableSettings.notificationsEnabled) {
+                Label {
                     Text("Push Notifications")
                         .font(.subheadline)
                         .foregroundStyle(ThemePalette.textPrimary)
-                    Text(pushHealthPresentation.detail)
-                        .font(Typography.previewSnippet)
-                        .foregroundStyle(ThemePalette.textSecondary)
-                }
-
-                Spacer(minLength: DesignMetrics.spacingSM)
-
-                if let actionLabel = pushHealthPresentation.actionLabel {
-                    Button {
-                        registerOrRetryPush()
-                    } label: {
-                        HStack(spacing: DesignMetrics.spacingXS) {
-                            if environment.pushCoordinator.isRegistering {
-                                ProgressView()
-                                    .controlSize(.mini)
-                                    .tint(ThemePalette.accent)
-                            }
-                            Text(actionLabel)
-                                .font(Typography.labelPill)
-                        }
+                } icon: {
+                    Image(systemName: "bell.badge")
                         .foregroundStyle(ThemePalette.accent)
-                        .padding(.horizontal, DesignMetrics.spacingSM)
-                        .padding(.vertical, DesignMetrics.spacingXXS + 2)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(ThemePalette.accentSubtle)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(environment.pushCoordinator.isRegistering)
-                    .accessibilityIdentifier("settings.pushRegisterButton")
                 }
-
-                Text(pushHealthPresentation.badge)
-                    .font(Typography.labelPill)
-                    .foregroundStyle(pushHealthPresentation.badgeForeground)
-                    .padding(.horizontal, DesignMetrics.spacingSM)
-                    .padding(.vertical, DesignMetrics.spacingXXS + 1)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(pushHealthPresentation.badgeBackground)
-                    )
-            }
-            .listRowBackground(ThemePalette.backgroundElevated)
-            .accessibilityIdentifier("settings.pushStatusRow")
-
-            HStack(spacing: DesignMetrics.spacingSM) {
-                Image(systemName: "server.rack")
-                    .font(.subheadline)
-                    .foregroundStyle(settings.workerBaseURL != nil ? ThemePalette.success : ThemePalette.textTertiary)
-                    .frame(width: 22)
-
-                Text("Worker Endpoint")
-                    .font(.subheadline)
-                    .foregroundStyle(ThemePalette.textPrimary)
-
-                Spacer(minLength: DesignMetrics.spacingSM)
-
-                Text(workerStatusText)
-                    .font(Typography.previewSnippet)
-                    .foregroundStyle(settings.workerBaseURL != nil ? ThemePalette.textSecondary : ThemePalette.textTertiary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            .listRowBackground(ThemePalette.backgroundElevated)
-            .accessibilityIdentifier("settings.workerStatusRow")
-
-            HStack(spacing: DesignMetrics.spacingSM) {
-                Image(systemName: "clock.badge.checkmark")
-                    .font(.subheadline)
-                    .foregroundStyle(environment.lastSuccessfulNSEWriteAt != nil ? ThemePalette.accent : ThemePalette.textTertiary)
-                    .frame(width: 22)
-
-                VStack(alignment: .leading, spacing: DesignMetrics.spacingXXS) {
-                    Text("Last Background Delivery")
-                        .font(.subheadline)
-                        .foregroundStyle(ThemePalette.textPrimary)
-                    Text(lastNSEWriteDescription)
-                        .font(Typography.previewSnippet)
-                        .foregroundStyle(ThemePalette.textSecondary)
-                }
-
-                Spacer(minLength: 0)
-            }
-            .listRowBackground(ThemePalette.backgroundElevated)
-            .accessibilityIdentifier("settings.lastNSEWriteRow")
-
-            Toggle(isOn: $bindableSettings.notificationsEnabled) {
-                Text("Enable Push Alerts")
-                    .font(.subheadline)
-                    .foregroundStyle(ThemePalette.textPrimary)
             }
             .tint(ThemePalette.accent)
             .onChange(of: settings.notificationsEnabled) { oldValue, newValue in
                 guard oldValue != newValue else { return }
-                handlePushAlertsToggle(enabled: newValue)
+                handlePushToggle(enabled: newValue)
             }
             .listRowBackground(ThemePalette.backgroundElevated)
             .accessibilityIdentifier("settings.notificationsToggle")
         } header: {
-            sectionHeader("Push & Background Sync Health")
+            sectionHeader("Notifications")
         }
     }
 
@@ -421,29 +328,32 @@ public struct SettingsView: View {
 
         return Section {
             swipePickerRow(
-                title: "Leading Swipe",
-                selection: $bindableSettings.leadingSwipeAction,
-                identifier: "settings.leadingSwipePicker"
-            )
-
-            swipePickerRow(
-                title: "Trailing Primary",
+                title: "Left",
+                directionSymbol: "arrow.left",
                 selection: $bindableSettings.trailingSwipeAction,
                 identifier: "settings.trailingPrimarySwipePicker"
             )
 
             swipePickerRow(
-                title: "Trailing Secondary",
+                title: "Left Secondary",
+                directionSymbol: "arrow.left.to.line",
                 selection: $bindableSettings.trailingSecondarySwipeAction,
                 identifier: "settings.trailingSecondarySwipePicker"
             )
 
+            swipePickerRow(
+                title: "Right",
+                directionSymbol: "arrow.right",
+                selection: $bindableSettings.leadingSwipeAction,
+                identifier: "settings.leadingSwipePicker"
+            )
+
             // Live color-coded swipe summary strip
             HStack(spacing: DesignMetrics.spacingSM) {
-                swipePreviewBadge(label: "Left", action: settings.leadingSwipeAction)
+                swipePreviewBadge(label: "Right", action: settings.leadingSwipeAction)
                 Spacer(minLength: 0)
-                swipePreviewBadge(label: "Right 1", action: settings.trailingSwipeAction)
-                swipePreviewBadge(label: "Right 2", action: settings.trailingSecondarySwipeAction)
+                swipePreviewBadge(label: "Left", action: settings.trailingSwipeAction)
+                swipePreviewBadge(label: "Left Secondary", action: settings.trailingSecondarySwipeAction)
             }
             .padding(.vertical, DesignMetrics.spacingXXS)
             .listRowBackground(ThemePalette.backgroundElevated)
@@ -455,11 +365,12 @@ public struct SettingsView: View {
 
     private func swipePickerRow(
         title: String,
+        directionSymbol: String,
         selection: Binding<SwipeAction>,
         identifier: String
     ) -> some View {
         HStack(spacing: DesignMetrics.spacingMD) {
-            swipeIconBadge(for: selection.wrappedValue)
+            swipeDirectionBadge(symbol: directionSymbol, action: selection.wrappedValue)
 
             Picker(title, selection: selection) {
                 ForEach(SwipeAction.allCases) { action in
@@ -474,13 +385,13 @@ public struct SettingsView: View {
         .listRowBackground(ThemePalette.backgroundElevated)
     }
 
-    private func swipeIconBadge(for action: SwipeAction) -> some View {
+    private func swipeDirectionBadge(symbol: String, action: SwipeAction) -> some View {
         ZStack {
             RoundedRectangle(cornerRadius: DesignMetrics.radiusSM, style: .continuous)
                 .fill(swipeColor(for: action))
                 .frame(width: 28, height: 28)
 
-            Image(systemName: action.systemImage)
+            Image(systemName: symbol)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(action == .none ? ThemePalette.textSecondary : ThemePalette.onSwipeAction)
         }
@@ -581,7 +492,7 @@ public struct SettingsView: View {
                     Text("Safe Image Proxy")
                         .font(.subheadline)
                         .foregroundStyle(ThemePalette.textPrimary)
-                    Text("Routes remote images through your Cloudflare Worker to hide your IP.")
+                    Text("Routes remote images through a privacy proxy to hide your IP.")
                         .font(Typography.previewSnippet)
                         .foregroundStyle(ThemePalette.textSecondary)
                 }
@@ -608,74 +519,6 @@ public struct SettingsView: View {
             .tint(ThemePalette.accent)
             .listRowBackground(ThemePalette.backgroundElevated)
             .accessibilityIdentifier("settings.confirmBeforeDeleteToggle")
-
-            DisclosureGroup(isExpanded: $isWorkerConfigExpanded) {
-                VStack(alignment: .leading, spacing: DesignMetrics.spacingSM) {
-                    Text("Worker Base URL")
-                        .font(Typography.sectionHeader)
-                        .foregroundStyle(ThemePalette.textTertiary)
-
-                    TextField("https://fastermail-worker.example.workers.dev", text: $workerURLDraft)
-                        .font(Typography.monoCaption)
-                        .foregroundStyle(ThemePalette.textPrimary)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled(true)
-                        .submitLabel(.done)
-                        .padding(.horizontal, DesignMetrics.spacingMD)
-                        .frame(minHeight: DesignMetrics.minimumTapTarget)
-                        .background(
-                            RoundedRectangle(cornerRadius: DesignMetrics.radiusSM, style: .continuous)
-                                .fill(ThemePalette.backgroundSecondary)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: DesignMetrics.radiusSM, style: .continuous)
-                                .strokeBorder(ThemePalette.borderSubtle, lineWidth: DesignMetrics.hairlineWidth)
-                        )
-                        .onSubmit {
-                            workerURLDebounceTask?.cancel()
-                            workerURLDebounceTask = nil
-                            let submitted = workerURLDraft
-                            Task {
-                                await Self.applyWorkerURLIfChanged(submitted, settings: settings, environment: environment)
-                            }
-                        }
-                        .onChange(of: workerURLDraft) { _, newValue in
-                            scheduleWorkerURLCommit(newValue)
-                        }
-                        .accessibilityIdentifier("settings.workerURLField")
-
-                    if !workerURLDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        if let validURL = Self.validatedWorkerURL(from: workerURLDraft) {
-                            Label("Valid endpoint (\(validURL.host ?? ""))", systemImage: "checkmark.circle.fill")
-                                .font(Typography.previewSnippet)
-                                .foregroundStyle(ThemePalette.success)
-                        } else {
-                            Label("Enter a valid https:// Worker URL", systemImage: "exclamationmark.triangle.fill")
-                                .font(Typography.previewSnippet)
-                                .foregroundStyle(ThemePalette.warning)
-                        }
-                    } else {
-                        Text("Used for push notification delivery and safe image proxying.")
-                            .font(Typography.previewSnippet)
-                            .foregroundStyle(ThemePalette.textTertiary)
-                    }
-                }
-                .padding(.top, DesignMetrics.spacingXS)
-            } label: {
-                HStack(spacing: DesignMetrics.spacingSM) {
-                    Image(systemName: "network.badge.shield.half.filled")
-                        .font(.subheadline)
-                        .foregroundStyle(ThemePalette.accent)
-                        .frame(width: 22)
-                    Text("Worker & Image Proxy Configuration")
-                        .font(.subheadline)
-                        .foregroundStyle(ThemePalette.textPrimary)
-                }
-            }
-            .tint(ThemePalette.accent)
-            .listRowBackground(ThemePalette.backgroundElevated)
-            .accessibilityIdentifier("settings.workerConfigDisclosure")
         } header: {
             sectionHeader("Sending & Privacy")
         }
@@ -838,51 +681,164 @@ public struct SettingsView: View {
         }
     }
 
-    // MARK: - 7. Appearance & Theme
+    // MARK: - 7. Appearance
 
     private var appearanceSection: some View {
         Section {
-            NavigationLink {
-                ThemePreviewView(accessibilityIdentifier: "settings.themePreview")
-                    .navigationTitle("Theme & Palette")
-                    .navigationBarTitleDisplayMode(.inline)
-            } label: {
-                HStack(spacing: DesignMetrics.spacingMD) {
-                    Image(systemName: "paintpalette.fill")
-                        .font(.subheadline)
-                        .foregroundStyle(ThemePalette.accent)
-                        .frame(width: 22)
-
-                    VStack(alignment: .leading, spacing: DesignMetrics.spacingXXS) {
-                        Text("Theme & Palette")
-                            .font(.subheadline)
-                            .foregroundStyle(ThemePalette.textPrimary)
-                        Text("Light & Dark tokens and 12 label colors")
-                            .font(Typography.previewSnippet)
-                            .foregroundStyle(ThemePalette.textSecondary)
-                    }
-
-                    Spacer(minLength: DesignMetrics.spacingSM)
-
-                    HStack(spacing: -4) {
-                        ForEach([0, 2, 3, 5], id: \.self) { index in
-                            Circle()
-                                .fill(ThemePalette.labelColor(at: index).foreground.color)
-                                .frame(width: 12, height: 12)
-                                .overlay(
-                                    Circle()
-                                        .strokeBorder(ThemePalette.backgroundElevated, lineWidth: 1.5)
-                                )
-                        }
-                    }
-                    .accessibilityHidden(true)
+            HStack(spacing: DesignMetrics.spacingMD) {
+                ForEach(AppearanceMode.allCases) { mode in
+                    appearanceOptionButton(for: mode)
                 }
             }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, DesignMetrics.spacingSM)
             .listRowBackground(ThemePalette.backgroundElevated)
-            .accessibilityIdentifier("settings.themePreviewLink")
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("settings.appearancePicker")
         } header: {
-            sectionHeader("Appearance & Theme")
+            sectionHeader("Appearance")
         }
+    }
+
+    private func appearanceOptionButton(for mode: AppearanceMode) -> some View {
+        let isSelected = settings.appearanceMode == mode
+
+        return Button {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                settings.appearanceMode = mode
+            }
+        } label: {
+            VStack(spacing: DesignMetrics.spacingSM) {
+                ZStack(alignment: .bottomTrailing) {
+                    appearancePreviewSquare(for: mode)
+                        .aspectRatio(1, contentMode: .fit)
+                        .frame(maxWidth: 96)
+                        .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.radiusMD, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: DesignMetrics.radiusMD, style: .continuous)
+                                .strokeBorder(
+                                    isSelected ? ThemePalette.accent : ThemePalette.borderSubtle,
+                                    lineWidth: isSelected ? 2.5 : 1
+                                )
+                        )
+
+                    if isSelected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(ThemePalette.accent, ThemePalette.backgroundElevated)
+                            .padding(5)
+                            .accessibilityHidden(true)
+                    }
+                }
+
+                Text(mode.title)
+                    .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? ThemePalette.accent : ThemePalette.textPrimary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(mode.title)
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+        .accessibilityIdentifier("settings.appearance.\(mode.rawValue)")
+    }
+
+    @ViewBuilder
+    private func appearancePreviewSquare(for mode: AppearanceMode) -> some View {
+        switch mode {
+        case .light:
+            appearanceMockCanvas(isDark: false)
+        case .dark:
+            appearanceMockCanvas(isDark: true)
+        case .system:
+            GeometryReader { proxy in
+                let halfWidth = proxy.size.width / 2
+                ZStack(alignment: .leading) {
+                    appearanceMockCanvas(isDark: true)
+                    appearanceMockCanvas(isDark: false)
+                        .frame(width: proxy.size.width, height: proxy.size.height)
+                        .mask(
+                            Rectangle()
+                                .frame(width: halfWidth, height: proxy.size.height)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        )
+                    Rectangle()
+                        .fill(ThemePalette.borderSubtle)
+                        .frame(width: 1, height: proxy.size.height)
+                        .offset(x: halfWidth - 0.5)
+                }
+            }
+        }
+    }
+
+    private func appearanceMockCanvas(isDark: Bool) -> some View {
+        let bg = isDark
+            ? Color(red: 0.10, green: 0.11, blue: 0.14)
+            : Color(red: 0.95, green: 0.96, blue: 0.98)
+        let card = isDark
+            ? Color(red: 0.16, green: 0.17, blue: 0.21)
+            : Color.white
+        let primaryLine = isDark
+            ? Color(red: 0.85, green: 0.87, blue: 0.91)
+            : Color(red: 0.20, green: 0.23, blue: 0.29)
+        let secondaryLine = isDark
+            ? Color(red: 0.45, green: 0.48, blue: 0.55)
+            : Color(red: 0.68, green: 0.71, blue: 0.77)
+        let accentDot = isDark
+            ? Color(red: 0.36, green: 0.62, blue: 1.0)
+            : Color(red: 0.14, green: 0.44, blue: 0.95)
+
+        return ZStack {
+            bg
+            VStack(spacing: 6) {
+                // Mini top bar
+                HStack(spacing: 4) {
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(primaryLine.opacity(0.7))
+                        .frame(width: 24, height: 4)
+                    Spacer()
+                    Circle()
+                        .fill(accentDot)
+                        .frame(width: 6, height: 6)
+                }
+
+                // Mini message card 1
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(accentDot)
+                            .frame(width: 5, height: 5)
+                        RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                            .fill(primaryLine)
+                            .frame(height: 4)
+                    }
+                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                        .fill(secondaryLine)
+                        .frame(height: 3.5)
+                        .padding(.trailing, 10)
+                }
+                .padding(6)
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(card))
+
+                // Mini message card 2
+                VStack(alignment: .leading, spacing: 4) {
+                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                        .fill(primaryLine.opacity(0.75))
+                        .frame(height: 4)
+                        .padding(.trailing, 8)
+                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                        .fill(secondaryLine)
+                        .frame(height: 3.5)
+                        .padding(.trailing, 16)
+                }
+                .padding(6)
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(card))
+            }
+            .padding(8)
+        }
+        .accessibilityHidden(true)
     }
 
     // MARK: - Helpers
@@ -959,140 +915,6 @@ public struct SettingsView: View {
         }
     }
 
-    private struct PushHealthPresentation {
-        let icon: String
-        let color: Color
-        let badge: String
-        let badgeForeground: Color
-        let badgeBackground: Color
-        let detail: String
-        let actionLabel: String?
-    }
-
-    private var pushHealthPresentation: PushHealthPresentation {
-        let isDebugLocalServer: Bool = {
-            #if DEBUG
-            if let url = environment.launchConfiguration.jmapSessionURL,
-               let host = url.host?.lowercased(),
-               host == "127.0.0.1" || host == "localhost" || host == "::1"
-            {
-                return true
-            }
-            #endif
-            return false
-        }()
-
-        if isDebugLocalServer {
-            return PushHealthPresentation(
-                icon: "wrench.and.screwdriver.fill",
-                color: ThemePalette.warning,
-                badge: "Debug Mode",
-                badgeForeground: ThemePalette.offlineBannerText,
-                badgeBackground: ThemePalette.offlineBannerBackground,
-                detail: "Connected to local JMAP test server",
-                actionLabel: nil
-            )
-        }
-
-        if !settings.notificationsEnabled {
-            return PushHealthPresentation(
-                icon: "bell.slash.fill",
-                color: ThemePalette.textTertiary,
-                badge: "Inactive",
-                badgeForeground: ThemePalette.badgeText,
-                badgeBackground: ThemePalette.badgeBackground,
-                detail: "Push alerts paused in Settings",
-                actionLabel: nil
-            )
-        }
-
-        let health = environment.pushCoordinator.healthStatus
-        switch health.state {
-        case .active:
-            return PushHealthPresentation(
-                icon: "bell.badge.fill",
-                color: ThemePalette.success,
-                badge: "Registered",
-                badgeForeground: ThemePalette.trackerPillText,
-                badgeBackground: ThemePalette.trackerPillBackground,
-                detail: "Zero-knowledge APNs relay active (\(health.apnsEnvironment.rawValue))",
-                actionLabel: nil
-            )
-        case .registering, .pendingVerification:
-            return PushHealthPresentation(
-                icon: "bell.and.waves.left.and.right",
-                color: ThemePalette.accent,
-                badge: "Registering",
-                badgeForeground: ThemePalette.accent,
-                badgeBackground: ThemePalette.accentSubtle,
-                detail: "Verifying encrypted JMAP push channel…",
-                actionLabel: nil
-            )
-        case .degraded, .failed, .revoked:
-            return PushHealthPresentation(
-                icon: "exclamationmark.triangle.fill",
-                color: ThemePalette.warning,
-                badge: "Inactive",
-                badgeForeground: ThemePalette.offlineBannerText,
-                badgeBackground: ThemePalette.offlineBannerBackground,
-                detail: health.lastError ?? "Push relay degraded — tap Retry to re-register",
-                actionLabel: settings.workerBaseURL != nil ? "Retry" : nil
-            )
-        case .unregistered:
-            if notificationAuthStatus == .denied {
-                return PushHealthPresentation(
-                    icon: "bell.slash.fill",
-                    color: ThemePalette.destructive,
-                    badge: "Not registered",
-                    badgeForeground: ThemePalette.destructive,
-                    badgeBackground: ThemePalette.backgroundSecondary,
-                    detail: "Notifications denied in iOS Settings",
-                    actionLabel: nil
-                )
-            }
-
-            if settings.workerBaseURL == nil {
-                return PushHealthPresentation(
-                    icon: "bell.fill",
-                    color: ThemePalette.warning,
-                    badge: "Not registered",
-                    badgeForeground: ThemePalette.offlineBannerText,
-                    badgeBackground: ThemePalette.offlineBannerBackground,
-                    detail: "Configure a Worker URL to enable push",
-                    actionLabel: nil
-                )
-            }
-
-            return PushHealthPresentation(
-                icon: "bell.fill",
-                color: ThemePalette.warning,
-                badge: "Not registered",
-                badgeForeground: ThemePalette.offlineBannerText,
-                badgeBackground: ThemePalette.offlineBannerBackground,
-                detail: notificationAuthStatus == .notDetermined
-                    ? "Awaiting notification permission"
-                    : "Push channel not yet registered",
-                actionLabel: "Register"
-            )
-        }
-    }
-
-    private var workerStatusText: String {
-        if let url = settings.workerBaseURL {
-            return url.host ?? url.absoluteString
-        }
-        return "Not configured"
-    }
-
-    private var lastNSEWriteDescription: String {
-        guard let date = environment.lastSuccessfulNSEWriteAt else {
-            return "No background delivery yet"
-        }
-        let relative = Self.relativeDateFormatter.localizedString(for: date, relativeTo: Date())
-        let clock = Self.exactTimeFormatter.string(from: date)
-        return "\(relative) · \(clock)"
-    }
-
     private var mailboxModeExplanation: String {
         switch settings.mailboxMode {
         case .labels:
@@ -1135,75 +957,6 @@ public struct SettingsView: View {
         }
     }
 
-    private func scheduleWorkerURLCommit(_ draft: String) {
-        workerURLDebounceTask?.cancel()
-        workerURLDebounceTask = nil
-        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed == settings.workerBaseURLString {
-            return
-        }
-        workerURLDebounceTask = Task {
-            do {
-                try await Task.sleep(for: .milliseconds(500))
-            } catch {
-                return
-            }
-            guard !Task.isCancelled else { return }
-            await Self.applyWorkerURLIfChanged(draft, settings: settings, environment: environment)
-            workerURLDebounceTask = nil
-        }
-    }
-
-    private static func applyWorkerURLIfChanged(
-        _ rawDraft: String,
-        settings: AppSettings,
-        environment: AppEnvironment
-    ) async {
-        let trimmed = rawDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            guard !settings.workerBaseURLString.isEmpty else { return }
-            settings.workerBaseURLString = ""
-            await environment.reconfigureContentRuleList()
-            return
-        }
-
-        guard let validURL = validatedWorkerURL(from: trimmed) else {
-            return
-        }
-        let normalized = validURL.absoluteString
-        guard settings.workerBaseURLString != normalized else { return }
-        settings.workerBaseURLString = normalized
-        await environment.reconfigureContentRuleList()
-    }
-
-    private static func validatedWorkerURL(from raw: String) -> URL? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              let components = URLComponents(string: trimmed),
-              let scheme = components.scheme?.lowercased(),
-              let host = components.host?.lowercased(),
-              !host.isEmpty,
-              components.user == nil,
-              components.password == nil,
-              components.query == nil,
-              components.fragment == nil
-        else {
-            return nil
-        }
-
-        if scheme == "https" {
-            return components.url
-        }
-
-        #if DEBUG
-        if scheme == "http" && (host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]") {
-            return components.url
-        }
-        #endif
-
-        return nil
-    }
-
     private func applyAttachmentCacheLimit() {
         hasPendingCacheTrim = false
         let cache = environment.attachmentCache
@@ -1216,39 +969,33 @@ public struct SettingsView: View {
         }
     }
 
-    private func handlePushAlertsToggle(enabled: Bool) {
-        pushToggleTask?.cancel()
-        pushToggleTask = Task {
-            if enabled {
-                await refreshNotificationStatus()
-                guard !Task.isCancelled else { return }
-                if notificationAuthStatus == .notDetermined {
-                    _ = await environment.pushCoordinator.requestNotificationAuthorization()
-                    await refreshNotificationStatus()
-                }
-                guard !Task.isCancelled else { return }
-                await environment.pushCoordinator.ensurePushRegisteredAndRenewed(force: true)
-                await refreshNotificationStatus()
-            } else {
-                await environment.pushCoordinator.unregisterPushOnSignOut()
-                guard !Task.isCancelled else { return }
-                await refreshNotificationStatus()
-            }
+    private func handlePushToggle(enabled: Bool) {
+        if enabled == lastAppliedPushState && pendingPushToggleDesiredState == nil && pushToggleTask == nil {
+            return
         }
-    }
+        pendingPushToggleDesiredState = enabled
+        guard pushToggleTask == nil else { return }
 
-    private func registerOrRetryPush() {
-        pushToggleTask?.cancel()
         pushToggleTask = Task {
-            await refreshNotificationStatus()
-            guard !Task.isCancelled else { return }
-            if notificationAuthStatus == .notDetermined {
-                _ = await environment.pushCoordinator.requestNotificationAuthorization()
-                await refreshNotificationStatus()
+            defer { pushToggleTask = nil }
+            while let desired = pendingPushToggleDesiredState {
+                pendingPushToggleDesiredState = nil
+                if desired == lastAppliedPushState {
+                    continue
+                }
+                if desired {
+                    let outcome = await environment.pushCoordinator.enablePushNotifications()
+                    if outcome == .denied {
+                        lastAppliedPushState = false
+                        isNotificationsDeniedAlertPresented = true
+                    } else {
+                        lastAppliedPushState = true
+                    }
+                } else {
+                    await environment.pushCoordinator.disablePushNotifications()
+                    lastAppliedPushState = false
+                }
             }
-            guard !Task.isCancelled else { return }
-            await environment.pushCoordinator.ensurePushRegisteredAndRenewed(force: true)
-            await refreshNotificationStatus()
         }
     }
 
@@ -1296,22 +1043,4 @@ public struct SettingsView: View {
             attachmentCache: environment.attachmentCache
         )
     }
-
-    private func refreshNotificationStatus() async {
-        let notifSettings = await UNUserNotificationCenter.current().notificationSettings()
-        notificationAuthStatus = notifSettings.authorizationStatus
-    }
-
-    private static let relativeDateFormatter: RelativeDateTimeFormatter = {
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .abbreviated
-        return formatter
-    }()
-
-    private static let exactTimeFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateStyle = .none
-        formatter.timeStyle = .short
-        return formatter
-    }()
 }

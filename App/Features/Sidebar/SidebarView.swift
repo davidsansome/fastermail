@@ -22,7 +22,16 @@ public struct SidebarView: View {
     @State private var localReloadToken: Int = 0
     @State private var loadGeneration: Int = 0
 
-    public init() {}
+    private let isDrawerPresentation: Bool
+    private let onDismissDrawer: (() -> Void)?
+
+    public init(
+        isDrawerPresentation: Bool = false,
+        onDismissDrawer: (() -> Void)? = nil
+    ) {
+        self.isDrawerPresentation = isDrawerPresentation
+        self.onDismissDrawer = onDismissDrawer
+    }
 
     private var isFolderMode: Bool {
         environment.settings.mailboxMode == .folders
@@ -49,14 +58,7 @@ public struct SidebarView: View {
     }
 
     public var body: some View {
-        @Bindable var bindableRouter = router
-
-        List(selection: $bindableRouter.selectedDestination) {
-            systemMailboxesSection
-            smartViewsSection
-            userLabelsSection
-            savedSearchesSection
-        }
+        sidebarList
         .listStyle(.sidebar)
         .scrollContentBackground(.hidden)
         .background(ThemePalette.sidebarBackground)
@@ -75,6 +77,9 @@ public struct SidebarView: View {
 
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button {
+                    if isDrawerPresentation {
+                        onDismissDrawer?()
+                    }
                     router.isSearchPresented = true
                 } label: {
                     Image(systemName: "magnifyingglass")
@@ -161,19 +166,66 @@ public struct SidebarView: View {
 
     // MARK: - Sections
 
+    @ViewBuilder
+    private var sidebarList: some View {
+        if isDrawerPresentation {
+            List {
+                systemMailboxesSection
+                smartViewsSection
+                userLabelsSection
+                savedSearchesSection
+            }
+        } else {
+            @Bindable var bindableRouter = router
+            List(selection: $bindableRouter.selectedDestination) {
+                systemMailboxesSection
+                smartViewsSection
+                userLabelsSection
+                savedSearchesSection
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func destinationRow<Label: View>(
+        for destination: SidebarDestination,
+        @ViewBuilder label: () -> Label
+    ) -> some View {
+        if isDrawerPresentation {
+            Button {
+                if let onDismissDrawer {
+                    router.selectDestination(destination, closeDrawer: false)
+                    onDismissDrawer()
+                } else {
+                    router.selectDestination(destination, closeDrawer: true)
+                }
+            } label: {
+                label()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        } else {
+            NavigationLink(value: destination) {
+                label()
+            }
+        }
+    }
+
     private var systemMailboxesSection: some View {
         Section {
             ForEach(snapshot.systemMailboxes) { item in
-                NavigationLink(value: item.destination) {
+                let isSelected = isDestinationSelected(item.destination, isInbox: item.role == .inbox)
+                destinationRow(for: item.destination) {
                     HStack(spacing: DesignMetrics.spacingSM) {
                         Image(systemName: item.systemImage)
-                            .font(.subheadline.weight(.medium))
+                            .font(.subheadline.weight(isSelected && isDrawerPresentation ? .semibold : .medium))
                             .foregroundStyle(iconTint(for: item.role))
                             .frame(width: 22, alignment: .center)
 
                         Text(item.title)
-                            .font(.body)
-                            .foregroundStyle(ThemePalette.textPrimary)
+                            .font(isSelected && isDrawerPresentation ? .body.weight(.semibold) : .body)
+                            .foregroundStyle(isSelected && isDrawerPresentation ? ThemePalette.accent : ThemePalette.textPrimary)
                             .lineLimit(1)
 
                         Spacer(minLength: DesignMetrics.spacingSM)
@@ -187,7 +239,7 @@ public struct SidebarView: View {
                         }
                     }
                 }
-                .listRowBackground(rowBackground(for: item.destination))
+                .listRowBackground(rowBackground(for: item.destination, isInbox: item.role == .inbox))
                 .accessibilityIdentifier(item.accessibilityID)
             }
         } header: {
@@ -201,16 +253,17 @@ public struct SidebarView: View {
         Section {
             ForEach(snapshot.smartViews) { item in
                 let destination = SidebarDestination.smartView(item.smartView)
-                NavigationLink(value: destination) {
+                let isSelected = isDestinationSelected(destination)
+                destinationRow(for: destination) {
                     HStack(spacing: DesignMetrics.spacingSM) {
                         Image(systemName: item.smartView == .pinned ? "pin.fill" : item.systemImage)
-                            .font(.subheadline.weight(.medium))
+                            .font(.subheadline.weight(isSelected && isDrawerPresentation ? .semibold : .medium))
                             .foregroundStyle(smartViewTint(for: item.smartView))
                             .frame(width: 22, alignment: .center)
 
                         Text(item.title)
-                            .font(.body)
-                            .foregroundStyle(ThemePalette.textPrimary)
+                            .font(isSelected && isDrawerPresentation ? .body.weight(.semibold) : .body)
+                            .foregroundStyle(isSelected && isDrawerPresentation ? ThemePalette.accent : ThemePalette.textPrimary)
                             .lineLimit(1)
 
                         Spacer(minLength: DesignMetrics.spacingSM)
@@ -285,8 +338,9 @@ public struct SidebarView: View {
         let mailbox = item.node.mailbox
         let destination = SidebarDestination.mailbox(id: mailbox.id)
         let isExpanded = expandedParentIds.contains(mailbox.id)
+        let isSelected = isDestinationSelected(destination)
 
-        NavigationLink(value: destination) {
+        destinationRow(for: destination) {
             HStack(spacing: DesignMetrics.spacingSM) {
                 ZStack {
                     Circle()
@@ -305,8 +359,8 @@ public struct SidebarView: View {
 
                 HStack(spacing: DesignMetrics.spacingXS) {
                     Text(mailbox.name)
-                        .font(.body)
-                        .foregroundStyle(ThemePalette.textPrimary)
+                        .font(isSelected && isDrawerPresentation ? .body.weight(.semibold) : .body)
+                        .foregroundStyle(isSelected && isDrawerPresentation ? ThemePalette.accent : ThemePalette.textPrimary)
                         .lineLimit(1)
 
                     if item.hasChildren {
@@ -384,6 +438,9 @@ public struct SidebarView: View {
         Section {
             if snapshot.savedSearches.isEmpty {
                 Button {
+                    if isDrawerPresentation {
+                        onDismissDrawer?()
+                    }
                     router.isSearchPresented = true
                 } label: {
                     HStack(spacing: DesignMetrics.spacingSM) {
@@ -401,18 +458,19 @@ public struct SidebarView: View {
             } else {
                 ForEach(snapshot.savedSearches, id: \.id) { search in
                     let destination = SidebarDestination.savedSearch(id: search.id)
-                    NavigationLink(value: destination) {
+                    let isSelected = isDestinationSelected(destination)
+                    destinationRow(for: destination) {
                         HStack(spacing: DesignMetrics.spacingSM) {
                             let symbolName = search.symbolName?.trimmingCharacters(in: .whitespacesAndNewlines)
                             Image(systemName: (symbolName?.isEmpty == false) ? symbolName! : "bookmark")
-                                .font(.subheadline.weight(.medium))
+                                .font(.subheadline.weight(isSelected && isDrawerPresentation ? .semibold : .medium))
                                 .foregroundStyle(ThemePalette.accent)
                                 .frame(width: 22, alignment: .center)
 
                             VStack(alignment: .leading, spacing: DesignMetrics.spacingXXS) {
                                 Text(search.name)
-                                    .font(.body)
-                                    .foregroundStyle(ThemePalette.textPrimary)
+                                    .font(isSelected && isDrawerPresentation ? .body.weight(.semibold) : .body)
+                                    .foregroundStyle(isSelected && isDrawerPresentation ? ThemePalette.accent : ThemePalette.textPrimary)
                                     .lineLimit(1)
 
                                 Text(search.query)
@@ -451,6 +509,9 @@ public struct SidebarView: View {
 
             HStack(spacing: DesignMetrics.spacingMD) {
                 Button {
+                    if isDrawerPresentation {
+                        onDismissDrawer?()
+                    }
                     router.isSettingsPresented = true
                 } label: {
                     HStack(spacing: DesignMetrics.spacingXS) {
@@ -470,6 +531,9 @@ public struct SidebarView: View {
                 Spacer()
 
                 Button {
+                    if isDrawerPresentation {
+                        onDismissDrawer?()
+                    }
                     router.presentCompose(.new())
                 } label: {
                     HStack(spacing: DesignMetrics.spacingXS) {
@@ -500,11 +564,27 @@ public struct SidebarView: View {
 
     // MARK: - Styling Helpers
 
-    private func rowBackground(for destination: SidebarDestination) -> some View {
+    private func isDestinationSelected(_ destination: SidebarDestination, isInbox: Bool = false) -> Bool {
+        if router.selectedDestination == destination {
+            return true
+        }
+        return isInbox && router.selectedDestination == nil
+    }
+
+    private func rowBackground(for destination: SidebarDestination, isInbox: Bool = false) -> some View {
         Group {
-            if router.selectedDestination == destination {
+            if isDestinationSelected(destination, isInbox: isInbox) {
                 RoundedRectangle(cornerRadius: DesignMetrics.radiusMD, style: .continuous)
                     .fill(ThemePalette.selectedRowBackground)
+                    .overlay {
+                        if isDrawerPresentation {
+                            RoundedRectangle(cornerRadius: DesignMetrics.radiusMD, style: .continuous)
+                                .strokeBorder(
+                                    ThemePalette.accent.opacity(0.28),
+                                    lineWidth: DesignMetrics.hairlineWidth
+                                )
+                        }
+                    }
             } else {
                 ThemePalette.clear
             }

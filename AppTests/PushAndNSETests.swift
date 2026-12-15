@@ -1632,4 +1632,151 @@ struct PushAndNSETests {
         #expect(Set(log.withLock { $0.destroyedSubIds }) == Set(["ps-so-alert-2", "ps-so-sync-2"]))
         #expect(log.withLock { $0.deletedChannelIds }.contains("ch_signout_2"))
     }
+
+    @Test("Settings push toggle disables cleanly and APNs failure is handled gracefully")
+    @MainActor
+    func pushToggleDisableAndAPNsFailureGraceful() async throws {
+        let db = try AppGroupDatabase.openInMemory()
+        let keychain = InMemoryKeychain()
+        let cacheDir = FileManager.default.temporaryDirectory.appendingPathComponent("push-toggle-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: cacheDir) }
+        let cache = try AttachmentDiskCache(rootDirectory: cacheDir, maxBytes: 10 * 1024 * 1024)
+        let suiteName = "push-toggle-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = AppSettings(defaults: defaults)
+        var registerCount = 0
+        var unregisterCount = 0
+        let coordinator = PushAndBackgroundCoordinator(
+            registerForRemoteNotifications: { registerCount += 1 },
+            unregisterForRemoteNotifications: { unregisterCount += 1 }
+        )
+
+        let env = AppEnvironment(
+            database: db,
+            keychain: keychain,
+            attachmentCache: cache,
+            settings: settings,
+            router: AppRouter(),
+            pushCoordinator: coordinator
+        )
+        coordinator.configure(environment: env)
+        #expect(PushAndBackgroundCoordinator.active === coordinator)
+
+        // Simulate toggling Push Notifications OFF
+        try keychain.setString("ch_toggle_1", forKey: PushKeychainKey.workerChannelId)
+        try keychain.setString("ps-toggle-alert", forKey: PushKeychainKey.jmapAlertSubscriptionId)
+        try keychain.setString("ps-toggle-sync", forKey: PushKeychainKey.jmapSyncSubscriptionId)
+        try keychain.setString("aabbccddeeff00112233445566778899", forKey: PushKeychainKey.lastRegisteredApnsToken)
+
+        settings.notificationsEnabled = false
+        await coordinator.disablePushNotifications()
+        #expect(unregisterCount == 1)
+        #expect(registerCount == 0)
+        #expect(coordinator.healthStatus.state == .unregistered)
+        #expect(try keychain.string(forKey: PushKeychainKey.workerChannelId) == nil)
+        #expect(try keychain.string(forKey: PushKeychainKey.lastRegisteredApnsToken) == nil)
+
+        // Simulate APNs failure (e.g. iOS Simulator / unavailable APNs) — never crashes or hangs
+        struct SimulatedAPNsError: LocalizedError {
+            var errorDescription: String? { "Remote notifications are not supported in the simulator" }
+        }
+        coordinator.didFailToRegisterForRemoteNotifications(error: SimulatedAPNsError())
+        #expect(coordinator.isRegistering == false)
+        #expect(coordinator.healthStatus.lastError == "Remote notifications are not supported in the simulator")
+        #expect(coordinator.healthStatus.lastCheckedAt != nil)
+    }
+
+    @Test("enablePushNotifications reverts toggle when authorization is denied or declined, and registers when authorized")
+    @MainActor
+    func enablePushNotificationsDeniedRevertAndAuthorizedRegistration() async throws {
+        let db = try AppGroupDatabase.openInMemory()
+        let keychain = InMemoryKeychain()
+        let cacheDir = FileManager.default.temporaryDirectory.appendingPathComponent("push-auth-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: cacheDir) }
+        let cache = try AttachmentDiskCache(rootDirectory: cacheDir, maxBytes: 10 * 1024 * 1024)
+        let suiteName = "push-auth-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = AppSettings(defaults: defaults)
+        var registerCount = 0
+        var simulatedStatus: UNAuthorizationStatus = .denied
+        var simulatedGrant = false
+
+        let coordinator = PushAndBackgroundCoordinator(
+            registerForRemoteNotifications: { registerCount += 1 },
+            unregisterForRemoteNotifications: {},
+            authorizationStatusProvider: { _ in simulatedStatus },
+            requestAuthorizationProvider: { _ in
+                simulatedStatus = simulatedGrant ? .authorized : .denied
+                return simulatedGrant
+            }
+        )
+
+        let env = AppEnvironment(
+            database: db,
+            keychain: keychain,
+            attachmentCache: cache,
+            settings: settings,
+            router: AppRouter(),
+            pushCoordinator: coordinator
+        )
+        coordinator.configure(environment: env)
+
+        // 1. Already denied in iOS Settings -> returns .denied and reverts notificationsEnabled to false
+        settings.notificationsEnabled = true
+        let deniedOutcome = await coordinator.enablePushNotifications()
+        #expect(deniedOutcome == .denied)
+        #expect(settings.notificationsEnabled == false)
+        #expect(registerCount == 0)
+        #expect(coordinator.healthStatus.state == .unregistered)
+
+        // 2. Undetermined and user declines prompt -> returns .denied and reverts notificationsEnabled to false
+        simulatedStatus = .notDetermined
+        simulatedGrant = false
+        settings.notificationsEnabled = true
+        let declinedOutcome = await coordinator.enablePushNotifications()
+        #expect(declinedOutcome == .denied)
+        #expect(settings.notificationsEnabled == false)
+        #expect(registerCount == 0)
+
+        // 3. Authorized -> returns .enabled, keeps toggle ON, and calls registerForRemoteNotifications
+        simulatedStatus = .authorized
+        settings.notificationsEnabled = true
+        let enabledOutcome = await coordinator.enablePushNotifications()
+        #expect(enabledOutcome == .enabled)
+        #expect(settings.notificationsEnabled == true)
+        #expect(registerCount == 1)
+    }
+
+    @Test("AppearanceMode persists in AppSettings and maps to ColorScheme and UIUserInterfaceStyle")
+    @MainActor
+    func appearanceModePersistenceAndMapping() throws {
+        let suiteName = "appearance-mode-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = AppSettings(defaults: defaults)
+        #expect(settings.appearanceMode == .system)
+        #expect(settings.appearanceMode.preferredColorScheme == nil)
+        #expect(AppearanceMode.light.preferredColorScheme == .light)
+        #expect(AppearanceMode.dark.preferredColorScheme == .dark)
+        #if canImport(UIKit)
+        #expect(AppearanceMode.light.uiUserInterfaceStyle == .light)
+        #expect(AppearanceMode.dark.uiUserInterfaceStyle == .dark)
+        #expect(AppearanceMode.system.uiUserInterfaceStyle == .unspecified)
+        #endif
+
+        settings.appearanceMode = .dark
+        let reloaded = AppSettings(defaults: defaults)
+        #expect(reloaded.appearanceMode == .dark)
+
+        reloaded.appearanceMode = .light
+        #expect(AppSettings(defaults: defaults).appearanceMode == .light)
+
+        reloaded.resetToDefaults()
+        #expect(reloaded.appearanceMode == .system)
+    }
 }

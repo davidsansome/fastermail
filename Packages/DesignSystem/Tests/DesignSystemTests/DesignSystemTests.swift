@@ -490,8 +490,5 @@ struct DesignSystemComponentTests {
 
         let offlineBanner = OfflineBannerView(queuedActionCount: 2)
         #expect(offlineBanner.displayMessage == "Offline — 2 changes queued")
-
-        let preview = ThemePreviewView()
-        #expect(preview.accessibilityID == "themePreviewView")
     }
 }

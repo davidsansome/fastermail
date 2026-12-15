@@ -211,6 +211,7 @@ public final class AppRouter {
     public var selectedDestination: SidebarDestination?
     public var selectedThreadID: String?
     public var columnVisibility: NavigationSplitViewVisibility = .all
+    public var isSidebarDrawerOpen: Bool = false
 
     public var composeContext: ComposeContext?
     /// Queued `mailto:` compose context received while unauthenticated or while another compose sheet is active.
@@ -222,6 +223,29 @@ public final class AppRouter {
 
     public init(selectedDestination: SidebarDestination? = nil) {
         self.selectedDestination = selectedDestination
+    }
+
+    public func openSidebarDrawer() {
+        isSidebarDrawerOpen = true
+    }
+
+    public func closeSidebarDrawer() {
+        isSidebarDrawerOpen = false
+    }
+
+    public func toggleSidebarDrawer() {
+        isSidebarDrawerOpen.toggle()
+    }
+
+    public func selectDestination(_ destination: SidebarDestination?, closeDrawer: Bool = true) {
+        let didChange = selectedDestination != destination
+        selectedDestination = destination
+        if didChange {
+            selectedThreadID = nil
+        }
+        if closeDrawer {
+            isSidebarDrawerOpen = false
+        }
     }
 
     public func presentCompose(_ context: ComposeContext) {

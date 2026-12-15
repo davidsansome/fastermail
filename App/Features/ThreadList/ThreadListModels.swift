@@ -209,88 +209,172 @@ enum ThreadListDataLoader {
         from reader: any DatabaseReader
     ) async throws -> ResolvedDestinationInfo {
         try await reader.read { db in
-            switch destination {
-            case .mailbox(let id):
-                let record = try MailboxRecord.fetchOne(
-                    db,
-                    sql: "SELECT * FROM mailboxes WHERE accountId = ? AND id = ?",
-                    arguments: [accountId, id]
-                )
-                let role = record?.role?.lowercased()
-                let isSched = role == StorageConstants.MailboxRole.scheduled
-                let resolvedTitle = role == StorageConstants.MailboxRole.archive
-                    ? "All Mail"
-                    : (record?.name ?? "Mailbox")
-                return ResolvedDestinationInfo(
-                    title: resolvedTitle,
-                    mailboxId: id,
-                    mailboxRole: role,
-                    savedSearch: nil,
-                    isScheduled: isSched,
-                    isRealMailbox: !isSched
-                )
+            try resolveDestination(destination, accountId: accountId, in: db)
+        }
+    }
 
-            case .smartView(let smart):
-                let title: String
-                switch smart {
-                case .unread: title = "Unread"
-                case .pinned: title = "Pinned"
-                case .attachments: title = "With Attachments"
-                }
-                return ResolvedDestinationInfo(
-                    title: title,
-                    mailboxId: smart.mailboxId,
-                    mailboxRole: nil,
-                    savedSearch: nil,
-                    isScheduled: false,
-                    isRealMailbox: false
-                )
+    /// Synchronously resolves destination metadata from local SQLite so `ThreadListView`'s
+    /// navigation header immediately reflects the target mailbox/label on the very first frame
+    /// with zero flash of the previous destination's title.
+    static func resolveDestinationSync(
+        _ destination: SidebarDestination?,
+        accountId: String?,
+        from reader: any DatabaseReader
+    ) -> ResolvedDestinationInfo {
+        guard let accountId else {
+            return fallbackDestinationInfo(for: destination)
+        }
+        if let resolved = try? reader.read({ db in
+            try resolveDestination(destination, accountId: accountId, in: db)
+        }) {
+            return resolved
+        }
+        return fallbackDestinationInfo(for: destination)
+    }
 
-            case .savedSearch(let id):
-                let saved = try SavedSearchRecord.fetchOne(
-                    db,
-                    sql: "SELECT * FROM saved_searches WHERE accountId = ? AND id = ?",
-                    arguments: [accountId, id]
-                )
-                return ResolvedDestinationInfo(
-                    title: saved?.name ?? "Saved Search",
-                    mailboxId: nil,
-                    mailboxRole: nil,
-                    savedSearch: saved,
-                    isScheduled: false,
-                    isRealMailbox: false
-                )
-
-            case .scheduled:
-                let schedMailbox = try MailboxRecord.fetchOne(
-                    db,
-                    sql: "SELECT * FROM mailboxes WHERE accountId = ? AND LOWER(role) = ? LIMIT 1",
-                    arguments: [accountId, StorageConstants.MailboxRole.scheduled]
-                )
-                return ResolvedDestinationInfo(
-                    title: schedMailbox?.name ?? "Scheduled",
-                    mailboxId: schedMailbox?.id,
-                    mailboxRole: StorageConstants.MailboxRole.scheduled,
-                    savedSearch: nil,
-                    isScheduled: true,
-                    isRealMailbox: false
-                )
-
-            case .none:
-                let inbox = try MailboxRecord.fetchOne(
-                    db,
-                    sql: "SELECT * FROM mailboxes WHERE accountId = ? AND LOWER(role) = ? LIMIT 1",
-                    arguments: [accountId, StorageConstants.MailboxRole.inbox]
-                )
-                return ResolvedDestinationInfo(
-                    title: inbox?.name ?? "Inbox",
-                    mailboxId: inbox?.id,
-                    mailboxRole: StorageConstants.MailboxRole.inbox,
-                    savedSearch: nil,
-                    isScheduled: false,
-                    isRealMailbox: inbox != nil
-                )
+    /// Fallback metadata when no account is loaded or a synchronous SQLite read fails.
+    static func fallbackDestinationInfo(for destination: SidebarDestination?) -> ResolvedDestinationInfo {
+        switch destination {
+        case .mailbox(let id):
+            return ResolvedDestinationInfo(
+                title: "Mailbox",
+                mailboxId: id,
+                mailboxRole: nil,
+                savedSearch: nil,
+                isScheduled: false,
+                isRealMailbox: true
+            )
+        case .smartView(let smart):
+            let title: String
+            switch smart {
+            case .unread: title = "Unread"
+            case .pinned: title = "Pinned"
+            case .attachments: title = "With Attachments"
             }
+            return ResolvedDestinationInfo(
+                title: title,
+                mailboxId: smart.mailboxId,
+                mailboxRole: nil,
+                savedSearch: nil,
+                isScheduled: false,
+                isRealMailbox: false
+            )
+        case .savedSearch:
+            return ResolvedDestinationInfo(
+                title: "Saved Search",
+                mailboxId: nil,
+                mailboxRole: nil,
+                savedSearch: nil,
+                isScheduled: false,
+                isRealMailbox: false
+            )
+        case .scheduled:
+            return ResolvedDestinationInfo(
+                title: "Scheduled",
+                mailboxId: nil,
+                mailboxRole: StorageConstants.MailboxRole.scheduled,
+                savedSearch: nil,
+                isScheduled: true,
+                isRealMailbox: false
+            )
+        case .none:
+            return ResolvedDestinationInfo(
+                title: "Inbox",
+                mailboxId: nil,
+                mailboxRole: StorageConstants.MailboxRole.inbox,
+                savedSearch: nil,
+                isScheduled: false,
+                isRealMailbox: false
+            )
+        }
+    }
+
+    private static func resolveDestination(
+        _ destination: SidebarDestination?,
+        accountId: String,
+        in db: Database
+    ) throws -> ResolvedDestinationInfo {
+        switch destination {
+        case .mailbox(let id):
+            let record = try MailboxRecord.fetchOne(
+                db,
+                sql: "SELECT * FROM mailboxes WHERE accountId = ? AND id = ?",
+                arguments: [accountId, id]
+            )
+            let role = record?.role?.lowercased()
+            let isSched = role == StorageConstants.MailboxRole.scheduled
+            let resolvedTitle = role == StorageConstants.MailboxRole.archive
+                ? "All Mail"
+                : (record?.name ?? "Mailbox")
+            return ResolvedDestinationInfo(
+                title: resolvedTitle,
+                mailboxId: id,
+                mailboxRole: role,
+                savedSearch: nil,
+                isScheduled: isSched,
+                isRealMailbox: !isSched
+            )
+
+        case .smartView(let smart):
+            let title: String
+            switch smart {
+            case .unread: title = "Unread"
+            case .pinned: title = "Pinned"
+            case .attachments: title = "With Attachments"
+            }
+            return ResolvedDestinationInfo(
+                title: title,
+                mailboxId: smart.mailboxId,
+                mailboxRole: nil,
+                savedSearch: nil,
+                isScheduled: false,
+                isRealMailbox: false
+            )
+
+        case .savedSearch(let id):
+            let saved = try SavedSearchRecord.fetchOne(
+                db,
+                sql: "SELECT * FROM saved_searches WHERE accountId = ? AND id = ?",
+                arguments: [accountId, id]
+            )
+            return ResolvedDestinationInfo(
+                title: saved?.name ?? "Saved Search",
+                mailboxId: nil,
+                mailboxRole: nil,
+                savedSearch: saved,
+                isScheduled: false,
+                isRealMailbox: false
+            )
+
+        case .scheduled:
+            let schedMailbox = try MailboxRecord.fetchOne(
+                db,
+                sql: "SELECT * FROM mailboxes WHERE accountId = ? AND LOWER(role) = ? LIMIT 1",
+                arguments: [accountId, StorageConstants.MailboxRole.scheduled]
+            )
+            return ResolvedDestinationInfo(
+                title: schedMailbox?.name ?? "Scheduled",
+                mailboxId: schedMailbox?.id,
+                mailboxRole: StorageConstants.MailboxRole.scheduled,
+                savedSearch: nil,
+                isScheduled: true,
+                isRealMailbox: false
+            )
+
+        case .none:
+            let inbox = try MailboxRecord.fetchOne(
+                db,
+                sql: "SELECT * FROM mailboxes WHERE accountId = ? AND LOWER(role) = ? LIMIT 1",
+                arguments: [accountId, StorageConstants.MailboxRole.inbox]
+            )
+            return ResolvedDestinationInfo(
+                title: inbox?.name ?? "Inbox",
+                mailboxId: inbox?.id,
+                mailboxRole: StorageConstants.MailboxRole.inbox,
+                savedSearch: nil,
+                isScheduled: false,
+                isRealMailbox: inbox != nil
+            )
         }
     }
 

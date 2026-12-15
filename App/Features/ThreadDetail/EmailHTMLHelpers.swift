@@ -450,64 +450,12 @@ enum EmailBodyDocumentBuilder {
             )
         }
 
-        let finalRendered: RenderedEmailHTML
-        if input.isDarkMode && !input.forceLightMode && rendered.darkModeStrategy == .injectedDarkAdaptation {
-            let adaptedHTML = injectDarkOffWhiteSurfaceFix(into: rendered.html)
-            finalRendered = RenderedEmailHTML(
-                html: adaptedHTML,
-                blockedTrackerCount: rendered.blockedTrackerCount,
-                blockedDomains: rendered.blockedDomains,
-                hasRemoteImages: rendered.hasRemoteImages,
-                supportsNativeDarkMode: rendered.supportsNativeDarkMode,
-                darkModeStrategy: rendered.darkModeStrategy,
-                contentSecurityPolicy: rendered.contentSecurityPolicy
-            )
-        } else {
-            finalRendered = rendered
-        }
-
-        let anchorTexts = LinkPhishingInspector.extractAnchorTexts(from: finalRendered.html)
+        let anchorTexts = LinkPhishingInspector.extractAnchorTexts(from: rendered.html)
         return RenderedMessagePayload(
-            rendered: finalRendered,
+            rendered: rendered,
             hasQuotedText: hasQuotedText,
             anchorTexts: anchorTexts
         )
-    }
-
-    /// Overrides common light/off-white inline backgrounds (e.g. `#fafafa`, `#f5f5f5`, `#f3f4f6`)
-    /// when `DarkModeStyler` applies injected dark adaptation so light text always meets WCAG contrast.
-    private static func injectDarkOffWhiteSurfaceFix(into html: String) -> String {
-        let surface = ThemePalette.Tokens.backgroundSecondary.dark.hexString
-        let lightHexes = [
-            "#fff", "#ffffff", "#fefefe", "#fdfdfd", "#fcfcfc", "#fbfbfb",
-            "#fafafa", "#f9f9f9", "#f8f8f8", "#f7f7f7", "#f6f6f6", "#f5f5f5",
-            "#f4f4f4", "#f3f4f6", "#f3f3f3", "#f2f2f2", "#f0f0f0", "#eee", "#eeeeee",
-            "white", "rgb(255", "rgb(250", "rgb(249", "rgb(248", "rgb(245", "rgb(244", "rgb(243", "rgb(240"
-        ]
-        var selectors: [String] = []
-        for token in lightHexes {
-            selectors.append("body [style*=\"background:\(token)\" i]")
-            selectors.append("body [style*=\"background: \(token)\" i]")
-            selectors.append("body [style*=\"background-color:\(token)\" i]")
-            selectors.append("body [style*=\"background-color: \(token)\" i]")
-            if !token.hasPrefix("rgb(") {
-                selectors.append("body [bgcolor=\"\(token)\" i]")
-            }
-        }
-        let css = """
-        <style id="fastermail-dark-surface-fix">
-          \(selectors.joined(separator: ",\n  ")) {
-            background: \(surface) !important;
-            background-color: \(surface) !important;
-          }
-        </style>
-        """
-        if let headClose = html.range(of: "</head>", options: [.caseInsensitive]) {
-            var copy = html
-            copy.insert(contentsOf: css, at: headClose.lowerBound)
-            return copy
-        }
-        return html + css
     }
 
     private static func renderWithoutTrackerStripping(

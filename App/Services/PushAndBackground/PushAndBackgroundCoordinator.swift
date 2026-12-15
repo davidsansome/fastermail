@@ -8,6 +8,12 @@ import SyncEngine
 import UIKit
 #endif
 
+/// Outcome of attempting to enable push notifications from Settings.
+public enum PushEnableOutcome: Equatable, Sendable {
+    case enabled
+    case denied
+}
+
 /// Coordinates Push Notifications (APNs token lifecycle, two-step zero-knowledge Cloudflare Worker +
 /// JMAP `PushSubscription` registration, interactive notification categories/actions, silent push
 /// sync, and live push health for Settings) and `BGTaskScheduler` background sync tasks.
@@ -26,6 +32,10 @@ public final class PushAndBackgroundCoordinator {
     private static var didRegisterProcessBackgroundTasks = false
     private static weak var activeCoordinator: PushAndBackgroundCoordinator?
 
+    /// The currently active coordinator configured by `AppEnvironment.makeLive()`, used by `UIApplicationDelegate`
+    /// to forward APNs device tokens, registration errors, and silent push notifications.
+    public static var active: PushAndBackgroundCoordinator? { activeCoordinator }
+
     private weak var environment: AppEnvironment?
     private var scheduler: BackgroundSyncScheduler?
     private var subscriptionManager: PushSubscriptionManager?
@@ -36,8 +46,17 @@ public final class PushAndBackgroundCoordinator {
     private var activeSyncOrRegisterTask: Task<Void, Never>?
     private var pendingForceRegistration = false
     private var devBypassSecretProvider: () -> String?
+    private var registerForRemoteNotificationsHandler: @MainActor () -> Void
+    private var unregisterForRemoteNotificationsHandler: @MainActor () -> Void
+    private var authorizationStatusProvider: (@MainActor (UNUserNotificationCenter) async -> UNAuthorizationStatus)?
+    private var requestAuthorizationProvider: (@MainActor (UNUserNotificationCenter) async throws -> Bool)?
 
-    public init() {
+    public init(
+        registerForRemoteNotifications: (@MainActor () -> Void)? = nil,
+        unregisterForRemoteNotifications: (@MainActor () -> Void)? = nil,
+        authorizationStatusProvider: (@MainActor (UNUserNotificationCenter) async -> UNAuthorizationStatus)? = nil,
+        requestAuthorizationProvider: (@MainActor (UNUserNotificationCenter) async throws -> Bool)? = nil
+    ) {
         let env = APNsEnvironment.detectCurrent()
         self.healthStatus = PushHealthStatus(apnsEnvironment: env)
         self.devBypassSecretProvider = {
@@ -47,6 +66,18 @@ public final class PushAndBackgroundCoordinator {
             return nil
             #endif
         }
+        self.registerForRemoteNotificationsHandler = registerForRemoteNotifications ?? {
+            #if canImport(UIKit)
+            UIApplication.shared.registerForRemoteNotifications()
+            #endif
+        }
+        self.unregisterForRemoteNotificationsHandler = unregisterForRemoteNotifications ?? {
+            #if canImport(UIKit)
+            UIApplication.shared.unregisterForRemoteNotifications()
+            #endif
+        }
+        self.authorizationStatusProvider = authorizationStatusProvider
+        self.requestAuthorizationProvider = requestAuthorizationProvider
     }
 
     /// Configures dependencies from `AppEnvironment` (called immediately by `AppEnvironment.makeLive()`).
@@ -145,13 +176,16 @@ public final class PushAndBackgroundCoordinator {
     ) async -> Bool {
         registerNotificationCategoriesAndDelegate(on: center)
         do {
-            let granted = try await center.requestAuthorization(options: [.alert, .badge, .sound])
-            await refreshAuthorizationStatus(on: center)
-            #if canImport(UIKit)
-            if granted {
-                UIApplication.shared.registerForRemoteNotifications()
+            let granted: Bool
+            if let customRequest = requestAuthorizationProvider {
+                granted = try await customRequest(center)
+            } else {
+                granted = try await center.requestAuthorization(options: [.alert, .badge, .sound])
             }
-            #endif
+            await refreshAuthorizationStatus(on: center)
+            if granted {
+                registerForRemoteNotificationsHandler()
+            }
             return granted
         } catch {
             await refreshAuthorizationStatus(on: center)
@@ -159,10 +193,66 @@ public final class PushAndBackgroundCoordinator {
         }
     }
 
+    /// Enables push notifications cleanly from Settings: requests permission if undetermined,
+    /// triggers APNs remote notification registration when authorized, and runs two-step
+    /// Worker + JMAP registration if an APNs device token is already available.
+    /// If notification permission is denied or declined, reverts `settings.notificationsEnabled`
+    /// to `false` and returns `.denied`.
+    @discardableResult
+    public func enablePushNotifications(
+        on center: UNUserNotificationCenter = .current()
+    ) async -> PushEnableOutcome {
+        registerNotificationCategoriesAndDelegate(on: center)
+        await refreshAuthorizationStatus(on: center)
+
+        switch authorizationStatus {
+        case .notDetermined:
+            let granted = await requestNotificationAuthorization(on: center)
+            guard granted else {
+                revertNotificationsEnabledAfterDenial()
+                return .denied
+            }
+        case .denied:
+            revertNotificationsEnabledAfterDenial()
+            return .denied
+        case .authorized, .provisional, .ephemeral:
+            registerForRemoteNotificationsHandler()
+        @unknown default:
+            registerForRemoteNotificationsHandler()
+        }
+
+        let existingToken = deviceTokenHex
+            ?? (try? environment?.keychain.string(forKey: PushKeychainKey.apnsDeviceToken))
+        if let existingToken, !existingToken.isEmpty {
+            deviceTokenHex = existingToken
+            healthStatus.hasDeviceToken = true
+            await ensurePushRegisteredAndRenewed(force: true)
+        }
+        return .enabled
+    }
+
+    private func revertNotificationsEnabledAfterDenial() {
+        healthStatus.state = .unregistered
+        if let env = environment, env.settings.notificationsEnabled {
+            env.settings.notificationsEnabled = false
+        }
+    }
+
+    /// Disables push notifications cleanly from Settings: unregisters from APNs remote
+    /// notifications and tears down the Worker channel + JMAP `PushSubscription`s.
+    public func disablePushNotifications() async {
+        unregisterForRemoteNotificationsHandler()
+        await unregisterPushOnSignOut()
+    }
+
     /// Refreshes the cached `authorizationStatus` from `UNUserNotificationCenter`.
     public func refreshAuthorizationStatus(on center: UNUserNotificationCenter = .current()) async {
-        let settings = await center.notificationSettings()
-        authorizationStatus = settings.authorizationStatus
+        if let customProvider = authorizationStatusProvider {
+            authorizationStatus = await customProvider(center)
+        } else {
+            let settings = await center.notificationSettings()
+            authorizationStatus = settings.authorizationStatus
+        }
     }
 
     // MARK: - APNs Device Token & Silent Push Handlers
@@ -181,6 +271,7 @@ public final class PushAndBackgroundCoordinator {
         let storedLastRegistered = try? environment?.keychain.string(forKey: PushKeychainKey.lastRegisteredApnsToken)
         let rotated = (self.deviceTokenHex != nil && self.deviceTokenHex != normalized)
             || (storedLastRegistered != nil && storedLastRegistered != normalized)
+        let needsInitialRegistration = (storedLastRegistered == nil)
         self.deviceTokenHex = normalized
         self.healthStatus.hasDeviceToken = true
 
@@ -190,14 +281,17 @@ public final class PushAndBackgroundCoordinator {
             try? env.keychain.setString(normalized, forKey: PushKeychainKey.apnsDeviceToken)
         }
 
+        guard environment?.settings.notificationsEnabled ?? true else { return }
+
         Task { @MainActor [weak self] in
-            await self?.ensurePushRegisteredAndRenewed(force: rotated)
+            await self?.ensurePushRegisteredAndRenewed(force: rotated || needsInitialRegistration)
         }
     }
 
     /// Called by `UIApplicationDelegate.application(_:didFailToRegisterForRemoteNotificationsWithError:)`.
     public func didFailToRegisterForRemoteNotifications(error: Error) {
         healthStatus.lastError = error.localizedDescription
+        healthStatus.lastCheckedAt = Date()
         if healthStatus.state == .registering {
             healthStatus.state = .failed
         }
@@ -391,6 +485,14 @@ public final class PushAndBackgroundCoordinator {
     }
 
     private func checkAndRenewOnLaunchIfAuthenticated() async {
+        if let env = environment,
+           env.isAuthenticated,
+           env.settings.notificationsEnabled,
+           (authorizationStatus == .authorized || authorizationStatus == .provisional || authorizationStatus == .ephemeral),
+           (deviceTokenHex?.isEmpty ?? true)
+        {
+            registerForRemoteNotificationsHandler()
+        }
         await runGatedPushAction(.renew(refreshHealthOnSuccess: true, surfaceErrors: true))
     }
 

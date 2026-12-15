@@ -6,11 +6,18 @@ import SyncEngine
 /// Universal iPhone + iPad navigation shell.
 ///
 /// Renders a 3-column `NavigationSplitView` on iPad (Sidebar | ThreadList | ThreadDetail)
-/// and an adaptive navigation stack on iPhone, plus global sheets (Compose, Attachments,
-/// Search, Settings), bottom `UndoToastView`, top `OfflineBannerView`, and iPad keyboard shortcuts.
+/// and a `NavigationStack` rooted at `ThreadListView` with a slide-in `SidebarView` drawer
+/// on iPhone / compact width, plus global sheets (Compose, Attachments, Search, Settings),
+/// bottom `UndoToastView`, top `OfflineBannerView`, and iPad keyboard shortcuts.
 public struct RootNavigationView: View {
     @Environment(AppEnvironment.self) private var environment
     @Environment(AppRouter.self) private var router
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    @State private var drawerDragOffset: CGFloat = 0
+    @State private var isDraggingDrawer: Bool = false
+
+    private static let drawerAnimation: Animation = .spring(response: 0.32, dampingFraction: 0.88)
 
     public init() {}
 
@@ -47,35 +54,31 @@ public struct RootNavigationView: View {
     private var mainNavigationShell: some View {
         @Bindable var bindableRouter = router
 
-        return VStack(spacing: 0) {
-            if environment.isOffline {
-                OfflineBannerView(
-                    queuedActionCount: environment.queuedOutboxCount,
-                    onRetry: {
-                        Task {
-                            await environment.triggerSync()
-                        }
-                    }
-                )
-                .transition(.move(edge: .top).combined(with: .opacity))
-            } else if let errorMessage = syncErrorMessage {
-                syncErrorBanner(message: errorMessage)
-                    .transition(.move(edge: .top).combined(with: .opacity))
+        return Group {
+            if horizontalSizeClass == .compact {
+                compactNavigationShell
+            } else {
+                regularNavigationShell
             }
-
-            NavigationSplitView(columnVisibility: $bindableRouter.columnVisibility) {
-                SidebarView()
-            } content: {
-                ThreadListView(destination: router.selectedDestination)
-            } detail: {
-                ThreadDetailView(threadId: router.selectedThreadID)
-            }
-            .navigationSplitViewStyle(.balanced)
         }
         .background(ThemePalette.backgroundPrimary)
         .background {
             if !isAnySheetPresented {
                 keyboardShortcutsLayer
+            }
+        }
+        .onChange(of: horizontalSizeClass) { _, newSizeClass in
+            if newSizeClass != .compact && router.isSidebarDrawerOpen {
+                drawerDragOffset = 0
+                isDraggingDrawer = false
+                router.closeSidebarDrawer()
+            }
+        }
+        .onChange(of: router.selectedThreadID) { _, newThreadID in
+            if horizontalSizeClass == .compact && newThreadID != nil && router.isSidebarDrawerOpen {
+                drawerDragOffset = 0
+                isDraggingDrawer = false
+                router.closeSidebarDrawer()
             }
         }
         .sheet(item: $bindableRouter.composeContext) { context in
@@ -119,6 +122,169 @@ public struct RootNavigationView: View {
         .animation(.spring(response: 0.3, dampingFraction: 0.85), value: router.activeUndoBanner?.id)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("rootNavigation")
+    }
+
+    @ViewBuilder
+    private var statusBanners: some View {
+        if environment.isOffline {
+            OfflineBannerView(
+                queuedActionCount: environment.queuedOutboxCount,
+                onRetry: {
+                    Task {
+                        await environment.triggerSync()
+                    }
+                }
+            )
+            .transition(.move(edge: .top).combined(with: .opacity))
+        } else if let errorMessage = syncErrorMessage {
+            syncErrorBanner(message: errorMessage)
+                .transition(.move(edge: .top).combined(with: .opacity))
+        }
+    }
+
+    private var regularNavigationShell: some View {
+        @Bindable var bindableRouter = router
+
+        return VStack(spacing: 0) {
+            statusBanners
+
+            NavigationSplitView(columnVisibility: $bindableRouter.columnVisibility) {
+                SidebarView()
+            } content: {
+                ThreadListView(destination: router.selectedDestination)
+            } detail: {
+                ThreadDetailView(threadId: router.selectedThreadID)
+            }
+            .navigationSplitViewStyle(.balanced)
+        }
+    }
+
+    private var compactNavigationShell: some View {
+        GeometryReader { proxy in
+            let drawerWidth = min(max(proxy.size.width * 0.82, 260), 330)
+            let baseOffset: CGFloat = router.isSidebarDrawerOpen ? 0 : -drawerWidth
+            let clampedOffset = min(0, max(-drawerWidth, baseOffset + drawerDragOffset))
+            let progress = drawerWidth > 0 ? max(0, min(1, 1 + (clampedOffset / drawerWidth))) : 0
+            let isDrawerInteractive = router.isSidebarDrawerOpen || isDraggingDrawer
+
+            ZStack(alignment: .leading) {
+                VStack(spacing: 0) {
+                    statusBanners
+
+                    NavigationStack {
+                        ThreadListView(destination: router.selectedDestination)
+                    }
+                }
+                .allowsHitTesting(!router.isSidebarDrawerOpen)
+                .accessibilityHidden(router.isSidebarDrawerOpen)
+
+                // Leading-edge swipe-to-open strip when at the root ThreadListView
+                if !router.isSidebarDrawerOpen && router.selectedThreadID == nil && !isAnySheetPresented {
+                    Color.clear
+                        .frame(width: 18)
+                        .frame(maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 8, coordinateSpace: .global)
+                                .onChanged { value in
+                                    guard value.translation.width > 0,
+                                          abs(value.translation.width) > abs(value.translation.height)
+                                    else { return }
+                                    isDraggingDrawer = true
+                                    drawerDragOffset = min(drawerWidth, max(0, value.translation.width))
+                                }
+                                .onEnded { value in
+                                    let shouldOpen = value.translation.width > drawerWidth * 0.28
+                                        || value.predictedEndTranslation.width > drawerWidth * 0.45
+                                    withAnimation(Self.drawerAnimation) {
+                                        isDraggingDrawer = false
+                                        drawerDragOffset = 0
+                                        if shouldOpen {
+                                            router.openSidebarDrawer()
+                                        }
+                                    }
+                                }
+                        )
+                        .accessibilityHidden(true)
+                }
+
+                // Dimming backdrop behind the slide-in sidebar drawer
+                if progress > 0.001 {
+                    Color.black
+                        .opacity(0.38 * progress)
+                        .ignoresSafeArea()
+                        .onTapGesture {
+                            dismissSidebarDrawer()
+                        }
+                        .gesture(drawerCloseDragGesture(drawerWidth: drawerWidth))
+                        .accessibilityLabel("Close sidebar")
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityIdentifier("sidebarDrawer.backdrop")
+                }
+
+                // Slide-in SidebarView drawer
+                NavigationStack {
+                    SidebarView(
+                        isDrawerPresentation: true,
+                        onDismissDrawer: {
+                            dismissSidebarDrawer()
+                        }
+                    )
+                }
+                .frame(width: drawerWidth)
+                .background(ThemePalette.sidebarBackground.ignoresSafeArea())
+                .overlay(alignment: .trailing) {
+                    Rectangle()
+                        .fill(ThemePalette.separator)
+                        .frame(width: DesignMetrics.hairlineWidth)
+                        .ignoresSafeArea()
+                }
+                .shadow(
+                    color: ThemePalette.shadow.opacity(Double(progress) * 0.65),
+                    radius: 16,
+                    x: 4,
+                    y: 0
+                )
+                .offset(x: clampedOffset)
+                .simultaneousGesture(drawerCloseDragGesture(drawerWidth: drawerWidth))
+                .allowsHitTesting(isDrawerInteractive)
+                .accessibilityHidden(!router.isSidebarDrawerOpen)
+                .accessibilityIdentifier("sidebarDrawer.container")
+            }
+            .animation(Self.drawerAnimation, value: router.isSidebarDrawerOpen)
+        }
+    }
+
+    private func drawerCloseDragGesture(drawerWidth: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 16, coordinateSpace: .global)
+            .onChanged { value in
+                guard router.isSidebarDrawerOpen,
+                      value.translation.width < 0,
+                      abs(value.translation.width) > abs(value.translation.height) * 1.5
+                else { return }
+                isDraggingDrawer = true
+                drawerDragOffset = max(-drawerWidth, min(0, value.translation.width))
+            }
+            .onEnded { value in
+                guard isDraggingDrawer else { return }
+                let shouldClose = -value.translation.width > drawerWidth * 0.28
+                    || -value.predictedEndTranslation.width > drawerWidth * 0.45
+                withAnimation(Self.drawerAnimation) {
+                    isDraggingDrawer = false
+                    drawerDragOffset = 0
+                    if shouldClose {
+                        router.closeSidebarDrawer()
+                    }
+                }
+            }
+    }
+
+    private func dismissSidebarDrawer() {
+        withAnimation(Self.drawerAnimation) {
+            isDraggingDrawer = false
+            drawerDragOffset = 0
+            router.closeSidebarDrawer()
+        }
     }
 
     private func syncErrorBanner(message: String) -> some View {

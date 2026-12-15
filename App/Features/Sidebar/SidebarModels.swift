@@ -90,13 +90,8 @@ enum SystemMailboxRoleOrder: Int, CaseIterable, Hashable, Sendable {
     }
 
     static func from(role: String?) -> SystemMailboxRoleOrder? {
-        guard let normalized = role?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-              !normalized.isEmpty
-        else { return nil }
-        if normalized == "spam" {
-            return .junk
-        }
-        return allCases.first { $0.roleKey == normalized }
+        guard let canonical = MailboxHierarchy.canonicalSystemRole(for: role) else { return nil }
+        return allCases.first { $0.roleKey == canonical }
     }
 }
 
@@ -234,37 +229,17 @@ enum SidebarDataLoader {
             )
 
             // Partition system mailboxes vs non-system user labels/folders.
-            // Keep every subscribed user mailbox plus every cycle-safe ancestor of a
-            // subscribed user mailbox so parent labels with subscribed sub-labels remain
-            // visible in the hierarchy instead of vanishing and orphaning their children.
+            // Keep all user labels/folders regardless of `isSubscribed`: on Fastmail,
+            // `isSubscribed` reflects IMAP subscription / sidebar visibility preferences
+            // and is frequently `false` for active user labels and nested sub-label trees.
+            let partitioned = MailboxHierarchy.partition(allMailboxes)
             var systemByRole: [SystemMailboxRoleOrder: MailboxRecord] = [:]
-            var allNonSystemMailboxes: [MailboxRecord] = []
-
-            for mailbox in allMailboxes {
-                if let sysRole = SystemMailboxRoleOrder.from(role: mailbox.role),
-                   systemByRole[sysRole] == nil
-                {
-                    systemByRole[sysRole] = mailbox
-                } else {
-                    allNonSystemMailboxes.append(mailbox)
+            for role in SystemMailboxRoleOrder.allCases {
+                if let record = partitioned.systemMailboxesByRole[role.roleKey] {
+                    systemByRole[role] = record
                 }
             }
-
-            let nonSystemById = Dictionary(
-                allNonSystemMailboxes.map { ($0.id, $0) },
-                uniquingKeysWith: { first, _ in first }
-            )
-            var visibleUserIds = Set<String>()
-            for mailbox in allNonSystemMailboxes where mailbox.isSubscribed {
-                var currentId: String? = mailbox.id
-                while let id = currentId,
-                      let record = nonSystemById[id],
-                      visibleUserIds.insert(id).inserted
-                {
-                    currentId = record.parentId
-                }
-            }
-            let userMailboxes = allNonSystemMailboxes.filter { visibleUserIds.contains($0.id) }
+            let userMailboxes = partitioned.userMailboxes
 
             // Build system mailboxes in strict Fastmail web order.
             var systemItems: [SystemMailboxRowItem] = []
@@ -399,20 +374,7 @@ enum SidebarDataLoader {
 
     /// Collects all descendant IDs of `mailboxId` to prevent parenting cycles when moving a label/folder.
     static func descendantIds(of mailboxId: String, in mailboxes: [MailboxRecord]) -> Set<String> {
-        var childrenByParent: [String: [String]] = [:]
-        for mb in mailboxes {
-            if let parentId = mb.parentId {
-                childrenByParent[parentId, default: []].append(mb.id)
-            }
-        }
-        var visited = Set<String>()
-        var stack = childrenByParent[mailboxId] ?? []
-        while let current = stack.popLast() {
-            if visited.insert(current).inserted {
-                stack.append(contentsOf: childrenByParent[current] ?? [])
-            }
-        }
-        return visited
+        MailboxHierarchy.descendantIds(of: mailboxId, in: mailboxes)
     }
 
     private static func buildUserTree(
@@ -420,37 +382,8 @@ enum SidebarDataLoader {
         countsByMailbox: [String: SummaryCounts],
         hasSummaryData: Bool
     ) -> [MailboxTreeNode] {
-        let userIds = Set(mailboxes.map(\.id))
-        var childrenByParent: [String?: [MailboxRecord]] = [:]
-
-        for mb in mailboxes {
-            let effectiveParent: String?
-            if let parentId = mb.parentId, parentId != mb.id, userIds.contains(parentId) {
-                effectiveParent = parentId
-            } else {
-                effectiveParent = nil
-            }
-            childrenByParent[effectiveParent, default: []].append(mb)
-        }
-
-        func sortMailboxes(_ list: [MailboxRecord]) -> [MailboxRecord] {
-            list.sorted { lhs, rhs in
-                if lhs.sortOrder != rhs.sortOrder {
-                    return lhs.sortOrder < rhs.sortOrder
-                }
-                let cmp = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
-                if cmp != .orderedSame {
-                    return cmp == .orderedAscending
-                }
-                return lhs.id < rhs.id
-            }
-        }
-
-        var visited = Set<String>()
-        func makeNode(_ mb: MailboxRecord) -> MailboxTreeNode? {
-            guard visited.insert(mb.id).inserted else { return nil }
-            let sortedKids = sortMailboxes(childrenByParent[mb.id] ?? [])
-            let childNodes = sortedKids.compactMap(makeNode)
+        func mapNode(_ node: MailboxHierarchy.TreeNode) -> MailboxTreeNode {
+            let mb = node.mailbox
             let stats = countsByMailbox[mb.id]
             let unread = stats?.unreadCount ?? (hasSummaryData ? 0 : mb.unreadThreads)
             let total = stats?.totalCount ?? (hasSummaryData ? 0 : mb.totalThreads)
@@ -460,18 +393,10 @@ enum SidebarDataLoader {
                 unreadCount: unread,
                 totalCount: total,
                 colorToken: MailboxColorResolver.labelColor(for: mb),
-                children: childNodes
+                children: node.children.map(mapNode)
             )
         }
 
-        var roots = sortMailboxes(childrenByParent[nil] ?? []).compactMap(makeNode)
-
-        // Promote any cycle-isolated nodes so nothing is ever silently hidden.
-        for mb in sortMailboxes(mailboxes) where !visited.contains(mb.id) {
-            if let node = makeNode(mb) {
-                roots.append(node)
-            }
-        }
-        return roots
+        return MailboxHierarchy.buildTree(from: mailboxes).map(mapNode)
     }
 }

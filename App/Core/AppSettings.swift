@@ -1,6 +1,45 @@
 import Foundation
 import Observation
 import Storage
+import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
+
+/// User-selectable color scheme preference persisted in shared `UserDefaults`.
+public enum AppearanceMode: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
+    case light
+    case dark
+    case system
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .light: "Light"
+        case .dark: "Dark"
+        case .system: "System"
+        }
+    }
+
+    public var preferredColorScheme: ColorScheme? {
+        switch self {
+        case .light: .light
+        case .dark: .dark
+        case .system: nil
+        }
+    }
+
+    #if canImport(UIKit)
+    public var uiUserInterfaceStyle: UIUserInterfaceStyle {
+        switch self {
+        case .light: .light
+        case .dark: .dark
+        case .system: .unspecified
+        }
+    }
+    #endif
+}
 
 /// Configurable swipe gestures supported by the thread list.
 public enum SwipeAction: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
@@ -57,6 +96,7 @@ public final class AppSettings {
         public static let notificationsEnabled = "settings.notificationsEnabled"
         public static let confirmBeforeDelete = "settings.confirmBeforeDelete"
         public static let preferPlainTextCompose = "settings.preferPlainTextCompose"
+        public static let appearanceMode = "settings.appearanceMode"
     }
 
     public static let undoSendDelayRange: ClosedRange<Int> = 5...20
@@ -146,6 +186,10 @@ public final class AppSettings {
         didSet { defaults.set(preferPlainTextCompose, forKey: Keys.preferPlainTextCompose) }
     }
 
+    public var appearanceMode: AppearanceMode {
+        didSet { defaults.set(appearanceMode.rawValue, forKey: Keys.appearanceMode) }
+    }
+
     public init(defaults: UserDefaults? = nil) {
         let resolvedDefaults = defaults
             ?? UserDefaults(suiteName: StorageConstants.appGroupIdentifier)
@@ -181,6 +225,8 @@ public final class AppSettings {
         self.notificationsEnabled = resolvedDefaults.object(forKey: Keys.notificationsEnabled) as? Bool ?? true
         self.confirmBeforeDelete = resolvedDefaults.object(forKey: Keys.confirmBeforeDelete) as? Bool ?? false
         self.preferPlainTextCompose = resolvedDefaults.object(forKey: Keys.preferPlainTextCompose) as? Bool ?? false
+        self.appearanceMode = resolvedDefaults.string(forKey: Keys.appearanceMode)
+            .flatMap(AppearanceMode.init(rawValue:)) ?? .system
     }
 
     public var attachmentCacheLimitBytes: Int64 {
@@ -251,6 +297,7 @@ public final class AppSettings {
         notificationsEnabled = true
         confirmBeforeDelete = false
         preferPlainTextCompose = false
+        appearanceMode = .system
     }
 
     private static func clamp(_ value: Int, to range: ClosedRange<Int>) -> Int {

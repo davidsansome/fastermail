@@ -828,6 +828,118 @@ struct DarkModeStylerTests {
         #expect(res2.html.contains("<meta name=\"color-scheme\" content=\"only light\">"))
         #expect(!res2.html.contains("#16171a"))
     }
+
+    @Test("Adapts off-white/pastel surfaces, light borders, and dark text while preserving CTA buttons")
+    func adaptsOffWhiteCardsAndPreservesCTAButtons() {
+        let styler = DarkModeStyler(
+            backgroundColor: "#222933",
+            surfaceColor: "#1a1f26",
+            textColor: "#f0f3f6",
+            secondaryTextColor: "#aab6c3",
+            linkColor: "#38b2c8",
+            borderColor: "#333d4a"
+        )
+        let html = """
+        <!DOCTYPE html>
+        <html>
+        <head>
+          <style>
+            .cta-btn { background-color: #0070c9; color: #ffffff; }
+            .light-panel { background-color: #f0f3f7; color: #202124; }
+          </style>
+        </head>
+        <body bgcolor="#ffffff">
+          <table bgcolor="#F8F9FA" style="background-color: #F8F9FA; border-bottom: 1px solid #DADCE0;">
+            <tr>
+              <td style="color: #202124;">Heading <span style="color: #1A73E8;">highlight</span></td>
+            </tr>
+            <tr>
+              <td style="color: #5F6368;">Secondary description copy.</td>
+            </tr>
+            <tr>
+              <td bgcolor="#1A73E8">
+                <a href="https://example.com/action" style="background-color: #1A73E8; color: #ffffff;">Primary CTA</a>
+              </td>
+            </tr>
+            <tr>
+              <td bgcolor="#1A73E8">
+                <a href="https://example.com/implicit">Implicit CTA</a>
+              </td>
+            </tr>
+          </table>
+          <div style="background-color: #E8F0FE; color: #111111;">Pastel callout</div>
+          <a class="cta-btn" href="https://example.com/class-btn">Class CTA</a>
+          <img src="fastermail-cid://logo">
+        </body>
+        </html>
+        """
+
+        let result = styler.apply(to: html, isDarkMode: true, forceLightMode: false)
+        #expect(result.strategy == .injectedDarkAdaptation)
+
+        let lower = result.html.lowercased()
+        // Off-white #F8F9FA and #F0F3F7 surfaces adapted to dark surface (#1a1f26), never left bright
+        #expect(!lower.contains("#f8f9fa"))
+        #expect(!lower.contains("#f0f3f7"))
+        #expect(lower.contains("bgcolor=\"#1a1f26\""))
+        #expect(lower.contains("background-color: #1a1f26"))
+
+        // Light pastel #E8F0FE darkened (not left bright)
+        #expect(!lower.contains("#e8f0fe"))
+
+        // Light divider border #DADCE0 adapted to dark border
+        #expect(!lower.contains("#dadce0"))
+        #expect(lower.contains("border-bottom: 1px solid #333d4a"))
+
+        // Primary (#202124) and secondary (#5F6368) dark text adapted to readable light inks
+        #expect(!lower.contains("#202124"))
+        #expect(!lower.contains("#5f6368"))
+        #expect(lower.contains("color: #f0f3f6"))
+        #expect(lower.contains("color: #aab6c3"))
+
+        // Saturated brand CTA buttons (#1A73E8 and #0070C9) preserve background & white text
+        #expect(lower.contains("background-color: #1a73e8"))
+        #expect(lower.contains("background-color: #0070c9"))
+        #expect(lower.contains("color: #ffffff"))
+        // Type-only `a` rule (0,0,1) beats baseCSS light link color without overriding class-styled buttons (0,1,0)
+        #expect(!lower.contains("a:link, a:visited"))
+        // Low-specificity table inheritance rule for legacy/quirks-mode tables
+        #expect(lower.contains("table, td, th"))
+        #expect(lower.contains("color: inherit;"))
+        // Images remain uninverted
+        #expect(lower.contains("filter: none !important;"))
+    }
+
+    @Test("Handles unterminated CSS blocks, HTML comment preludes in <style>, and unstyled legacy tables")
+    func handlesMalformedCSSCommentPreludesAndLegacyTables() {
+        let styler = DarkModeStyler(
+            backgroundColor: "#222933",
+            surfaceColor: "#1a1f26",
+            textColor: "#f0f3f6",
+            secondaryTextColor: "#aab6c3",
+            linkColor: "#38b2c8",
+            borderColor: "#333d4a"
+        )
+
+        // 1. Unterminated `{` block in <style> must be emitted verbatim without dropping the last character.
+        let unterminatedHTML = """
+        <!DOCTYPE html>
+        <html><head><style>.broken { color: #222222; font-weight: bold</style></head><body><p>Body</p></body></html>
+        """
+        let unterminatedResult = styler.apply(to: unterminatedHTML, isDarkMode: true, forceLightMode: false)
+        #expect(unterminatedResult.html.contains("font-weight: bold</style>"))
+
+        // 2. Legacy HTML comment markers around CSS preludes (e.g. `<!-- body { ... } -->`) still classify `body` as root.
+        let commentedCSSHTML = """
+        <!DOCTYPE html>
+        <html><head><style><!-- body { background-color: #fafafa; color: #111111; } --></style></head><body><table><tr><td>Legacy cell</td></tr></table></body></html>
+        """
+        let commentedResult = styler.apply(to: commentedCSSHTML, isDarkMode: true, forceLightMode: false)
+        let lower = commentedResult.html.lowercased()
+        #expect(lower.contains("background-color: #222933"))
+        #expect(lower.contains("color: #f0f3f6"))
+        #expect(lower.contains("table, td, th {\n  color: inherit;\n}"))
+    }
 }
 
 // MARK: - 7. WebViewPool Tests

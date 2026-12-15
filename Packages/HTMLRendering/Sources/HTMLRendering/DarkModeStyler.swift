@@ -125,10 +125,19 @@ public struct DarkModeStyler: Sendable, Equatable {
         }
 
         if isDarkMode {
+            let adapter = DarkModeColorAdapter(
+                backgroundColor: backgroundColor,
+                surfaceColor: surfaceColor,
+                textColor: textColor,
+                secondaryTextColor: secondaryTextColor,
+                linkColor: linkColor,
+                borderColor: borderColor
+            )
             let injected = injectIntoHead(
                 html: html,
                 colorSchemeContent: "dark",
-                additionalStyleCSS: nonDestructiveDarkCSS
+                additionalStyleCSS: nonDestructiveDarkCSS,
+                colorAdapter: adapter
             )
             return DarkModeStyleResult(
                 html: injected,
@@ -149,54 +158,35 @@ public struct DarkModeStyler: Sendable, Equatable {
         )
     }
 
-    /// Clean, non-destructive dark adaptation stylesheet that avoids inverting images.
+    /// Clean, non-destructive dark adaptation stylesheet that avoids inverting images
+    /// while letting ``DarkModeColorAdapter`` preserve brand buttons, dark surfaces, and accent colors.
     public var nonDestructiveDarkCSS: String {
         """
         :root {
           color-scheme: dark;
           background-color: \(backgroundColor) !important;
-          color: \(textColor) !important;
+          color: \(textColor);
         }
         html, body {
           background-color: \(backgroundColor) !important;
-          color: \(textColor) !important;
+          color: \(textColor);
         }
-        body, div, section, article, main, header, footer, table, thead, tbody, tfoot, tr, td, th, p, span, li, ul, ol, h1, h2, h3, h4, h5, h6, font {
-          color: \(textColor) !important;
-          border-color: \(borderColor) !important;
+        table, td, th {
+          color: inherit;
         }
-        body [style*="background-color:#fff"],
-        body [style*="background-color: #fff"],
-        body [style*="background-color:#ffffff"],
-        body [style*="background-color: #ffffff"],
-        body [style*="background-color:white"],
-        body [style*="background-color: white"],
-        body [style*="background:#fff"],
-        body [style*="background: #fff"],
-        body [style*="background:#ffffff"],
-        body [style*="background: #ffffff"],
-        body [style*="background:white"],
-        body [style*="background: white"],
-        body [bgcolor="#fff"],
-        body [bgcolor="#ffffff"],
-        body [bgcolor="#FFF"],
-        body [bgcolor="#FFFFFF"],
-        body [bgcolor="white"] {
-          background-color: \(surfaceColor) !important;
-        }
-        a, a:link, a:visited {
-          color: \(linkColor) !important;
+        a {
+          color: \(linkColor);
         }
         blockquote {
-          color: \(secondaryTextColor) !important;
-          border-left-color: \(borderColor) !important;
+          color: \(secondaryTextColor);
+          border-left-color: \(borderColor);
         }
         hr {
-          border-color: \(borderColor) !important;
+          border-color: \(borderColor);
         }
         pre, code {
-          background-color: \(surfaceColor) !important;
-          color: \(textColor) !important;
+          background-color: \(surfaceColor);
+          color: \(textColor);
         }
         img, picture, video, canvas, svg {
           filter: none !important;
@@ -220,9 +210,13 @@ public struct DarkModeStyler: Sendable, Equatable {
     private func injectIntoHead(
         html: String,
         colorSchemeContent: String,
-        additionalStyleCSS: String?
+        additionalStyleCSS: String?,
+        colorAdapter: DarkModeColorAdapter? = nil
     ) -> String {
         var tokens = HTMLTokenizer.tokenize(html)
+        if let colorAdapter {
+            tokens = colorAdapter.adaptTokens(tokens)
+        }
 
         // Remove any existing `<meta name="color-scheme">` or `<style id="fastermail-dark-mode">`
         // so repeated applications remain idempotent.
