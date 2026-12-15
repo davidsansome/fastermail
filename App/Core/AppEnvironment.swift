@@ -63,6 +63,12 @@ public final class AppEnvironment {
 
     public private(set) var isAuthenticated: Bool = false
     public private(set) var isConnecting: Bool = false
+    /// `true` only during a fresh sign-in (or uncached debug auto-login) while waiting for
+    /// mailboxes and the first Inbox message(s) to land in SQLite. Stays `false` on cached
+    /// relaunches so cold startup remains instant with zero loading blocker.
+    public private(set) var isAwaitingInitialInboxLoad: Bool = false
+    /// Subtle live progress subtitle displayed on `InitialSyncLoadingView` during initial sync.
+    public private(set) var initialSyncStatusText: String = "Syncing messages…"
     public private(set) var authErrorMessage: String?
     /// Non-nil in Release builds if opening the shared App Group database failed (surfaces fatal error UI instead of silent in-memory fallback).
     public private(set) var fatalStorageErrorMessage: String?
@@ -219,6 +225,14 @@ public final class AppEnvironment {
                 session: session
             )
 
+            let hasCachedData = hasCachedInitialData(for: mailAccountId)
+            if !hasCachedData {
+                initialSyncStatusText = "Syncing mailboxes…"
+                isAwaitingInitialInboxLoad = true
+            } else {
+                isAwaitingInitialInboxLoad = false
+            }
+
             activateAccount(
                 accountId: mailAccountId,
                 email: email,
@@ -263,6 +277,8 @@ public final class AppEnvironment {
         accountEmail = nil
         accountDisplayName = nil
         isAuthenticated = false
+        isAwaitingInitialInboxLoad = false
+        initialSyncStatusText = "Syncing messages…"
         syncStatus = .idle
         unreadCount = 0
         queuedOutboxCount = 0
@@ -350,7 +366,7 @@ public final class AppEnvironment {
                 self.database.resume()
                 if self.isAuthenticated {
                     self.refreshLocalMetrics()
-                    self.kickOffBackgroundSync(runBootstrap: false)
+                    self.kickOffBackgroundSync(runBootstrap: self.isAwaitingInitialInboxLoad)
                 }
             }
 
@@ -364,13 +380,30 @@ public final class AppEnvironment {
     /// Triggers an explicit foreground sync (e.g., pull-to-refresh or Retry on OfflineBannerView).
     public func triggerSync() async {
         guard let engine = syncEngine else { return }
-        syncStatus = .syncing
+        let needsBootstrap = accountId.map { !hasCompletedBootstrap(for: $0) } ?? false
+        if needsBootstrap {
+            syncStatus = .bootstrapping(completed: 0, total: 0)
+        } else {
+            syncStatus = .syncing
+        }
         do {
-            _ = try await engine.syncNow()
+            if needsBootstrap {
+                _ = try await engine.bootstrap { [weak self] completed, total in
+                    Task { @MainActor in
+                        self?.handleBootstrapProgress(completed: completed, total: total)
+                    }
+                }
+                refreshLocalMetrics()
+                isAwaitingInitialInboxLoad = false
+                try await engine.startListening()
+            } else {
+                _ = try await engine.syncNow()
+                refreshLocalMetrics()
+            }
             syncStatus = await engine.status
-            refreshLocalMetrics()
         } catch {
             syncStatus = isOffline ? .offline : .failed(error.localizedDescription)
+            isAwaitingInitialInboxLoad = false
         }
     }
 
@@ -411,15 +444,20 @@ public final class AppEnvironment {
         await task.value
     }
 
-    /// Refreshes Inbox unread count, pending outbox count, NSE timestamp, and default destination from SQLite.
+    private struct LocalMetricsSnapshot: Sendable {
+        let unread: Int
+        let queued: Int
+        let nseAt: Double?
+        let inboxId: String?
+        let hasInboxThread: Bool
+    }
+
+    /// Refreshes Inbox unread count, pending outbox count, NSE timestamp, default destination,
+    /// and initial-load readiness from SQLite.
     public func refreshLocalMetrics() {
         guard let accountId else { return }
-        let snapshot = try? database.reader.read { db -> (unread: Int, queued: Int, nseAt: Double?, inboxId: String?) in
-            let inbox = try MailboxRecord.fetchOne(
-                db,
-                sql: "SELECT * FROM mailboxes WHERE accountId = ? AND LOWER(role) = ? LIMIT 1",
-                arguments: [accountId, StorageConstants.MailboxRole.inbox]
-            )
+        let snapshot = try? database.reader.read { db -> LocalMetricsSnapshot in
+            let inbox = try Self.fetchInboxMailbox(accountId: accountId, in: db)
             let queued = try Int.fetchOne(
                 db,
                 sql: "SELECT COUNT(*) FROM pending_mutations WHERE accountId = ? AND state IN ('queued', 'inFlight', 'needsReconcile')",
@@ -430,17 +468,92 @@ public final class AppEnvironment {
                 sql: "SELECT lastSuccessfulNSEWriteAt FROM accounts WHERE accountId = ?",
                 arguments: [accountId]
             )
-            return (inbox?.unreadThreads ?? 0, queued, nseTimestamp, inbox?.id)
+            let hasInboxThread: Bool
+            if let inboxId = inbox?.id {
+                hasInboxThread = (try Int.fetchOne(
+                    db,
+                    sql: "SELECT 1 FROM thread_mailbox_summaries WHERE accountId = ? AND mailboxId = ? LIMIT 1",
+                    arguments: [accountId, inboxId]
+                )) != nil
+            } else {
+                hasInboxThread = false
+            }
+            return LocalMetricsSnapshot(
+                unread: inbox?.unreadThreads ?? 0,
+                queued: queued,
+                nseAt: nseTimestamp,
+                inboxId: inbox?.id,
+                hasInboxThread: hasInboxThread
+            )
         }
 
         if let snapshot {
-            unreadCount = snapshot.unread
-            queuedOutboxCount = snapshot.queued
-            lastSuccessfulNSEWriteAt = snapshot.nseAt.map { Date(timeIntervalSince1970: $0) }
-            if router.selectedDestination == nil, let inboxId = snapshot.inboxId {
-                router.selectedDestination = .mailbox(id: inboxId)
+            applyLocalMetrics(snapshot)
+        }
+    }
+
+    private func applyLocalMetrics(_ snapshot: LocalMetricsSnapshot) {
+        unreadCount = snapshot.unread
+        queuedOutboxCount = snapshot.queued
+        lastSuccessfulNSEWriteAt = snapshot.nseAt.map { Date(timeIntervalSince1970: $0) }
+        if router.selectedDestination == nil, let inboxId = snapshot.inboxId {
+            router.selectedDestination = .mailbox(id: inboxId)
+        }
+        if isAwaitingInitialInboxLoad {
+            if snapshot.inboxId != nil, snapshot.hasInboxThread {
+                isAwaitingInitialInboxLoad = false
+            } else if snapshot.inboxId != nil, initialSyncStatusText == "Syncing mailboxes…" {
+                initialSyncStatusText = "Syncing messages…"
             }
         }
+    }
+
+    private nonisolated static func fetchInboxMailbox(accountId: String, in db: Database) throws -> MailboxRecord? {
+        if let byRole = try MailboxRecord.fetchOne(
+            db,
+            sql: "SELECT * FROM mailboxes WHERE accountId = ? AND LOWER(role) = ? LIMIT 1",
+            arguments: [accountId, StorageConstants.MailboxRole.inbox]
+        ) {
+            return byRole
+        }
+        return try MailboxRecord.fetchOne(
+            db,
+            sql: "SELECT * FROM mailboxes WHERE accountId = ? AND LOWER(name) = ? LIMIT 1",
+            arguments: [accountId, StorageConstants.MailboxRole.inbox]
+        )
+    }
+
+    private func hasCompletedBootstrap(for accountId: String) -> Bool {
+        (try? database.reader.read { db -> Bool in
+            let token = try String.fetchOne(
+                db,
+                sql: "SELECT stateToken FROM sync_states WHERE accountId = ? AND dataType = ?",
+                arguments: [accountId, SyncDataType.email.rawValue]
+            )
+            return token != nil && !token!.isEmpty
+        }) ?? false
+    }
+
+    private func hasCachedInitialData(for accountId: String) -> Bool {
+        (try? database.reader.read { db -> Bool in
+            guard let inbox = try Self.fetchInboxMailbox(accountId: accountId, in: db) else {
+                return false
+            }
+            let hasThread = (try Int.fetchOne(
+                db,
+                sql: "SELECT 1 FROM thread_mailbox_summaries WHERE accountId = ? AND mailboxId = ? LIMIT 1",
+                arguments: [accountId, inbox.id]
+            )) != nil
+            if hasThread {
+                return true
+            }
+            let token = try String.fetchOne(
+                db,
+                sql: "SELECT stateToken FROM sync_states WHERE accountId = ? AND dataType = ?",
+                arguments: [accountId, SyncDataType.email.rawValue]
+            )
+            return token != nil && !token!.isEmpty
+        }) ?? false
     }
 
     // MARK: - Private Session Restoration & Background Sync
@@ -461,6 +574,8 @@ public final class AppEnvironment {
         let storedName = (try? keychain.string(forKey: CredentialKey.accountDisplayName)) ?? storedEmail
 
         let client = JMAPClient(sessionURL: sessionURL, bearerToken: token)
+        // Subsequent launches open cached SQLite immediately with zero loading blocker.
+        isAwaitingInitialInboxLoad = false
         activateAccount(
             accountId: storedAccountId,
             email: storedEmail,
@@ -486,6 +601,13 @@ public final class AppEnvironment {
         try? keychain.setString(initialAccountId, forKey: CredentialKey.accountId)
 
         let client = JMAPClient(sessionURL: sessionURL, bearerToken: apiToken)
+        let hasCachedData = existingAccount != nil && hasCachedInitialData(for: initialAccountId)
+        if !hasCachedData {
+            initialSyncStatusText = "Syncing mailboxes…"
+            isAwaitingInitialInboxLoad = true
+        } else {
+            isAwaitingInitialInboxLoad = false
+        }
         activateAccount(
             accountId: initialAccountId,
             email: initialEmail,
@@ -510,6 +632,7 @@ public final class AppEnvironment {
                         session: session
                     )
                     if resolvedId != self.accountId {
+                        self.router.selectedDestination = nil
                         self.activateAccount(
                             accountId: resolvedId,
                             email: session.username,
@@ -522,8 +645,12 @@ public final class AppEnvironment {
                         self.accountDisplayName = displayName
                     }
                 }
+            } catch is CancellationError {
+                return
             } catch {
+                guard !Task.isCancelled else { return }
                 self.syncStatus = self.isOffline ? .offline : .failed(error.localizedDescription)
+                self.isAwaitingInitialInboxLoad = false
                 return
             }
 
@@ -635,15 +762,20 @@ public final class AppEnvironment {
     }
 
     private func runBootstrapAndStartSSE() async {
-        guard let engine = syncEngine else { return }
+        guard let engine = syncEngine else {
+            isAwaitingInitialInboxLoad = false
+            return
+        }
         syncStatus = .bootstrapping(completed: 0, total: 0)
         do {
             _ = try await engine.bootstrap { [weak self] completed, total in
                 Task { @MainActor in
-                    self?.syncStatus = .bootstrapping(completed: completed, total: total)
+                    self?.handleBootstrapProgress(completed: completed, total: total)
                 }
             }
             refreshLocalMetrics()
+            // Dismiss the initial loading screen once bootstrap completes (even for a genuinely empty Inbox).
+            isAwaitingInitialInboxLoad = false
             try await engine.startListening()
             syncStatus = await engine.status
         } catch is CancellationError {
@@ -651,15 +783,37 @@ public final class AppEnvironment {
         } catch {
             guard !Task.isCancelled else { return }
             syncStatus = isOffline ? .offline : .failed(error.localizedDescription)
+            isAwaitingInitialInboxLoad = false
+        }
+    }
+
+    private func handleBootstrapProgress(completed: Int, total: Int) {
+        syncStatus = .bootstrapping(completed: completed, total: total)
+        if total > 0 {
+            let unit = total == 1 ? "message" : "messages"
+            if completed > 0 {
+                initialSyncStatusText = "Synced \(completed) of \(total) \(unit)…"
+            } else {
+                initialSyncStatusText = "Syncing \(total) \(unit)…"
+            }
+        } else {
+            initialSyncStatusText = "Syncing messages…"
+        }
+        if isAwaitingInitialInboxLoad, completed > 0 {
+            refreshLocalMetrics()
         }
     }
 
     private func runDeltaSyncAndStartSSE() async {
-        guard let engine = syncEngine else { return }
+        guard let engine = syncEngine else {
+            isAwaitingInitialInboxLoad = false
+            return
+        }
         syncStatus = .syncing
         do {
             _ = try await engine.syncNow()
             refreshLocalMetrics()
+            isAwaitingInitialInboxLoad = false
             try await engine.startListening()
             syncStatus = await engine.status
         } catch is CancellationError {
@@ -667,6 +821,7 @@ public final class AppEnvironment {
         } catch {
             guard !Task.isCancelled else { return }
             syncStatus = isOffline ? .offline : .failed(error.localizedDescription)
+            isAwaitingInitialInboxLoad = false
         }
     }
 
@@ -674,12 +829,8 @@ public final class AppEnvironment {
 
     private func startMetricsObservation(for accountId: String) {
         metricsObservationCancellable?.cancel()
-        let observation = ValueObservation.tracking { db -> (Int, Int, Double?, String?, Int, Double?) in
-            let inbox = try MailboxRecord.fetchOne(
-                db,
-                sql: "SELECT * FROM mailboxes WHERE accountId = ? AND LOWER(role) = ? LIMIT 1",
-                arguments: [accountId, StorageConstants.MailboxRole.inbox]
-            )
+        let observation = ValueObservation.tracking { db -> (LocalMetricsSnapshot, Int, Double?) in
+            let inbox = try Self.fetchInboxMailbox(accountId: accountId, in: db)
             let queued = try Int.fetchOne(
                 db,
                 sql: "SELECT COUNT(*) FROM pending_mutations WHERE accountId = ? AND state IN ('queued', 'inFlight', 'needsReconcile')",
@@ -690,6 +841,16 @@ public final class AppEnvironment {
                 sql: "SELECT lastSuccessfulNSEWriteAt FROM accounts WHERE accountId = ?",
                 arguments: [accountId]
             )
+            let hasInboxThread: Bool
+            if let inboxId = inbox?.id {
+                hasInboxThread = (try Int.fetchOne(
+                    db,
+                    sql: "SELECT 1 FROM thread_mailbox_summaries WHERE accountId = ? AND mailboxId = ? LIMIT 1",
+                    arguments: [accountId, inboxId]
+                )) != nil
+            } else {
+                hasInboxThread = false
+            }
             let summaryCount = try Int.fetchOne(
                 db,
                 sql: "SELECT COUNT(*) FROM thread_mailbox_summaries WHERE accountId = ?",
@@ -700,22 +861,24 @@ public final class AppEnvironment {
                 sql: "SELECT MAX(latestReceivedAt) FROM thread_mailbox_summaries WHERE accountId = ?",
                 arguments: [accountId]
             )
-            return (inbox?.unreadThreads ?? 0, queued, nseAt, inbox?.id, summaryCount, latestThreadAt)
+            let snapshot = LocalMetricsSnapshot(
+                unread: inbox?.unreadThreads ?? 0,
+                queued: queued,
+                nseAt: nseAt,
+                inboxId: inbox?.id,
+                hasInboxThread: hasInboxThread
+            )
+            return (snapshot, summaryCount, latestThreadAt)
         }
 
         metricsObservationCancellable = observation.start(
             in: database.reader,
             scheduling: .async(onQueue: .main),
             onError: { _ in },
-            onChange: { [weak self] unread, queued, nseAt, inboxId, _, _ in
+            onChange: { [weak self] snapshot, _, _ in
                 Task { @MainActor in
                     guard let self else { return }
-                    self.unreadCount = unread
-                    self.queuedOutboxCount = queued
-                    self.lastSuccessfulNSEWriteAt = nseAt.map { Date(timeIntervalSince1970: $0) }
-                    if self.router.selectedDestination == nil, let inboxId {
-                        self.router.selectedDestination = .mailbox(id: inboxId)
-                    }
+                    self.applyLocalMetrics(snapshot)
                     self.dbChangeRevision &+= 1
                 }
             }

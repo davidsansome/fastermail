@@ -21,10 +21,33 @@ public struct RootNavigationView: View {
             || router.isSettingsPresented
     }
 
+    private var syncErrorMessage: String? {
+        guard !environment.isOffline else { return nil }
+        if case .failed(let message) = environment.syncStatus {
+            return message.isEmpty ? "Unable to sync mail right now." : message
+        }
+        return nil
+    }
+
     public var body: some View {
+        ZStack {
+            if environment.isAwaitingInitialInboxLoad {
+                InitialSyncLoadingView(statusText: environment.initialSyncStatusText)
+                    .transition(.opacity)
+                    .zIndex(1)
+            } else {
+                mainNavigationShell
+                    .transition(.opacity)
+            }
+        }
+        .background(ThemePalette.backgroundPrimary.ignoresSafeArea())
+        .animation(.easeInOut(duration: 0.25), value: environment.isAwaitingInitialInboxLoad)
+    }
+
+    private var mainNavigationShell: some View {
         @Bindable var bindableRouter = router
 
-        VStack(spacing: 0) {
+        return VStack(spacing: 0) {
             if environment.isOffline {
                 OfflineBannerView(
                     queuedActionCount: environment.queuedOutboxCount,
@@ -35,6 +58,9 @@ public struct RootNavigationView: View {
                     }
                 )
                 .transition(.move(edge: .top).combined(with: .opacity))
+            } else if let errorMessage = syncErrorMessage {
+                syncErrorBanner(message: errorMessage)
+                    .transition(.move(edge: .top).combined(with: .opacity))
             }
 
             NavigationSplitView(columnVisibility: $bindableRouter.columnVisibility) {
@@ -89,9 +115,62 @@ public struct RootNavigationView: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: environment.isOffline)
+        .animation(.easeInOut(duration: 0.2), value: syncErrorMessage)
         .animation(.spring(response: 0.3, dampingFraction: 0.85), value: router.activeUndoBanner?.id)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("rootNavigation")
+    }
+
+    private func syncErrorBanner(message: String) -> some View {
+        HStack(spacing: DesignMetrics.spacingSM) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(Typography.offlineBanner)
+                .foregroundStyle(ThemePalette.destructive)
+                .accessibilityHidden(true)
+
+            Text(message)
+                .font(Typography.offlineBanner)
+                .foregroundStyle(ThemePalette.destructive)
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, DesignMetrics.spacingSM)
+
+            Button {
+                Task {
+                    await environment.triggerSync()
+                }
+            } label: {
+                Text("Retry")
+                    .font(Typography.labelPill)
+                    .foregroundStyle(ThemePalette.destructive)
+                    .padding(.horizontal, DesignMetrics.spacingSM)
+                    .padding(.vertical, DesignMetrics.spacingXS)
+                    .background(
+                        Capsule(style: .continuous)
+                            .strokeBorder(
+                                ThemePalette.destructive.opacity(0.45),
+                                lineWidth: DesignMetrics.hairlineWidth
+                            )
+                    )
+                    .frame(
+                        minWidth: DesignMetrics.minimumTapTarget,
+                        minHeight: DesignMetrics.minimumTapTarget
+                    )
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("syncErrorBannerView.retryButton")
+        }
+        .padding(.leading, DesignMetrics.spacingLG)
+        .padding(.trailing, DesignMetrics.spacingSM)
+        .background(ThemePalette.destructive.opacity(0.1))
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(ThemePalette.borderSubtle)
+                .frame(height: DesignMetrics.hairlineWidth)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("syncErrorBannerView")
     }
 
     // MARK: - iPad Hardware Keyboard Shortcuts
