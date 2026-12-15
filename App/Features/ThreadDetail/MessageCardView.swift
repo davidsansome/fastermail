@@ -15,19 +15,21 @@ struct MessageCardView: View {
     let isExpanded: Bool
     let isLoadingBody: Bool
     let isUnsubscribed: Bool
+    let forceLightMode: Bool
     let onToggleExpand: () -> Void
     let onMarkUnsubscribed: () -> Void
     let onReply: () -> Void
     let onReplyAll: () -> Void
     let onForward: () -> Void
     let onSuspiciousLink: (SuspiciousLinkWarning) -> Void
+    var onInitialBodyMeasured: (() -> Void)? = nil
 
-    @State private var forceLightMode = false
     @State private var showQuotedText = false
     @State private var showHeaderDetails = false
     @State private var showTrackerPopover = false
     @State private var renderedPayload: RenderedMessagePayload?
     @State private var webViewHeight: CGFloat = 88
+    @State private var didReportInitialBodyMeasure = false
     @State private var renderFailureMessage: String?
     @State private var webViewReloadGeneration: Int = 0
 
@@ -114,60 +116,20 @@ struct MessageCardView: View {
             guard isExpanded else { return }
             await renderBodyOffMainThread()
         }
+        .onChange(of: webViewHeight) { _, newHeight in
+            guard isExpanded,
+                  renderedPayload != nil,
+                  !didReportInitialBodyMeasure,
+                  newHeight > 0 else { return }
+            didReportInitialBodyMeasure = true
+            onInitialBodyMeasured?()
+        }
     }
 
-    // MARK: - Collapsed Card
+    // MARK: - Collapsed Row (Compact Single-Line)
 
     private var collapsedRow: some View {
-        Button(action: onToggleExpand) {
-            HStack(alignment: .center, spacing: DesignMetrics.spacingMD) {
-                avatarCircle(size: 34)
-
-                VStack(alignment: .leading, spacing: DesignMetrics.spacingXXS) {
-                    HStack(spacing: DesignMetrics.spacingXS) {
-                        if email.isUnread {
-                            UnreadDotView(isUnread: true, size: 7)
-                        }
-
-                        Text(email.senderDisplayName)
-                            .font(Typography.sender(isUnread: email.isUnread))
-                            .foregroundStyle(ThemePalette.textPrimary)
-                            .lineLimit(1)
-
-                        if email.isPinned {
-                            PinBadgeView(style: .iconOnly)
-                        }
-
-                        Spacer(minLength: DesignMetrics.spacingSM)
-
-                        if !visibleAttachments.isEmpty || email.hasAttachment {
-                            Image(systemName: "paperclip")
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(ThemePalette.textTertiary)
-                                .accessibilityLabel("Has attachment")
-                        }
-
-                        Text(ThreadFormatting.compactTimestamp(for: email.receivedAt))
-                            .font(Typography.timestamp)
-                            .foregroundStyle(ThemePalette.textTertiary)
-                            .lineLimit(1)
-                    }
-
-                    Text(email.collapsedSnippet)
-                        .font(Typography.previewSnippet)
-                        .foregroundStyle(ThemePalette.textSecondary)
-                        .lineLimit(1)
-                }
-            }
-            .padding(.horizontal, DesignMetrics.spacingLG)
-            .padding(.vertical, DesignMetrics.spacingMD)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("\(email.senderDisplayName), \(email.collapsedSnippet)")
-        .accessibilityHint("Double tap to expand message")
-        .accessibilityIdentifier("threadDetail.message.\(email.id).collapsed")
+        CollapsedMessageRowView(email: email, onExpand: onToggleExpand)
     }
 
     // MARK: - Expanded Card
@@ -181,24 +143,7 @@ struct MessageCardView: View {
             }
 
             if shouldShowPrivacyOrUnsubscribeStrip {
-                VStack(alignment: .leading, spacing: DesignMetrics.spacingSM) {
-                    if let payload = renderedPayload, payload.rendered.blockedTrackerCount > 0 {
-                        trackerPillRow(
-                            count: payload.rendered.blockedTrackerCount,
-                            domains: payload.rendered.blockedDomains
-                        )
-                    }
-
-                    if unsubscribeDecision != .unavailable {
-                        UnsubscribeBannerView(
-                            email: email,
-                            decision: unsubscribeDecision,
-                            isUnsubscribed: isUnsubscribed,
-                            onMarkUnsubscribed: onMarkUnsubscribed
-                        )
-                    }
-                }
-                .padding(.horizontal, DesignMetrics.spacingLG)
+                privacyAndUnsubscribeRow
             }
 
             Rectangle()
@@ -220,6 +165,30 @@ struct MessageCardView: View {
     private var shouldShowPrivacyOrUnsubscribeStrip: Bool {
         let hasTrackers = (renderedPayload?.rendered.blockedTrackerCount ?? 0) > 0
         return hasTrackers || unsubscribeDecision != .unavailable
+    }
+
+    private var privacyAndUnsubscribeRow: some View {
+        HStack(alignment: .center, spacing: DesignMetrics.spacingSM) {
+            if let payload = renderedPayload, payload.rendered.blockedTrackerCount > 0 {
+                trackerPillButton(
+                    count: payload.rendered.blockedTrackerCount,
+                    domains: payload.rendered.blockedDomains
+                )
+            }
+
+            if unsubscribeDecision != .unavailable {
+                UnsubscribeBannerView(
+                    email: email,
+                    decision: unsubscribeDecision,
+                    isUnsubscribed: isUnsubscribed,
+                    onMarkUnsubscribed: onMarkUnsubscribed
+                )
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, DesignMetrics.spacingLG)
+        .padding(.vertical, -DesignMetrics.spacingXS - 2)
     }
 
     // MARK: - Expanded Header
@@ -304,38 +273,6 @@ struct MessageCardView: View {
                     }
                 }
             }
-
-            if colorScheme == .dark {
-                HStack(spacing: DesignMetrics.spacingSM) {
-                    Spacer()
-
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            forceLightMode.toggle()
-                        }
-                    } label: {
-                        HStack(spacing: DesignMetrics.spacingXS) {
-                            Image(systemName: forceLightMode ? "moon.fill" : "sun.max.fill")
-                                .font(.caption.weight(.semibold))
-                            Text(forceLightMode ? "Dark Mode" : "View in Light Mode")
-                                .font(Typography.labelPill)
-                        }
-                        .foregroundStyle(ThemePalette.accent)
-                        .padding(.horizontal, DesignMetrics.spacingMD)
-                        .padding(.vertical, DesignMetrics.spacingXS + 2)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(ThemePalette.accentSubtle)
-                        )
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .strokeBorder(ThemePalette.accent.opacity(0.28), lineWidth: DesignMetrics.hairlineWidth)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("threadDetail.lightModeToggle")
-                }
-            }
         }
         .padding(.horizontal, DesignMetrics.spacingLG)
     }
@@ -384,36 +321,36 @@ struct MessageCardView: View {
 
     // MARK: - Tracker Blocked Pill & Popover
 
-    private func trackerPillRow(count: Int, domains: [String]) -> some View {
-        HStack(spacing: DesignMetrics.spacingSM) {
-            TrackerBlockedPillView(
-                blockedCount: count,
-                accessibilityIdentifier: "threadDetail.trackerPill.\(email.id)"
-            ) {
-                showTrackerPopover = true
-            }
-            .popover(isPresented: $showTrackerPopover, arrowEdge: .top) {
-                VStack(alignment: .leading, spacing: DesignMetrics.spacingMD) {
-                    HStack(spacing: DesignMetrics.spacingSM) {
-                        Image(systemName: "shield.lefthalf.filled.badge.checkmark")
-                            .font(.headline)
-                            .foregroundStyle(ThemePalette.trackerPillText)
-                        Text(TrackerBlockedPillView.formattedLabel(for: count))
-                            .font(Typography.messageHeaderTitle)
-                            .foregroundStyle(ThemePalette.textPrimary)
-                    }
+    private func trackerPillButton(count: Int, domains: [String]) -> some View {
+        TrackerBlockedPillView(
+            blockedCount: count,
+            accessibilityIdentifier: "threadDetail.trackerPill.\(email.id)"
+        ) {
+            showTrackerPopover = true
+        }
+        .popover(isPresented: $showTrackerPopover, arrowEdge: .top) {
+            VStack(alignment: .leading, spacing: DesignMetrics.spacingMD) {
+                HStack(spacing: DesignMetrics.spacingSM) {
+                    Image(systemName: "shield.lefthalf.filled.badge.checkmark")
+                        .font(.headline)
+                        .foregroundStyle(ThemePalette.trackerPillText)
+                    Text(TrackerBlockedPillView.formattedLabel(for: count))
+                        .font(Typography.messageHeaderTitle)
+                        .foregroundStyle(ThemePalette.textPrimary)
+                }
 
-                    Text("Fastermail stripped tracking pixels before loading this message so the sender cannot see when you opened it.")
-                        .font(Typography.messageHeaderValue)
-                        .foregroundStyle(ThemePalette.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                Text("Fastermail stripped tracking pixels before loading this message so the sender cannot see when you opened it.")
+                    .font(Typography.messageHeaderValue)
+                    .foregroundStyle(ThemePalette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
 
-                    if !domains.isEmpty {
+                if !domains.isEmpty {
+                    VStack(alignment: .leading, spacing: DesignMetrics.spacingXS + 2) {
+                        Text("BLOCKED DOMAINS")
+                            .font(Typography.sectionHeader)
+                            .foregroundStyle(ThemePalette.textTertiary)
+
                         VStack(alignment: .leading, spacing: DesignMetrics.spacingXS) {
-                            Text("BLOCKED DOMAINS")
-                                .font(Typography.sectionHeader)
-                                .foregroundStyle(ThemePalette.textTertiary)
-
                             ForEach(domains, id: \.self) { domain in
                                 HStack(spacing: DesignMetrics.spacingSM) {
                                     Image(systemName: "nosign")
@@ -423,21 +360,25 @@ struct MessageCardView: View {
                                         .font(Typography.monoCaption)
                                         .foregroundStyle(ThemePalette.textPrimary)
                                         .lineLimit(1)
+                                    Spacer(minLength: 0)
                                 }
+                                .padding(.horizontal, DesignMetrics.spacingSM)
+                                .padding(.vertical, DesignMetrics.spacingXS + 2)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(ThemePalette.backgroundSecondary.opacity(0.75))
+                                )
                             }
                         }
                     }
                 }
-                .padding(.horizontal, DesignMetrics.spacingLG)
-                .padding(.vertical, DesignMetrics.spacingLG + 2)
-                .frame(minWidth: 260, maxWidth: 320, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: true)
-                .background(ThemePalette.backgroundElevated)
-                .presentationCompactAdaptation(.popover)
-                .accessibilityIdentifier("threadDetail.trackerPopover.\(email.id)")
             }
-
-            Spacer(minLength: 0)
+            .padding(.horizontal, 14)
+            .padding(.top, 30)
+            .padding(.bottom, 24)
+            .frame(minWidth: 260, maxWidth: 304, alignment: .leading)
+            .presentationCompactAdaptation(.popover)
+            .accessibilityIdentifier("threadDetail.trackerPopover.\(email.id)")
         }
     }
 
@@ -725,5 +666,126 @@ struct MessageCardView: View {
                 UIApplication.shared.open(url)
             }
         }
+    }
+}
+
+// MARK: - Stacked Compact Single-Line Collapsed Messages
+
+/// Renders one or more adjacent collapsed messages inside a single unified stacked card
+/// with zero vertical gap and crisp hairline dividers, matching Fastmail web.
+struct CollapsedMessageStackView: View {
+    let emails: [EmailRecord]
+    let onExpand: (EmailRecord) -> Void
+
+    private var hasUnread: Bool {
+        emails.contains(where: \.isUnread)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(emails.enumerated()), id: \.element.id) { index, email in
+                if index > 0 {
+                    Rectangle()
+                        .fill(ThemePalette.separator)
+                        .frame(height: DesignMetrics.hairlineWidth)
+                }
+
+                CollapsedMessageRowView(email: email) {
+                    onExpand(email)
+                }
+                .id(email.id)
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: DesignMetrics.radiusMD, style: .continuous)
+                .fill(ThemePalette.backgroundElevated)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: DesignMetrics.radiusMD, style: .continuous)
+                .strokeBorder(
+                    hasUnread ? ThemePalette.accent.opacity(0.35) : ThemePalette.borderSubtle,
+                    lineWidth: DesignMetrics.hairlineWidth
+                )
+        )
+        .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.radiusMD, style: .continuous))
+    }
+}
+
+/// Compact single-line collapsed message row: 22pt avatar, sender name, elided snippet,
+/// optional attachment paperclip, and compact date on one horizontal line.
+struct CollapsedMessageRowView: View {
+    let email: EmailRecord
+    let onExpand: () -> Void
+
+    private var senderColor: LabelColorToken {
+        ThemePalette.labelColor(for: email.senderDisplayName)
+    }
+
+    private var hasVisibleAttachment: Bool {
+        !email.visibleAttachments.isEmpty || email.hasAttachment
+    }
+
+    var body: some View {
+        Button(action: onExpand) {
+            HStack(alignment: .center, spacing: DesignMetrics.spacingSM) {
+                ZStack {
+                    Circle()
+                        .fill(senderColor.background.color)
+                        .overlay(
+                            Circle()
+                                .strokeBorder(senderColor.border.color, lineWidth: DesignMetrics.hairlineWidth)
+                        )
+
+                    Text(email.senderInitials)
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(senderColor.foreground.color)
+                        .minimumScaleFactor(0.75)
+                        .lineLimit(1)
+                }
+                .frame(width: 22, height: 22)
+                .accessibilityHidden(true)
+
+                if email.isUnread {
+                    UnreadDotView(isUnread: true, size: 6)
+                }
+
+                Text(email.senderDisplayName)
+                    .font(.footnote.weight(email.isUnread ? .semibold : .medium))
+                    .foregroundStyle(ThemePalette.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .layoutPriority(1)
+
+                Text(email.collapsedSnippet)
+                    .font(.caption)
+                    .foregroundStyle(ThemePalette.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                if hasVisibleAttachment {
+                    Image(systemName: "paperclip")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(ThemePalette.textTertiary)
+                        .fixedSize()
+                        .accessibilityLabel("Has attachment")
+                }
+
+                Text(ThreadFormatting.compactTimestamp(for: email.receivedAt))
+                    .font(Typography.timestamp)
+                    .foregroundStyle(ThemePalette.textTertiary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(2)
+            }
+            .padding(.horizontal, DesignMetrics.spacingMD)
+            .padding(.vertical, 9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(email.senderDisplayName), \(email.collapsedSnippet)")
+        .accessibilityHint("Double tap to expand message")
+        .accessibilityIdentifier("threadDetail.message.\(email.id).collapsed")
     }
 }

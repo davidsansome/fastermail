@@ -19,12 +19,68 @@ extension EmailRecord {
         StorageJSON.decode([EmailAttachmentValue].self, from: inlinePartsJson) ?? []
     }
 
-    /// Non-inline attachments intended for the visible `AttachmentChipView` strip.
+    private static let cidReferenceRegex = try? NSRegularExpression(
+        pattern: #"(?i)\bcid:([^"'\s)>,;]+)"#
+    )
+
+    /// Normalized lowercase Content-IDs referenced via `cid:` inside `htmlBody`.
+    var referencedHTMLContentIDs: Set<String> {
+        guard let html = htmlBody, !html.isEmpty,
+              let regex = Self.cidReferenceRegex else {
+            return []
+        }
+        let ns = html as NSString
+        let matches = regex.matches(in: html, range: NSRange(location: 0, length: ns.length))
+        var result = Set<String>()
+        result.reserveCapacity(matches.count)
+        for match in matches {
+            guard match.range(at: 1).location != NSNotFound else { continue }
+            let raw = ns.substring(with: match.range(at: 1))
+            let decoded = raw.removingPercentEncoding ?? raw
+            let normalized = CIDURLUtility.normalizeContentID(decoded).lowercased()
+            if !normalized.isEmpty {
+                result.insert(normalized)
+            }
+        }
+        return result
+    }
+
+    /// Non-embedded attachments intended for the visible `AttachmentChipView` strip.
+    ///
+    /// Hides only inline (or unspecified disposition) image parts whose normalized `cid`
+    /// is actually referenced via `cid:<normalizedCID>` (case-insensitive) inside `htmlBody`.
+    /// All PDFs, Office docs, `.eml` files, non-image parts, and any image not embedded via
+    /// `cid:` in `htmlBody` remain visible.
     var visibleAttachments: [EmailAttachmentValue] {
-        decodedAttachments.filter { part in
-            let isInlineDisposition = part.disposition?.lowercased() == "inline"
-            let hasCID = !(part.cid?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-            return !isInlineDisposition && !hasCID
+        let referencedCIDs = referencedHTMLContentIDs
+        return decodedAttachments.filter { part in
+            let normalizedMIME = part.type
+                .split(separator: ";")
+                .first?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased() ?? ""
+            guard normalizedMIME.hasPrefix("image/") else {
+                return true
+            }
+
+            let disposition = part.disposition?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            let isInlineOrUnspecified = (disposition == nil || disposition == "" || disposition == "inline")
+            guard isInlineOrUnspecified else {
+                return true
+            }
+
+            guard let rawCID = part.cid?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawCID.isEmpty else {
+                return true
+            }
+            let normalizedCID = CIDURLUtility.normalizeContentID(rawCID).lowercased()
+            guard !normalizedCID.isEmpty else {
+                return true
+            }
+
+            return !referencedCIDs.contains(normalizedCID)
         }
     }
 

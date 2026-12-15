@@ -5,7 +5,8 @@ import Storage
 import SwiftUI
 import UIKit
 
-/// Clean, non-intrusive DKIM-gated List-Unsubscribe banner displayed at the top of eligible messages.
+/// Compact DKIM-gated List-Unsubscribe pill chip displayed inline alongside the tracker pill
+/// in the expanded message header.
 struct UnsubscribeBannerView: View {
     @Environment(AppEnvironment.self) private var environment
     @Environment(AppRouter.self) private var router
@@ -25,57 +26,88 @@ struct UnsubscribeBannerView: View {
         case .unavailable:
             EmptyView()
         case .oneClickPost, .mailtoFallback, .webLinkFallback:
-            bannerContent
+            chipContent
         }
     }
 
-    private var bannerContent: some View {
-        VStack(alignment: .leading, spacing: DesignMetrics.spacingXS) {
-            HStack(spacing: DesignMetrics.spacingSM) {
-                Image(systemName: leadingIconName)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(isUnsubscribed ? ThemePalette.success : ThemePalette.accent)
-                    .accessibilityHidden(true)
-
-                VStack(alignment: .leading, spacing: DesignMetrics.spacingXXS) {
-                    Text(primaryTitle)
-                        .font(Typography.messageHeaderLabel)
-                        .foregroundStyle(ThemePalette.textPrimary)
+    private var chipContent: some View {
+        Group {
+            if isUnsubscribed {
+                HStack(spacing: DesignMetrics.spacingXS) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(Typography.trackerPill)
+                        .accessibilityHidden(true)
+                    Text("Unsubscribed")
+                        .font(Typography.trackerPill)
                         .lineLimit(1)
-
-                    if let subtitle = secondarySubtitle {
-                        Text(subtitle)
-                            .font(Typography.messageHeaderValue)
-                            .foregroundStyle(ThemePalette.textSecondary)
+                }
+                .foregroundStyle(ThemePalette.trackerPillText)
+                .padding(.horizontal, DesignMetrics.spacingSM)
+                .padding(.vertical, DesignMetrics.spacingXS)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(ThemePalette.trackerPillBackground)
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(ThemePalette.trackerPillText.opacity(0.22), lineWidth: DesignMetrics.hairlineWidth)
+                )
+                .frame(minHeight: DesignMetrics.minimumTapTarget)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Unsubscribed")
+                .accessibilityIdentifier("threadDetail.unsubscribedState")
+            } else if isSubmitting {
+                HStack(spacing: DesignMetrics.spacingXS) {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(ThemePalette.accent)
+                    Text("Unsubscribing…")
+                        .font(Typography.trackerPill)
+                        .lineLimit(1)
+                }
+                .foregroundStyle(ThemePalette.accent)
+                .padding(.horizontal, DesignMetrics.spacingSM)
+                .padding(.vertical, DesignMetrics.spacingXS)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(ThemePalette.accentSubtle)
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(ThemePalette.accent.opacity(0.28), lineWidth: DesignMetrics.hairlineWidth)
+                )
+                .frame(minHeight: DesignMetrics.minimumTapTarget)
+            } else {
+                Button {
+                    handleUnsubscribeTap()
+                } label: {
+                    HStack(spacing: DesignMetrics.spacingXS) {
+                        Image(systemName: chipIconName)
+                            .font(Typography.trackerPill)
+                            .accessibilityHidden(true)
+                        Text("Unsubscribe")
+                            .font(Typography.trackerPill)
                             .lineLimit(1)
                     }
+                    .foregroundStyle(ThemePalette.accent)
+                    .padding(.horizontal, DesignMetrics.spacingSM)
+                    .padding(.vertical, DesignMetrics.spacingXS)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(ThemePalette.accentSubtle)
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(ThemePalette.accent.opacity(0.28), lineWidth: DesignMetrics.hairlineWidth)
+                    )
+                    .frame(minHeight: DesignMetrics.minimumTapTarget)
+                    .contentShape(Rectangle())
                 }
-
-                Spacer(minLength: DesignMetrics.spacingSM)
-
-                trailingControl
-            }
-
-            if let errorMessage {
-                Text(errorMessage)
-                    .font(Typography.messageHeaderValue)
-                    .foregroundStyle(ThemePalette.destructive)
-                    .lineLimit(2)
+                .buttonStyle(.plain)
+                .accessibilityLabel("Unsubscribe from \(email.senderDisplayName)")
+                .accessibilityIdentifier("threadDetail.unsubscribeButton")
             }
         }
-        .padding(.horizontal, DesignMetrics.spacingMD)
-        .padding(.vertical, DesignMetrics.spacingSM)
-        .background(
-            RoundedRectangle(cornerRadius: DesignMetrics.radiusMD, style: .continuous)
-                .fill(isUnsubscribed ? ThemePalette.trackerPillBackground : ThemePalette.backgroundSecondary)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: DesignMetrics.radiusMD, style: .continuous)
-                .strokeBorder(
-                    isUnsubscribed ? ThemePalette.success.opacity(0.28) : ThemePalette.borderSubtle,
-                    lineWidth: DesignMetrics.hairlineWidth
-                )
-        )
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("threadDetail.unsubscribeBanner.\(email.id)")
         .confirmationDialog(
@@ -119,98 +151,33 @@ struct UnsubscribeBannerView: View {
                 Text("Open the sender's unsubscribe page in Safari?")
             }
         }
-    }
-
-    @ViewBuilder
-    private var trailingControl: some View {
-        if isUnsubscribed {
-            HStack(spacing: DesignMetrics.spacingXS) {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.caption.weight(.semibold))
-                Text("Unsubscribed")
-                    .font(Typography.labelPill)
+        .alert(
+            "Unsubscribe Failed",
+            isPresented: Binding(
+                get: { errorMessage != nil },
+                set: { if !$0 { errorMessage = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) {
+                errorMessage = nil
             }
-            .foregroundStyle(ThemePalette.trackerPillText)
-            .accessibilityIdentifier("threadDetail.unsubscribedState")
-        } else if isSubmitting {
-            ProgressView()
-                .controlSize(.small)
-                .tint(ThemePalette.accent)
-        } else {
-            Button {
-                handleUnsubscribeTap()
-            } label: {
-                Text("Unsubscribe")
-                    .font(Typography.labelPill)
-                    .foregroundStyle(ThemePalette.accent)
-                    .padding(.horizontal, DesignMetrics.spacingMD)
-                    .padding(.vertical, DesignMetrics.spacingXS + 2)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(ThemePalette.accentSubtle)
-                    )
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .strokeBorder(ThemePalette.accent.opacity(0.28), lineWidth: DesignMetrics.hairlineWidth)
-                    )
+        } message: {
+            if let errorMessage {
+                Text(errorMessage)
             }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("threadDetail.unsubscribeButton")
         }
     }
 
-    private var leadingIconName: String {
-        if isUnsubscribed {
-            return "checkmark.seal.fill"
-        }
+    private var chipIconName: String {
         switch decision {
         case .oneClickPost:
-            return "envelope.badge.shield.half.filled"
+            return "bell.slash"
         case .mailtoFallback:
             return "envelope.arrow.triangle.branch"
         case .webLinkFallback:
             return "safari"
         case .unavailable:
-            return "envelope"
-        }
-    }
-
-    private var primaryTitle: String {
-        if isUnsubscribed {
-            return "Unsubscribed"
-        }
-        switch decision {
-        case .oneClickPost:
-            return "Verified mailing list"
-        case .mailtoFallback, .webLinkFallback:
-            return "Mailing list"
-        case .unavailable:
-            return ""
-        }
-    }
-
-    private var secondarySubtitle: String? {
-        if isUnsubscribed {
-            return "Removed from \(email.senderDisplayName)"
-        }
-        switch decision {
-        case .oneClickPost(_, _, let domain):
-            let senderDomain = email.primarySender.email
-                .split(separator: "@")
-                .last
-                .map { String($0).lowercased() }
-            if let domain, !domain.isEmpty,
-               let senderDomain, !senderDomain.isEmpty,
-               DKIMUnsubscribeValidator.areOrganizationallyAligned(domain, senderDomain) {
-                return "DKIM-verified · \(domain)"
-            }
-            return "One-click unsubscribe available"
-        case .mailtoFallback:
-            return "Opens an unsubscribe email draft"
-        case .webLinkFallback(let url, _):
-            return url.host.map { "Opens \($0) in Safari" } ?? "Opens unsubscribe page in Safari"
-        case .unavailable:
-            return nil
+            return "bell.slash"
         }
     }
 

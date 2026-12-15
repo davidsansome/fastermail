@@ -14,6 +14,7 @@ public struct ThreadDetailView: View {
     @Environment(AppEnvironment.self) private var environment
     @Environment(AppRouter.self) private var router
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.colorScheme) private var colorScheme
 
     public let threadId: String?
 
@@ -22,9 +23,13 @@ public struct ThreadDetailView: View {
     @State private var hasLoadedOnce = false
     @State private var expandedEmailIds: Set<String> = []
     @State private var initializedExpansionThreadId: String?
+    @State private var autoScrolledThreadId: String?
+    @State private var postBodyAutoScrolledThreadId: String?
+    @State private var userInteractedWithExpansion = false
     @State private var autoMarkedReadThreadId: String?
     @State private var fetchingBodyIds: Set<String> = []
     @State private var unsubscribedEmailIds: Set<String> = []
+    @State private var forceLightMode = false
 
     @State private var isLabelPickerPresented = false
     @State private var showDeleteConfirmation = false
@@ -190,6 +195,51 @@ public struct ThreadDetailView: View {
         let threadId: String?
     }
 
+    private struct AutoScrollKey: Equatable {
+        let threadId: String?
+        let initializedThreadId: String?
+        let emailCount: Int
+    }
+
+    /// Groups consecutive collapsed messages into unified zero-gap stacked containers,
+    /// while keeping each expanded message as a standalone card with stable identity.
+    private enum ThreadRenderBlock: Identifiable {
+        case collapsedRun([EmailRecord])
+        case expanded(EmailRecord)
+
+        var id: String {
+            switch self {
+            case .collapsedRun(let run):
+                return "collapsed-\(run.first?.id ?? "")"
+            case .expanded(let email):
+                return "expanded-\(email.id)"
+            }
+        }
+    }
+
+    private var threadRenderBlocks: [ThreadRenderBlock] {
+        var blocks: [ThreadRenderBlock] = []
+        var pendingCollapsed: [EmailRecord] = []
+
+        for email in emails {
+            if expandedEmailIds.contains(email.id) {
+                if !pendingCollapsed.isEmpty {
+                    blocks.append(.collapsedRun(pendingCollapsed))
+                    pendingCollapsed.removeAll(keepingCapacity: true)
+                }
+                blocks.append(.expanded(email))
+            } else {
+                pendingCollapsed.append(email)
+            }
+        }
+
+        if !pendingCollapsed.isEmpty {
+            blocks.append(.collapsedRun(pendingCollapsed))
+        }
+
+        return blocks
+    }
+
     // MARK: - Thread Content
 
     @ViewBuilder
@@ -215,44 +265,99 @@ public struct ThreadDetailView: View {
                 .accessibilityIdentifier("threadDetail.loading")
             }
         } else {
-            ScrollView {
-                VStack(alignment: .leading, spacing: DesignMetrics.spacingMD) {
-                    threadHeader
+            ScrollViewReader { scrollProxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: DesignMetrics.spacingMD) {
+                        threadHeader
 
-                    ForEach(emails, id: \.id) { email in
-                        MessageCardView(
-                            email: email,
-                            canCollapse: emails.count > 1,
-                            isExpanded: expandedEmailIds.contains(email.id),
-                            isLoadingBody: fetchingBodyIds.contains(email.id),
-                            isUnsubscribed: unsubscribedEmailIds.contains(email.id),
-                            onToggleExpand: {
-                                toggleExpansion(for: email)
-                            },
-                            onMarkUnsubscribed: {
-                                unsubscribedEmailIds.insert(email.id)
-                            },
-                            onReply: {
-                                router.presentCompose(.reply(emailId: email.id, threadId: email.threadId))
-                            },
-                            onReplyAll: {
-                                router.presentCompose(.replyAll(emailId: email.id, threadId: email.threadId))
-                            },
-                            onForward: {
-                                router.presentCompose(.forward(emailId: email.id, threadId: email.threadId))
-                            },
-                            onSuspiciousLink: { warning in
-                                suspiciousLinkWarning = warning
+                        ForEach(threadRenderBlocks) { block in
+                            switch block {
+                            case .collapsedRun(let collapsedEmails):
+                                CollapsedMessageStackView(emails: collapsedEmails) { email in
+                                    toggleExpansion(for: email)
+                                }
+                            case .expanded(let email):
+                                MessageCardView(
+                                    email: email,
+                                    canCollapse: emails.count > 1,
+                                    isExpanded: true,
+                                    isLoadingBody: fetchingBodyIds.contains(email.id),
+                                    isUnsubscribed: unsubscribedEmailIds.contains(email.id),
+                                    forceLightMode: forceLightMode,
+                                    onToggleExpand: {
+                                        toggleExpansion(for: email)
+                                    },
+                                    onMarkUnsubscribed: {
+                                        unsubscribedEmailIds.insert(email.id)
+                                    },
+                                    onReply: {
+                                        router.presentCompose(.reply(emailId: email.id, threadId: email.threadId))
+                                    },
+                                    onReplyAll: {
+                                        router.presentCompose(.replyAll(emailId: email.id, threadId: email.threadId))
+                                    },
+                                    onForward: {
+                                        router.presentCompose(.forward(emailId: email.id, threadId: email.threadId))
+                                    },
+                                    onSuspiciousLink: { warning in
+                                        suspiciousLinkWarning = warning
+                                    },
+                                    onInitialBodyMeasured: {
+                                        guard postBodyAutoScrolledThreadId != threadId,
+                                              !userInteractedWithExpansion,
+                                              initializedExpansionThreadId == threadId,
+                                              let firstExpandedIndex = emails.firstIndex(where: { expandedEmailIds.contains($0.id) }),
+                                              firstExpandedIndex > 0,
+                                              emails[firstExpandedIndex].id == email.id else {
+                                            return
+                                        }
+                                        postBodyAutoScrolledThreadId = threadId
+                                        let anchorEmailId = emails[firstExpandedIndex - 1].id
+                                        Task { @MainActor in
+                                            await Task.yield()
+                                            scrollProxy.scrollTo(anchorEmailId, anchor: .top)
+                                        }
+                                    }
+                                )
+                                .id(email.id)
                             }
-                        )
+                        }
                     }
+                    .padding(.horizontal, DesignMetrics.spacingLG)
+                    .padding(.top, DesignMetrics.spacingMD)
+                    .padding(.bottom, DesignMetrics.spacingXL)
                 }
-                .padding(.horizontal, DesignMetrics.spacingLG)
-                .padding(.top, DesignMetrics.spacingMD)
-                .padding(.bottom, DesignMetrics.spacingXL)
+                .background(ThemePalette.backgroundPrimary)
+                .accessibilityIdentifier("threadDetail.scrollView")
+                .task(
+                    id: AutoScrollKey(
+                        threadId: threadId,
+                        initializedThreadId: initializedExpansionThreadId,
+                        emailCount: emails.count
+                    )
+                ) {
+                    guard autoScrolledThreadId != threadId,
+                          !userInteractedWithExpansion,
+                          initializedExpansionThreadId == threadId,
+                          !emails.isEmpty else {
+                        return
+                    }
+                    autoScrolledThreadId = threadId
+
+                    guard let firstExpandedIndex = emails.firstIndex(where: { expandedEmailIds.contains($0.id) }),
+                          firstExpandedIndex > 0 else {
+                        return
+                    }
+
+                    // Position the immediately preceding collapsed row at the top (~52pt above the first
+                    // expanded message) so collapsed context peeks visibly above it.
+                    let anchorEmailId = emails[firstExpandedIndex - 1].id
+                    await Task.yield()
+                    try? await Task.sleep(for: .milliseconds(60))
+                    guard !Task.isCancelled, !userInteractedWithExpansion else { return }
+                    scrollProxy.scrollTo(anchorEmailId, anchor: .top)
+                }
             }
-            .background(ThemePalette.backgroundPrimary)
-            .accessibilityIdentifier("threadDetail.scrollView")
         }
     }
 
@@ -278,82 +383,64 @@ public struct ThreadDetailView: View {
                 }
             }
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: DesignMetrics.spacingXS + 2) {
-                    if isThreadPinned {
-                        PinBadgeView(
-                            style: .pill(title: "Pinned"),
-                            accessibilityIdentifier: "threadDetail.pinnedBadge"
-                        )
-                    }
-
-                    ForEach(displayedThreadLabels) { item in
-                        Button {
-                            isLabelPickerPresented = true
-                        } label: {
-                            LabelPillView(
-                                title: item.mailbox.name,
-                                color: item.pillColor,
-                                systemImage: item.isSystemMailbox ? item.systemImage : nil,
-                                accessibilityIdentifier: "threadDetail.labelPill.\(item.mailbox.id)"
+            if isThreadPinned || !displayedThreadLabels.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: DesignMetrics.spacingXS + 2) {
+                        if isThreadPinned {
+                            PinBadgeView(
+                                style: .pill(title: "Pinned"),
+                                accessibilityIdentifier: "threadDetail.pinnedBadge"
                             )
                         }
-                        .buttonStyle(.plain)
-                    }
 
-                    Button {
-                        isLabelPickerPresented = true
-                    } label: {
-                        HStack(spacing: DesignMetrics.spacingXS) {
-                            Image(systemName: environment.settings.mailboxMode == .labels ? "tag" : "folder")
-                                .font(Typography.labelPill)
-                            Text(environment.settings.mailboxMode == .labels ? "Edit Labels" : "Move")
-                                .font(Typography.labelPill)
+                        ForEach(displayedThreadLabels) { item in
+                            Button {
+                                isLabelPickerPresented = true
+                            } label: {
+                                LabelPillView(
+                                    title: item.mailbox.name,
+                                    color: item.pillColor,
+                                    systemImage: item.isSystemMailbox ? item.systemImage : nil,
+                                    accessibilityIdentifier: "threadDetail.labelPill.\(item.mailbox.id)"
+                                )
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .foregroundStyle(ThemePalette.textSecondary)
-                        .padding(.horizontal, DesignMetrics.spacingSM)
-                        .padding(.vertical, DesignMetrics.spacingXXS + 1)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(ThemePalette.backgroundSecondary)
-                        )
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .strokeBorder(ThemePalette.borderSubtle, lineWidth: DesignMetrics.hairlineWidth)
-                        )
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("threadDetail.editLabelsButton")
                 }
             }
         }
         .padding(.bottom, DesignMetrics.spacingXS)
     }
 
-    // MARK: - Top Navigation Toolbar (Pin, Labels/Move, More Menu)
+    // MARK: - Top Navigation Toolbar (Overflow Menu)
 
     @ToolbarContentBuilder
     private var topNavigationToolbar: some ToolbarContent {
-        ToolbarItemGroup(placement: .topBarTrailing) {
-            Button {
-                performTogglePin()
-            } label: {
-                Image(systemName: isThreadPinned ? "pin.fill" : "pin")
-                    .foregroundStyle(isThreadPinned ? ThemePalette.pinHighlight : ThemePalette.accent)
-            }
-            .accessibilityLabel(isThreadPinned ? "Unpin conversation" : "Pin conversation")
-            .accessibilityIdentifier("threadDetail.action.pin")
-
-            Button {
-                isLabelPickerPresented = true
-            } label: {
-                Image(systemName: environment.settings.mailboxMode == .labels ? "tag" : "folder")
-                    .foregroundStyle(ThemePalette.accent)
-            }
-            .accessibilityLabel(environment.settings.mailboxMode == .labels ? "Labels" : "Move to folder")
-            .accessibilityIdentifier("threadDetail.action.labels")
-
+        ToolbarItem(placement: .topBarTrailing) {
             Menu {
+                Button {
+                    performTogglePin()
+                } label: {
+                    Label(
+                        isThreadPinned ? "Unpin" : "Pin",
+                        systemImage: isThreadPinned ? "pin.slash" : "pin"
+                    )
+                }
+                .accessibilityIdentifier("threadDetail.more.pin")
+
+                Button {
+                    isLabelPickerPresented = true
+                } label: {
+                    Label(
+                        environment.settings.mailboxMode == .labels ? "Labels" : "Move",
+                        systemImage: environment.settings.mailboxMode == .labels ? "tag" : "folder"
+                    )
+                }
+                .accessibilityIdentifier("threadDetail.more.labels")
+
+                Divider()
+
                 Button {
                     performMarkUnread()
                 } label: {
@@ -375,6 +462,22 @@ public struct ThreadDetailView: View {
                         Label("Report Spam", systemImage: "exclamationmark.octagon")
                     }
                     .accessibilityIdentifier("threadDetail.more.reportSpam")
+                }
+
+                if colorScheme == .dark {
+                    Divider()
+
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            forceLightMode.toggle()
+                        }
+                    } label: {
+                        Label(
+                            forceLightMode ? "Use Dark Mode" : "View in Light Mode",
+                            systemImage: forceLightMode ? "moon.fill" : "sun.max"
+                        )
+                    }
+                    .accessibilityIdentifier("threadDetail.more.lightModeToggle")
                 }
 
                 if emails.count > 1 {
@@ -515,7 +618,11 @@ public struct ThreadDetailView: View {
             mailboxes = []
             expandedEmailIds = []
             initializedExpansionThreadId = nil
+            autoScrolledThreadId = nil
+            postBodyAutoScrolledThreadId = nil
+            userInteractedWithExpansion = false
             autoMarkedReadThreadId = nil
+            forceLightMode = false
             hasLoadedOnce = false
             return
         }
@@ -523,8 +630,12 @@ public struct ThreadDetailView: View {
         if initializedExpansionThreadId != threadId {
             expandedEmailIds = []
             initializedExpansionThreadId = nil
+            autoScrolledThreadId = nil
+            postBodyAutoScrolledThreadId = nil
+            userInteractedWithExpansion = false
             autoMarkedReadThreadId = nil
             fetchingBodyIds = []
+            forceLightMode = false
             hasLoadedOnce = false
         }
 
@@ -642,6 +753,7 @@ public struct ThreadDetailView: View {
     }
 
     private func toggleExpansion(for email: EmailRecord) {
+        userInteractedWithExpansion = true
         withAnimation(.easeInOut(duration: 0.22)) {
             if expandedEmailIds.contains(email.id) {
                 if emails.count > 1 {
