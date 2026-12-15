@@ -37,12 +37,35 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
     private var hasNotifiedBottomForCurrentCount: Int = -1
     private var wasLoadingOlderRemote: Bool = false
     private var lastDestinationKey: String = ""
+    private var pendingScrollToTop: Bool = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = ThemePalette.UIKit.backgroundPrimary
         configureCollectionView()
         configureDataSource()
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        if pendingScrollToTop {
+            resetScrollPositionToTop()
+        }
+    }
+
+    override func viewSafeAreaInsetsDidChange() {
+        super.viewSafeAreaInsetsDidChange()
+        if pendingScrollToTop {
+            resetScrollPositionToTop()
+        }
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        if pendingScrollToTop, view.window != nil, collectionView.bounds.height > 0 {
+            resetScrollPositionToTop()
+            pendingScrollToTop = false
+        }
     }
 
     private func configureCollectionView() {
@@ -58,14 +81,13 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
             listConfig.showsSeparators = true
             listConfig.headerMode = hasPinned ? .supplementary : .none
             listConfig.headerTopPadding = 0
-            listConfig.itemSeparatorHandler = { [weak self] _, separatorConfig in
+            listConfig.itemSeparatorHandler = { _, separatorConfig in
                 var updated = separatorConfig
                 updated.color = ThemePalette.UIKit.separator
-                let leadingInset: CGFloat = (self?.isMultiSelectMode ?? false) ? 60 : 34
                 updated.topSeparatorVisibility = .hidden
                 updated.bottomSeparatorInsets = NSDirectionalEdgeInsets(
                     top: 0,
-                    leading: leadingInset,
+                    leading: ThreadListCell.textLeadingInset,
                     bottom: 0,
                     trailing: 0
                 )
@@ -199,12 +221,14 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
 
         let totalChanged = (nextPinnedIds.count + nextRegularIds.count) != (self.pinnedIds.count + self.regularIds.count)
         let loadingFinished = wasLoadingOlderRemote && !isLoadingOlderRemote
-        let destinationChanged = lastDestinationKey != destinationKey
+        let destinationChanged = !lastDestinationKey.isEmpty && lastDestinationKey != destinationKey
         if totalChanged || loadingFinished || destinationChanged {
             hasNotifiedBottomForCurrentCount = -1
         }
         wasLoadingOlderRemote = isLoadingOlderRemote
-        lastDestinationKey = destinationKey
+        if !destinationKey.isEmpty {
+            lastDestinationKey = destinationKey
+        }
 
         self.rowModelsById = nextMap
         self.pinnedIds = nextPinnedIds
@@ -262,11 +286,15 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
             collectionView.collectionViewLayout.invalidateLayout()
         }
 
-        let animate = !oldSet.isEmpty && UIView.areAnimationsEnabled && previousHadPinned == nextHadPinned
+        let animate = !destinationChanged
+            && !oldSet.isEmpty
+            && UIView.areAnimationsEnabled
+            && previousHadPinned == nextHadPinned
         dataSource.apply(newSnapshot, animatingDifferences: animate)
 
-        if previousMultiMode != isMultiSelectMode {
-            collectionView.collectionViewLayout.invalidateLayout()
+        if destinationChanged {
+            pendingScrollToTop = true
+            resetScrollPositionToTop()
         }
 
         // Refresh visible section headers so the Pinned count stays accurate after pin/unpin.
@@ -282,7 +310,27 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
         }
     }
 
+    private func resetScrollPositionToTop() {
+        guard isViewLoaded, collectionView != nil else {
+            pendingScrollToTop = true
+            return
+        }
+        collectionView.layoutIfNeeded()
+        let topOffset = CGPoint(x: 0, y: -collectionView.adjustedContentInset.top)
+        if collectionView.contentOffset != topOffset || collectionView.isDecelerating {
+            collectionView.setContentOffset(topOffset, animated: false)
+            collectionView.layoutIfNeeded()
+        }
+        if view.window != nil && collectionView.bounds.height > 0 {
+            pendingScrollToTop = false
+        }
+    }
+
     // MARK: - Actions & Delegate
+
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        pendingScrollToTop = false
+    }
 
     @objc private func handlePullToRefresh() {
         guard let callbacks else {

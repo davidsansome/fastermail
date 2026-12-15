@@ -30,6 +30,8 @@ struct ThreadRowModel: Hashable, Sendable, Identifiable {
     let threadId: String
     let latestEmailId: String
     let senderText: String
+    let avatarInitials: String
+    let avatarColorToken: LabelColorToken
     let subject: String
     let preview: String
     let timestampText: String
@@ -41,6 +43,60 @@ struct ThreadRowModel: Hashable, Sendable, Identifiable {
     let hasAttachment: Bool
     let labels: [ThreadLabelBadge]
     let allMailboxIds: [String]
+}
+
+/// Deterministic monogram & color helpers for message list sender avatars,
+/// aligned with `MessageCardView`'s `ThemePalette.labelColor(for:)` palette.
+enum ThreadSenderAvatar {
+    /// Returns the stable color key for a sender (matching `MessageCardView`'s `senderDisplayName`).
+    static func colorKey(for address: EmailAddressValue?) -> String {
+        guard let address else { return "Unknown Sender" }
+        let trimmed = address.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "Unknown Sender" : trimmed
+    }
+
+    /// Returns the deterministic `LabelColorToken` for the primary sender.
+    static func colorToken(for address: EmailAddressValue?) -> LabelColorToken {
+        ThemePalette.labelColor(for: colorKey(for: address))
+    }
+
+    /// Derives 1–2 crisp uppercase initials from the primary sender's display name,
+    /// falling back to the email local part (before `@` and `+` tag) when display name is empty.
+    static func initials(for address: EmailAddressValue?) -> String {
+        guard let address else { return "?" }
+
+        let trimmedName = (address.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let source: String
+        if !trimmedName.isEmpty {
+            source = trimmedName
+        } else {
+            let trimmedEmail = address.email.trimmingCharacters(in: .whitespacesAndNewlines)
+            let localPart = trimmedEmail.split(separator: "@", maxSplits: 1).first.map(String.init) ?? trimmedEmail
+            let baseLocal = localPart.split(separator: "+", maxSplits: 1).first.map(String.init) ?? localPart
+            source = baseLocal.isEmpty ? localPart : baseLocal
+        }
+
+        guard !source.isEmpty else { return "?" }
+
+        let tokens = source
+            .split(whereSeparator: { ch in
+                ch.isWhitespace || "._-+/,;:\"'()[]<>".contains(ch)
+            })
+            .compactMap { substring -> Character? in
+                substring.first(where: { $0.isLetter || $0.isNumber })
+            }
+
+        if tokens.count >= 2, let first = tokens.first, let last = tokens.last {
+            return "\(first)\(last)".uppercased()
+        }
+        if let first = tokens.first {
+            return String(first).uppercased()
+        }
+        if let fallback = source.first(where: { !$0.isWhitespace }) {
+            return String(fallback).uppercased()
+        }
+        return "?"
+    }
 }
 
 /// Swipe configuration snapshot passed from `AppSettings` into the UIKit collection controller.
@@ -63,6 +119,10 @@ struct ResolvedDestinationInfo: Equatable, Sendable {
 
     var isInbox: Bool {
         mailboxRole?.lowercased() == StorageConstants.MailboxRole.inbox
+    }
+
+    var isArchive: Bool {
+        mailboxRole?.lowercased() == StorageConstants.MailboxRole.archive
     }
 
     var isTrash: Bool {
@@ -158,8 +218,11 @@ enum ThreadListDataLoader {
                 )
                 let role = record?.role?.lowercased()
                 let isSched = role == StorageConstants.MailboxRole.scheduled
+                let resolvedTitle = role == StorageConstants.MailboxRole.archive
+                    ? "All Mail"
+                    : (record?.name ?? "Mailbox")
                 return ResolvedDestinationInfo(
-                    title: record?.name ?? "Mailbox",
+                    title: resolvedTitle,
                     mailboxId: id,
                     mailboxRole: role,
                     savedSearch: nil,
@@ -326,7 +389,9 @@ enum ThreadListDataLoader {
                     )
                 )
             } else {
-                let senders = email.parsedFrom.map(\.displayName)
+                let fromAddresses = email.parsedFrom
+                let primarySender = fromAddresses.first
+                let senders = fromAddresses.map(\.displayName)
                 let senderText = senders.isEmpty ? "Unknown Sender" : senders.prefix(3).joined(separator: ", ")
                 let mailboxIds = Array(email.parsedMailboxIds).sorted()
                 let badges = labelBadges(
@@ -339,6 +404,8 @@ enum ThreadListDataLoader {
                         threadId: email.threadId,
                         latestEmailId: email.id,
                         senderText: senderText,
+                        avatarInitials: ThreadSenderAvatar.initials(for: primarySender),
+                        avatarColorToken: ThreadSenderAvatar.colorToken(for: primarySender),
                         subject: email.subject.isEmpty ? "(No Subject)" : email.subject,
                         preview: email.preview,
                         timestampText: ThreadDateFormatter.format(timestamp: email.receivedAt, referenceDate: now),
@@ -465,7 +532,9 @@ enum ThreadListDataLoader {
         userMailboxes: [String: MailboxRecord],
         referenceDate: Date
     ) -> ThreadRowModel {
-        let names = summary.parsedParticipants.map(\.displayName)
+        let participants = summary.parsedParticipants
+        let primaryParticipant = participants.first
+        let names = participants.map(\.displayName)
         let senderText = names.isEmpty ? "Unknown Sender" : names.prefix(3).joined(separator: ", ")
         let mailboxIds = summary.parsedMailboxIds
         let badges = labelBadges(
@@ -478,6 +547,8 @@ enum ThreadListDataLoader {
             threadId: summary.threadId,
             latestEmailId: summary.latestEmailId,
             senderText: senderText,
+            avatarInitials: ThreadSenderAvatar.initials(for: primaryParticipant),
+            avatarColorToken: ThreadSenderAvatar.colorToken(for: primaryParticipant),
             subject: summary.subject.isEmpty ? "(No Subject)" : summary.subject,
             preview: summary.preview,
             timestampText: ThreadDateFormatter.format(timestamp: summary.latestReceivedAt, referenceDate: referenceDate),

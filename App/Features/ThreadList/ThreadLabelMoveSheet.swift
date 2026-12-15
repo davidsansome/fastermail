@@ -111,7 +111,7 @@ struct ThreadLabelMoveSheet: View {
                                     .foregroundStyle(ThemePalette.accent)
                                     .frame(width: 22)
 
-                                Text(mailbox.name)
+                                Text(mailbox.role?.lowercased() == StorageConstants.MailboxRole.archive ? "All Mail" : mailbox.name)
                                     .font(.body)
                                     .foregroundStyle(ThemePalette.textPrimary)
 

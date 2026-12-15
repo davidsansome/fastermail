@@ -233,7 +233,13 @@ public struct ThreadListView: View {
                                     }
                                     if resolvedInfo.savedSearch != nil {
                                         lastRemoteSavedSearchId = nil
-                                        startSavedSearchStream(runRemote: true)
+                                        startSavedSearchStream(
+                                            runRemote: true,
+                                            targetDestinationKey: Self.makeDestinationKey(
+                                                accountId: environment.accountId,
+                                                destination: destination
+                                            )
+                                        )
                                     } else {
                                         localReloadToken &+= 1
                                     }
@@ -587,6 +593,13 @@ public struct ThreadListView: View {
             )
         } else if resolvedInfo.mailboxRole == StorageConstants.MailboxRole.inbox {
             EmptyMailboxView.inboxZero(accessibilityIdentifier: "threadList.empty.inbox")
+        } else if resolvedInfo.isArchive {
+            EmptyMailboxView(
+                systemImage: "archivebox",
+                title: "No messages in All Mail",
+                message: "Archived and stored conversations will appear here.",
+                accessibilityIdentifier: "threadList.empty.allMail"
+            )
         } else if resolvedInfo.isTrash {
             EmptyMailboxView(
                 systemImage: "trash",
@@ -637,6 +650,22 @@ public struct ThreadListView: View {
 
     // MARK: - Data Loading & Keyset Pagination
 
+    private static func makeDestinationKey(accountId: String?, destination: SidebarDestination?) -> String {
+        let acct = accountId ?? ""
+        switch destination {
+        case .mailbox(let id):
+            return "\(acct)|mailbox|\(id)"
+        case .smartView(let smart):
+            return "\(acct)|smart|\(smart.rawValue)"
+        case .savedSearch(let id):
+            return "\(acct)|search|\(id)"
+        case .scheduled:
+            return "\(acct)|scheduled"
+        case .none:
+            return "\(acct)|default-inbox"
+        }
+    }
+
     private func handleDestinationChange() async {
         savedSearchTask?.cancel()
         savedSearchTask = nil
@@ -645,7 +674,6 @@ public struct ThreadListView: View {
         loadGeneration &+= 1
         savedSearchGeneration &+= 1
         lastRemoteSavedSearchId = nil
-        destinationKey = "\(environment.accountId ?? "")|\(String(describing: destination))"
         isMultiSelectMode = false
         selectedThreadIds.removeAll()
         loadedPageLimit = Self.pageSize
@@ -661,9 +689,11 @@ public struct ThreadListView: View {
     private func reloadCurrentDestination() async {
         loadGeneration &+= 1
         let gen = loadGeneration
+        let targetKey = Self.makeDestinationKey(accountId: environment.accountId, destination: destination)
 
         guard let accountId = environment.accountId else {
             rows = []
+            destinationKey = targetKey
             return
         }
 
@@ -682,6 +712,7 @@ public struct ThreadListView: View {
 
         if info.isScheduled {
             rows = []
+            destinationKey = targetKey
             return
         }
 
@@ -690,19 +721,24 @@ public struct ThreadListView: View {
             // On routine `dbChangeRevision` bumps, re-run only the local FTS5 pass if no remote search is in flight.
             if lastRemoteSavedSearchId != saved.id {
                 lastRemoteSavedSearchId = saved.id
-                startSavedSearchStream(runRemote: true)
+                if destinationKey != targetKey {
+                    rows = []
+                }
+                startSavedSearchStream(runRemote: true, targetDestinationKey: targetKey)
             } else if !isRemoteSearchPending {
-                startSavedSearchStream(runRemote: false)
+                startSavedSearchStream(runRemote: false, targetDestinationKey: targetKey)
             }
             return
         }
 
         guard let mailboxId = info.mailboxId else {
             rows = []
+            destinationKey = targetKey
             return
         }
 
-        let effectiveLimit = max(loadedPageLimit, rows.count)
+        let isSameDestination = (destinationKey == targetKey)
+        let effectiveLimit = isSameDestination ? max(loadedPageLimit, rows.count) : Self.pageSize
         loadedPageLimit = effectiveLimit
 
         // Keyset pagination off the main actor (< 15ms, never blocks UI or network).
@@ -716,6 +752,7 @@ public struct ThreadListView: View {
             )
             guard !Task.isCancelled, loadGeneration == gen, resolvedInfo.mailboxId == mailboxId else { return }
             rows = page.rows
+            destinationKey = targetKey
             nextLocalCursor = page.nextCursor
             hasMoreLocalPages = page.hasMore
 
@@ -805,7 +842,7 @@ public struct ThreadListView: View {
         }
     }
 
-    private func startSavedSearchStream(runRemote: Bool) {
+    private func startSavedSearchStream(runRemote: Bool, targetDestinationKey: String) {
         savedSearchTask?.cancel()
         savedSearchGeneration &+= 1
         let gen = savedSearchGeneration
@@ -814,6 +851,7 @@ public struct ThreadListView: View {
               let saved = resolvedInfo.savedSearch
         else {
             rows = []
+            destinationKey = targetDestinationKey
             isRemoteSearchPending = false
             return
         }
@@ -838,9 +876,11 @@ public struct ThreadListView: View {
                     )
                     guard !Task.isCancelled, savedSearchGeneration == gen else { return }
                     rows = mapped
+                    destinationKey = targetDestinationKey
                     isRemoteSearchPending = snapshot.isRemotePending
                 }
                 guard !Task.isCancelled, savedSearchGeneration == gen else { return }
+                destinationKey = targetDestinationKey
                 isRemoteSearchPending = false
             }
         } else {
@@ -864,6 +904,7 @@ public struct ThreadListView: View {
                 )
                 guard !Task.isCancelled, savedSearchGeneration == gen else { return }
                 rows = mapped
+                destinationKey = targetDestinationKey
                 isRemoteSearchPending = false
             }
         }

@@ -5,24 +5,72 @@ import UIKit
 /// Uses exclusively `ThemePalette.UIKit` and `Typography.UIKit` tokens.
 final class ThreadListCell: UICollectionViewListCell {
     static let reuseIdentifier = "ThreadListCell"
+    static let avatarSize: CGFloat = 36
+    static let unreadDotDiameter: CGFloat = 8
+    static let textLeadingInset: CGFloat = 66
+
+    private static let selectedCheckmarkImage: UIImage? = {
+        let config = UIImage.SymbolConfiguration(pointSize: 15, weight: .bold)
+        return UIImage(systemName: "checkmark", withConfiguration: config)
+    }()
 
     // MARK: - Subviews
-
-    private let selectionImageView: UIImageView = {
-        let iv = UIImageView()
-        iv.translatesAutoresizingMaskIntoConstraints = false
-        iv.contentMode = .scaleAspectFit
-        iv.isHidden = true
-        return iv
-    }()
 
     private let unreadDotView: UIView = {
         let v = UIView()
         v.translatesAutoresizingMaskIntoConstraints = false
         v.backgroundColor = ThemePalette.UIKit.unreadIndicator
-        v.layer.cornerRadius = DesignMetrics.unreadDotSize / 2
+        v.layer.cornerRadius = unreadDotDiameter / 2
         v.isAccessibilityElement = false
         return v
+    }()
+
+    private let avatarContainer: UIView = {
+        let v = UIView()
+        v.translatesAutoresizingMaskIntoConstraints = false
+        v.layer.cornerRadius = avatarSize / 2
+        v.clipsToBounds = true
+        v.isAccessibilityElement = false
+        return v
+    }()
+
+    private let avatarCircleView: UIView = {
+        let v = UIView()
+        v.translatesAutoresizingMaskIntoConstraints = false
+        v.layer.cornerRadius = avatarSize / 2
+        v.layer.borderWidth = DesignMetrics.hairlineWidth
+        v.isAccessibilityElement = false
+        return v
+    }()
+
+    private let avatarInitialsLabel: UILabel = {
+        let lbl = UILabel()
+        lbl.translatesAutoresizingMaskIntoConstraints = false
+        lbl.textAlignment = .center
+        lbl.adjustsFontSizeToFitWidth = true
+        lbl.minimumScaleFactor = 0.75
+        lbl.isAccessibilityElement = false
+        return lbl
+    }()
+
+    private let selectionBadgeView: UIView = {
+        let v = UIView()
+        v.translatesAutoresizingMaskIntoConstraints = false
+        v.layer.cornerRadius = avatarSize / 2
+        v.isHidden = true
+        v.alpha = 0
+        v.isAccessibilityElement = false
+        return v
+    }()
+
+    private let selectionCheckmarkImageView: UIImageView = {
+        let iv = UIImageView(image: selectedCheckmarkImage)
+        iv.translatesAutoresizingMaskIntoConstraints = false
+        iv.contentMode = .scaleAspectFit
+        iv.tintColor = ThemePalette.UIKit.onAccent
+        iv.isHidden = true
+        iv.isAccessibilityElement = false
+        return iv
     }()
 
     private let senderLabel: UILabel = {
@@ -137,10 +185,14 @@ final class ThreadListCell: UICollectionViewListCell {
         return stack
     }()
 
-    private var selectionLeadingWidthConstraint: NSLayoutConstraint?
     private var pillBorderTokens: [(view: UIView, token: ColorToken)] = []
     private var renderedLabels: [ThreadLabelBadge] = []
     private var hasRenderedLabels: Bool = false
+    private var renderedAvatarInitials: String?
+    private var renderedAvatarColorToken: LabelColorToken?
+    private var renderedMultiSelectMode: Bool?
+    private var renderedMultiSelected: Bool?
+    private var configuredThreadId: String?
     private var isActiveRow: Bool = false
     private var isMultiSelected: Bool = false
     private var currentModel: ThreadRowModel?
@@ -150,7 +202,13 @@ final class ThreadListCell: UICollectionViewListCell {
     override init(frame: CGRect) {
         super.init(frame: frame)
         setupHierarchy()
-        registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitPreferredContentSizeCategory.self]) { (self: Self, _) in
+        avatarInitialsLabel.font = Self.avatarInitialsFont(compatibleWith: traitCollection)
+        registerForTraitChanges([
+            UITraitUserInterfaceStyle.self,
+            UITraitAccessibilityContrast.self,
+            UITraitPreferredContentSizeCategory.self,
+            UITraitLegibilityWeight.self,
+        ]) { (self: Self, _) in
             self.refreshDynamicAppearance()
         }
     }
@@ -195,25 +253,53 @@ final class ThreadListCell: UICollectionViewListCell {
         textColumnStack.addArrangedSubview(labelsStackView)
         textColumnStack.setCustomSpacing(6, after: previewLabel)
 
-        contentView.addSubview(selectionImageView)
+        avatarCircleView.addSubview(avatarInitialsLabel)
+        selectionBadgeView.addSubview(selectionCheckmarkImageView)
+        avatarContainer.addSubview(avatarCircleView)
+        avatarContainer.addSubview(selectionBadgeView)
+
         contentView.addSubview(unreadDotView)
+        contentView.addSubview(avatarContainer)
         contentView.addSubview(textColumnStack)
 
-        let selWidth = selectionImageView.widthAnchor.constraint(equalToConstant: 0)
-        selectionLeadingWidthConstraint = selWidth
+        let avatarBottomGuard = avatarContainer.bottomAnchor.constraint(
+            lessThanOrEqualTo: contentView.bottomAnchor,
+            constant: -11
+        )
+        avatarBottomGuard.priority = .defaultHigh
 
         NSLayoutConstraint.activate([
-            selectionImageView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 12),
-            selectionImageView.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
-            selWidth,
-            selectionImageView.heightAnchor.constraint(equalToConstant: 24),
+            unreadDotView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 5),
+            unreadDotView.centerYAnchor.constraint(equalTo: avatarContainer.centerYAnchor),
+            unreadDotView.widthAnchor.constraint(equalToConstant: Self.unreadDotDiameter),
+            unreadDotView.heightAnchor.constraint(equalToConstant: Self.unreadDotDiameter),
 
-            unreadDotView.leadingAnchor.constraint(equalTo: selectionImageView.trailingAnchor, constant: 4),
-            unreadDotView.centerYAnchor.constraint(equalTo: senderLabel.centerYAnchor),
-            unreadDotView.widthAnchor.constraint(equalToConstant: DesignMetrics.unreadDotSize),
-            unreadDotView.heightAnchor.constraint(equalToConstant: DesignMetrics.unreadDotSize),
+            avatarContainer.leadingAnchor.constraint(equalTo: unreadDotView.trailingAnchor, constant: 5),
+            avatarContainer.topAnchor.constraint(equalTo: textColumnStack.topAnchor, constant: 2),
+            avatarContainer.widthAnchor.constraint(equalToConstant: Self.avatarSize),
+            avatarContainer.heightAnchor.constraint(equalToConstant: Self.avatarSize),
+            avatarBottomGuard,
 
-            textColumnStack.leadingAnchor.constraint(equalTo: unreadDotView.trailingAnchor, constant: 9),
+            avatarCircleView.leadingAnchor.constraint(equalTo: avatarContainer.leadingAnchor),
+            avatarCircleView.trailingAnchor.constraint(equalTo: avatarContainer.trailingAnchor),
+            avatarCircleView.topAnchor.constraint(equalTo: avatarContainer.topAnchor),
+            avatarCircleView.bottomAnchor.constraint(equalTo: avatarContainer.bottomAnchor),
+
+            avatarInitialsLabel.leadingAnchor.constraint(equalTo: avatarCircleView.leadingAnchor, constant: 3),
+            avatarInitialsLabel.trailingAnchor.constraint(equalTo: avatarCircleView.trailingAnchor, constant: -3),
+            avatarInitialsLabel.centerYAnchor.constraint(equalTo: avatarCircleView.centerYAnchor),
+
+            selectionBadgeView.leadingAnchor.constraint(equalTo: avatarContainer.leadingAnchor),
+            selectionBadgeView.trailingAnchor.constraint(equalTo: avatarContainer.trailingAnchor),
+            selectionBadgeView.topAnchor.constraint(equalTo: avatarContainer.topAnchor),
+            selectionBadgeView.bottomAnchor.constraint(equalTo: avatarContainer.bottomAnchor),
+
+            selectionCheckmarkImageView.centerXAnchor.constraint(equalTo: selectionBadgeView.centerXAnchor),
+            selectionCheckmarkImageView.centerYAnchor.constraint(equalTo: selectionBadgeView.centerYAnchor),
+            selectionCheckmarkImageView.widthAnchor.constraint(equalToConstant: 18),
+            selectionCheckmarkImageView.heightAnchor.constraint(equalToConstant: 18),
+
+            textColumnStack.leadingAnchor.constraint(equalTo: avatarContainer.trailingAnchor, constant: 12),
             textColumnStack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -16),
             textColumnStack.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 11),
             textColumnStack.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -11),
@@ -228,21 +314,20 @@ final class ThreadListCell: UICollectionViewListCell {
         isMultiSelectMode: Bool,
         isMultiSelected: Bool
     ) {
+        let isInPlaceUpdate = (configuredThreadId == model.threadId)
+        self.configuredThreadId = model.threadId
         self.currentModel = model
         self.isActiveRow = isActiveThread
         self.isMultiSelected = isMultiSelected
 
-        // Multi-select checkmark
-        selectionImageView.isHidden = !isMultiSelectMode
-        selectionLeadingWidthConstraint?.constant = isMultiSelectMode ? 26 : 0
-        if isMultiSelectMode {
-            let symbolName = isMultiSelected ? "checkmark.circle.fill" : "circle"
-            let config = UIImage.SymbolConfiguration(pointSize: 20, weight: .regular)
-            selectionImageView.image = UIImage(systemName: symbolName, withConfiguration: config)
-            selectionImageView.tintColor = isMultiSelected
-                ? ThemePalette.UIKit.accent
-                : ThemePalette.UIKit.borderSubtle
-        }
+        // Sender monogram avatar & in-place multi-select circle/checkmark swap
+        configureAvatar(
+            initials: model.avatarInitials,
+            colorToken: model.avatarColorToken,
+            isMultiSelectMode: isMultiSelectMode,
+            isMultiSelected: isMultiSelected,
+            animated: isInPlaceUpdate && UIView.areAnimationsEnabled
+        )
 
         // Unread indicator
         unreadDotView.alpha = model.isUnread ? 1.0 : 0.0
@@ -307,6 +392,7 @@ final class ThreadListCell: UICollectionViewListCell {
     override func prepareForReuse() {
         super.prepareForReuse()
         currentModel = nil
+        configuredThreadId = nil
         isActiveRow = false
         isMultiSelected = false
     }
@@ -314,10 +400,19 @@ final class ThreadListCell: UICollectionViewListCell {
     /// Resets cell content cleanly if a diffable snapshot briefly references an evicted thread model.
     func configurePlaceholder() {
         currentModel = nil
+        configuredThreadId = nil
         isActiveRow = false
         isMultiSelected = false
-        selectionImageView.isHidden = true
-        selectionLeadingWidthConstraint?.constant = 0
+        renderedAvatarInitials = nil
+        renderedAvatarColorToken = nil
+        renderedMultiSelectMode = nil
+        renderedMultiSelected = nil
+        avatarContainer.isHidden = true
+        avatarCircleView.isHidden = true
+        avatarInitialsLabel.text = nil
+        selectionBadgeView.isHidden = true
+        selectionBadgeView.alpha = 0
+        selectionCheckmarkImageView.isHidden = true
         unreadDotView.alpha = 0.0
         senderLabel.text = nil
         countBadgeContainer.isHidden = true
@@ -331,6 +426,106 @@ final class ThreadListCell: UICollectionViewListCell {
         accessibilityIdentifier = nil
         accessibilityLabel = nil
         setNeedsUpdateConfiguration()
+    }
+
+    // MARK: - Avatar & Selection Badge
+
+    private func configureAvatar(
+        initials: String,
+        colorToken: LabelColorToken,
+        isMultiSelectMode: Bool,
+        isMultiSelected: Bool,
+        animated: Bool
+    ) {
+        avatarContainer.isHidden = false
+
+        // Zero allocations / layer churn on reuse when initials & color haven't changed.
+        if renderedAvatarInitials != initials {
+            avatarInitialsLabel.text = initials
+            renderedAvatarInitials = initials
+        }
+
+        if renderedAvatarColorToken != colorToken {
+            avatarCircleView.backgroundColor = colorToken.background.uiColor
+            avatarCircleView.layer.borderColor = colorToken.border.uiColor(for: traitCollection).cgColor
+            avatarInitialsLabel.textColor = colorToken.foreground.uiColor
+            renderedAvatarColorToken = colorToken
+        }
+
+        let modeChanged = renderedMultiSelectMode != isMultiSelectMode
+        let selectionChanged = renderedMultiSelected != isMultiSelected
+        guard modeChanged || selectionChanged else { return }
+
+        renderedMultiSelectMode = isMultiSelectMode
+        renderedMultiSelected = isMultiSelected
+
+        let applySelectionStyle = {
+            if isMultiSelectMode {
+                self.selectionBadgeView.isHidden = false
+                if isMultiSelected {
+                    self.selectionBadgeView.backgroundColor = ThemePalette.UIKit.accent
+                    self.selectionBadgeView.layer.borderWidth = 0
+                    self.selectionBadgeView.layer.borderColor = nil
+                    self.selectionCheckmarkImageView.isHidden = false
+                } else {
+                    self.selectionBadgeView.backgroundColor = ThemePalette.UIKit.backgroundSecondary
+                    self.selectionBadgeView.layer.borderWidth = 1.5
+                    self.selectionBadgeView.layer.borderColor = Self.unselectedRingBorderColor(for: self.traitCollection)
+                    self.selectionCheckmarkImageView.isHidden = true
+                }
+            }
+        }
+
+        if animated {
+            applySelectionStyle()
+            if isMultiSelectMode {
+                selectionBadgeView.isHidden = false
+            } else {
+                avatarCircleView.isHidden = false
+            }
+            UIView.animate(
+                withDuration: 0.16,
+                delay: 0,
+                options: [.beginFromCurrentState, .curveEaseInOut]
+            ) {
+                self.avatarCircleView.alpha = isMultiSelectMode ? 0 : 1
+                self.selectionBadgeView.alpha = isMultiSelectMode ? 1 : 0
+                self.selectionBadgeView.transform = isMultiSelectMode
+                    ? .identity
+                    : CGAffineTransform(scaleX: 0.88, y: 0.88)
+            } completion: { _ in
+                guard self.renderedMultiSelectMode == isMultiSelectMode else { return }
+                self.avatarCircleView.isHidden = isMultiSelectMode
+                self.selectionBadgeView.isHidden = !isMultiSelectMode
+                self.selectionBadgeView.transform = .identity
+            }
+        } else {
+            avatarCircleView.layer.removeAllAnimations()
+            selectionBadgeView.layer.removeAllAnimations()
+            applySelectionStyle()
+            avatarCircleView.alpha = isMultiSelectMode ? 0 : 1
+            avatarCircleView.isHidden = isMultiSelectMode
+            selectionBadgeView.alpha = isMultiSelectMode ? 1 : 0
+            selectionBadgeView.isHidden = !isMultiSelectMode
+            selectionBadgeView.transform = .identity
+        }
+    }
+
+    private static func unselectedRingBorderColor(for traitCollection: UITraitCollection) -> CGColor {
+        ThemePalette.Tokens.textTertiary
+            .uiColor(for: traitCollection)
+            .withAlphaComponent(0.45)
+            .cgColor
+    }
+
+    private static func avatarInitialsFont(compatibleWith traitCollection: UITraitCollection) -> UIFont {
+        let weight: UIFont.Weight = traitCollection.legibilityWeight == .bold ? .bold : .semibold
+        let baseFont = UIFont.systemFont(ofSize: 13, weight: weight)
+        return UIFontMetrics(forTextStyle: .caption1).scaledFont(
+            for: baseFont,
+            maximumPointSize: 16,
+            compatibleWith: traitCollection
+        )
     }
 
     // MARK: - Label Pills
@@ -420,6 +615,13 @@ final class ThreadListCell: UICollectionViewListCell {
         for entry in pillBorderTokens {
             entry.view.layer.borderColor = entry.token.uiColor(for: traitCollection).cgColor
         }
+        if let avatarToken = renderedAvatarColorToken {
+            avatarCircleView.layer.borderColor = avatarToken.border.uiColor(for: traitCollection).cgColor
+        }
+        if renderedMultiSelectMode == true && renderedMultiSelected == false {
+            selectionBadgeView.layer.borderColor = Self.unselectedRingBorderColor(for: traitCollection)
+        }
+        avatarInitialsLabel.font = Self.avatarInitialsFont(compatibleWith: traitCollection)
         if let model = currentModel {
             senderLabel.font = Typography.UIKit.sender(isUnread: model.isUnread)
             subjectLabel.font = Typography.UIKit.subject(isUnread: model.isUnread)
