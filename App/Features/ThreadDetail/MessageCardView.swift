@@ -33,7 +33,6 @@ struct MessageCardView: View {
     @State private var showQuotedText = false
     @State private var displayedShowQuotedText = false
     @State private var quotedToggleSyncTask: Task<Void, Never>?
-    @State private var placeholderCache = PlaceholderCache()
     @State private var showHeaderDetails = false
     @State private var showTrackerPopover = false
     @State private var unsubscribeCoordinator = MessageUnsubscribeCoordinator()
@@ -145,7 +144,7 @@ struct MessageCardView: View {
         if webViewHeight > 0 {
             return webViewHeight
         }
-        return lastMeasuredWebViewHeight ?? 88
+        return lastMeasuredWebViewHeight ?? 64
     }
 
     var body: some View {
@@ -598,10 +597,6 @@ struct MessageCardView: View {
                 .accessibilityIdentifier("threadDetail.webViewFallback.\(email.id)")
             } else {
                 ZStack(alignment: .topLeading) {
-                    if !hasMeasuredCurrentWebView {
-                        plainTextPlaceholder
-                    }
-
                     if let payload = renderedPayload {
                         let webView = MessageBodyWebView(
                             emailId: email.id,
@@ -639,7 +634,8 @@ struct MessageCardView: View {
                         )
                         .id(webViewReloadGeneration)
                         .frame(height: hasMeasuredCurrentWebView ? webViewHeight : resolvedWebViewHeight)
-                        .opacity(hasMeasuredCurrentWebView ? 1 : 0)
+                        .allowsHitTesting(hasMeasuredCurrentWebView)
+                        .accessibilityHidden(!hasMeasuredCurrentWebView)
                         .accessibilityIdentifier("threadDetail.webView.\(email.id)")
 
                         if colorScheme == .dark && forceLightMode {
@@ -656,6 +652,18 @@ struct MessageCardView: View {
                         } else {
                             webView
                         }
+                    } else {
+                        Color.clear
+                            .frame(height: resolvedWebViewHeight)
+                    }
+
+                    // Keep WKWebView at opacity 1 underneath an opaque card-background veil while it
+                    // lays out and commits its first GPU paint frame (iOS WebKit defers tile rasterization
+                    // when CALayer.opacity == 0). Lifting the veil on `onContentSettled` reveals the final
+                    // rendered HTML directly with zero mismatched placeholder text jump or blank gap.
+                    if !hasMeasuredCurrentWebView {
+                        bodyLoadingVeil
+                            .transition(.opacity)
                     }
                 }
                 .animation(.snappy(duration: 0.2, extraBounce: 0), value: webViewHeight)
@@ -711,66 +719,13 @@ struct MessageCardView: View {
         }
     }
 
-    private struct PlaceholderCacheKey: Equatable {
-        let emailId: String
-        let bodyFetched: Bool
-        let textLength: Int
-        let previewLength: Int
-        let showQuotedText: Bool
-        let priorContextHash: Int
-    }
-
-    @MainActor
-    private final class PlaceholderCache {
-        var key: PlaceholderCacheKey?
-        var text: String = ""
-    }
-
-    private var placeholderDisplayText: String {
-        let key = PlaceholderCacheKey(
-            emailId: email.id,
-            bodyFetched: email.bodyFetched,
-            textLength: email.textBody?.utf8.count ?? 0,
-            previewLength: email.preview.utf8.count,
-            showQuotedText: showQuotedText,
-            priorContextHash: priorContextHash
-        )
-        if placeholderCache.key == key {
-            return placeholderCache.text
-        }
-
-        let raw = email.textBody ?? email.preview
-        let resolved: String
-        if !showQuotedText, !raw.isEmpty {
-            let bounded = String(raw.prefix(32_768))
-            let extraction = QuotedTextProcessor.processPlainText(
-                bounded,
-                subject: email.subject,
-                senderEmail: email.primarySender.email.isEmpty ? nil : email.primarySender.email,
-                hasReplyHeader: hasReplyHeader,
-                priorMessages: priorMessages
-            )
-            let candidate = extraction.collapsedBody.trimmingCharacters(in: .whitespacesAndNewlines)
-            resolved = candidate.isEmpty ? raw : candidate
-        } else {
-            resolved = raw
-        }
-
-        placeholderCache.key = key
-        placeholderCache.text = resolved
-        return resolved
-    }
-
-    private var plainTextPlaceholder: some View {
-        VStack(alignment: .leading, spacing: DesignMetrics.spacingSM) {
-            Text(placeholderDisplayText)
-                .font(.system(size: 15))
-                .lineSpacing(4.5)
-                .foregroundStyle(ThemePalette.textPrimary)
-                .lineLimit(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            if isLoadingBody {
+    private var bodyLoadingVeil: some View {
+        let veilColor: Color = (colorScheme == .dark && forceLightMode)
+            ? ThemePalette.Tokens.backgroundElevated.color(for: .light)
+            : ThemePalette.backgroundElevated
+        return ZStack(alignment: .topLeading) {
+            veilColor
+            if isLoadingBody && !email.bodyFetched {
                 HStack(spacing: DesignMetrics.spacingSM) {
                     ProgressView()
                         .controlSize(.small)
@@ -779,8 +734,11 @@ struct MessageCardView: View {
                         .font(Typography.messageHeaderValue)
                         .foregroundStyle(ThemePalette.textTertiary)
                 }
+                .padding(.top, DesignMetrics.spacingXS)
             }
         }
+        .frame(maxWidth: .infinity, minHeight: resolvedWebViewHeight, maxHeight: resolvedWebViewHeight, alignment: .topLeading)
+        .allowsHitTesting(false)
     }
 
     // MARK: - Attachment Strip

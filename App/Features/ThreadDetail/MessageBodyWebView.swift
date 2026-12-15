@@ -132,8 +132,12 @@ struct MessageBodyWebView: UIViewRepresentable {
                 Task { @MainActor [weak self] in
                     guard let self, let container = self.container else { return }
                     self.resetMeasurementTracking()
-                    self.syncContentIfNeeded(in: container)
-                    self.scheduleHeightMeasurement(debounceMs: 40, includeFollowUp: true)
+                    let startedNewLoad = self.syncContentIfNeeded(in: container)
+                    if !startedNewLoad,
+                       !self.isAwaitingLoadFinish,
+                       !(self.pooled?.webView.isLoading ?? false) {
+                        self.scheduleHeightMeasurement(debounceMs: 40, includeFollowUp: true)
+                    }
                 }
             }
 
@@ -174,8 +178,9 @@ struct MessageBodyWebView: UIViewRepresentable {
             syncContentIfNeeded(in: container)
         }
 
-        func syncContentIfNeeded(in container: WebViewContainer) {
-            guard let pooled else { return }
+        @discardableResult
+        func syncContentIfNeeded(in container: WebViewContainer) -> Bool {
+            guard let pooled else { return false }
 
             pooled.onLinkActivated = { [weak self] url in
                 self?.parent.onLinkActivated(url)
@@ -192,7 +197,7 @@ struct MessageBodyWebView: UIViewRepresentable {
             if lastLoadedHTML != parent.html {
                 // Defer loading until the container has a valid non-zero width so WebKit lays out
                 // at the real viewport width instead of wrapping into a 0px-wide column first.
-                guard container.bounds.width > 1 else { return }
+                guard container.bounds.width > 1 else { return false }
                 reloadRetryTask?.cancel()
                 reloadRetryTask = nil
                 loadTimeoutTask?.cancel()
@@ -206,7 +211,7 @@ struct MessageBodyWebView: UIViewRepresentable {
                 pooled.webView.scrollView.setContentOffset(.zero, animated: false)
                 pooled.loadSanitizedHTML(htmlToLoad)
                 // Safety fallback in case `isLoading` does not transition (e.g. cached/empty load);
-                // primary measurement triggers 1 frame after `isLoading` becomes `false`.
+                // primary measurement triggers after `isLoading` becomes `false` and paint commits.
                 scheduleHeightMeasurement(debounceMs: 350, includeFollowUp: true, requireLoadComplete: true)
                 // Hard 1.5s timeout so a slow/hanging remote subresource cannot block reveal/settle forever.
                 loadTimeoutTask = Task { @MainActor [weak self] in
@@ -217,7 +222,9 @@ struct MessageBodyWebView: UIViewRepresentable {
                     self.isAwaitingLoadFinish = false
                     self.scheduleHeightMeasurement(debounceMs: 0, includeFollowUp: true, requireLoadComplete: false)
                 }
+                return true
             }
+            return false
         }
 
         func releaseWebView() {
@@ -279,8 +286,9 @@ struct MessageBodyWebView: UIViewRepresentable {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.isAwaitingLoadFinish = false
-                    // Wait 1 frame (16ms) for WebKit layout & zoomScale to settle, then measure promptly.
-                    self.scheduleHeightMeasurement(debounceMs: 16, includeFollowUp: true, requireLoadComplete: true)
+                    // Give WebKit ~3 display frames (50ms) at opacity=1 behind the veil to
+                    // finish layout, zoomScale, and GPU tile rasterization before revealing.
+                    self.scheduleHeightMeasurement(debounceMs: 50, includeFollowUp: true, requireLoadComplete: true)
                 }
             }
         }

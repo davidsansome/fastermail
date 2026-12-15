@@ -383,119 +383,141 @@ public struct SidebarView: View {
         let isExpanded = expandedParentIds.contains(mailbox.id)
         let isSelected = isDestinationSelected(destination)
 
-        destinationRow(for: destination) {
-            HStack(spacing: DesignMetrics.spacingSM) {
-                ZStack {
-                    Circle()
-                        .fill(item.node.colorToken.background.color)
-                        .frame(width: 20, height: 20)
-                        .overlay(
-                            Circle()
-                                .strokeBorder(item.node.colorToken.border.color, lineWidth: DesignMetrics.hairlineWidth)
-                        )
-                    Circle()
-                        .fill(item.node.colorToken.foreground.color)
-                        .frame(width: 8, height: 8)
-                }
-                .frame(width: 22, alignment: .center)
-                .accessibilityHidden(true)
+        HStack(spacing: DesignMetrics.spacingXS) {
+            destinationRow(for: destination) {
+                HStack(spacing: DesignMetrics.spacingSM) {
+                    ZStack {
+                        Circle()
+                            .fill(item.node.colorToken.background.color)
+                            .frame(width: 20, height: 20)
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(item.node.colorToken.border.color, lineWidth: DesignMetrics.hairlineWidth)
+                            )
+                        Circle()
+                            .fill(item.node.colorToken.foreground.color)
+                            .frame(width: 8, height: 8)
+                    }
+                    .frame(width: 22, alignment: .center)
+                    .accessibilityHidden(true)
 
-                HStack(spacing: DesignMetrics.spacingXS) {
-                    Text(mailbox.name)
-                        .font(isSelected && isDrawerPresentation ? .body.weight(.semibold) : .body)
-                        .foregroundStyle(
-                            isSelected && isDrawerPresentation
-                                ? ThemePalette.accent
-                                : (isHidden ? ThemePalette.textSecondary : ThemePalette.textPrimary)
-                        )
-                        .lineLimit(1)
+                    HStack(spacing: DesignMetrics.spacingXS) {
+                        Text(mailbox.name)
+                            .font(isSelected && isDrawerPresentation ? .body.weight(.semibold) : .body)
+                            .foregroundStyle(
+                                isSelected && isDrawerPresentation
+                                    ? ThemePalette.accent
+                                    : (isHidden ? ThemePalette.textSecondary : ThemePalette.textPrimary)
+                            )
+                            .lineLimit(1)
 
-                    if item.hasChildren {
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                toggleExpanded(mailbox.id)
+                        if item.hasChildren {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    toggleExpanded(mailbox.id)
+                                }
+                            } label: {
+                                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(ThemePalette.textTertiary)
+                                    .frame(width: 20, height: 22)
+                                    .contentShape(Rectangle())
                             }
-                        } label: {
-                            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(ThemePalette.textTertiary)
-                                .frame(width: 20, height: 22)
-                                .contentShape(Rectangle())
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(isExpanded ? "Collapse \(mailbox.name)" : "Expand \(mailbox.name)")
+                            .accessibilityIdentifier("sidebar.mailbox.\(mailbox.id).disclosure")
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(isExpanded ? "Collapse \(mailbox.name)" : "Expand \(mailbox.name)")
-                        .accessibilityIdentifier("sidebar.mailbox.\(mailbox.id).disclosure")
+                    }
+
+                    Spacer(minLength: DesignMetrics.spacingSM)
+
+                    if item.node.unreadCount > 0 {
+                        UnreadCountBadgeView(
+                            count: item.node.unreadCount,
+                            kind: .unread,
+                            accessibilityIdentifier: "sidebar.mailbox.\(mailbox.id).badge"
+                        )
                     }
                 }
+                .padding(.leading, item.depth > 0 ? CGFloat(item.depth) * 16 : 0)
+            }
+            .accessibilityIdentifier("sidebar.mailbox.\(mailbox.id)")
 
-                Spacer(minLength: DesignMetrics.spacingSM)
+            Menu {
+                userMailboxMenuItems(for: item)
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(ThemePalette.textTertiary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Options for \(mailbox.name)")
+            .accessibilityIdentifier("sidebar.labelMenu.\(mailbox.id)")
+        }
+        .opacity(isHidden ? 0.68 : 1.0)
+        .listRowBackground(rowBackground(for: destination))
+        .contextMenu {
+            userMailboxMenuItems(for: item)
+        }
+    }
 
-                if item.node.unreadCount > 0 {
-                    UnreadCountBadgeView(
-                        count: item.node.unreadCount,
-                        kind: .unread,
-                        accessibilityIdentifier: "sidebar.mailbox.\(mailbox.id).badge"
+    @ViewBuilder
+    private func userMailboxMenuItems(for item: FlattenedMailboxTreeItem) -> some View {
+        let mailbox = item.node.mailbox
+
+        Button {
+            editorMode = .edit(mailbox)
+        } label: {
+            Label("Rename / Edit…", systemImage: "pencil")
+        }
+
+        Button {
+            editorMode = .create(defaultParentId: mailbox.id)
+        } label: {
+            Label("New Sub-\(isFolderMode ? "Folder" : "Label")", systemImage: "folder.badge.plus")
+        }
+
+        Menu {
+            ForEach(SidebarVisibility.allCases) { option in
+                Button {
+                    Task { await updateSidebarVisibility(mailboxId: mailbox.id, visibility: option) }
+                } label: {
+                    if mailbox.sidebarVisibility == option {
+                        Label(option.displayName, systemImage: "checkmark")
+                    } else {
+                        Text(option.displayName)
+                    }
+                }
+            }
+        } label: {
+            Label("Show in sidebar", systemImage: "sidebar.left")
+        }
+
+        Menu {
+            ForEach(ThemePalette.labelColors) { colorToken in
+                Button {
+                    Task { await updateColor(mailboxId: mailbox.id, colorId: colorToken.id) }
+                } label: {
+                    let isCurrent = item.node.colorToken.id == colorToken.id
+                    Label(
+                        colorToken.name,
+                        systemImage: isCurrent ? "checkmark.circle.fill" : "circle.fill"
                     )
                 }
             }
-            .padding(.leading, item.depth > 0 ? CGFloat(item.depth) * 16 : 0)
-            .opacity(isHidden ? 0.68 : 1.0)
+        } label: {
+            Label("Pick Color", systemImage: "paintpalette")
         }
-        .listRowBackground(rowBackground(for: destination))
-        .contextMenu {
-            Button {
-                editorMode = .edit(mailbox)
-            } label: {
-                Label("Rename / Edit…", systemImage: "pencil")
-            }
 
-            Button {
-                editorMode = .create(defaultParentId: mailbox.id)
-            } label: {
-                Label("New Sub-\(isFolderMode ? "Folder" : "Label")", systemImage: "folder.badge.plus")
-            }
+        Divider()
 
-            Menu {
-                ForEach(SidebarVisibility.allCases) { option in
-                    Button {
-                        Task { await updateSidebarVisibility(mailboxId: mailbox.id, visibility: option) }
-                    } label: {
-                        if mailbox.sidebarVisibility == option {
-                            Label(option.displayName, systemImage: "checkmark")
-                        } else {
-                            Text(option.displayName)
-                        }
-                    }
-                }
-            } label: {
-                Label("Show in sidebar", systemImage: "sidebar.left")
-            }
-
-            Menu {
-                ForEach(ThemePalette.labelColors) { colorToken in
-                    Button {
-                        Task { await updateColor(mailboxId: mailbox.id, colorId: colorToken.id) }
-                    } label: {
-                        let isCurrent = item.node.colorToken.id == colorToken.id
-                        Label(
-                            colorToken.name,
-                            systemImage: isCurrent ? "checkmark.circle.fill" : "circle.fill"
-                        )
-                    }
-                }
-            } label: {
-                Label("Pick Color", systemImage: "paintpalette")
-            }
-
-            Divider()
-
-            Button(role: .destructive) {
-                requestDeleteMailbox(mailbox)
-            } label: {
-                Label("Delete", systemImage: "trash")
-            }
+        Button(role: .destructive) {
+            requestDeleteMailbox(mailbox)
+        } label: {
+            Label("Delete", systemImage: "trash")
         }
-        .accessibilityIdentifier("sidebar.mailbox.\(mailbox.id)")
     }
 
     private var savedSearchesSection: some View {
@@ -691,14 +713,11 @@ public struct SidebarView: View {
         do {
             let loaded = try await SidebarDataLoader.load(accountId: accountId, from: environment.database.reader)
             guard !Task.isCancelled, loadGeneration == gen else { return }
-            if loadedAccountId != accountId {
+            let isSameAccount = (loadedAccountId == accountId)
+            if !isSameAccount {
                 loadedAccountId = accountId
                 expandedParentIds = []
                 knownParentIds = []
-                isHiddenLabelsExpanded = false
-            }
-            snapshot = loaded
-            if loaded.hiddenUserMailboxCount == 0 {
                 isHiddenLabelsExpanded = false
             }
 
@@ -714,12 +733,33 @@ public struct SidebarView: View {
             }
             collectParents(loaded.userMailboxTree)
             collectParents(loaded.hiddenUserMailboxTree)
-            let newlyDiscoveredParents = currentParentIds.subtracting(knownParentIds)
-            if !newlyDiscoveredParents.isEmpty {
-                expandedParentIds.formUnion(newlyDiscoveredParents)
+
+            let previousVisibleIds = Self.collectAllIds(in: snapshot.userMailboxTree)
+            let nextVisibleIds = Self.collectAllIds(in: loaded.userMailboxTree)
+            let previousHiddenCount = snapshot.hiddenUserMailboxCount
+            let shouldAnimateListChange = isSameAccount
+                && (previousVisibleIds != nextVisibleIds || previousHiddenCount != loaded.hiddenUserMailboxCount)
+
+            let applySnapshot = {
+                snapshot = loaded
+                if loaded.hiddenUserMailboxCount == 0 {
+                    isHiddenLabelsExpanded = false
+                }
+                let newlyDiscoveredParents = currentParentIds.subtracting(knownParentIds)
+                if !newlyDiscoveredParents.isEmpty {
+                    expandedParentIds.formUnion(newlyDiscoveredParents)
+                }
+                knownParentIds = currentParentIds
+                expandedParentIds.formIntersection(currentParentIds)
             }
-            knownParentIds = currentParentIds
-            expandedParentIds.formIntersection(currentParentIds)
+
+            if shouldAnimateListChange {
+                withAnimation(.default) {
+                    applySnapshot()
+                }
+            } else {
+                applySnapshot()
+            }
         } catch is CancellationError {
             return
         } catch {
@@ -737,6 +777,17 @@ public struct SidebarView: View {
             return
         }
         pendingDeleteMailbox = mailbox
+    }
+
+    private static func collectAllIds(in nodes: [MailboxTreeNode]) -> [String] {
+        var ids: [String] = []
+        for node in nodes {
+            ids.append(node.id)
+            if !node.children.isEmpty {
+                ids.append(contentsOf: collectAllIds(in: node.children))
+            }
+        }
+        return ids
     }
 
     private func toggleExpanded(_ id: String) {
