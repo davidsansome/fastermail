@@ -36,6 +36,7 @@ public struct EMLPopupView: View {
     @State private var renderFailureMessage: String?
     @State private var suspiciousLinkWarning: SuspiciousLinkWarning?
     @State private var webViewReloadGeneration: Int = 0
+    @State private var bodyWebViewHeight: CGFloat = 88
 
     public init(parsedEmail: ParsedEmail, filename: String, fileURL: URL? = nil) {
         self.parsedEmail = parsedEmail
@@ -85,16 +86,20 @@ public struct EMLPopupView: View {
         let rendered = renderedBody
 
         NavigationStack {
-            VStack(spacing: 0) {
-                headerCard(rendered: rendered)
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 0) {
+                    headerCard(rendered: rendered)
 
-                if !parsedEmail.attachments.isEmpty {
-                    embeddedAttachmentsStrip
+                    if !parsedEmail.attachments.isEmpty {
+                        embeddedAttachmentsStrip
+                    }
+
+                    bodySection(rendered: rendered)
                 }
-
-                bodySection(rendered: rendered)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             .background(ThemePalette.backgroundPrimary)
+            .accessibilityIdentifier("emlViewer.scrollView")
             .navigationTitle(filename)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -394,9 +399,11 @@ public struct EMLPopupView: View {
                 accessibilityIdentifier: "emlViewer.renderError",
                 onAction: {
                     self.renderFailureMessage = nil
+                    self.bodyWebViewHeight = 88
                     self.webViewReloadGeneration += 1
                 }
             )
+            .frame(maxWidth: .infinity, minHeight: 240)
         } else if let bodyLoadError {
             EmptyMailboxView(
                 systemImage: "doc.text.magnifyingglass",
@@ -404,12 +411,14 @@ public struct EMLPopupView: View {
                 message: bodyLoadError,
                 accessibilityIdentifier: "emlViewer.bodyTooLarge"
             )
+            .frame(maxWidth: .infinity, minHeight: 240)
         } else if let rendered {
             SandboxedHTMLWebView(
                 html: rendered.html,
                 webViewPool: environment.webViewPool,
                 cidProvider: cidProvider,
                 forceLightCanvas: forceLightMode,
+                dynamicHeight: $bodyWebViewHeight,
                 onLinkActivated: { url in
                     handleActivatedLink(url)
                 },
@@ -418,11 +427,12 @@ public struct EMLPopupView: View {
                 }
             )
             .id(webViewReloadGeneration)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: .infinity)
+            .frame(height: bodyWebViewHeight)
             .accessibilityIdentifier("emlViewer.bodyWebView")
         } else if isRenderingBody {
             ProgressView("Preparing message…")
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(maxWidth: .infinity, minHeight: 240)
                 .background(ThemePalette.backgroundPrimary)
         } else {
             EmptyMailboxView(
@@ -431,6 +441,7 @@ public struct EMLPopupView: View {
                 message: "This attached email has no text or HTML content.",
                 accessibilityIdentifier: "emlViewer.emptyBody"
             )
+            .frame(maxWidth: .infinity, minHeight: 240)
         }
     }
 
@@ -536,8 +547,30 @@ public struct EMLPopupView: View {
         isRenderingBody = true
         bodyLoadError = nil
 
+        let baseLightText = ThemePalette.Tokens.textPrimary.light.hexString
+        let baseLightSecondary = ThemePalette.Tokens.textSecondary.light.hexString
+        let baseLightLink = ThemePalette.Tokens.accent.light.hexString
+        let baseLightBorder = ThemePalette.Tokens.borderSubtle.light.hexString
+        let darkStyler = DarkModeStyler(
+            backgroundColor: ThemePalette.Tokens.backgroundPrimary.dark.hexString,
+            surfaceColor: ThemePalette.Tokens.backgroundSecondary.dark.hexString,
+            textColor: ThemePalette.Tokens.textPrimary.dark.hexString,
+            secondaryTextColor: ThemePalette.Tokens.textSecondary.dark.hexString,
+            linkColor: ThemePalette.Tokens.accent.dark.hexString,
+            borderColor: ThemePalette.Tokens.borderSubtle.dark.hexString
+        )
+
         let result = await Task.detached(priority: .userInitiated) { () -> (RenderedEmailHTML?, [String: [String]]) in
-            let pipeline = HTMLRenderingPipeline(imageProxyRewriter: nil)
+            let baseCSS = Self.makeBaseLayoutCSS(
+                textColor: baseLightText,
+                secondaryTextColor: baseLightSecondary,
+                linkColor: baseLightLink,
+                borderColor: baseLightBorder
+            )
+            let pipeline = HTMLRenderingPipeline(
+                imageProxyRewriter: nil,
+                darkModeStyler: darkStyler
+            )
             let options = HTMLRenderOptions(
                 isDarkMode: isDark,
                 forceLightMode: forceLight,
@@ -547,10 +580,25 @@ public struct EMLPopupView: View {
             let rendered: RenderedEmailHTML?
             if let html = htmlBody,
                !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                rendered = pipeline.render(html, options: options)
+                let preparedHTML = Self.injectBaseCSS(baseCSS, into: html)
+                rendered = pipeline.render(preparedHTML, options: options)
             } else if let text = textBody,
                       !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                rendered = pipeline.renderPlainText(text, options: options)
+                let escaped = text
+                    .replacingOccurrences(of: "&", with: "&amp;")
+                    .replacingOccurrences(of: "<", with: "&lt;")
+                    .replacingOccurrences(of: ">", with: "&gt;")
+                    .replacingOccurrences(of: "\"", with: "&quot;")
+                    .replacingOccurrences(of: "\r\n", with: "\n")
+                    .replacingOccurrences(of: "\r", with: "\n")
+                let plainHTML = """
+                <!DOCTYPE html>
+                <html>
+                <head><meta charset="utf-8">\(baseCSS)</head>
+                <body style="white-space:pre-wrap;word-wrap:break-word;">\(escaped)</body>
+                </html>
+                """
+                rendered = pipeline.render(plainHTML, options: options)
             } else {
                 rendered = nil
             }
@@ -563,6 +611,102 @@ public struct EMLPopupView: View {
         anchorTexts = result.1
         isRenderingBody = false
         renderFailureMessage = nil
+    }
+
+    /// Base layout CSS that neutralizes `100vh` / `height: 100%` feedback loops when the
+    /// `WKWebView` is auto-sized inside `EMLPopupView`'s unified `ScrollView`, while giving
+    /// unstyled `.eml` bodies clean typography and breathing room.
+    private nonisolated static func makeBaseLayoutCSS(
+        textColor: String,
+        secondaryTextColor: String,
+        linkColor: String,
+        borderColor: String
+    ) -> String {
+        """
+        <style id="fastermail-eml-base-layout">
+          html, body {
+            margin: 0;
+            height: auto !important;
+            min-height: 0 !important;
+            font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+            font-size: 15px;
+            line-height: 1.5;
+            color: \(textColor);
+            background-color: transparent;
+            -webkit-text-size-adjust: 100%;
+            overflow-wrap: break-word;
+            word-wrap: break-word;
+          }
+          html {
+            padding: 0;
+          }
+          body {
+            padding: 16px 16px 28px 16px;
+            display: flow-root;
+          }
+          body > :first-child {
+            margin-top: 0;
+          }
+          body > :last-child {
+            margin-bottom: 0;
+          }
+          body [style*="100vh" i] {
+            min-height: 0 !important;
+            height: auto !important;
+          }
+          img {
+            max-width: 100%;
+            height: auto;
+          }
+          table {
+            max-width: 100%;
+          }
+          a {
+            color: \(linkColor);
+          }
+          blockquote {
+            margin: 10px 0 10px 4px;
+            padding: 2px 0 2px 12px;
+            border-left: 3px solid \(borderColor);
+            color: \(secondaryTextColor);
+          }
+          pre, code {
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+            font-size: 13px;
+            white-space: pre-wrap;
+            word-break: break-word;
+          }
+        </style>
+        """
+    }
+
+    private nonisolated static func injectBaseCSS(_ baseCSS: String, into html: String) -> String {
+        if let headRange = html.range(of: #"(?i)<head(?:\s[^>]*)?>"#, options: .regularExpression) {
+            let prefix = String(html[..<headRange.lowerBound])
+            let strippedPrefix = prefix
+                .replacingOccurrences(of: #"(?is)<!--[\s\S]*?-->"#, with: "", options: .regularExpression)
+                .replacingOccurrences(of: #"(?i)<!doctype[^>]*>"#, with: "", options: .regularExpression)
+                .replacingOccurrences(of: #"(?i)<html(?:\s[^>]*)?>"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if strippedPrefix.isEmpty {
+                var copy = html
+                copy.insert(contentsOf: baseCSS, at: headRange.upperBound)
+                return copy
+            }
+        }
+        if let htmlRange = html.range(of: #"(?i)<html(?:\s[^>]*)?>"#, options: .regularExpression) {
+            let prefix = String(html[..<htmlRange.lowerBound])
+            let strippedPrefix = prefix
+                .replacingOccurrences(of: #"(?is)<!--[\s\S]*?-->"#, with: "", options: .regularExpression)
+                .replacingOccurrences(of: #"(?i)<!doctype[^>]*>"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if strippedPrefix.isEmpty {
+                var copy = html
+                copy.insert(contentsOf: "<head><meta charset=\"utf-8\">\(baseCSS)</head>", at: htmlRange.upperBound)
+                return copy
+            }
+        }
+        return "<!DOCTYPE html><html><head><meta charset=\"utf-8\">\(baseCSS)</head><body>\(html)</body></html>"
     }
 
     private func handleActivatedLink(_ url: URL) {
