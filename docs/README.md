@@ -26,7 +26,7 @@ Fastermail is an alternative native iOS 26 (iPhone + iPad) email client for Fast
 ## Top-Level Repository Map
 
 ```text
-/Users/david/fastermail/
+fastermail/
 ├── project.yml                         # XcodeGen spec (Swift 6, iOS 26.0, syncedFolder)
 ├── Fastermail.xcodeproj/               # Generated Xcode project
 ├── App/                                # Main iOS 26 app + NotificationService extension

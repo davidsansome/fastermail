@@ -12,7 +12,7 @@ All 9 test suites must pass before committing non-trivial changes:
 ```bash
 for pkg in DesignSystem MIMEParser HTMLRendering JMAPClient Storage SyncEngine; do
   echo "=== Testing $pkg ==="
-  (cd "/Users/david/fastermail/Packages/$pkg" && swift test)
+  (cd "Packages/$pkg" && swift test)
 done
 ```
 Current package suites include:
@@ -25,13 +25,12 @@ Current package suites include:
 
 ### B. Fake JMAP Server Tests (Node 22+, zero npm deps)
 ```bash
-cd /Users/david/fastermail
 node --experimental-strip-types --test Tools/FakeJMAPServer/test/*.test.ts
 ```
 
 ### C. Cloudflare Worker Tests (Vitest)
 ```bash
-cd /Users/david/fastermail/cloud/fastermail-worker
+cd cloud/fastermail-worker
 npm run typecheck
 npm test
 ```
@@ -50,7 +49,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-cd /Users/david/fastermail
 xcodebuild test \
   -project Fastermail.xcodeproj \
   -scheme Fastermail \
@@ -65,7 +63,7 @@ For any UI or runtime behavior change, visually verify the feature in an isolate
 
 ### Step 1: Start `FakeJMAPServer` on an Ephemeral Port
 ```bash
-cd /Users/david/fastermail/Tools/FakeJMAPServer
+cd Tools/FakeJMAPServer
 node --experimental-strip-types src/cli.ts --port 0
 # Prints: LISTENING_URL=http://127.0.0.1:<PORT>
 ```
@@ -82,7 +80,7 @@ xcrun simctl boot "$SIM_UDID"
 xcrun simctl bootstatus "$SIM_UDID" -b
 
 xcodebuild build \
-  -project /Users/david/fastermail/Fastermail.xcodeproj \
+  -project Fastermail.xcodeproj \
   -scheme Fastermail \
   -destination "platform=iOS Simulator,id=$SIM_UDID" \
   -derivedDataPath /tmp/FastermailSimDD
@@ -115,7 +113,6 @@ xcrun simctl list devices | grep -i "Fastermail-" || echo "Clean: zero Fastermai
 
 ```bash
 DEVICE_ID="<IPHONE_UDID>" # discover via: xcrun devicectl list devices
-cd /Users/david/fastermail
 
 xcodebuild build \
   -project Fastermail.xcodeproj \
@@ -138,5 +135,5 @@ xcrun devicectl device process launch \
 
 1. **Never use `simctl clone` on a booted simulator:** Always use `xcrun simctl create` with an explicit iOS 26 runtime (`com.apple.CoreSimulator.SimRuntime.iOS-26-5`) because Fastermail's deployment target is iOS 26.0.
 2. **Wrangler v4 needs Node v26+:** The default shell Node (`v23.7.0`) works great for `FakeJMAPServer`, but `cloud/fastermail-worker` requires Node `v26.15.0+` (`PATH="$HOME/.nvm/versions/node/v26.15.0/bin:$PATH"`) for `wrangler@4` (`createZstdDecompress`).
-3. **Regenerating `Fastermail.xcodeproj`:** Only needed when changing `project.yml` (or adding new files under `App/Extensions/NotificationService/`). Run `xcodegen generate` in `/Users/david/fastermail` and verify `NotificationService.swift` stays excluded from the `Fastermail` app target.
-4. **Never commit real account data or tokens:** Keep any real-account evaluation scripts/corpora strictly outside `/Users/david/fastermail` (e.g. in an agent scratch folder) and delete them after validation.
+3. **Regenerating `Fastermail.xcodeproj`:** Only needed when changing `project.yml` (or adding new files under `App/Extensions/NotificationService/`). Run `xcodegen generate` in the repository root and verify `NotificationService.swift` stays excluded from the `Fastermail` app target.
+4. **Never commit real account data or tokens:** Keep any real-account evaluation scripts/corpora strictly outside the repository (e.g. in an agent scratch folder) and delete them after validation.
