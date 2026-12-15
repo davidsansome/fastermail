@@ -34,6 +34,36 @@ public enum MailboxHierarchy: Sendable {
         }
     }
 
+    /// Live thread counts used to evaluate conditional `SidebarVisibility` rules.
+    public struct MailboxCounts: Equatable, Sendable {
+        public let unreadCount: Int
+        public let totalCount: Int
+
+        public init(unreadCount: Int, totalCount: Int) {
+            self.unreadCount = unreadCount
+            self.totalCount = totalCount
+        }
+    }
+
+    /// Result of splitting user mailboxes into visible vs. hidden sidebar trees.
+    public struct VisibilitySplit: Equatable, Sendable {
+        /// Primary visible user label tree (including hidden ancestors kept visible
+        /// because at least one descendant is currently visible).
+        public let visibleTree: [TreeNode]
+
+        /// Hidden user labels organized as a cycle-safe sorted tree.
+        public let hiddenTree: [TreeNode]
+
+        /// Total number of hidden user labels across all depths of `hiddenTree`.
+        public let hiddenCount: Int
+
+        public init(visibleTree: [TreeNode], hiddenTree: [TreeNode], hiddenCount: Int) {
+            self.visibleTree = visibleTree
+            self.hiddenTree = hiddenTree
+            self.hiddenCount = hiddenCount
+        }
+    }
+
     /// Maps a raw JMAP mailbox `role` string to one of the canonical system role keys,
     /// or returns `nil` for non-system / user mailboxes.
     public static func canonicalSystemRole(for rawRole: String?) -> String? {
@@ -135,6 +165,66 @@ public enum MailboxHierarchy: Sendable {
         }
 
         return roots
+    }
+
+    /// Evaluates whether `mailbox` is directly visible based on its `sidebarVisibility`
+    /// preference and live counts (ignoring descendant visibility).
+    public static func isDirectlyVisible(
+        _ mailbox: MailboxRecord,
+        counts: MailboxCounts
+    ) -> Bool {
+        switch mailbox.sidebarVisibility {
+        case .alwaysShow:
+            return true
+        case .hideIfNoUnread:
+            return counts.unreadCount > 0
+        case .hideIfEmpty:
+            return counts.totalCount > 0
+        case .alwaysHide:
+            return false
+        }
+    }
+
+    /// Splits `userMailboxes` into visible and hidden trees using each mailbox's
+    /// `sidebarVisibility` and live `(unreadCount, totalCount)`.
+    ///
+    /// Ancestor preservation: if a hidden parent has any currently visible descendant,
+    /// that ancestor is kept in `visibleTree` so visible sub-labels remain properly
+    /// nested and are never orphaned.
+    public static func splitByVisibility(
+        userMailboxes: [MailboxRecord],
+        countsByMailboxId: [String: MailboxCounts]
+    ) -> VisibilitySplit {
+        let byId = Dictionary(
+            userMailboxes.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        var visibleIds = Set<String>()
+        for mailbox in userMailboxes {
+            let counts = countsByMailboxId[mailbox.id] ?? MailboxCounts(
+                unreadCount: mailbox.unreadThreads,
+                totalCount: mailbox.totalThreads
+            )
+            guard isDirectlyVisible(mailbox, counts: counts) else { continue }
+
+            var currentId: String? = mailbox.id
+            while let id = currentId,
+                  let record = byId[id],
+                  visibleIds.insert(id).inserted
+            {
+                currentId = record.parentId
+            }
+        }
+
+        let visibleMailboxes = userMailboxes.filter { visibleIds.contains($0.id) }
+        let hiddenMailboxes = userMailboxes.filter { !visibleIds.contains($0.id) }
+
+        return VisibilitySplit(
+            visibleTree: buildTree(from: visibleMailboxes),
+            hiddenTree: buildTree(from: hiddenMailboxes),
+            hiddenCount: hiddenMailboxes.count
+        )
     }
 
     /// Collects all descendant IDs of `mailboxId` in `mailboxes`, safely guarding against cycles.

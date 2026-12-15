@@ -10,7 +10,7 @@ import GRDB
 public enum Migrations: Sendable {
     /// Current `PRAGMA user_version` expected by both the main app and the NSE.
     /// Increment this whenever a new migration is registered.
-    public static let currentSchemaVersion: Int = 2
+    public static let currentSchemaVersion: Int = 3
 
     public static var migrator: DatabaseMigrator {
         var migrator = DatabaseMigrator()
@@ -363,6 +363,13 @@ public enum Migrations: Sendable {
             try db.execute(sql: "ALTER TABLE emails ADD COLUMN referencesJson TEXT")
             try db.execute(sql: "ALTER TABLE accounts ADD COLUMN lastNotifiedReceivedAt REAL")
             try db.execute(sql: "PRAGMA user_version = 2")
+        }
+
+        migrator.registerMigration("v3_mailbox_sidebar_visibility") { db in
+            try db.execute(
+                sql: "ALTER TABLE mailboxes ADD COLUMN sidebarVisibility TEXT NOT NULL DEFAULT 'alwaysShow'"
+            )
+            try db.execute(sql: "PRAGMA user_version = 3")
         }
 
         return migrator

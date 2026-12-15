@@ -25,6 +25,7 @@ struct MessageBodyWebView: UIViewRepresentable {
     @Binding var dynamicHeight: CGFloat
     let onLinkActivated: @MainActor (URL) -> Void
     var onRenderFailed: (@MainActor (String) -> Void)? = nil
+    var onContentSettled: (@MainActor (_ html: String, _ height: CGFloat) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -102,6 +103,7 @@ struct MessageBodyWebView: UIViewRepresentable {
         private var contentSizeObservation: NSKeyValueObservation?
         private var loadingObservation: NSKeyValueObservation?
         private var measureTask: Task<Void, Never>?
+        private var loadTimeoutTask: Task<Void, Never>?
         private var reloadRetryTask: Task<Void, Never>?
         private var totalMeasurementCount: Int = 0
         private var consecutiveRapidGrowths: Int = 0
@@ -109,6 +111,8 @@ struct MessageBodyWebView: UIViewRepresentable {
         private var lastHeightIncreaseTime: ContinuousClock.Instant?
         private var feedbackLoopLocked: Bool = false
         private var terminationRetryCount: Int = 0
+        private var isAwaitingLoadFinish: Bool = false
+        private var didNotifySettledForCurrentHTML: Bool = false
 
         init(parent: MessageBodyWebView) {
             self.parent = parent
@@ -191,17 +195,36 @@ struct MessageBodyWebView: UIViewRepresentable {
                 guard container.bounds.width > 1 else { return }
                 reloadRetryTask?.cancel()
                 reloadRetryTask = nil
-                lastLoadedHTML = parent.html
+                loadTimeoutTask?.cancel()
+                loadTimeoutTask = nil
+                let htmlToLoad = parent.html
+                lastLoadedHTML = htmlToLoad
                 resetMeasurementTracking()
                 terminationRetryCount = 0
-                pooled.loadSanitizedHTML(parent.html)
-                scheduleHeightMeasurement(debounceMs: 40, includeFollowUp: true)
+                isAwaitingLoadFinish = true
+                didNotifySettledForCurrentHTML = false
+                pooled.webView.scrollView.setContentOffset(.zero, animated: false)
+                pooled.loadSanitizedHTML(htmlToLoad)
+                // Safety fallback in case `isLoading` does not transition (e.g. cached/empty load);
+                // primary measurement triggers 1 frame after `isLoading` becomes `false`.
+                scheduleHeightMeasurement(debounceMs: 350, includeFollowUp: true, requireLoadComplete: true)
+                // Hard 1.5s timeout so a slow/hanging remote subresource cannot block reveal/settle forever.
+                loadTimeoutTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(1500))
+                    guard !Task.isCancelled, let self,
+                          self.lastLoadedHTML == htmlToLoad,
+                          !self.didNotifySettledForCurrentHTML else { return }
+                    self.isAwaitingLoadFinish = false
+                    self.scheduleHeightMeasurement(debounceMs: 0, includeFollowUp: true, requireLoadComplete: false)
+                }
             }
         }
 
         func releaseWebView() {
             measureTask?.cancel()
             measureTask = nil
+            loadTimeoutTask?.cancel()
+            loadTimeoutTask = nil
             reloadRetryTask?.cancel()
             reloadRetryTask = nil
             contentSizeObservation?.invalidate()
@@ -219,6 +242,8 @@ struct MessageBodyWebView: UIViewRepresentable {
             lastLoadedHTML = nil
             resetMeasurementTracking()
             terminationRetryCount = 0
+            isAwaitingLoadFinish = false
+            didNotifySettledForCurrentHTML = false
         }
 
         private func handleWebContentTermination(for terminated: PooledWebView) {
@@ -252,13 +277,17 @@ struct MessageBodyWebView: UIViewRepresentable {
             loadingObservation = webView.observe(\.isLoading, options: [.new]) { [weak self] _, change in
                 guard let isLoading = change.newValue, !isLoading else { return }
                 Task { @MainActor [weak self] in
-                    self?.scheduleHeightMeasurement(debounceMs: 50, includeFollowUp: true)
+                    guard let self else { return }
+                    self.isAwaitingLoadFinish = false
+                    // Wait 1 frame (16ms) for WebKit layout & zoomScale to settle, then measure promptly.
+                    self.scheduleHeightMeasurement(debounceMs: 16, includeFollowUp: true, requireLoadComplete: true)
                 }
             }
         }
 
         private func handleObservedContentHeight(_ observedHeight: CGFloat) {
             guard observedHeight.isFinite, observedHeight > 1 else { return }
+            guard !isAwaitingLoadFinish, !(pooled?.webView.isLoading ?? false) else { return }
             guard !feedbackLoopLocked else { return }
             guard totalMeasurementCount < Self.maxTotalMeasurementsPerLoad else { return }
             let clampedObserved = clampHeight(observedHeight)
@@ -273,11 +302,23 @@ struct MessageBodyWebView: UIViewRepresentable {
             return min(max(Self.minDynamicHeight, ceil(raw)), Self.maxDynamicHeight)
         }
 
+        private func notifyContentSettledIfNeeded(for loadedHTML: String?, height: CGFloat) {
+            guard !didNotifySettledForCurrentHTML,
+                  let loadedHTML,
+                  loadedHTML == lastLoadedHTML,
+                  loadedHTML == parent.html else { return }
+            didNotifySettledForCurrentHTML = true
+            loadTimeoutTask?.cancel()
+            loadTimeoutTask = nil
+            parent.onContentSettled?(loadedHTML, height)
+        }
+
+        @discardableResult
         private func applyDynamicHeight(
             _ height: CGFloat,
             pendingImageCount: Int,
             in webView: WKWebView
-        ) {
+        ) -> CGFloat {
             let clamped = clampHeight(height)
             // Keep message bodies non-scrollable so they never trap vertical scrolling inside the thread.
             if webView.scrollView.isScrollEnabled {
@@ -288,7 +329,7 @@ struct MessageBodyWebView: UIViewRepresentable {
             }
 
             let delta = clamped - parent.dynamicHeight
-            guard abs(delta) > 2 else { return }
+            guard abs(delta) > 2 else { return parent.dynamicHeight }
 
             let now = ContinuousClock.now
             if delta > 0 {
@@ -308,7 +349,7 @@ struct MessageBodyWebView: UIViewRepresentable {
                     if (looksLikeViewportLoop && consecutiveRapidGrowths >= Self.maxConsecutiveFeedbackGrowths)
                         || consecutiveRapidGrowths >= Self.maxConsecutiveRapidGrowthsHardCap {
                         feedbackLoopLocked = true
-                        return
+                        return parent.dynamicHeight
                     }
                 } else {
                     // Sufficient time elapsed (e.g. a late-loading image arrived): reset loop detector.
@@ -325,29 +366,44 @@ struct MessageBodyWebView: UIViewRepresentable {
             }
 
             parent.dynamicHeight = clamped
+            return clamped
         }
 
         private func scheduleHeightMeasurement(
             debounceMs: Int = 40,
             fallbackHeight: CGFloat? = nil,
-            includeFollowUp: Bool = false
+            includeFollowUp: Bool = false,
+            requireLoadComplete: Bool = false
         ) {
             guard let container, container.bounds.width > 1 else { return }
-            guard !feedbackLoopLocked else { return }
-            guard totalMeasurementCount < Self.maxTotalMeasurementsPerLoad else { return }
+            let expectedHTML = lastLoadedHTML
+            guard !feedbackLoopLocked, totalMeasurementCount < Self.maxTotalMeasurementsPerLoad else {
+                notifyContentSettledIfNeeded(for: expectedHTML, height: parent.dynamicHeight)
+                return
+            }
             measureTask?.cancel()
             measureTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(debounceMs))
+                if debounceMs > 0 {
+                    try? await Task.sleep(for: .milliseconds(debounceMs))
+                }
                 guard !Task.isCancelled, let self, let webView = self.pooled?.webView else { return }
-                guard webView.bounds.width > 1,
-                      !self.feedbackLoopLocked,
-                      self.totalMeasurementCount < Self.maxTotalMeasurementsPerLoad else { return }
+                guard self.lastLoadedHTML == expectedHTML else { return }
+                if requireLoadComplete && webView.isLoading { return }
+                guard webView.bounds.width > 1 else { return }
+                guard !self.feedbackLoopLocked,
+                      self.totalMeasurementCount < Self.maxTotalMeasurementsPerLoad else {
+                    self.notifyContentSettledIfNeeded(for: expectedHTML, height: self.parent.dynamicHeight)
+                    return
+                }
 
-                self.totalMeasurementCount += 1
+                self.isAwaitingLoadFinish = false
                 let measurement = await self.measureExactDocumentHeight(in: webView)
+                guard !Task.isCancelled, self.lastLoadedHTML == expectedHTML else { return }
+                self.totalMeasurementCount += 1
                 let resolved = measurement?.height ?? fallbackHeight ?? webView.scrollView.contentSize.height
                 let pendingImages = measurement?.pendingImages ?? 0
-                self.applyDynamicHeight(resolved, pendingImageCount: pendingImages, in: webView)
+                let appliedHeight = self.applyDynamicHeight(resolved, pendingImageCount: pendingImages, in: webView)
+                self.notifyContentSettledIfNeeded(for: expectedHTML, height: appliedHeight)
 
                 guard includeFollowUp,
                       !self.feedbackLoopLocked,
@@ -356,10 +412,12 @@ struct MessageBodyWebView: UIViewRepresentable {
                 // Bounded follow-up pass after initial CID / proxied images settle.
                 try? await Task.sleep(for: .milliseconds(300))
                 guard !Task.isCancelled, let webViewAgain = self.pooled?.webView else { return }
+                guard self.lastLoadedHTML == expectedHTML else { return }
                 guard !self.feedbackLoopLocked,
                       self.totalMeasurementCount < Self.maxTotalMeasurementsPerLoad else { return }
-                self.totalMeasurementCount += 1
                 if let settled = await self.measureExactDocumentHeight(in: webViewAgain) {
+                    guard !Task.isCancelled, self.lastLoadedHTML == expectedHTML else { return }
+                    self.totalMeasurementCount += 1
                     self.applyDynamicHeight(settled.height, pendingImageCount: settled.pendingImages, in: webViewAgain)
                 }
             }

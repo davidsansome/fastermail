@@ -497,4 +497,80 @@ struct DeltaSyncAndBootstrapTests {
         #expect(cached != nil)
         #expect(r1.emailsCreatedOrUpdated == 1 || r2.emailsCreatedOrUpdated == 1)
     }
+
+    @Test("SyncRecordMapper and bootstrap/delta sync preserve local sidebarVisibility preference")
+    func syncPreservesLocalSidebarVisibility() async throws {
+        // 1. Direct mapper check: new mailbox defaults to .alwaysShow; existing preference is preserved.
+        let remote = Mailbox(
+            id: "mb-projects",
+            name: "Projects",
+            parentId: nil,
+            role: nil,
+            sortOrder: 10,
+            totalEmails: 12,
+            unreadEmails: 0,
+            totalThreads: 8,
+            unreadThreads: 0,
+            isSubscribed: false
+        )
+        let fresh = SyncRecordMapper.mailboxRecord(from: remote, accountId: "acc-test", existing: nil)
+        #expect(fresh.sidebarVisibility == .alwaysShow)
+
+        var existing = fresh
+        existing.sidebarVisibility = .hideIfNoUnread
+        existing.localColor = "teal"
+
+        let updatedRemote = Mailbox(
+            id: "mb-projects",
+            name: "Projects Renamed",
+            parentId: nil,
+            role: nil,
+            sortOrder: 12,
+            totalEmails: 15,
+            unreadEmails: 2,
+            totalThreads: 10,
+            unreadThreads: 2,
+            isSubscribed: false
+        )
+        let merged = SyncRecordMapper.mailboxRecord(from: updatedRemote, accountId: "acc-test", existing: existing)
+        #expect(merged.name == "Projects Renamed")
+        #expect(merged.sidebarVisibility == .hideIfNoUnread)
+        #expect(merged.localColor == "teal")
+
+        // 2. End-to-end bootstrap re-sync preserves locally set sidebarVisibility in SQLite.
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+        await backend.putMailbox(remote)
+
+        let db = try AppGroupDatabase.openInMemory()
+        defer { try? db.close() }
+        let client = await backend.makeClient()
+        defer { Task { await backend.teardown() } }
+        let engine = SyncEngine(accountId: "acc-test", client: client, database: db)
+
+        _ = try await engine.bootstrap()
+        try await db.writer.write { db in
+            try MailboxRecord.updateSidebarVisibility(
+                .alwaysHide,
+                accountId: "acc-test",
+                mailboxId: "mb-projects",
+                in: db
+            )
+        }
+
+        // Re-sync with updated server metadata via cannotCalculateChanges reconciliation
+        // must update server fields without clobbering local sidebarVisibility.
+        await backend.putMailbox(updatedRemote)
+        await backend.setCannotCalculateChanges(["Mailbox/changes"])
+        _ = try await engine.syncNow()
+
+        let persisted = try await db.reader.read { db in
+            try MailboxRecord.fetchOne(
+                db,
+                sql: "SELECT * FROM mailboxes WHERE accountId = 'acc-test' AND id = 'mb-projects'"
+            )
+        }
+        #expect(persisted?.name == "Projects Renamed")
+        #expect(persisted?.sidebarVisibility == SidebarVisibility.alwaysHide)
+    }
 }

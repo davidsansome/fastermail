@@ -81,7 +81,8 @@ public enum SyncRecordMapper: Sendable {
             totalThreads: mailbox.totalThreads ?? existing?.totalThreads ?? 0,
             unreadThreads: mailbox.unreadThreads ?? existing?.unreadThreads ?? 0,
             localColor: existing?.localColor,
-            isSubscribed: mailbox.isSubscribed ?? existing?.isSubscribed ?? true
+            isSubscribed: mailbox.isSubscribed ?? existing?.isSubscribed ?? true,
+            sidebarVisibility: existing?.sidebarVisibility ?? .alwaysShow
         )
     }
 

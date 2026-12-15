@@ -14,7 +14,8 @@ struct MailboxHierarchyTests {
         sortOrder: Int = 10,
         totalEmails: Int = 0,
         unreadEmails: Int = 0,
-        isSubscribed: Bool = true
+        isSubscribed: Bool = true,
+        sidebarVisibility: SidebarVisibility = .alwaysShow
     ) -> MailboxRecord {
         MailboxRecord(
             accountId: accountId,
@@ -28,7 +29,8 @@ struct MailboxHierarchyTests {
             totalThreads: totalEmails,
             unreadThreads: unreadEmails,
             localColor: nil,
-            isSubscribed: isSubscribed
+            isSubscribed: isSubscribed,
+            sidebarVisibility: sidebarVisibility
         )
     }
 
@@ -106,5 +108,85 @@ struct MailboxHierarchyTests {
 
         #expect(collectAllIds(tree) == Set(["mb-orphan", "mb-self", "mb-cycle-a", "mb-cycle-b"]))
         #expect(MailboxHierarchy.descendantIds(of: "mb-cycle-a", in: mailboxes) == Set(["mb-cycle-a", "mb-cycle-b"]))
+    }
+
+    @Test("Evaluates all 4 SidebarVisibility modes and live unread/total transitions")
+    func sidebarVisibilityModesAndLiveTransitions() {
+        #expect(SidebarVisibility.alwaysShow.displayName == "Always show")
+        #expect(SidebarVisibility.hideIfNoUnread.displayName == "Hide if no unread")
+        #expect(SidebarVisibility.hideIfEmpty.displayName == "Hide if empty")
+        #expect(SidebarVisibility.alwaysHide.displayName == "Always hide")
+
+        let mailboxes = [
+            makeMailbox(id: "mb-always", name: "Alpha", sidebarVisibility: .alwaysShow),
+            makeMailbox(id: "mb-unread", name: "Beta", sidebarVisibility: .hideIfNoUnread),
+            makeMailbox(id: "mb-empty", name: "Gamma", sidebarVisibility: .hideIfEmpty),
+            makeMailbox(id: "mb-hidden", name: "Delta", sidebarVisibility: .alwaysHide),
+        ]
+
+        // All counts zero: only alwaysShow is visible; hideIfNoUnread, hideIfEmpty, alwaysHide are hidden.
+        let zeroCounts: [String: MailboxHierarchy.MailboxCounts] = [
+            "mb-always": .init(unreadCount: 0, totalCount: 0),
+            "mb-unread": .init(unreadCount: 0, totalCount: 5),
+            "mb-empty": .init(unreadCount: 0, totalCount: 0),
+            "mb-hidden": .init(unreadCount: 10, totalCount: 20),
+        ]
+        let splitZero = MailboxHierarchy.splitByVisibility(
+            userMailboxes: mailboxes,
+            countsByMailboxId: zeroCounts
+        )
+        #expect(splitZero.visibleTree.map(\.id) == ["mb-always"])
+        #expect(splitZero.hiddenTree.map(\.id) == ["mb-unread", "mb-hidden", "mb-empty"])
+        #expect(splitZero.hiddenCount == 3)
+
+        // Transition: Beta gains 1 unread and Gamma gains 1 thread; Delta stays alwaysHide despite unread > 0.
+        let activeCounts: [String: MailboxHierarchy.MailboxCounts] = [
+            "mb-always": .init(unreadCount: 0, totalCount: 0),
+            "mb-unread": .init(unreadCount: 1, totalCount: 5),
+            "mb-empty": .init(unreadCount: 0, totalCount: 1),
+            "mb-hidden": .init(unreadCount: 10, totalCount: 20),
+        ]
+        let splitActive = MailboxHierarchy.splitByVisibility(
+            userMailboxes: mailboxes,
+            countsByMailboxId: activeCounts
+        )
+        #expect(splitActive.visibleTree.map(\.id) == ["mb-always", "mb-unread", "mb-empty"])
+        #expect(splitActive.hiddenTree.map(\.id) == ["mb-hidden"])
+        #expect(splitActive.hiddenCount == 1)
+    }
+
+    @Test("Preserves hidden ancestors of visible descendants without duplicating them in hiddenTree")
+    func ancestorPreservationForHiddenParents() {
+        let mailboxes = [
+            // Hidden parent with one visible child (has unread) and one hidden child
+            makeMailbox(id: "mb-root", name: "Work", sidebarVisibility: .alwaysHide),
+            makeMailbox(id: "mb-child-vis", name: "Urgent", parentId: "mb-root", sidebarVisibility: .hideIfNoUnread),
+            makeMailbox(id: "mb-child-hid", name: "Archive", parentId: "mb-root", sidebarVisibility: .alwaysHide),
+            // Completely hidden 2-level subtree
+            makeMailbox(id: "mb-hidden-root", name: "Old", sidebarVisibility: .alwaysHide),
+            makeMailbox(id: "mb-hidden-leaf", name: "2020", parentId: "mb-hidden-root", sidebarVisibility: .hideIfEmpty),
+        ]
+
+        let counts: [String: MailboxHierarchy.MailboxCounts] = [
+            "mb-root": .init(unreadCount: 0, totalCount: 10),
+            "mb-child-vis": .init(unreadCount: 2, totalCount: 4),
+            "mb-child-hid": .init(unreadCount: 0, totalCount: 6),
+            "mb-hidden-root": .init(unreadCount: 0, totalCount: 0),
+            "mb-hidden-leaf": .init(unreadCount: 0, totalCount: 0),
+        ]
+
+        let split = MailboxHierarchy.splitByVisibility(
+            userMailboxes: mailboxes,
+            countsByMailboxId: counts
+        )
+
+        // Work is preserved in visibleTree because Urgent is visible; Archive is not duplicated under Work.
+        #expect(split.visibleTree.map(\.id) == ["mb-root"])
+        #expect(split.visibleTree[0].children.map(\.id) == ["mb-child-vis"])
+
+        // Hidden tree contains Archive (promoted root) and Old -> 2020 (total 3 hidden labels).
+        #expect(split.hiddenTree.map(\.id) == ["mb-child-hid", "mb-hidden-root"])
+        #expect(split.hiddenTree[1].children.map(\.id) == ["mb-hidden-leaf"])
+        #expect(split.hiddenCount == 3)
     }
 }

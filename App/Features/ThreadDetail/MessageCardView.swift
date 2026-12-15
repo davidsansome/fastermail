@@ -31,6 +31,9 @@ struct MessageCardView: View {
     var onInitialBodyMeasured: (() -> Void)? = nil
 
     @State private var showQuotedText = false
+    @State private var displayedShowQuotedText = false
+    @State private var quotedToggleSyncTask: Task<Void, Never>?
+    @State private var placeholderCache = PlaceholderCache()
     @State private var showHeaderDetails = false
     @State private var showTrackerPopover = false
     @State private var unsubscribeCoordinator = MessageUnsubscribeCoordinator()
@@ -199,6 +202,9 @@ struct MessageCardView: View {
             if !expanded {
                 hasMeasuredCurrentWebView = false
                 webViewHeight = 0
+                quotedToggleSyncTask?.cancel()
+                quotedToggleSyncTask = nil
+                displayedShowQuotedText = showQuotedText
             }
         }
         .onChange(of: webViewHeight) { _, newHeight in
@@ -215,6 +221,11 @@ struct MessageCardView: View {
                 didReportInitialBodyMeasure = true
                 onInitialBodyMeasured?()
             }
+        }
+        .onDisappear {
+            quotedToggleSyncTask?.cancel()
+            quotedToggleSyncTask = nil
+            displayedShowQuotedText = showQuotedText
         }
         .messageUnsubscribeAlerts(
             coordinator: unsubscribeCoordinator,
@@ -570,6 +581,9 @@ struct MessageCardView: View {
                         .foregroundStyle(ThemePalette.textSecondary)
                     Button("Reload Message") {
                         self.renderFailureMessage = nil
+                        self.hasMeasuredCurrentWebView = false
+                        self.webViewHeight = 0
+                        self.lastMeasuredWebViewHeight = nil
                         self.webViewReloadGeneration += 1
                     }
                     .font(Typography.labelPill)
@@ -603,6 +617,24 @@ struct MessageCardView: View {
                             },
                             onRenderFailed: { message in
                                 renderFailureMessage = message
+                            },
+                            onContentSettled: { settledHTML, settledHeight in
+                                guard isExpanded,
+                                      let currentPayload = renderedPayload,
+                                      currentPayload.rendered.html == settledHTML else { return }
+                                lastMeasuredWebViewHeight = settledHeight
+                                quotedToggleSyncTask?.cancel()
+                                quotedToggleSyncTask = nil
+                                if !hasMeasuredCurrentWebView || displayedShowQuotedText != showQuotedText {
+                                    withAnimation(.snappy(duration: 0.24, extraBounce: 0)) {
+                                        hasMeasuredCurrentWebView = true
+                                        displayedShowQuotedText = showQuotedText
+                                    }
+                                }
+                                if !didReportInitialBodyMeasure {
+                                    didReportInitialBodyMeasure = true
+                                    onInitialBodyMeasured?()
+                                }
                             }
                         )
                         .id(webViewReloadGeneration)
@@ -630,21 +662,20 @@ struct MessageCardView: View {
 
                 if let payload = renderedPayload, payload.hasQuotedText {
                     Button {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            showQuotedText.toggle()
-                        }
+                        toggleQuotedText()
                     } label: {
-                        HStack(spacing: DesignMetrics.spacingXS) {
+                        HStack(spacing: DesignMetrics.spacingXS + 2) {
                             Image(systemName: "ellipsis")
-                                .font(.caption.weight(.bold))
-                            if showQuotedText {
+                                .font(.subheadline.weight(.semibold))
+                            if displayedShowQuotedText {
                                 Text("Hide quoted")
-                                    .font(Typography.labelPill)
+                                    .font(.footnote.weight(.medium))
+                                    .transition(.opacity)
                             }
                         }
                         .foregroundStyle(ThemePalette.textSecondary)
-                        .padding(.horizontal, DesignMetrics.spacingMD)
-                        .padding(.vertical, DesignMetrics.spacingXS + 1)
+                        .padding(.horizontal, DesignMetrics.spacingLG)
+                        .frame(minWidth: 52, minHeight: 36)
                         .background(
                             Capsule(style: .continuous)
                                 .fill(ThemePalette.backgroundSecondary)
@@ -653,9 +684,11 @@ struct MessageCardView: View {
                             Capsule(style: .continuous)
                                 .strokeBorder(ThemePalette.borderSubtle, lineWidth: DesignMetrics.hairlineWidth)
                         )
+                        .frame(minHeight: DesignMetrics.minimumTapTarget, alignment: .center)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(showQuotedText ? "Hide quoted text" : "Show quoted text")
+                    .accessibilityLabel(displayedShowQuotedText ? "Hide quoted text" : "Show quoted text")
                     .accessibilityIdentifier("threadDetail.quotedTextToggle.\(email.id)")
                 }
             }
@@ -663,10 +696,76 @@ struct MessageCardView: View {
         .padding(.horizontal, DesignMetrics.spacingLG)
     }
 
+    private func toggleQuotedText() {
+        let nextValue = !showQuotedText
+        showQuotedText = nextValue
+        quotedToggleSyncTask?.cancel()
+        quotedToggleSyncTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled else { return }
+            if displayedShowQuotedText != showQuotedText {
+                withAnimation(.snappy(duration: 0.24, extraBounce: 0)) {
+                    displayedShowQuotedText = showQuotedText
+                }
+            }
+        }
+    }
+
+    private struct PlaceholderCacheKey: Equatable {
+        let emailId: String
+        let bodyFetched: Bool
+        let textLength: Int
+        let previewLength: Int
+        let showQuotedText: Bool
+        let priorContextHash: Int
+    }
+
+    @MainActor
+    private final class PlaceholderCache {
+        var key: PlaceholderCacheKey?
+        var text: String = ""
+    }
+
+    private var placeholderDisplayText: String {
+        let key = PlaceholderCacheKey(
+            emailId: email.id,
+            bodyFetched: email.bodyFetched,
+            textLength: email.textBody?.utf8.count ?? 0,
+            previewLength: email.preview.utf8.count,
+            showQuotedText: showQuotedText,
+            priorContextHash: priorContextHash
+        )
+        if placeholderCache.key == key {
+            return placeholderCache.text
+        }
+
+        let raw = email.textBody ?? email.preview
+        let resolved: String
+        if !showQuotedText, !raw.isEmpty {
+            let bounded = String(raw.prefix(32_768))
+            let extraction = QuotedTextProcessor.processPlainText(
+                bounded,
+                subject: email.subject,
+                senderEmail: email.primarySender.email.isEmpty ? nil : email.primarySender.email,
+                hasReplyHeader: hasReplyHeader,
+                priorMessages: priorMessages
+            )
+            let candidate = extraction.collapsedBody.trimmingCharacters(in: .whitespacesAndNewlines)
+            resolved = candidate.isEmpty ? raw : candidate
+        } else {
+            resolved = raw
+        }
+
+        placeholderCache.key = key
+        placeholderCache.text = resolved
+        return resolved
+    }
+
     private var plainTextPlaceholder: some View {
         VStack(alignment: .leading, spacing: DesignMetrics.spacingSM) {
-            Text(email.textBody ?? email.preview)
-                .font(.body)
+            Text(placeholderDisplayText)
+                .font(.system(size: 15))
+                .lineSpacing(4.5)
                 .foregroundStyle(ThemePalette.textPrimary)
                 .lineLimit(12)
                 .frame(maxWidth: .infinity, alignment: .leading)

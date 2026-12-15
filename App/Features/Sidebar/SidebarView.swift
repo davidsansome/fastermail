@@ -21,6 +21,7 @@ public struct SidebarView: View {
     @State private var alertMessage: String?
     @State private var localReloadToken: Int = 0
     @State private var loadGeneration: Int = 0
+    @State private var isHiddenLabelsExpanded: Bool = false
 
     private let isDrawerPresentation: Bool
     private let onDismissDrawer: (() -> Void)?
@@ -55,6 +56,10 @@ public struct SidebarView: View {
 
     private var flattenedUserItems: [FlattenedMailboxTreeItem] {
         SidebarDataLoader.flatten(nodes: snapshot.userMailboxTree, expandedIds: expandedParentIds)
+    }
+
+    private var flattenedHiddenUserItems: [FlattenedMailboxTreeItem] {
+        SidebarDataLoader.flatten(nodes: snapshot.hiddenUserMailboxTree, expandedIds: expandedParentIds)
     }
 
     public var body: some View {
@@ -289,7 +294,7 @@ public struct SidebarView: View {
 
     private var userLabelsSection: some View {
         Section {
-            if flattenedUserItems.isEmpty {
+            if flattenedUserItems.isEmpty && snapshot.hiddenUserMailboxCount == 0 {
                 Button {
                     editorMode = .create()
                 } label: {
@@ -306,7 +311,17 @@ public struct SidebarView: View {
                 .accessibilityIdentifier("sidebar.emptyNewLabelButton")
             } else {
                 ForEach(flattenedUserItems) { item in
-                    userMailboxRow(item)
+                    userMailboxRow(item, isHidden: false)
+                }
+
+                if snapshot.hiddenUserMailboxCount > 0 {
+                    hiddenLabelsDisclosureRow
+
+                    if isHiddenLabelsExpanded {
+                        ForEach(flattenedHiddenUserItems) { item in
+                            userMailboxRow(item, isHidden: true)
+                        }
+                    }
                 }
             }
         } header: {
@@ -333,8 +348,36 @@ public struct SidebarView: View {
         }
     }
 
+    private var hiddenLabelsDisclosureRow: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                isHiddenLabelsExpanded.toggle()
+            }
+        } label: {
+            HStack(spacing: DesignMetrics.spacingSM) {
+                Image(systemName: isHiddenLabelsExpanded ? "chevron.down" : "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(ThemePalette.textTertiary)
+                    .frame(width: 22, alignment: .center)
+
+                Text("Hidden \(isFolderMode ? "folders" : "labels") (\(snapshot.hiddenUserMailboxCount))")
+                    .font(.subheadline)
+                    .foregroundStyle(ThemePalette.textSecondary)
+                    .lineLimit(1)
+
+                Spacer(minLength: DesignMetrics.spacingSM)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .listRowBackground(ThemePalette.clear)
+        .accessibilityValue(isHiddenLabelsExpanded ? "Expanded" : "Collapsed")
+        .accessibilityIdentifier("sidebar.hiddenLabels.toggle")
+    }
+
     @ViewBuilder
-    private func userMailboxRow(_ item: FlattenedMailboxTreeItem) -> some View {
+    private func userMailboxRow(_ item: FlattenedMailboxTreeItem, isHidden: Bool = false) -> some View {
         let mailbox = item.node.mailbox
         let destination = SidebarDestination.mailbox(id: mailbox.id)
         let isExpanded = expandedParentIds.contains(mailbox.id)
@@ -360,7 +403,11 @@ public struct SidebarView: View {
                 HStack(spacing: DesignMetrics.spacingXS) {
                     Text(mailbox.name)
                         .font(isSelected && isDrawerPresentation ? .body.weight(.semibold) : .body)
-                        .foregroundStyle(isSelected && isDrawerPresentation ? ThemePalette.accent : ThemePalette.textPrimary)
+                        .foregroundStyle(
+                            isSelected && isDrawerPresentation
+                                ? ThemePalette.accent
+                                : (isHidden ? ThemePalette.textSecondary : ThemePalette.textPrimary)
+                        )
                         .lineLimit(1)
 
                     if item.hasChildren {
@@ -392,6 +439,7 @@ public struct SidebarView: View {
                 }
             }
             .padding(.leading, item.depth > 0 ? CGFloat(item.depth) * 16 : 0)
+            .opacity(isHidden ? 0.68 : 1.0)
         }
         .listRowBackground(rowBackground(for: destination))
         .contextMenu {
@@ -405,6 +453,22 @@ public struct SidebarView: View {
                 editorMode = .create(defaultParentId: mailbox.id)
             } label: {
                 Label("New Sub-\(isFolderMode ? "Folder" : "Label")", systemImage: "folder.badge.plus")
+            }
+
+            Menu {
+                ForEach(SidebarVisibility.allCases) { option in
+                    Button {
+                        Task { await updateSidebarVisibility(mailboxId: mailbox.id, visibility: option) }
+                    } label: {
+                        if mailbox.sidebarVisibility == option {
+                            Label(option.displayName, systemImage: "checkmark")
+                        } else {
+                            Text(option.displayName)
+                        }
+                    }
+                }
+            } label: {
+                Label("Show in sidebar", systemImage: "sidebar.left")
             }
 
             Menu {
@@ -621,6 +685,7 @@ public struct SidebarView: View {
             loadedAccountId = nil
             expandedParentIds = []
             knownParentIds = []
+            isHiddenLabelsExpanded = false
             return
         }
         do {
@@ -630,8 +695,12 @@ public struct SidebarView: View {
                 loadedAccountId = accountId
                 expandedParentIds = []
                 knownParentIds = []
+                isHiddenLabelsExpanded = false
             }
             snapshot = loaded
+            if loaded.hiddenUserMailboxCount == 0 {
+                isHiddenLabelsExpanded = false
+            }
 
             // Default any newly-seen parent nodes to expanded so nested labels
             // (e.g., Finance -> Receipts) are immediately visible without overriding
@@ -644,6 +713,7 @@ public struct SidebarView: View {
                 }
             }
             collectParents(loaded.userMailboxTree)
+            collectParents(loaded.hiddenUserMailboxTree)
             let newlyDiscoveredParents = currentParentIds.subtracting(knownParentIds)
             if !newlyDiscoveredParents.isEmpty {
                 expandedParentIds.formUnion(newlyDiscoveredParents)
@@ -685,6 +755,17 @@ public struct SidebarView: View {
                 arguments: [colorId, accountId, mailboxId]
             )
         }
+        localReloadToken &+= 1
+    }
+
+    private func updateSidebarVisibility(mailboxId: String, visibility: SidebarVisibility) async {
+        guard let accountId = environment.accountId else { return }
+        try? await SidebarDataLoader.updateSidebarVisibility(
+            visibility,
+            for: mailboxId,
+            accountId: accountId,
+            in: environment.database.writer
+        )
         localReloadToken &+= 1
     }
 

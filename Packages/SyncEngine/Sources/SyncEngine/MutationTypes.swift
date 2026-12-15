@@ -73,6 +73,7 @@ public struct MailboxCreatePayload: Codable, Sendable, Equatable {
     public let sortOrder: Int?
     public let localColor: String?
     public let isSubscribed: Bool
+    public let sidebarVisibility: SidebarVisibility?
 
     public init(
         clientId: String,
@@ -80,7 +81,8 @@ public struct MailboxCreatePayload: Codable, Sendable, Equatable {
         parentId: String? = nil,
         sortOrder: Int? = nil,
         localColor: String? = nil,
-        isSubscribed: Bool = true
+        isSubscribed: Bool = true,
+        sidebarVisibility: SidebarVisibility? = nil
     ) {
         self.clientId = clientId
         self.name = name
@@ -88,6 +90,7 @@ public struct MailboxCreatePayload: Codable, Sendable, Equatable {
         self.sortOrder = sortOrder
         self.localColor = localColor
         self.isSubscribed = isSubscribed
+        self.sidebarVisibility = sidebarVisibility
     }
 }
 

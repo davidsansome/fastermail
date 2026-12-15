@@ -604,7 +604,8 @@ public actor MutationOutbox {
         name: String,
         parentId: String? = nil,
         sortOrder: Int = 0,
-        localColor: String? = nil
+        localColor: String? = nil,
+        sidebarVisibility: SidebarVisibility = .alwaysShow
     ) async throws -> (mailbox: MailboxRecord, mutation: PendingMutationRecord) {
         let clientId = Self.makeClientId(prefix: "mb")
         let now = configuration.now()
@@ -619,7 +620,8 @@ public actor MutationOutbox {
                 role: nil,
                 sortOrder: sortOrder,
                 localColor: localColor,
-                isSubscribed: true
+                isSubscribed: true,
+                sidebarVisibility: sidebarVisibility
             )
             try mailbox.insert(db)
 
@@ -629,7 +631,8 @@ public actor MutationOutbox {
                 parentId: parentId,
                 sortOrder: sortOrder,
                 localColor: localColor,
-                isSubscribed: true
+                isSubscribed: true,
+                sidebarVisibility: sidebarVisibility
             )
             let mutation = PendingMutationRecord(
                 accountId: accountId,
@@ -1261,6 +1264,7 @@ public actor MutationOutbox {
                 clientId: payload.clientId,
                 serverMailbox: matched,
                 localColor: payload.localColor,
+                sidebarVisibility: payload.sidebarVisibility,
                 newState: latestState
             )
         } else {
@@ -1958,6 +1962,7 @@ public actor MutationOutbox {
             clientId: payload.clientId,
             serverMailbox: created,
             localColor: payload.localColor,
+            sidebarVisibility: payload.sidebarVisibility,
             newState: response.newState
         )
     }
@@ -2637,6 +2642,7 @@ public actor MutationOutbox {
         clientId: String,
         serverMailbox: Mailbox,
         localColor: String?,
+        sidebarVisibility: SidebarVisibility? = nil,
         newState: String?
     ) async throws {
         let now = configuration.now().timeIntervalSince1970
@@ -2653,7 +2659,7 @@ public actor MutationOutbox {
             )
             try mapping.save(db)
 
-            // 2. Replace optimistic mailbox row with server ID (preserving localColor).
+            // 2. Replace optimistic mailbox row with server ID (preserving localColor & sidebarVisibility).
             let existing = try MailboxRecord.fetchOne(
                 db,
                 sql: "SELECT * FROM mailboxes WHERE accountId = ? AND id = ?",
@@ -2666,6 +2672,9 @@ public actor MutationOutbox {
             var record = SyncRecordMapper.mailboxRecord(from: serverMailbox, accountId: accountId, existing: existing)
             if record.localColor == nil {
                 record.localColor = localColor
+            }
+            if existing == nil, let sidebarVisibility {
+                record.sidebarVisibility = sidebarVisibility
             }
             try record.save(db)
 
@@ -2964,7 +2973,8 @@ public actor MutationOutbox {
                             role: nil,
                             sortOrder: payload.sortOrder ?? 0,
                             localColor: payload.localColor,
-                            isSubscribed: payload.isSubscribed
+                            isSubscribed: payload.isSubscribed,
+                            sidebarVisibility: payload.sidebarVisibility ?? .alwaysShow
                         )
                         try mb.insert(db)
                     }

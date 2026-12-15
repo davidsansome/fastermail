@@ -214,6 +214,25 @@ public struct SyncStateRecord: Codable, Equatable, Sendable, FetchableRecord, Pe
 
 // MARK: - 3. MailboxRecord
 
+/// Local per-label sidebar visibility preference matching Fastmail's 4-state sidebar options.
+public enum SidebarVisibility: String, Codable, CaseIterable, Sendable, Hashable, Identifiable, DatabaseValueConvertible {
+    case alwaysShow
+    case hideIfNoUnread
+    case hideIfEmpty
+    case alwaysHide
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .alwaysShow: "Always show"
+        case .hideIfNoUnread: "Hide if no unread"
+        case .hideIfEmpty: "Hide if empty"
+        case .alwaysHide: "Always hide"
+        }
+    }
+}
+
 public struct MailboxRecord: Codable, Equatable, Sendable, FetchableRecord, PersistableRecord {
     public static let databaseTableName = "mailboxes"
 
@@ -229,6 +248,7 @@ public struct MailboxRecord: Codable, Equatable, Sendable, FetchableRecord, Pers
     public var unreadThreads: Int
     public var localColor: String?
     public var isSubscribed: Bool
+    public var sidebarVisibility: SidebarVisibility
 
     public init(
         accountId: String,
@@ -242,7 +262,8 @@ public struct MailboxRecord: Codable, Equatable, Sendable, FetchableRecord, Pers
         totalThreads: Int = 0,
         unreadThreads: Int = 0,
         localColor: String? = nil,
-        isSubscribed: Bool = true
+        isSubscribed: Bool = true,
+        sidebarVisibility: SidebarVisibility = .alwaysShow
     ) {
         self.accountId = accountId
         self.id = id
@@ -256,6 +277,20 @@ public struct MailboxRecord: Codable, Equatable, Sendable, FetchableRecord, Pers
         self.unreadThreads = unreadThreads
         self.localColor = localColor
         self.isSubscribed = isSubscribed
+        self.sidebarVisibility = sidebarVisibility
+    }
+
+    /// Persists a local `SidebarVisibility` preference for a single mailbox.
+    public static func updateSidebarVisibility(
+        _ visibility: SidebarVisibility,
+        accountId: String,
+        mailboxId: String,
+        in db: Database
+    ) throws {
+        try db.execute(
+            sql: "UPDATE mailboxes SET sidebarVisibility = ? WHERE accountId = ? AND id = ?",
+            arguments: [visibility.rawValue, accountId, mailboxId]
+        )
     }
 
     public var isTrash: Bool {

@@ -29,6 +29,7 @@ struct LabelEditorSheet: View {
     @State private var name: String
     @State private var selectedParentId: String?
     @State private var selectedColorId: String
+    @State private var selectedVisibility: SidebarVisibility
     @State private var isSaving: Bool = false
     @State private var errorMessage: String?
 
@@ -84,11 +85,13 @@ struct LabelEditorSheet: View {
             _name = State(initialValue: "")
             _selectedParentId = State(initialValue: defaultParentId)
             _selectedColorId = State(initialValue: ThemePalette.labelColors.first?.id ?? "teal")
+            _selectedVisibility = State(initialValue: .alwaysShow)
         case .edit(let mailbox):
             _name = State(initialValue: mailbox.name)
             _selectedParentId = State(initialValue: mailbox.parentId)
             let resolved = MailboxColorResolver.labelColor(for: mailbox)
             _selectedColorId = State(initialValue: resolved.id)
+            _selectedVisibility = State(initialValue: mailbox.sidebarVisibility)
         }
     }
 
@@ -146,6 +149,22 @@ struct LabelEditorSheet: View {
                     .accessibilityIdentifier("labelEditor.parentPicker")
                 } header: {
                     Text("Nesting")
+                        .font(Typography.sectionHeader)
+                        .foregroundStyle(ThemePalette.textTertiary)
+                }
+                .listRowBackground(ThemePalette.backgroundElevated)
+
+                Section {
+                    Picker("Show in sidebar", selection: $selectedVisibility) {
+                        ForEach(SidebarVisibility.allCases) { option in
+                            Text(option.displayName)
+                                .tag(option)
+                        }
+                    }
+                    .foregroundStyle(ThemePalette.textPrimary)
+                    .accessibilityIdentifier("labelEditor.visibilityPicker")
+                } header: {
+                    Text("Sidebar")
                         .font(Typography.sectionHeader)
                         .foregroundStyle(ThemePalette.textTertiary)
                 }
@@ -265,7 +284,8 @@ struct LabelEditorSheet: View {
                     name: trimmedName,
                     parentId: selectedParentId,
                     sortOrder: (allUserMailboxes.map(\.sortOrder).max() ?? 10) + 1,
-                    localColor: selectedColorId
+                    localColor: selectedColorId,
+                    sidebarVisibility: selectedVisibility
                 )
 
             case .edit(let existing):
@@ -282,10 +302,17 @@ struct LabelEditorSheet: View {
                     )
                 }
                 let colorToSave = selectedColorId
+                let visibilityToSave = selectedVisibility
                 try await environment.database.writer.write { db in
                     try db.execute(
                         sql: "UPDATE mailboxes SET localColor = ? WHERE accountId = ? AND id = ?",
                         arguments: [colorToSave, accountId, existing.id]
+                    )
+                    try MailboxRecord.updateSidebarVisibility(
+                        visibilityToSave,
+                        accountId: accountId,
+                        mailboxId: existing.id,
+                        in: db
                     )
                 }
             }

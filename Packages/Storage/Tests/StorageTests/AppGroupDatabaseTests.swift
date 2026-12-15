@@ -473,7 +473,7 @@ struct AppGroupDatabaseTests {
         let db = try AppGroupDatabase.openInMemory()
         defer { try? db.close() }
 
-        #expect(try db.schemaVersion() == 2)
+        #expect(try db.schemaVersion() == Migrations.currentSchemaVersion)
 
         try db.writer.write { db in
             let account = AccountRecord(
@@ -537,6 +537,67 @@ struct AppGroupDatabaseTests {
         #expect(draft?.fromEmail == "alias@example.com")
         #expect(email?.parsedInReplyTo == ["msg-1@example.com"])
         #expect(email?.parsedReferences == ["msg-0@example.com", "msg-1@example.com"])
+    }
+
+    @Test("Migration v3 adds sidebarVisibility defaulting to alwaysShow and supports update helper")
+    func migrationV3SidebarVisibilityRoundTrip() throws {
+        let db = try AppGroupDatabase.openInMemory()
+        defer { try? db.close() }
+
+        #expect(try db.schemaVersion() == 3)
+        #expect(Migrations.currentSchemaVersion == 3)
+
+        try db.writer.write { db in
+            // Raw SQL insert without specifying sidebarVisibility verifies DEFAULT 'alwaysShow'.
+            try db.execute(
+                sql: """
+                    INSERT INTO mailboxes (accountId, id, name, sortOrder, totalEmails, unreadEmails, totalThreads, unreadThreads, isSubscribed)
+                    VALUES ('acc-v3', 'mb-default', 'Projects', 10, 5, 1, 3, 1, 1)
+                """
+            )
+            let fetchedDefault = try MailboxRecord.fetchOne(
+                db,
+                sql: "SELECT * FROM mailboxes WHERE accountId = 'acc-v3' AND id = 'mb-default'"
+            )
+            #expect(fetchedDefault?.sidebarVisibility == .alwaysShow)
+
+            // Round-trip all 4 SidebarVisibility values and verify updateSidebarVisibility helper.
+            for (index, visibility) in SidebarVisibility.allCases.enumerated() {
+                let mb = MailboxRecord(
+                    accountId: "acc-v3",
+                    id: "mb-vis-\(index)",
+                    name: "Label-\(index)",
+                    sidebarVisibility: visibility
+                )
+                try mb.save(db)
+
+                let roundTripped = try MailboxRecord.fetchOne(
+                    db,
+                    sql: "SELECT * FROM mailboxes WHERE accountId = 'acc-v3' AND id = ?",
+                    arguments: ["mb-vis-\(index)"]
+                )
+                #expect(roundTripped?.sidebarVisibility == visibility)
+            }
+
+            try MailboxRecord.updateSidebarVisibility(
+                .hideIfNoUnread,
+                accountId: "acc-v3",
+                mailboxId: "mb-default",
+                in: db
+            )
+            let updated = try MailboxRecord.fetchOne(
+                db,
+                sql: "SELECT * FROM mailboxes WHERE accountId = 'acc-v3' AND id = 'mb-default'"
+            )
+            #expect(updated?.sidebarVisibility == .hideIfNoUnread)
+
+            // Unrelated mailbox remains untouched.
+            let untouched = try MailboxRecord.fetchOne(
+                db,
+                sql: "SELECT * FROM mailboxes WHERE accountId = 'acc-v3' AND id = 'mb-vis-3'"
+            )
+            #expect(untouched?.sidebarVisibility == .alwaysHide)
+        }
     }
 }
 

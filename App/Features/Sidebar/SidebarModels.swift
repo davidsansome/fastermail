@@ -138,6 +138,8 @@ struct SmartViewRowItem: Identifiable, Hashable, Sendable {
 struct SidebarSnapshot: Equatable, Sendable {
     let systemMailboxes: [SystemMailboxRowItem]
     let userMailboxTree: [MailboxTreeNode]
+    let hiddenUserMailboxTree: [MailboxTreeNode]
+    let hiddenUserMailboxCount: Int
     let allUserMailboxes: [MailboxRecord]
     let smartViews: [SmartViewRowItem]
     let savedSearches: [SavedSearchRecord]
@@ -145,6 +147,8 @@ struct SidebarSnapshot: Equatable, Sendable {
     static let empty = SidebarSnapshot(
         systemMailboxes: [],
         userMailboxTree: [],
+        hiddenUserMailboxTree: [],
+        hiddenUserMailboxCount: 0,
         allUserMailboxes: [],
         smartViews: SmartView.allCases.map {
             SmartViewRowItem(
@@ -328,11 +332,29 @@ enum SidebarDataLoader {
                 }
             }
 
-            // Build nested user Labels / Folders tree.
-            let userTree = buildUserTree(
-                mailboxes: userMailboxes,
+            // Build nested visible & hidden user Labels / Folders trees using live counts.
+            let hasSummaryData = !summaryRows.isEmpty
+            let visibilityCountsById: [String: MailboxHierarchy.MailboxCounts] = Dictionary(
+                uniqueKeysWithValues: userMailboxes.map { mb in
+                    let stats = countsByMailbox[mb.id]
+                    let unread = stats?.unreadCount ?? (hasSummaryData ? 0 : mb.unreadThreads)
+                    let total = stats?.totalCount ?? (hasSummaryData ? 0 : mb.totalThreads)
+                    return (mb.id, MailboxHierarchy.MailboxCounts(unreadCount: unread, totalCount: total))
+                }
+            )
+            let visibilitySplit = MailboxHierarchy.splitByVisibility(
+                userMailboxes: userMailboxes,
+                countsByMailboxId: visibilityCountsById
+            )
+            let userTree = mapTreeNodes(
+                visibilitySplit.visibleTree,
                 countsByMailbox: countsByMailbox,
-                hasSummaryData: !summaryRows.isEmpty
+                hasSummaryData: hasSummaryData
+            )
+            let hiddenUserTree = mapTreeNodes(
+                visibilitySplit.hiddenTree,
+                countsByMailbox: countsByMailbox,
+                hasSummaryData: hasSummaryData
             )
 
             // Build Smart Views with live counts.
@@ -349,6 +371,8 @@ enum SidebarDataLoader {
             return SidebarSnapshot(
                 systemMailboxes: systemItems,
                 userMailboxTree: userTree,
+                hiddenUserMailboxTree: hiddenUserTree,
+                hiddenUserMailboxCount: visibilitySplit.hiddenCount,
                 allUserMailboxes: userMailboxes,
                 smartViews: smartViews,
                 savedSearches: savedSearches
@@ -372,17 +396,34 @@ enum SidebarDataLoader {
         return result
     }
 
+    /// Persists a local `SidebarVisibility` preference for `mailboxId`.
+    static func updateSidebarVisibility(
+        _ visibility: SidebarVisibility,
+        for mailboxId: String,
+        accountId: String,
+        in writer: any DatabaseWriter
+    ) async throws {
+        try await writer.write { db in
+            try MailboxRecord.updateSidebarVisibility(
+                visibility,
+                accountId: accountId,
+                mailboxId: mailboxId,
+                in: db
+            )
+        }
+    }
+
     /// Collects all descendant IDs of `mailboxId` to prevent parenting cycles when moving a label/folder.
     static func descendantIds(of mailboxId: String, in mailboxes: [MailboxRecord]) -> Set<String> {
         MailboxHierarchy.descendantIds(of: mailboxId, in: mailboxes)
     }
 
-    private static func buildUserTree(
-        mailboxes: [MailboxRecord],
+    private static func mapTreeNodes(
+        _ nodes: [MailboxHierarchy.TreeNode],
         countsByMailbox: [String: SummaryCounts],
         hasSummaryData: Bool
     ) -> [MailboxTreeNode] {
-        func mapNode(_ node: MailboxHierarchy.TreeNode) -> MailboxTreeNode {
+        nodes.map { node in
             let mb = node.mailbox
             let stats = countsByMailbox[mb.id]
             let unread = stats?.unreadCount ?? (hasSummaryData ? 0 : mb.unreadThreads)
@@ -393,10 +434,12 @@ enum SidebarDataLoader {
                 unreadCount: unread,
                 totalCount: total,
                 colorToken: MailboxColorResolver.labelColor(for: mb),
-                children: node.children.map(mapNode)
+                children: mapTreeNodes(
+                    node.children,
+                    countsByMailbox: countsByMailbox,
+                    hasSummaryData: hasSummaryData
+                )
             )
         }
-
-        return MailboxHierarchy.buildTree(from: mailboxes).map(mapNode)
     }
 }
