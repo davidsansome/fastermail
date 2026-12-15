@@ -31,6 +31,18 @@ public struct SidebarView: View {
         isFolderMode ? "Folders" : "Labels"
     }
 
+    private var headerTitle: String {
+        let candidate = environment.accountDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let candidate, !candidate.isEmpty {
+            return candidate
+        }
+        let email = environment.accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let email, !email.isEmpty {
+            return email
+        }
+        return "Fastermail"
+    }
+
     private var flattenedUserItems: [FlattenedMailboxTreeItem] {
         SidebarDataLoader.flatten(nodes: snapshot.userMailboxTree, expandedIds: expandedParentIds)
     }
@@ -47,8 +59,19 @@ public struct SidebarView: View {
         .listStyle(.sidebar)
         .scrollContentBackground(.hidden)
         .background(ThemePalette.sidebarBackground)
-        .navigationTitle(environment.accountDisplayName ?? "Fastermail")
+        .navigationTitle(headerTitle)
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            ToolbarItem(placement: .principal) {
+                Text(headerTitle)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(ThemePalette.textPrimary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.65)
+                    .allowsTightening(true)
+                    .accessibilityIdentifier("sidebar.headerTitle")
+            }
+
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button {
                     router.isSearchPresented = true
@@ -99,7 +122,7 @@ public struct SidebarView: View {
             }
         } message: {
             if let mailbox = pendingDeleteMailbox {
-                Text("Messages in “\(mailbox.name)” will remain in Archive unless removed separately.")
+                Text("Messages in “\(mailbox.name)” will remain in All Mail unless removed separately.")
             }
         }
         .alert(
@@ -256,10 +279,6 @@ public struct SidebarView: View {
         }
     }
 
-    private var hasAnyNestedUserLabels: Bool {
-        snapshot.userMailboxTree.contains { !$0.children.isEmpty }
-    }
-
     @ViewBuilder
     private func userMailboxRow(_ item: FlattenedMailboxTreeItem) -> some View {
         let mailbox = item.node.mailbox
@@ -268,31 +287,6 @@ public struct SidebarView: View {
 
         NavigationLink(value: destination) {
             HStack(spacing: DesignMetrics.spacingSM) {
-                if item.depth > 0 {
-                    ThemePalette.clear
-                        .frame(width: CGFloat(item.depth) * 18, height: 1)
-                }
-
-                if item.hasChildren {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            toggleExpanded(mailbox.id)
-                        }
-                    } label: {
-                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(ThemePalette.textTertiary)
-                            .frame(width: 14, height: 22)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(isExpanded ? "Collapse \(mailbox.name)" : "Expand \(mailbox.name)")
-                    .accessibilityIdentifier("sidebar.mailbox.\(mailbox.id).disclosure")
-                } else if hasAnyNestedUserLabels {
-                    ThemePalette.clear
-                        .frame(width: 14, height: 1)
-                }
-
                 ZStack {
                     Circle()
                         .fill(item.node.colorToken.background.color)
@@ -305,12 +299,32 @@ public struct SidebarView: View {
                         .fill(item.node.colorToken.foreground.color)
                         .frame(width: 8, height: 8)
                 }
+                .frame(width: 22, alignment: .center)
                 .accessibilityHidden(true)
 
-                Text(mailbox.name)
-                    .font(.body)
-                    .foregroundStyle(ThemePalette.textPrimary)
-                    .lineLimit(1)
+                HStack(spacing: DesignMetrics.spacingXS) {
+                    Text(mailbox.name)
+                        .font(.body)
+                        .foregroundStyle(ThemePalette.textPrimary)
+                        .lineLimit(1)
+
+                    if item.hasChildren {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                toggleExpanded(mailbox.id)
+                            }
+                        } label: {
+                            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(ThemePalette.textTertiary)
+                                .frame(width: 20, height: 22)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(isExpanded ? "Collapse \(mailbox.name)" : "Expand \(mailbox.name)")
+                        .accessibilityIdentifier("sidebar.mailbox.\(mailbox.id).disclosure")
+                    }
+                }
 
                 Spacer(minLength: DesignMetrics.spacingSM)
 
@@ -322,6 +336,7 @@ public struct SidebarView: View {
                     )
                 }
             }
+            .padding(.leading, item.depth > 0 ? CGFloat(item.depth) * 16 : 0)
         }
         .listRowBackground(rowBackground(for: destination))
         .contextMenu {

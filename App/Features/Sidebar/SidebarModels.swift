@@ -29,7 +29,7 @@ enum MailboxColorResolver {
             return "paperplane"
         case StorageConstants.MailboxRole.scheduled:
             return "clock"
-        case StorageConstants.MailboxRole.junk:
+        case StorageConstants.MailboxRole.junk, "spam":
             return "exclamationmark.octagon"
         case StorageConstants.MailboxRole.trash:
             return "trash"
@@ -39,15 +39,15 @@ enum MailboxColorResolver {
     }
 }
 
-/// Canonical Fastmail system mailbox ordering.
+/// Canonical Fastmail web system mailbox ordering.
 enum SystemMailboxRoleOrder: Int, CaseIterable, Hashable, Sendable {
     case inbox = 0
     case archive = 1
     case drafts = 2
     case sent = 3
     case scheduled = 4
-    case junk = 5
-    case trash = 6
+    case trash = 5
+    case junk = 6
 
     var roleKey: String {
         switch self {
@@ -56,20 +56,32 @@ enum SystemMailboxRoleOrder: Int, CaseIterable, Hashable, Sendable {
         case .drafts: StorageConstants.MailboxRole.drafts
         case .sent: StorageConstants.MailboxRole.sent
         case .scheduled: StorageConstants.MailboxRole.scheduled
-        case .junk: StorageConstants.MailboxRole.junk
         case .trash: StorageConstants.MailboxRole.trash
+        case .junk: StorageConstants.MailboxRole.junk
         }
     }
 
     var defaultTitle: String {
         switch self {
         case .inbox: "Inbox"
-        case .archive: "Archive"
+        case .archive: "All Mail"
         case .drafts: "Drafts"
         case .sent: "Sent"
         case .scheduled: "Scheduled"
-        case .junk: "Spam"
         case .trash: "Trash"
+        case .junk: "Spam"
+        }
+    }
+
+    func displayTitle(for record: MailboxRecord?) -> String {
+        switch self {
+        case .archive:
+            return "All Mail"
+        case .junk:
+            return "Spam"
+        default:
+            let trimmed = record?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return trimmed.isEmpty ? defaultTitle : trimmed
         }
     }
 
@@ -81,6 +93,9 @@ enum SystemMailboxRoleOrder: Int, CaseIterable, Hashable, Sendable {
         guard let normalized = role?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !normalized.isEmpty
         else { return nil }
+        if normalized == "spam" {
+            return .junk
+        }
         return allCases.first { $0.roleKey == normalized }
     }
 }
@@ -218,7 +233,7 @@ enum SidebarDataLoader {
                 arguments: [accountId]
             )
 
-            // Partition system mailboxes vs user labels/folders.
+            // Partition system mailboxes vs subscribed user labels/folders.
             var systemByRole: [SystemMailboxRoleOrder: MailboxRecord] = [:]
             var userMailboxes: [MailboxRecord] = []
 
@@ -227,31 +242,33 @@ enum SidebarDataLoader {
                    systemByRole[sysRole] == nil
                 {
                     systemByRole[sysRole] = mailbox
-                } else {
+                } else if mailbox.isSubscribed {
                     userMailboxes.append(mailbox)
                 }
             }
 
-            // Build system mailboxes in strict Fastmail order.
+            // Build system mailboxes in strict Fastmail web order.
             var systemItems: [SystemMailboxRowItem] = []
             for role in SystemMailboxRoleOrder.allCases {
                 let record = systemByRole[role]
                 switch role {
                 case .scheduled:
-                    let summaryTotal = record.flatMap { countsByMailbox[$0.id]?.totalCount } ?? 0
-                    let badge = max(pendingScheduledCount, summaryTotal)
-                    systemItems.append(
-                        SystemMailboxRowItem(
-                            id: record?.id ?? "system.scheduled",
-                            mailbox: record,
-                            role: .scheduled,
-                            title: record?.name ?? role.defaultTitle,
-                            systemImage: role.systemImage,
-                            destination: .scheduled,
-                            badgeCount: badge,
-                            accessibilityID: "sidebar.scheduled"
+                    if record != nil || pendingScheduledCount > 0 {
+                        let summaryTotal = record.flatMap { countsByMailbox[$0.id]?.totalCount } ?? 0
+                        let badge = max(pendingScheduledCount, summaryTotal)
+                        systemItems.append(
+                            SystemMailboxRowItem(
+                                id: record?.id ?? "system.scheduled",
+                                mailbox: record,
+                                role: .scheduled,
+                                title: role.displayTitle(for: record),
+                                systemImage: role.systemImage,
+                                destination: .scheduled,
+                                badgeCount: badge,
+                                accessibilityID: "sidebar.scheduled"
+                            )
                         )
-                    )
+                    }
                 case .drafts:
                     if let record {
                         let summaryTotal = countsByMailbox[record.id]?.totalCount ?? record.totalThreads
@@ -260,10 +277,33 @@ enum SidebarDataLoader {
                                 id: record.id,
                                 mailbox: record,
                                 role: .drafts,
-                                title: record.name,
+                                title: role.displayTitle(for: record),
                                 systemImage: role.systemImage,
                                 destination: .mailbox(id: record.id),
                                 badgeCount: summaryTotal + localOnlyDraftCount,
+                                accessibilityID: "sidebar.mailbox.\(record.id)"
+                            )
+                        )
+                    }
+                case .junk:
+                    if let record, record.isSubscribed {
+                        let liveUnread: Int
+                        if let stats = countsByMailbox[record.id] {
+                            liveUnread = stats.unreadCount
+                        } else if summaryRows.isEmpty {
+                            liveUnread = record.unreadThreads
+                        } else {
+                            liveUnread = 0
+                        }
+                        systemItems.append(
+                            SystemMailboxRowItem(
+                                id: record.id,
+                                mailbox: record,
+                                role: .junk,
+                                title: role.displayTitle(for: record),
+                                systemImage: role.systemImage,
+                                destination: .mailbox(id: record.id),
+                                badgeCount: liveUnread,
                                 accessibilityID: "sidebar.mailbox.\(record.id)"
                             )
                         )
@@ -283,7 +323,7 @@ enum SidebarDataLoader {
                                 id: record.id,
                                 mailbox: record,
                                 role: role,
-                                title: record.name,
+                                title: role.displayTitle(for: record),
                                 systemImage: role.systemImage,
                                 destination: .mailbox(id: record.id),
                                 badgeCount: liveUnread,
