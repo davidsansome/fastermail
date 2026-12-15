@@ -1,6 +1,8 @@
 name = "fastermail-worker"
 main = "src/index.ts"
 compatibility_date = "2025-02-01"
+workers_dev = true
+preview_urls = false
 
 [vars]
 APNS_TOPIC = "com.davidsansome.fastermail"
@@ -8,8 +10,7 @@ APNS_KEY_ID = "JW9GB6Y82Q"
 APNS_TEAM_ID = "7B2GP77Y4A"
 APP_ATTEST_APP_ID = "7B2GP77Y4A.com.davidsansome.fastermail"
 APP_ATTEST_ROOT_CA_SPKI_BASE64 = "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAERTHhmLW07ATaFQIEVwTtT4dyctdhNbJhFs/Ii2FdCgAHGbpphY3+d8qjuDngIN3WVhQUBHAoMeQ/cLiP1sOUtgjqK9auYen1mMEvRq9Sk3Jm5X8U62H+xTD3FE9TgS41"
-# Set once you know your workers.dev subdomain or custom domain (SSRF loop guard):
-# WORKER_HOSTNAMES = "fastermail-worker.<your-subdomain>.workers.dev"
+WORKER_HOSTNAMES = "fastermail-worker.davidsansome.workers.dev"
 DEV_MODE = "false"
 
 # Secrets (per-Worker, configured via `npx wrangler secret put <NAME>` or `.dev.vars` locally):
