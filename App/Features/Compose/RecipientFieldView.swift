@@ -69,6 +69,8 @@ private struct RecipientFieldRow: View {
     var focusedField: FocusState<ComposeFocusField?>.Binding
     let showCcBccToggle: Bool
 
+    @ScaledMetric(relativeTo: .subheadline) private var rowAnchorHeight: CGFloat = 28
+
     private var recipients: [EmailAddressValue] {
         viewModel.recipients(for: kind)
     }
@@ -93,17 +95,18 @@ private struct RecipientFieldRow: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(alignment: .firstTextBaseline, spacing: DesignMetrics.spacingSM) {
+            HStack(alignment: .top, spacing: DesignMetrics.spacingSM) {
                 Text("\(kind.label):")
                     .font(Typography.messageHeaderLabel)
                     .foregroundStyle(ThemePalette.textSecondary)
-                    .frame(minWidth: 32, alignment: .leading)
+                    .frame(minWidth: 32, minHeight: rowAnchorHeight, alignment: .leading)
 
                 RecipientFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
                     ForEach(recipients, id: \.normalizedRecipientID) { recipient in
                         RecipientTokenChip(
                             address: recipient,
                             isValid: ComposeHelpers.isValidEmail(recipient.email),
+                            minHeight: rowAnchorHeight,
                             onRemove: {
                                 viewModel.removeRecipient(recipient, from: kind, environment: environment)
                             }
@@ -122,8 +125,8 @@ private struct RecipientFieldRow: View {
                     .submitLabel(.done)
                     .focused(focusedField, equals: focusCase)
                     .fixedSize(horizontal: false, vertical: true)
-                    .frame(minWidth: 84, alignment: .leading)
                     .padding(.vertical, 4)
+                    .frame(minWidth: 84, minHeight: rowAnchorHeight, alignment: .leading)
                     .onSubmit {
                         viewModel.commitInput(for: kind, environment: environment)
                     }
@@ -148,6 +151,7 @@ private struct RecipientFieldRow: View {
                             )
                     }
                     .buttonStyle(.plain)
+                    .frame(minHeight: rowAnchorHeight)
                     .accessibilityIdentifier("compose.ccBccToggle")
                 }
             }
@@ -180,6 +184,7 @@ private struct RecipientFieldRow: View {
 private struct RecipientTokenChip: View {
     let address: EmailAddressValue
     let isValid: Bool
+    let minHeight: CGFloat
     let onRemove: () -> Void
 
     var body: some View {
@@ -211,6 +216,7 @@ private struct RecipientTokenChip: View {
         .padding(.leading, 10)
         .padding(.trailing, 5)
         .padding(.vertical, 4)
+        .frame(minHeight: minHeight)
         .background(
             Capsule()
                 .fill(isValid ? ThemePalette.accentSubtle : ThemePalette.destructive.opacity(0.12))
@@ -360,9 +366,18 @@ struct RecipientFlowLayout: Layout {
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        struct PlacedItem {
+            let subview: LayoutSubview
+            let x: CGFloat
+            let width: CGFloat
+            let height: CGFloat
+        }
+
+        var rows: [(y: CGFloat, height: CGFloat, items: [PlacedItem])] = []
         var currentX = bounds.minX
         var currentY = bounds.minY
         var rowHeight: CGFloat = 0
+        var rowItems: [PlacedItem] = []
 
         for (index, subview) in subviews.enumerated() {
             let isLast = index == subviews.count - 1
@@ -370,6 +385,8 @@ struct RecipientFlowLayout: Layout {
             let requiredWidth = isLast ? min(bounds.width, max(trailingFieldMinWidth, rawSize.width == bounds.width ? trailingFieldMinWidth : rawSize.width)) : min(rawSize.width, bounds.width)
 
             if currentX > bounds.minX && currentX + requiredWidth > bounds.maxX {
+                rows.append((y: currentY, height: rowHeight, items: rowItems))
+                rowItems = []
                 currentX = bounds.minX
                 currentY += rowHeight + verticalSpacing
                 rowHeight = 0
@@ -377,12 +394,22 @@ struct RecipientFlowLayout: Layout {
 
             let targetWidth: CGFloat = isLast ? max(requiredWidth, bounds.maxX - currentX) : requiredWidth
             let fitted = subview.sizeThatFits(ProposedViewSize(width: targetWidth, height: nil))
-            subview.place(
-                at: CGPoint(x: currentX, y: currentY),
-                proposal: ProposedViewSize(width: targetWidth, height: fitted.height)
-            )
+            rowItems.append(PlacedItem(subview: subview, x: currentX, width: targetWidth, height: fitted.height))
             currentX += targetWidth + horizontalSpacing
             rowHeight = max(rowHeight, fitted.height)
+        }
+        if !rowItems.isEmpty {
+            rows.append((y: currentY, height: rowHeight, items: rowItems))
+        }
+
+        for row in rows {
+            for item in row.items {
+                let centeredY = row.y + (row.height - item.height) / 2
+                item.subview.place(
+                    at: CGPoint(x: item.x, y: centeredY),
+                    proposal: ProposedViewSize(width: item.width, height: item.height)
+                )
+            }
         }
     }
 }

@@ -99,8 +99,10 @@ public struct HTMLRenderingPipeline: Sendable {
     /// Runs the complete rendering pipeline on raw untrusted HTML email content.
     public func render(_ rawHTML: String, options: HTMLRenderOptions = HTMLRenderOptions()) -> RenderedEmailHTML {
         let allowRemoteProxy = options.loadRemoteImages && imageProxyRewriter != nil
+        let allowDirectRemote = options.loadRemoteImages && imageProxyRewriter == nil
         let sanitizer = HTMLSanitizer(
-            proxyBaseURL: allowRemoteProxy ? imageProxyRewriter?.proxyBaseURL : nil
+            proxyBaseURL: allowRemoteProxy ? imageProxyRewriter?.proxyBaseURL : nil,
+            allowDirectRemoteImages: allowDirectRemote
         )
 
         // Stage 1: Sanitize dangerous elements, attributes, URLs, CSS, and prepend CSP first in <head>.

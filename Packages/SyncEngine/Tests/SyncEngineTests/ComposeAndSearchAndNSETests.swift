@@ -836,4 +836,176 @@ struct ComposeAndSearchAndNSETests {
         }
         #expect(nseDB.isTerminallyExpired)
     }
+
+    @Test("Sending a lazily-synced draft destroys remote server draft, local email, local_drafts, and Drafts thread summary even if caller snapshot has nil serverEmailId or already retired draft")
+    func sendDestroysSyncedDraftRemotelyAndLocally() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+        await backend.putIdentity(Identity(id: "id-1", name: "Alice Example", email: "alice@example.com"))
+
+        let db = try AppGroupDatabase.openInMemory()
+        let client = await backend.makeClient()
+        defer {
+            db.resume()
+            try? db.close()
+            Task { await backend.teardown() }
+        }
+
+        let config = SyncEngineConfiguration(now: { now })
+        let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
+        _ = try await engine.bootstrap()
+
+        // 1. Save local draft and lazily sync it to the server (sets local_drafts.serverEmailId).
+        let clientId = "draft-send-cleanup-1"
+        let initialDraft = LocalDraftRecord(
+            accountId: "acc-test",
+            clientId: clientId,
+            serverEmailId: nil,
+            identityId: "id-1",
+            subject: "Draft to delete on send",
+            toJson: StorageJSON.encode([EmailAddressValue(name: "Bob", email: "bob@example.com")]),
+            ccJson: "[]",
+            bccJson: "[]",
+            bodyMarkdown: "Hello Bob, testing draft cleanup on send.",
+            updatedAt: now.timeIntervalSince1970
+        )
+        _ = try await engine.draftSync.saveLocalDraft(initialDraft)
+        let syncedServerDraftId = try #require(try await engine.draftSync.syncDraftNow(clientId: clientId))
+
+        // Simulate delta sync having materialized the server draft into local `emails` + `thread_mailbox_summaries` in Drafts.
+        let draftThreadId = "th-draft-only-\(syncedServerDraftId)"
+        try await db.writer.write { db in
+            let draftEmail = EmailRecord(
+                accountId: "acc-test",
+                id: syncedServerDraftId,
+                threadId: draftThreadId,
+                receivedAt: now.timeIntervalSince1970,
+                sentAt: now.timeIntervalSince1970,
+                subject: "Draft to delete on send",
+                fromJson: StorageJSON.encode([EmailAddressValue(name: "Alice Example", email: "alice@example.com")]),
+                toJson: initialDraft.toJson,
+                ccJson: "[]",
+                bccJson: "[]",
+                preview: "Hello Bob",
+                size: 128,
+                keywordsJson: StorageJSON.encode(["$seen": true, "$draft": true]),
+                mailboxIdsJson: StorageJSON.encode(["mb-drafts": true]),
+                bodyFetched: true
+            )
+            try draftEmail.upsert(in: db, preserveFetchedBody: false, syncMailboxIndex: true)
+            let projector = ThreadSummaryProjector()
+            try projector.recompute(accountId: "acc-test", threadIds: [draftThreadId], in: db)
+        }
+
+        // Verify Drafts summary exists locally before send.
+        let draftsSummaryBefore = try await db.reader.read { db in
+            try ThreadMailboxSummaryRecord.fetchOne(
+                db,
+                sql: "SELECT * FROM thread_mailbox_summaries WHERE accountId = 'acc-test' AND mailboxId = 'mb-drafts' AND threadId = ?",
+                arguments: [draftThreadId]
+            )
+        }
+        #expect(draftsSummaryBefore != nil)
+
+        // 2. Simulate caller with stale `serverEmailId == nil` AND even pre-calling `retireDraft`.
+        await engine.draftSync.retireDraft(clientId: clientId)
+        var staleCallerSnapshot = initialDraft
+        staleCallerSnapshot.serverEmailId = nil
+        staleCallerSnapshot.bodyMarkdown = "Hello Bob, final edited message."
+
+        let result = try await engine.submissionManager.send(
+            draft: staleCallerSnapshot,
+            mode: .undoSend(holdForSeconds: 10),
+            isOffline: false
+        )
+        guard case .submittedOnline(_, let sentEmailId) = result.state else {
+            Issue.record("Expected online submission")
+            return
+        }
+        #expect(sentEmailId != syncedServerDraftId)
+
+        // 3. Remote server draft MUST have been destroyed by Email/set destroy.
+        let remoteDraftAfterSend = await backend.emails[syncedServerDraftId]
+        #expect(remoteDraftAfterSend == nil, "Synced server draft must be destroyed remotely on send")
+
+        // 4. Local `local_drafts`, `emails`, and Drafts `thread_mailbox_summaries` MUST all be gone.
+        let (localDraftRow, localEmailRow, draftsSummaryAfter, sentEmailRow) = try await db.reader.read { db in
+            let ld = try LocalDraftRecord.fetchOne(
+                db,
+                sql: "SELECT * FROM local_drafts WHERE accountId = 'acc-test' AND clientId = ?",
+                arguments: [clientId]
+            )
+            let em = try EmailRecord.fetchOne(accountId: "acc-test", id: syncedServerDraftId, in: db)
+            let summary = try ThreadMailboxSummaryRecord.fetchOne(
+                db,
+                sql: "SELECT * FROM thread_mailbox_summaries WHERE accountId = 'acc-test' AND mailboxId = 'mb-drafts' AND threadId = ?",
+                arguments: [draftThreadId]
+            )
+            let sent = try EmailRecord.fetchOne(accountId: "acc-test", id: sentEmailId, in: db)
+            return (ld, em, summary, sent)
+        }
+        #expect(localDraftRow == nil, "local_drafts row must be deleted after send")
+        #expect(localEmailRow == nil, "Old draft EmailRecord must be deleted locally after send")
+        #expect(draftsSummaryAfter == nil, "Old draft thread summary in Drafts mailbox must be removed after send")
+        #expect(sentEmailRow != nil, "Sent email record must exist locally")
+    }
+
+    @Test("Offline send preserves DB local_drafts.serverEmailId in queued SubmitEmailPayload even when caller snapshot has nil serverEmailId")
+    func offlineSendPreservesPersistedServerDraftId() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+        await backend.putIdentity(Identity(id: "id-1", name: "Alice Example", email: "alice@example.com"))
+
+        let db = try AppGroupDatabase.openInMemory()
+        let client = await backend.makeClient()
+        defer {
+            db.resume()
+            try? db.close()
+            Task { await backend.teardown() }
+        }
+
+        let config = SyncEngineConfiguration(now: { now })
+        let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
+        _ = try await engine.bootstrap()
+
+        let clientId = "draft-offline-cleanup-1"
+        let draft = LocalDraftRecord(
+            accountId: "acc-test",
+            clientId: clientId,
+            serverEmailId: nil,
+            identityId: "id-1",
+            subject: "Offline send draft",
+            toJson: StorageJSON.encode([EmailAddressValue(name: "Bob", email: "bob@example.com")]),
+            ccJson: "[]",
+            bccJson: "[]",
+            bodyMarkdown: "Queued while offline.",
+            updatedAt: now.timeIntervalSince1970
+        )
+        _ = try await engine.draftSync.saveLocalDraft(draft)
+        let syncedServerDraftId = try #require(try await engine.draftSync.syncDraftNow(clientId: clientId))
+
+        var staleSnapshot = draft
+        staleSnapshot.serverEmailId = nil
+        let res = try await engine.submissionManager.send(
+            draft: staleSnapshot,
+            mode: .undoSend(holdForSeconds: 10),
+            isOffline: true
+        )
+        guard case .queuedOffline(let mutationId) = res.state else {
+            Issue.record("Expected queuedOffline result")
+            return
+        }
+
+        let payloadJson = try await db.reader.read { db in
+            try String.fetchOne(
+                db,
+                sql: "SELECT payloadJson FROM pending_mutations WHERE accountId = 'acc-test' AND id = ?",
+                arguments: [mutationId]
+            )
+        }
+        let decoded = try #require(payloadJson.flatMap { StorageJSON.decode(SubmitEmailPayload.self, from: $0) })
+        #expect(decoded.previousDraftServerEmailId == syncedServerDraftId)
+    }
 }

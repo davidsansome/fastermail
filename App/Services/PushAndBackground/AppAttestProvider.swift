@@ -275,7 +275,11 @@ public actor AppAttestWorkerAuthProvider: PushWorkerAuthProviding {
             guard let challengeHTTP = challengeResp as? HTTPURLResponse,
                   (200..<300).contains(challengeHTTP.statusCode)
             else {
-                throw AppAttestProviderError.attestationFailed("Failed to obtain attestation challenge")
+                let status = (challengeResp as? HTTPURLResponse)?.statusCode ?? -1
+                let detail = Self.extractServerError(from: challengeData)
+                throw AppAttestProviderError.attestationFailed(
+                    "Failed to obtain attestation challenge (HTTP \(status)\(detail.map { ": \($0)" } ?? ""))"
+                )
             }
             let challengeBody = try JSONDecoder().decode(WorkerAttestChallengeResponse.self, from: challengeData)
 
@@ -316,7 +320,10 @@ public actor AppAttestWorkerAuthProvider: PushWorkerAuthProviding {
                 return (keyId, storedDeviceId)
             }
             guard (200..<300).contains(verifyHTTP.statusCode) else {
-                throw AppAttestProviderError.attestationFailed("Server rejected attestation (HTTP \(verifyHTTP.statusCode))")
+                let detail = Self.extractServerError(from: verifyData)
+                throw AppAttestProviderError.attestationFailed(
+                    "Server rejected attestation (HTTP \(verifyHTTP.statusCode)\(detail.map { ": \($0)" } ?? ""))"
+                )
             }
 
             let verified = try JSONDecoder().decode(WorkerAttestVerifyResponse.self, from: verifyData)
@@ -326,6 +333,21 @@ public actor AppAttestWorkerAuthProvider: PushWorkerAuthProviding {
         }
 
         throw AppAttestProviderError.attestationFailed("Failed to attest App Attest key after retry.")
+    }
+
+    private static func extractServerError(from data: Data) -> String? {
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let err = obj["error"] as? String,
+           !err.isEmpty
+        {
+            return err
+        }
+        if let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty
+        {
+            return String(raw.prefix(200))
+        }
+        return nil
     }
     #endif
 }

@@ -21,27 +21,16 @@ struct MarkdownEditorView: View {
                     webViewPool: environment.webViewPool
                 )
             } else {
-                ZStack(alignment: .topLeading) {
-                    MarkdownTextView(
-                        text: Binding(
-                            get: { viewModel.bodyMarkdown },
-                            set: { newValue in
-                                viewModel.updateBodyMarkdown(newValue, environment: environment)
-                            }
-                        ),
-                        selectedRange: $viewModel.selectedBodyRange
-                    )
-
-                    if viewModel.bodyMarkdown.isEmpty {
-                        Text("Write your message…")
-                            .font(.body)
-                            .foregroundStyle(ThemePalette.textTertiary)
-                            .padding(.horizontal, DesignMetrics.spacingLG + 4)
-                            .padding(.top, DesignMetrics.spacingMD + 8)
-                            .allowsHitTesting(false)
-                            .accessibilityHidden(true)
-                    }
-                }
+                MarkdownTextView(
+                    text: Binding(
+                        get: { viewModel.bodyMarkdown },
+                        set: { newValue in
+                            viewModel.updateBodyMarkdown(newValue, environment: environment)
+                        }
+                    ),
+                    selectedRange: $viewModel.selectedBodyRange,
+                    placeholder: "Write your message…"
+                )
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -51,28 +40,82 @@ struct MarkdownEditorView: View {
 
 // MARK: - Fast Native UITextView Wrapper
 
+private final class PlaceholderTextView: UITextView {
+    let placeholderLabel: UILabel = {
+        let label = UILabel()
+        label.font = UIFont.preferredFont(forTextStyle: .body)
+        label.adjustsFontForContentSizeCategory = true
+        label.textColor = ThemePalette.UIKit.textTertiary
+        label.numberOfLines = 0
+        label.isUserInteractionEnabled = false
+        label.isAccessibilityElement = false
+        return label
+    }()
+
+    override var text: String! {
+        didSet {
+            updatePlaceholderVisibility()
+        }
+    }
+
+    override init(frame: CGRect, textContainer: NSTextContainer?) {
+        super.init(frame: frame, textContainer: textContainer)
+        addSubview(placeholderLabel)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func updatePlaceholderVisibility() {
+        placeholderLabel.isHidden = !(text?.isEmpty ?? true)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let inset = textContainerInset
+        let padding = textContainer.lineFragmentPadding
+        let originX = inset.left + padding
+        let originY = inset.top
+        let maxWidth = max(0, bounds.width - originX - inset.right - padding)
+        let fitted = placeholderLabel.sizeThatFits(
+            CGSize(width: maxWidth, height: .greatestFiniteMagnitude)
+        )
+        placeholderLabel.frame = CGRect(
+            x: originX,
+            y: originY,
+            width: maxWidth,
+            height: fitted.height
+        )
+    }
+}
+
 private struct MarkdownTextView: UIViewRepresentable {
     @Binding var text: String
     @Binding var selectedRange: NSRange
+    let placeholder: String
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
     }
 
-    func makeUIView(context: Context) -> UITextView {
-        let textView = UITextView()
+    func makeUIView(context: Context) -> PlaceholderTextView {
+        let textView = PlaceholderTextView()
         textView.delegate = context.coordinator
         textView.font = UIFont.preferredFont(forTextStyle: .body)
         textView.adjustsFontForContentSizeCategory = true
         textView.textColor = ThemePalette.UIKit.textPrimary
         textView.backgroundColor = ThemePalette.UIKit.backgroundPrimary
         textView.tintColor = ThemePalette.UIKit.accent
+        textView.textContainer.lineFragmentPadding = 0
         textView.textContainerInset = UIEdgeInsets(
             top: DesignMetrics.spacingMD,
-            left: DesignMetrics.spacingMD,
+            left: DesignMetrics.spacingLG,
             bottom: DesignMetrics.spacingXL,
-            right: DesignMetrics.spacingMD
+            right: DesignMetrics.spacingLG
         )
+        textView.placeholderLabel.text = placeholder
         textView.keyboardDismissMode = .interactive
         textView.alwaysBounceVertical = true
         textView.autocapitalizationType = .sentences
@@ -80,11 +123,16 @@ private struct MarkdownTextView: UIViewRepresentable {
         textView.accessibilityIdentifier = "compose.bodyEditor"
         textView.accessibilityLabel = "Message body"
         textView.text = text
+        textView.updatePlaceholderVisibility()
         return textView
     }
 
-    func updateUIView(_ uiView: UITextView, context: Context) {
+    func updateUIView(_ uiView: PlaceholderTextView, context: Context) {
         context.coordinator.parent = self
+        if uiView.placeholderLabel.text != placeholder {
+            uiView.placeholderLabel.text = placeholder
+            uiView.setNeedsLayout()
+        }
         if uiView.text != text {
             context.coordinator.isProgrammaticUpdate = true
             uiView.text = text
@@ -94,6 +142,7 @@ private struct MarkdownTextView: UIViewRepresentable {
             uiView.selectedRange = NSRange(location: clampedLoc, length: clampedLen)
             context.coordinator.isProgrammaticUpdate = false
         }
+        uiView.updatePlaceholderVisibility()
     }
 
     @MainActor
@@ -106,6 +155,9 @@ private struct MarkdownTextView: UIViewRepresentable {
         }
 
         func textViewDidChange(_ textView: UITextView) {
+            if let placeholderTextView = textView as? PlaceholderTextView {
+                placeholderTextView.updatePlaceholderVisibility()
+            }
             guard !isProgrammaticUpdate else { return }
             let updated = textView.text ?? ""
             if parent.text != updated {

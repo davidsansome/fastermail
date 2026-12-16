@@ -69,7 +69,7 @@ struct ThreadMessageRenderItem: Sendable, Equatable {
 struct ThreadDocumentRenderInput: Sendable, Equatable {
     let subject: String
     let labels: [ThreadHTMLBadge]
-    let unsubscribeBannerTitle: String?
+    var unsubscribeBannerTitle: String? = nil
     let isDarkMode: Bool
     let isCompactWidth: Bool
     let trackerBlockingEnabled: Bool
@@ -114,10 +114,12 @@ enum ThreadHTMLDocumentBuilder {
 
     static func render(_ input: ThreadDocumentRenderInput) -> RenderedThreadDocument {
         let actionNonce = generateActionNonce()
-        let allowRemoteProxy = input.imageProxyRewriter != nil
-            && input.messages.contains(where: { $0.loadRemoteImages })
+        let anyWantsRemoteImages = input.messages.contains(where: { $0.loadRemoteImages })
+        let allowRemoteProxy = input.imageProxyRewriter != nil && anyWantsRemoteImages
+        let allowDirectRemote = input.imageProxyRewriter == nil && anyWantsRemoteImages
         let sanitizer = HTMLSanitizer(
-            proxyBaseURL: allowRemoteProxy ? input.imageProxyRewriter?.proxyBaseURL : nil
+            proxyBaseURL: allowRemoteProxy ? input.imageProxyRewriter?.proxyBaseURL : nil,
+            allowDirectRemoteImages: allowDirectRemote
         )
         let cspMetaTag = sanitizer.cspMetaTag
 
@@ -160,9 +162,7 @@ enum ThreadHTMLDocumentBuilder {
 
         let headerHTML = renderThreadHeaderHTML(
             subject: input.subject,
-            labels: input.labels,
-            unsubscribeBannerTitle: input.unsubscribeBannerTitle,
-            actionNonce: actionNonce
+            labels: input.labels
         )
         let chromeCSS = buildThreadChromeCSS(isDarkMode: input.isDarkMode, isCompactWidth: input.isCompactWidth)
         let colorScheme = input.isDarkMode ? "dark" : "light"
@@ -324,8 +324,8 @@ enum ThreadHTMLDocumentBuilder {
         """
     }
 
-    /// Renders the inner HTML for `.fm-banners` (remote-images banner, tracker pill, force-light pill)
-    /// for both initial document builds and in-place `updateMessageBodyJS` refreshes.
+    /// Renders the inner HTML for `.fm-banners` (remote-images banner and force-light pill;
+    /// the tracker-blocked chip now lives inside the expandable Details drawer).
     static func renderBannersInnerHTML(
         emailId: String,
         actionNonce: String,
@@ -344,18 +344,24 @@ enum ThreadHTMLDocumentBuilder {
             </div>
             """)
         }
-        var pills: [String] = []
-        if meta.blockedTrackerCount > 0 {
-            let label = meta.blockedTrackerCount == 1 ? "1 tracker blocked" : "\(meta.blockedTrackerCount) trackers blocked"
-            pills.append("<a class=\"fm-status-pill\" href=\"\(actionScheme)://\(actionNonce)/show-trackers/\(encodedId)\">\(Self.shieldIconSVG)<span>\(escapeHTML(label))</span></a>")
-        }
         if isDarkMode && forceLightMode {
-            pills.append("<a class=\"fm-status-pill\" href=\"\(actionScheme)://\(actionNonce)/toggle-light-mode/\(encodedId)\">\(Self.sunIconSVG)<span>Light mode · Switch to dark</span></a>")
-        }
-        if !pills.isEmpty {
-            banners.append("<div class=\"fm-status-pills\">\(pills.joined(separator: ""))</div>")
+            let pill = "<a class=\"fm-status-pill\" href=\"\(actionScheme)://\(actionNonce)/toggle-light-mode/\(encodedId)\">\(Self.sunIconSVG)<span>Light mode · Switch to dark</span></a>"
+            banners.append("<div class=\"fm-status-pills\">\(pill)</div>")
         }
         return banners.joined(separator: "")
+    }
+
+    /// Renders the inner HTML for `.fm-detail-trackers` inside the expandable `Details` drawer
+    /// for both initial document builds and in-place `updateMessageBodyJS` hydrations.
+    static func renderTrackerChipInnerHTML(
+        emailId: String,
+        actionNonce: String,
+        blockedTrackerCount: Int
+    ) -> String {
+        guard blockedTrackerCount > 0 else { return "" }
+        let encodedId = encodeActionSegment(emailId)
+        let trackerLabel = blockedTrackerCount == 1 ? "1 tracker blocked" : "\(blockedTrackerCount) trackers blocked"
+        return "<a class=\"fm-status-pill\" href=\"\(actionScheme)://\(actionNonce)/show-trackers/\(encodedId)\">\(Self.shieldIconSVG)<span>\(escapeHTML(trackerLabel))</span></a>"
     }
 
     static func updateMessageBodyJS(
@@ -365,7 +371,8 @@ enum ThreadHTMLDocumentBuilder {
         hasQuotedText: Bool,
         showQuotedText: Bool,
         isForceLightCard: Bool,
-        bannersInnerHTML: String? = nil
+        bannersInnerHTML: String? = nil,
+        trackerChipInnerHTML: String? = nil
     ) -> String {
         let idLit = jsStringLiteral(emailId)
         let mainLit = jsStringLiteral(mainBodyShadowHTML)
@@ -382,6 +389,16 @@ enum ThreadHTMLDocumentBuilder {
             """
         } else {
             updateBannersSnippet = ""
+        }
+        let updateTrackersSnippet: String
+        if let trackerChipInnerHTML {
+            let trackersLit = jsStringLiteral(trackerChipInnerHTML)
+            updateTrackersSnippet = """
+            var trackersEl = el.querySelector('.fm-detail-trackers');
+            if (trackersEl) { trackersEl.innerHTML = \(trackersLit); }
+            """
+        } else {
+            updateTrackersSnippet = ""
         }
         return """
         (function() {
@@ -402,6 +419,7 @@ enum ThreadHTMLDocumentBuilder {
             qsr.innerHTML = \(quotedLit);
           }
           \(updateBannersSnippet)
+          \(updateTrackersSnippet)
           el.classList.toggle('has-quoted-text', \(hasQuoteFlag));
           el.classList.toggle('is-quoted-open', \(openQuoteFlag));
           var loader = el.querySelector('.fm-body-loading');
@@ -442,9 +460,7 @@ enum ThreadHTMLDocumentBuilder {
 
     private static func renderThreadHeaderHTML(
         subject: String,
-        labels: [ThreadHTMLBadge],
-        unsubscribeBannerTitle: String?,
-        actionNonce: String
+        labels: [ThreadHTMLBadge]
     ) -> String {
         let displaySubject = subject.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "(No subject)"
@@ -456,20 +472,10 @@ enum ThreadHTMLDocumentBuilder {
             }.joined(separator: "")
             labelsHTML = "<div class=\"fm-labels\">\(pills)</div>"
         }
-        var unsubHTML = ""
-        if let title = unsubscribeBannerTitle, !title.isEmpty {
-            unsubHTML = """
-            <div class="fm-unsub-banner">
-              <span class="fm-unsub-text">\(escapeHTML(title))</span>
-              <a class="fm-unsub-btn" href="\(actionScheme)://\(actionNonce)/unsubscribe">Unsubscribe</a>
-            </div>
-            """
-        }
         return """
         <header class="fm-thread-header">
           <h1 class="fm-subject">\(escapeHTML(displaySubject))</h1>
           \(labelsHTML)
-          \(unsubHTML)
         </header>
         """
     }
@@ -496,18 +502,16 @@ enum ThreadHTMLDocumentBuilder {
         let pinChip = item.isPinned ? "<span class=\"fm-pin-dot\" aria-label=\"Pinned\">\(Self.pinIconSVG)</span>" : ""
         let attIcon = item.attachments.isEmpty ? "" : "<span class=\"fm-att-dot\" aria-label=\"Has attachments\">\(Self.paperclipIconSVG)</span>"
 
-        // Collapsed single-line header row
+        // Collapsed single-line header row (full 36px avatar clipped at bottom beneath next row)
         let collapsedHeader = """
         <div class="fm-collapsed-header">
           <a class="fm-collapsed-link" href="\(actionScheme)://\(actionNonce)/toggle-message/\(encodedId)">
-            <span class="fm-avatar fm-avatar-sm" style="\(avatarStyle)">\(escapeHTML(item.senderInitials))</span>
-            <span class="fm-collapsed-main">
-              <span class="fm-collapsed-top">
-                <span class="fm-sender">\(escapeHTML(item.senderName))</span>
-                \(pinChip)\(attIcon)
-                <span class="fm-time">\(escapeHTML(item.compactTimestamp))</span>
-              </span>
+            <span class="fm-avatar fm-avatar-sm fm-collapsed-avatar" style="\(avatarStyle)">\(escapeHTML(item.senderInitials))</span>
+            <span class="fm-collapsed-line">
+              <span class="fm-sender">\(escapeHTML(item.senderName))</span>
               <span class="fm-snippet">\(escapeHTML(item.collapsedSnippet))</span>
+              \(pinChip)\(attIcon)
+              <span class="fm-time">\(escapeHTML(item.compactTimestamp))</span>
             </span>
           </a>
         </div>
@@ -530,6 +534,12 @@ enum ThreadHTMLDocumentBuilder {
             detailRows.append("<div class=\"fm-detail-row\"><span class=\"fm-detail-k\">Cc</span><span class=\"fm-detail-v\">\(escapeHTML(cc))</span></div>")
         }
         detailRows.append("<div class=\"fm-detail-row\"><span class=\"fm-detail-k\">Date</span><span class=\"fm-detail-v\">\(escapeHTML(item.fullDateDisplay))</span></div>")
+        let trackerChipInner = renderTrackerChipInnerHTML(
+            emailId: item.emailId,
+            actionNonce: actionNonce,
+            blockedTrackerCount: meta.blockedTrackerCount
+        )
+        detailRows.append("<div class=\"fm-detail-row fm-detail-trackers\">\(trackerChipInner)</div>")
 
         let expandedHeader = """
         <div class="fm-expanded-header">
@@ -647,33 +657,45 @@ enum ThreadHTMLDocumentBuilder {
     private static func buildThreadChromeCSS(isDarkMode: Bool, isCompactWidth: Bool) -> String {
         let bgPrimary = isDarkMode ? ThemePalette.Tokens.backgroundPrimary.dark.hexString : ThemePalette.Tokens.backgroundPrimary.light.hexString
         let bgSecondary = isDarkMode ? ThemePalette.Tokens.backgroundSecondary.dark.hexString : ThemePalette.Tokens.backgroundSecondary.light.hexString
-        let bgElevated = isDarkMode ? ThemePalette.Tokens.backgroundElevated.dark.hexString : ThemePalette.Tokens.backgroundElevated.light.hexString
+        let bgElevated = isDarkMode ? "#14171D" : ThemePalette.Tokens.backgroundElevated.light.hexString
         let textPrimary = isDarkMode ? ThemePalette.Tokens.textPrimary.dark.hexString : ThemePalette.Tokens.textPrimary.light.hexString
         let textSecondary = isDarkMode ? ThemePalette.Tokens.textSecondary.dark.hexString : ThemePalette.Tokens.textSecondary.light.hexString
         let textTertiary = isDarkMode ? ThemePalette.Tokens.textTertiary.dark.hexString : ThemePalette.Tokens.textTertiary.light.hexString
         let accent = isDarkMode ? ThemePalette.Tokens.accent.dark.hexString : ThemePalette.Tokens.accent.light.hexString
-        let borderSubtle = isDarkMode ? ThemePalette.Tokens.borderSubtle.dark.hexString : ThemePalette.Tokens.borderSubtle.light.hexString
-        let separator = isDarkMode ? ThemePalette.Tokens.separator.dark.hexString : ThemePalette.Tokens.separator.light.hexString
+        let borderSubtle = isDarkMode ? "rgba(255, 255, 255, 0.10)" : ThemePalette.Tokens.borderSubtle.light.hexString
+        let cardBorderWidth = isDarkMode ? "1px" : "0.5px"
+        let separator = isDarkMode ? "rgba(255, 255, 255, 0.09)" : ThemePalette.Tokens.separator.light.hexString
         let pinHighlight = isDarkMode ? ThemePalette.Tokens.pinHighlight.dark.hexString : ThemePalette.Tokens.pinHighlight.light.hexString
 
         let cardLayoutCSS = isCompactWidth
             ? """
-            .fm-messages { display: flex; flex-direction: column; gap: 8px; }
+            .fm-messages { display: flex; flex-direction: column; gap: 0; }
             .fm-msg {
               background: \(bgElevated);
-              border-top: 0.5px solid \(borderSubtle);
-              border-bottom: 0.5px solid \(borderSubtle);
-              border-radius: 0;
+              border-top: \(cardBorderWidth) solid \(borderSubtle);
+              border-top-left-radius: 10px;
+              border-top-right-radius: 10px;
               margin: 0;
+              overflow: hidden;
+            }
+            .fm-msg:last-child {
+              border-bottom: \(cardBorderWidth) solid \(borderSubtle);
             }
             """
             : """
-            .fm-messages { display: flex; flex-direction: column; gap: 12px; padding: 0 16px; }
+            .fm-messages { display: flex; flex-direction: column; gap: 0; padding: 0 16px; }
             .fm-msg {
               background: \(bgElevated);
-              border: 0.5px solid \(borderSubtle);
-              border-radius: 12px;
+              border: \(cardBorderWidth) solid \(borderSubtle);
+              border-bottom: none;
+              border-top-left-radius: 12px;
+              border-top-right-radius: 12px;
               overflow: hidden;
+            }
+            .fm-msg:last-child {
+              border-bottom: \(cardBorderWidth) solid \(borderSubtle);
+              border-bottom-left-radius: 12px;
+              border-bottom-right-radius: 12px;
             }
             """
 
@@ -731,18 +753,37 @@ enum ThreadHTMLDocumentBuilder {
           border-top-color: \(accent);
         }
 
-        /* Collapsed Header */
-        .fm-collapsed-header { display: block; }
+        /* Collapsed 1-Line Header (full 36px avatar clipped at bottom edge) */
+        .fm-collapsed-header { display: block; height: 42px; overflow: hidden; }
         .fm-msg.is-expanded .fm-collapsed-header { display: none; }
         .fm-collapsed-link {
           display: flex;
-          align-items: center;
+          align-items: flex-start;
           gap: 10px;
-          padding: 12px 16px;
-          min-height: 58px;
+          padding: 0 16px;
+          height: 42px;
+          overflow: hidden;
         }
-        .fm-collapsed-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-        .fm-collapsed-top { display: flex; align-items: center; gap: 6px; }
+        .fm-collapsed-avatar {
+          margin-top: 9px;
+        }
+        .fm-collapsed-line {
+          flex: 1;
+          min-width: 0;
+          height: 42px;
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          white-space: nowrap;
+        }
+        .fm-collapsed-line .fm-sender {
+          flex-shrink: 0;
+          max-width: 44%;
+        }
+        .fm-collapsed-line .fm-snippet {
+          flex: 1;
+          min-width: 0;
+        }
         .fm-sender {
           font-size: 15px;
           font-weight: 600;
@@ -759,8 +800,11 @@ enum ThreadHTMLDocumentBuilder {
           white-space: nowrap;
           flex-shrink: 0;
         }
+        .fm-collapsed-line .fm-time {
+          margin-left: 0;
+        }
         .fm-snippet {
-          font-size: 13px;
+          font-size: 14px;
           color: \(textSecondary);
           overflow: hidden;
           text-overflow: ellipsis;
@@ -865,6 +909,8 @@ enum ThreadHTMLDocumentBuilder {
           gap: 4px;
         }
         .fm-detail-row { display: flex; gap: 8px; }
+        .fm-detail-trackers { padding-top: 4px; }
+        .fm-detail-trackers:empty { display: none; padding: 0; }
         .fm-detail-k { color: \(textTertiary); min-width: 40px; flex-shrink: 0; }
         .fm-detail-v { color: \(textPrimary); word-break: break-word; }
 

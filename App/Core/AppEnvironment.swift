@@ -415,11 +415,14 @@ public final class AppEnvironment {
         let generation = contentRuleGeneration
         contentRuleTask?.cancel()
 
-        let proxyURL = settings.imageProxyEnabled ? settings.workerBaseURL : nil
-        let allowProxiedImages = settings.loadRemoteImagesAutomatically && settings.imageProxyEnabled
+        let hasProxyRewriter = ThreadProxyFactory.makeRewriter(environment: self) != nil
+        let proxyURL = hasProxyRewriter ? settings.workerBaseURL : nil
+        let allowProxiedImages = hasProxyRewriter
+        let allowDirectHTTPSImages = !hasProxyRewriter
         let builder = ContentRuleListBuilder(
             proxyBaseURL: proxyURL,
-            allowProxiedImages: allowProxiedImages
+            allowProxiedImages: allowProxiedImages,
+            allowDirectHTTPSImages: allowDirectHTTPSImages
         )
 
         let task = Task { @MainActor [weak self] in

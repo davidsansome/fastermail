@@ -1751,6 +1751,61 @@ struct PushAndNSETests {
         #expect(registerCount == 1)
     }
 
+    @Test("bootstrapPushOnAuthenticatedLaunch syncs denied state and always refreshes APNs token when authorized")
+    @MainActor
+    func bootstrapPushOnAuthenticatedLaunchBehavior() async throws {
+        let db = try AppGroupDatabase.openInMemory()
+        let keychain = InMemoryKeychain()
+        let cacheDir = FileManager.default.temporaryDirectory.appendingPathComponent("push-boot-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: cacheDir) }
+        let cache = try AttachmentDiskCache(rootDirectory: cacheDir, maxBytes: 10 * 1024 * 1024)
+        let suiteName = "push-boot-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        try keychain.setString("tok-boot", forKey: AppEnvironment.CredentialKey.apiToken)
+        try keychain.setString("acc-boot", forKey: AppEnvironment.CredentialKey.accountId)
+        try keychain.setString("http://127.0.0.1:1/.well-known/jmap", forKey: AppEnvironment.CredentialKey.sessionURL)
+
+        let settings = AppSettings(defaults: defaults)
+        var registerCount = 0
+        var simulatedStatus: UNAuthorizationStatus = .denied
+
+        let coordinator = PushAndBackgroundCoordinator(
+            registerForRemoteNotifications: { registerCount += 1 },
+            unregisterForRemoteNotifications: {},
+            authorizationStatusProvider: { _ in simulatedStatus }
+        )
+        let env = AppEnvironment(
+            database: db,
+            keychain: keychain,
+            attachmentCache: cache,
+            settings: settings,
+            router: AppRouter(),
+            pushCoordinator: coordinator
+        )
+        coordinator.configure(environment: env)
+        env.start()
+        #expect(env.isAuthenticated == true)
+        // Let the unstructured Task spawned by `env.start()` -> `registerBackgroundTasks()` settle while denied.
+        for _ in 0..<5 { await Task.yield() }
+
+        // Denied on launch -> syncs notificationsEnabled to false without registering for APNs
+        registerCount = 0
+        settings.notificationsEnabled = true
+        await coordinator.bootstrapPushOnAuthenticatedLaunch()
+        #expect(settings.notificationsEnabled == false)
+        #expect(registerCount == 0)
+
+        // Authorized on launch -> always calls registerForRemoteNotifications() to catch token rotation
+        registerCount = 0
+        simulatedStatus = .authorized
+        settings.notificationsEnabled = true
+        await coordinator.bootstrapPushOnAuthenticatedLaunch()
+        #expect(settings.notificationsEnabled == true)
+        #expect(registerCount == 1)
+    }
+
     @Test("AppearanceMode persists in AppSettings and maps to ColorScheme and UIUserInterfaceStyle")
     @MainActor
     func appearanceModePersistenceAndMapping() throws {

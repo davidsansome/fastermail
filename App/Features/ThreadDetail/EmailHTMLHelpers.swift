@@ -338,15 +338,16 @@ struct EmailRenderInput: Sendable, Equatable {
 }
 
 enum EmailBodyDocumentBuilder {
-    /// Builds a `DarkModeStyler` whose dark surfaces & ink colors match `ThemePalette.Tokens` exactly.
+    /// Builds a `DarkModeStyler` aligned with Fastermail's dark thread card surface (`#14171D`)
+    /// and `ThemePalette.Tokens` ink/accent colors.
     static var themeDarkModeStyler: DarkModeStyler {
         DarkModeStyler(
-            backgroundColor: ThemePalette.Tokens.backgroundElevated.dark.hexString,
-            surfaceColor: ThemePalette.Tokens.backgroundSecondary.dark.hexString,
+            backgroundColor: "#14171D",
+            surfaceColor: "#1C212A",
             textColor: ThemePalette.Tokens.textPrimary.dark.hexString,
             secondaryTextColor: ThemePalette.Tokens.textSecondary.dark.hexString,
             linkColor: ThemePalette.Tokens.accent.dark.hexString,
-            borderColor: ThemePalette.Tokens.borderSubtle.dark.hexString
+            borderColor: "rgba(255, 255, 255, 0.10)"
         )
     }
 
@@ -668,7 +669,11 @@ enum EmailBodyDocumentBuilder {
         options: HTMLRenderOptions
     ) -> RenderedEmailHTML {
         let allowRemoteProxy = options.loadRemoteImages && rewriter != nil
-        let sanitizer = HTMLSanitizer(proxyBaseURL: allowRemoteProxy ? rewriter?.proxyBaseURL : nil)
+        let allowDirectRemote = options.loadRemoteImages && rewriter == nil
+        let sanitizer = HTMLSanitizer(
+            proxyBaseURL: allowRemoteProxy ? rewriter?.proxyBaseURL : nil,
+            allowDirectRemoteImages: allowDirectRemote
+        )
         let sanitized = sanitizer.sanitize(rawHTML)
         let withCIDs = CIDURLUtility.rewriteCIDReferences(in: sanitized)
         let afterProxy: String

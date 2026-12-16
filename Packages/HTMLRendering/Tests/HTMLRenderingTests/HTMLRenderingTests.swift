@@ -997,6 +997,35 @@ struct DarkModeStylerTests {
         #expect(collapsed.collapsedHTML?.contains("Sounds good!") == true)
         #expect(collapsed.collapsedHTML?.contains("Prior message") == false)
     }
+
+    @Test("Allows safe direct HTTPS images in CSP and ContentRuleList when proxy is unavailable while still stripping trackers")
+    func allowsDirectHTTPSImagesWhenProxyUnavailable() {
+        let pipeline = HTMLRenderingPipeline(imageProxyRewriter: nil)
+        let html = """
+        <html><body>
+          <img src="https://cdn.example.com/assets/hero.jpg?t=12345" width="600" height="340" alt="Hero">
+          <img src="https://u1.ct.sendgrid.net/wf/open?upn=abc" width="1" height="1">
+        </body></html>
+        """
+
+        let withRemote = pipeline.render(html, options: HTMLRenderOptions(loadRemoteImages: true))
+        #expect(withRemote.contentSecurityPolicy.contains("img-src fastermail-cid: https: data:;"))
+        #expect(withRemote.html.contains("https://cdn.example.com/assets/hero.jpg?t=12345"))
+        #expect(!withRemote.html.contains("sendgrid.net"))
+        #expect(withRemote.blockedTrackerCount == 1)
+
+        let withoutRemote = pipeline.render(html, options: HTMLRenderOptions(loadRemoteImages: false))
+        #expect(withoutRemote.contentSecurityPolicy == "default-src 'none'; img-src fastermail-cid: data:; style-src 'unsafe-inline';")
+
+        let directRules = ContentRuleListBuilder(
+            proxyBaseURL: nil,
+            allowProxiedImages: false,
+            allowDirectHTTPSImages: true
+        ).buildRules()
+        #expect(directRules.contains {
+            $0.trigger.urlFilter == "^https://" && $0.trigger.resourceType == ["image"] && $0.action.type == "ignore-previous-rules"
+        })
+    }
 }
 
 // MARK: - 7. WebViewPool Tests

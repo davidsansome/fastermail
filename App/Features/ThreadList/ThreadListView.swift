@@ -534,6 +534,12 @@ public struct ThreadListView: View {
             .padding(.vertical, DesignMetrics.spacingXS)
             .background(ThemePalette.backgroundElevated)
         }
+        .background {
+            GeometryReader { proxy in
+                Color.clear
+                    .preference(key: ToastBottomBarHeightPreferenceKey.self, value: proxy.size.height)
+            }
+        }
         .accessibilityIdentifier("threadList.bulkToolbar")
     }
 

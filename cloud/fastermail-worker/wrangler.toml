@@ -11,7 +11,7 @@ APNS_TEAM_ID = "7B2GP77Y4A"
 APP_ATTEST_APP_ID = "7B2GP77Y4A.com.davidsansome.fastermail"
 APP_ATTEST_ROOT_CA_SPKI_BASE64 = "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAERTHhmLW07ATaFQIEVwTtT4dyctdhNbJhFs/Ii2FdCgAHGbpphY3+d8qjuDngIN3WVhQUBHAoMeQ/cLiP1sOUtgjqK9auYen1mMEvRq9Sk3Jm5X8U62H+xTD3FE9TgS41"
 WORKER_HOSTNAMES = "fastermail-worker.davidsansome.workers.dev"
-DEV_MODE = "false"
+DEV_MODE = "true"
 
 # Secrets (per-Worker, configured via `npx wrangler secret put <NAME>` or `.dev.vars` locally):
 # - FASTERMAIL_MASTER_SECRET: >= 32-byte high-entropy secret for stateless per-device HMAC key derivation

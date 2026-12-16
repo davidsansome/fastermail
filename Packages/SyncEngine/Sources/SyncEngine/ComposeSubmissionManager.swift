@@ -135,106 +135,24 @@ public actor ComposeSubmissionManager {
 
         let now = configuration.now()
 
-        // Ensure latest draft content is saved before sending (also cancels pending debounced auto-save).
-        let savedDraft = try await draftSync.saveLocalDraft(draft)
+        // Retire the draft FIRST and await any in-flight lazy remote sync BEFORE reading/saving
+        // `local_drafts`, so no debounced auto-save or 10s remote sync can start in the window
+        // between saving and submitting.
+        await draftSync.retireDraftAndAwaitInFlightSync(clientId: draft.clientId)
 
-        let recipients = Self.deduplicatedRecipients(
-            to: StorageJSON.parseAddresses(from: savedDraft.toJson),
-            cc: StorageJSON.parseAddresses(from: savedDraft.ccJson),
-            bcc: StorageJSON.parseAddresses(from: savedDraft.bccJson)
-        )
-        guard !recipients.isEmpty else {
-            throw SyncEngineError.missingRecipients
-        }
-
-        let (identity, draftsMbId, sentMbId, scheduledMbId, resolvedThreading) = try await database.reader.read {
-            db -> (IdentityRecord, String, String, String?, ComposeThreadingContext) in
-            guard let identity = try DraftSyncManager.resolveIdentity(
-                accountId: accountId,
-                preferredId: savedDraft.identityId,
-                in: db
-            ) else {
-                throw SyncEngineError.identityNotFound(savedDraft.identityId)
-            }
-            guard let draftsId = try MutationOutbox.mailboxId(
-                accountId: accountId,
-                role: StorageConstants.MailboxRole.drafts,
-                in: db
-            ) else {
-                throw SyncEngineError.mailboxNotFound(StorageConstants.MailboxRole.drafts)
-            }
-            guard let sentId = try MutationOutbox.mailboxId(
-                accountId: accountId,
-                role: StorageConstants.MailboxRole.sent,
-                in: db
-            ) else {
-                throw SyncEngineError.mailboxNotFound(StorageConstants.MailboxRole.sent)
-            }
-            let scheduledId = try MutationOutbox.mailboxId(
-                accountId: accountId,
-                role: StorageConstants.MailboxRole.scheduled,
-                in: db
-            )
-            let threadCtx = try threading ?? DraftSyncManager.resolveThreadingContext(
-                accountId: accountId,
-                inReplyToEmailId: savedDraft.inReplyToEmailId,
-                in: db
-            )
-            return (identity, draftsId, sentId, scheduledId, threadCtx)
-        }
-
-        // Strictly validate optional `fromEmailOverride` (or persisted `savedDraft.fromEmail`) against
-        // wildcard `*@domain` identities so spoofed senders or literal `*` local parts are rejected.
-        let candidateOverride = fromEmailOverride ?? savedDraft.fromEmail
+        var shouldUnretireOnEarlyError = true
+        let savedDraft: LocalDraftRecord
+        let recipients: [String]
+        let identity: IdentityRecord
+        let draftsMbId: String
+        let sentMbId: String
+        let scheduledMbId: String?
+        let resolvedThreading: ComposeThreadingContext
         let effectiveSenderEmail: String
-        if let rawOverride = candidateOverride?.trimmingCharacters(in: .whitespacesAndNewlines), !rawOverride.isEmpty {
-            effectiveSenderEmail = try Self.validateFromEmailOverride(rawOverride, against: identity.email)
-        } else {
-            if identity.email.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("*@") {
-                throw SyncEngineError.invalidOperation("Wildcard identity '\(identity.email)' requires a concrete sender address.")
-            }
-            effectiveSenderEmail = identity.email
-        }
-
-        let effectiveIdentity = IdentityRecord(
-            accountId: identity.accountId,
-            id: identity.id,
-            name: identity.name,
-            email: effectiveSenderEmail,
-            replyToJson: identity.replyToJson,
-            bccJson: identity.bccJson,
-            textSignature: identity.textSignature,
-            htmlSignature: identity.htmlSignature,
-            mayDelete: identity.mayDelete
-        )
-
-        let emailCreationId = MutationOutbox.makeClientId(prefix: "send")
-        let messageId = DraftSyncManager.generateMessageID(senderEmail: effectiveSenderEmail)
-
-        // Strip Bcc from message headers (`includeBccHeader: false`); Bcc recipients are delivered via `envelope.rcptTo`.
-        let emailCreate = await draftSync.buildEmailCreate(
-            from: savedDraft,
-            identity: effectiveIdentity,
-            mailboxId: draftsMbId,
-            includeBccHeader: false,
-            includeDraftKeyword: true,
-            messageId: messageId,
-            threading: resolvedThreading
-        )
-
-        // Compute session-clamped delayed send timing and envelope.
-        // Propagate `discoverSession()` failures when online (falling back to cached session if already discovered).
-        let cachedSession = await client.currentSession()
-        let maxDelayedSend: Int
-        if isOffline {
-            maxDelayedSend = cachedSession?.maxDelayedSend(for: accountId) ?? 0
-        } else if let cachedSession {
-            maxDelayedSend = cachedSession.maxDelayedSend(for: accountId)
-        } else {
-            let session = try await client.discoverSession()
-            maxDelayedSend = session.maxDelayedSend(for: accountId)
-        }
-
+        let effectiveIdentity: IdentityRecord
+        let emailCreationId: String
+        let messageId: String
+        let emailCreate: EmailCreate
         let submitMode: SubmitSendMode
         let envelope: Envelope
         let undoWindowExpiresAt: Date?
@@ -242,87 +160,194 @@ public actor ComposeSubmissionManager {
         let isScheduled: Bool
         var holdLocallyUntil: Date? = nil
 
-        switch mode {
-        case .immediate:
-            submitMode = .immediate
-            envelope = try Envelope.validated(
-                mailFrom: EnvelopeAddress(email: effectiveSenderEmail),
-                rcptTo: recipients.map { .rcptTo($0) }
-            )
-            undoWindowExpiresAt = nil
-            effectiveScheduledSendAt = nil
-            isScheduled = false
+        do {
+            // Atomically merge the authoritative DB `local_drafts.serverEmailId` and persist
+            // the latest draft snapshot (for offline/undo recovery) while retired.
+            savedDraft = try await persistDraftForSubmission(draft, now: now)
 
-        case .undoSend(let requestedHoldFor):
-            let desiredHoldFor = max(1, requestedHoldFor ?? configuration.defaultUndoSendDelaySeconds)
-            if !isOffline && maxDelayedSend == 0 {
-                // Server does not support FUTURERELEASE: hold locally in the outbox during the undo window
-                // so the user can still cancel locally, then send immediately when the window ends.
-                let uiWindowSeconds = max(1, desiredHoldFor - configuration.undoWindowBufferSeconds)
-                let deadline = now.addingTimeInterval(TimeInterval(uiWindowSeconds))
-                submitMode = .undoSend(
-                    undoDeadline: deadline,
-                    holdForBufferSeconds: 0
+            recipients = Self.deduplicatedRecipients(
+                to: StorageJSON.parseAddresses(from: savedDraft.toJson),
+                cc: StorageJSON.parseAddresses(from: savedDraft.ccJson),
+                bcc: StorageJSON.parseAddresses(from: savedDraft.bccJson)
+            )
+            guard !recipients.isEmpty else {
+                throw SyncEngineError.missingRecipients
+            }
+
+            (identity, draftsMbId, sentMbId, scheduledMbId, resolvedThreading) = try await database.reader.read {
+                db -> (IdentityRecord, String, String, String?, ComposeThreadingContext) in
+                guard let identity = try DraftSyncManager.resolveIdentity(
+                    accountId: accountId,
+                    preferredId: savedDraft.identityId,
+                    in: db
+                ) else {
+                    throw SyncEngineError.identityNotFound(savedDraft.identityId)
+                }
+                guard let draftsId = try MutationOutbox.mailboxId(
+                    accountId: accountId,
+                    role: StorageConstants.MailboxRole.drafts,
+                    in: db
+                ) else {
+                    throw SyncEngineError.mailboxNotFound(StorageConstants.MailboxRole.drafts)
+                }
+                guard let sentId = try MutationOutbox.mailboxId(
+                    accountId: accountId,
+                    role: StorageConstants.MailboxRole.sent,
+                    in: db
+                ) else {
+                    throw SyncEngineError.mailboxNotFound(StorageConstants.MailboxRole.sent)
+                }
+                let scheduledId = try MutationOutbox.mailboxId(
+                    accountId: accountId,
+                    role: StorageConstants.MailboxRole.scheduled,
+                    in: db
                 )
+                let threadCtx = try threading ?? DraftSyncManager.resolveThreadingContext(
+                    accountId: accountId,
+                    inReplyToEmailId: savedDraft.inReplyToEmailId,
+                    in: db
+                )
+                return (identity, draftsId, sentId, scheduledId, threadCtx)
+            }
+
+            // Strictly validate optional `fromEmailOverride` (or persisted `savedDraft.fromEmail`) against
+            // wildcard `*@domain` identities so spoofed senders or literal `*` local parts are rejected.
+            let candidateOverride = fromEmailOverride ?? savedDraft.fromEmail
+            if let rawOverride = candidateOverride?.trimmingCharacters(in: .whitespacesAndNewlines), !rawOverride.isEmpty {
+                effectiveSenderEmail = try Self.validateFromEmailOverride(rawOverride, against: identity.email)
+            } else {
+                if identity.email.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("*@") {
+                    throw SyncEngineError.invalidOperation("Wildcard identity '\(identity.email)' requires a concrete sender address.")
+                }
+                effectiveSenderEmail = identity.email
+            }
+
+            effectiveIdentity = IdentityRecord(
+                accountId: identity.accountId,
+                id: identity.id,
+                name: identity.name,
+                email: effectiveSenderEmail,
+                replyToJson: identity.replyToJson,
+                bccJson: identity.bccJson,
+                textSignature: identity.textSignature,
+                htmlSignature: identity.htmlSignature,
+                mayDelete: identity.mayDelete
+            )
+
+            emailCreationId = MutationOutbox.makeClientId(prefix: "send")
+            messageId = DraftSyncManager.generateMessageID(senderEmail: effectiveSenderEmail)
+
+            // Strip Bcc from message headers (`includeBccHeader: false`); Bcc recipients are delivered via `envelope.rcptTo`.
+            emailCreate = await draftSync.buildEmailCreate(
+                from: savedDraft,
+                identity: effectiveIdentity,
+                mailboxId: draftsMbId,
+                includeBccHeader: false,
+                includeDraftKeyword: true,
+                messageId: messageId,
+                threading: resolvedThreading
+            )
+
+            // Compute session-clamped delayed send timing and envelope.
+            // Propagate `discoverSession()` failures when online (falling back to cached session if already discovered).
+            let cachedSession = await client.currentSession()
+            let maxDelayedSend: Int
+            if isOffline {
+                maxDelayedSend = cachedSession?.maxDelayedSend(for: accountId) ?? 0
+            } else if let cachedSession {
+                maxDelayedSend = cachedSession.maxDelayedSend(for: accountId)
+            } else {
+                let session = try await client.discoverSession()
+                maxDelayedSend = session.maxDelayedSend(for: accountId)
+            }
+
+            switch mode {
+            case .immediate:
+                submitMode = .immediate
                 envelope = try Envelope.validated(
                     mailFrom: EnvelopeAddress(email: effectiveSenderEmail),
                     rcptTo: recipients.map { .rcptTo($0) }
                 )
-                undoWindowExpiresAt = deadline
+                undoWindowExpiresAt = nil
                 effectiveScheduledSendAt = nil
                 isScheduled = false
-                holdLocallyUntil = deadline
-            } else {
-                let clampedHoldFor = maxDelayedSend > 0 ? min(desiredHoldFor, maxDelayedSend) : desiredHoldFor
-                let uiWindowSeconds = max(0, clampedHoldFor - configuration.undoWindowBufferSeconds)
-                let deadline = now.addingTimeInterval(TimeInterval(uiWindowSeconds))
 
-                submitMode = .undoSend(
-                    undoDeadline: deadline,
-                    holdForBufferSeconds: configuration.undoWindowBufferSeconds
-                )
-                envelope = try Envelope.holdFor(
-                    seconds: clampedHoldFor,
+            case .undoSend(let requestedHoldFor):
+                let desiredHoldFor = max(1, requestedHoldFor ?? configuration.defaultUndoSendDelaySeconds)
+                if !isOffline && maxDelayedSend == 0 {
+                    // Server does not support FUTURERELEASE: hold locally in the outbox during the undo window
+                    // so the user can still cancel locally, then send immediately when the window ends.
+                    let uiWindowSeconds = max(1, desiredHoldFor - configuration.undoWindowBufferSeconds)
+                    let deadline = now.addingTimeInterval(TimeInterval(uiWindowSeconds))
+                    submitMode = .undoSend(
+                        undoDeadline: deadline,
+                        holdForBufferSeconds: 0
+                    )
+                    envelope = try Envelope.validated(
+                        mailFrom: EnvelopeAddress(email: effectiveSenderEmail),
+                        rcptTo: recipients.map { .rcptTo($0) }
+                    )
+                    undoWindowExpiresAt = deadline
+                    effectiveScheduledSendAt = nil
+                    isScheduled = false
+                    holdLocallyUntil = deadline
+                } else {
+                    let clampedHoldFor = maxDelayedSend > 0 ? min(desiredHoldFor, maxDelayedSend) : desiredHoldFor
+                    let uiWindowSeconds = max(0, clampedHoldFor - configuration.undoWindowBufferSeconds)
+                    let deadline = now.addingTimeInterval(TimeInterval(uiWindowSeconds))
+
+                    submitMode = .undoSend(
+                        undoDeadline: deadline,
+                        holdForBufferSeconds: configuration.undoWindowBufferSeconds
+                    )
+                    envelope = try Envelope.holdFor(
+                        seconds: clampedHoldFor,
+                        mailFrom: effectiveSenderEmail,
+                        rcptTo: recipients
+                    )
+                    undoWindowExpiresAt = deadline
+                    effectiveScheduledSendAt = nil
+                    isScheduled = false
+                }
+
+            case .scheduled(let requestedDate):
+                let effectiveDate: Date
+                if maxDelayedSend > 0 {
+                    let maxAllowed = now.addingTimeInterval(TimeInterval(maxDelayedSend))
+                    effectiveDate = min(requestedDate, maxAllowed)
+                } else if !isOffline {
+                    // Online and server reports maxDelayedSend == 0 -> delayed send unsupported.
+                    throw SyncEngineError.delayedSendNotSupported
+                } else {
+                    effectiveDate = requestedDate
+                }
+
+                submitMode = .scheduled(sendAt: effectiveDate)
+                envelope = try Envelope.holdUntil(
+                    date: effectiveDate,
                     mailFrom: effectiveSenderEmail,
                     rcptTo: recipients
                 )
-                undoWindowExpiresAt = deadline
-                effectiveScheduledSendAt = nil
-                isScheduled = false
+                undoWindowExpiresAt = effectiveDate
+                effectiveScheduledSendAt = effectiveDate
+                isScheduled = true
             }
 
-        case .scheduled(let requestedDate):
-            let effectiveDate: Date
-            if maxDelayedSend > 0 {
-                let maxAllowed = now.addingTimeInterval(TimeInterval(maxDelayedSend))
-                effectiveDate = min(requestedDate, maxAllowed)
-            } else if !isOffline {
-                // Online and server reports maxDelayedSend == 0 -> delayed send unsupported.
-                throw SyncEngineError.delayedSendNotSupported
-            } else {
-                effectiveDate = requestedDate
+            shouldUnretireOnEarlyError = false
+        } catch {
+            if shouldUnretireOnEarlyError {
+                await draftSync.unretireDraft(clientId: draft.clientId)
             }
-
-            submitMode = .scheduled(sendAt: effectiveDate)
-            envelope = try Envelope.holdUntil(
-                date: effectiveDate,
-                mailFrom: effectiveSenderEmail,
-                rcptTo: recipients
-            )
-            undoWindowExpiresAt = effectiveDate
-            effectiveScheduledSendAt = effectiveDate
-            isScheduled = true
+            throw error
         }
 
-        // Retire the draft BEFORE enqueueing or sending so no pending auto-save or 10s remote sync
-        // timer can resurrect the sent draft or create a duplicate server draft!
-        await draftSync.retireDraft(clientId: savedDraft.clientId)
+        let effectivePreviousDraftServerEmailId = savedDraft.serverEmailId
 
         var outboxPayload = SubmitEmailPayload(
             localDraftId: savedDraft.clientId,
             emailCreationId: emailCreationId,
             existingServerEmailId: nil,
-            previousDraftServerEmailId: savedDraft.serverEmailId,
+            previousDraftServerEmailId: effectivePreviousDraftServerEmailId,
             emailCreate: emailCreate,
             identityId: identity.id,
             identityEmail: effectiveSenderEmail,
@@ -371,7 +396,7 @@ public actor ComposeSubmissionManager {
             "accountId": .string(accountId),
             "create": .object([emailCreationId: emailCreateJSON]),
         ]
-        if let oldDraftId = savedDraft.serverEmailId {
+        if let oldDraftId = effectivePreviousDraftServerEmailId {
             emailSetArgs["destroy"] = .array([.string(oldDraftId)])
         }
         let emailCallId = builder.addRaw(method: "Email/set", arguments: emailSetArgs)
@@ -514,12 +539,40 @@ public actor ComposeSubmissionManager {
                         )
                         try localEmail.upsert(in: db, preserveFetchedBody: false, syncMailboxIndex: true)
 
-                        if let oldDraftId = savedDraft.serverEmailId, oldDraftId != createdEmail.id {
-                            _ = try EmailRecord.deleteEmails(accountId: accountId, ids: [oldDraftId], in: db)
+                        var localDraftIdsToDelete: [String] = []
+                        if let oldDraftId = effectivePreviousDraftServerEmailId, !oldDraftId.isEmpty, oldDraftId != createdEmail.id {
+                            localDraftIdsToDelete.append(oldDraftId)
+                        }
+                        if let callerDraftId = draft.serverEmailId,
+                           !callerDraftId.isEmpty,
+                           callerDraftId != createdEmail.id,
+                           !localDraftIdsToDelete.contains(callerDraftId) {
+                            localDraftIdsToDelete.append(callerDraftId)
+                        }
+                        var affectedThreadIds: Set<String> = [localEmail.threadId]
+                        if !localDraftIdsToDelete.isEmpty {
+                            let deletedThreadIds = try EmailRecord.deleteEmails(
+                                accountId: accountId,
+                                ids: localDraftIdsToDelete,
+                                in: db
+                            )
+                            affectedThreadIds.formUnion(deletedThreadIds)
                         }
                         try db.execute(
                             sql: "DELETE FROM local_drafts WHERE accountId = ? AND clientId = ?",
                             arguments: [accountId, savedDraft.clientId]
+                        )
+                        try db.execute(
+                            sql: """
+                                DELETE FROM pending_mutations
+                                WHERE accountId = ? AND mutationType = ? AND targetId = ? AND state = ?
+                            """,
+                            arguments: [
+                                accountId,
+                                MutationType.draftSync.rawValue,
+                                savedDraft.clientId,
+                                PendingMutationState.queued.rawValue,
+                            ]
                         )
                         try db.execute(
                             sql: """
@@ -536,7 +589,7 @@ public actor ComposeSubmissionManager {
                                 inFlightMutationId,
                             ]
                         )
-                        try projector.recompute(accountId: accountId, threadIds: [localEmail.threadId], in: db)
+                        try projector.recompute(accountId: accountId, threadIds: affectedThreadIds, in: db)
                     }
                 }
             } catch {
@@ -1019,6 +1072,31 @@ public actor ComposeSubmissionManager {
                     ]
                 )
             }
+        }
+    }
+
+    private func persistDraftForSubmission(
+        _ draft: LocalDraftRecord,
+        now: Date
+    ) async throws -> LocalDraftRecord {
+        var initial = draft
+        initial.accountId = accountId
+        initial.updatedAt = now.timeIntervalSince1970
+        let snapshot = initial
+
+        return try await database.writer.write { [accountId] db in
+            var record = snapshot
+            if let existingRow = try LocalDraftRecord.fetchOne(
+                db,
+                sql: "SELECT * FROM local_drafts WHERE accountId = ? AND clientId = ?",
+                arguments: [accountId, record.clientId]
+            ) {
+                if let dbServerId = existingRow.serverEmailId, !dbServerId.isEmpty {
+                    record.serverEmailId = dbServerId
+                }
+            }
+            try record.save(db)
+            return record
         }
     }
 

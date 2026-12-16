@@ -41,7 +41,8 @@ final class ThreadWebViewController {
         hasQuotedText: Bool,
         showQuotedText: Bool,
         isForceLightCard: Bool,
-        bannersInnerHTML: String? = nil
+        bannersInnerHTML: String? = nil,
+        trackerChipInnerHTML: String? = nil
     ) {
         let js = ThreadHTMLDocumentBuilder.updateMessageBodyJS(
             emailId: emailId,
@@ -50,7 +51,8 @@ final class ThreadWebViewController {
             hasQuotedText: hasQuotedText,
             showQuotedText: showQuotedText,
             isForceLightCard: isForceLightCard,
-            bannersInnerHTML: bannersInnerHTML
+            bannersInnerHTML: bannersInnerHTML,
+            trackerChipInnerHTML: trackerChipInnerHTML
         )
         coordinator?.evaluateAndSyncMenus(js, syncDelayMs: 120)
     }

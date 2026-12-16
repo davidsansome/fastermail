@@ -76,6 +76,13 @@ struct FastermailApp: App {
                     environment.start()
                 }
             }
+            .onChange(of: environment.isAuthenticated) { wasAuthenticated, isAuthenticated in
+                if !wasAuthenticated && isAuthenticated && environment.fatalStorageErrorMessage == nil {
+                    Task { @MainActor in
+                        await environment.pushCoordinator.bootstrapPushOnAuthenticatedLaunch()
+                    }
+                }
+            }
             .onChange(of: environment.settings.appearanceMode) { _, newMode in
                 Self.applyAppearanceModeToWindows(newMode)
             }

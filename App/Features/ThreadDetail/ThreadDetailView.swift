@@ -156,7 +156,6 @@ public struct ThreadDetailView: View {
         let subject: String
         let labelSignature: String
         let attachmentSignature: String
-        let unsubscribeBannerTitle: String?
         let isDarkMode: Bool
         let isCompactWidth: Bool
         let trackerBlockingEnabled: Bool
@@ -172,15 +171,6 @@ public struct ThreadDetailView: View {
             return match
         }
         return emails.last(where: { evaluateUnsubscribeDecision(for: $0) != .unavailable })
-    }
-
-    private var threadUnsubscribeBannerTitle: String? {
-        guard let candidate = emails.last(where: {
-            !unsubscribedEmailIds.contains($0.id) && evaluateUnsubscribeDecision(for: $0) != .unavailable
-        }) else {
-            return nil
-        }
-        return "From \(candidate.senderDisplayName)"
     }
 
     private var mergedInlineCIDParts: [EmailAttachmentValue] {
@@ -209,7 +199,6 @@ public struct ThreadDetailView: View {
             subject: threadSubject,
             labelSignature: labelSig,
             attachmentSignature: attSig,
-            unsubscribeBannerTitle: threadUnsubscribeBannerTitle,
             isDarkMode: colorScheme == .dark,
             isCompactWidth: isFullWidthCompact,
             trackerBlockingEnabled: environment.settings.trackerBlockingEnabled,
@@ -585,7 +574,6 @@ public struct ThreadDetailView: View {
         let input = ThreadDocumentRenderInput(
             subject: threadSubject,
             labels: badges,
-            unsubscribeBannerTitle: threadUnsubscribeBannerTitle,
             isDarkMode: isDark,
             isCompactWidth: isFullWidthCompact,
             trackerBlockingEnabled: environment.settings.trackerBlockingEnabled,
@@ -720,6 +708,7 @@ public struct ThreadDetailView: View {
                 }
                 self.inPlaceUpdateTasksByEmailId.removeValue(forKey: emailId)
                 var bannersInnerHTML: String? = nil
+                var trackerChipInnerHTML: String? = nil
                 if let existing = renderedDocument {
                     var updatedMeta = existing.messageMeta
                     updatedMeta[emailId] = result.meta
@@ -737,6 +726,11 @@ public struct ThreadDetailView: View {
                         isDarkMode: isDark,
                         forceLightMode: forceLightModeEmailIds.contains(emailId)
                     )
+                    trackerChipInnerHTML = ThreadHTMLDocumentBuilder.renderTrackerChipInnerHTML(
+                        emailId: emailId,
+                        actionNonce: existing.actionNonce,
+                        blockedTrackerCount: result.meta.blockedTrackerCount
+                    )
                 }
                 webViewController.updateMessageBody(
                     emailId: emailId,
@@ -745,7 +739,8 @@ public struct ThreadDetailView: View {
                     hasQuotedText: result.meta.hasQuotedText,
                     showQuotedText: showQuoted,
                     isForceLightCard: isForceLightCard,
-                    bannersInnerHTML: bannersInnerHTML
+                    bannersInnerHTML: bannersInnerHTML,
+                    trackerChipInnerHTML: trackerChipInnerHTML
                 )
             }
         }

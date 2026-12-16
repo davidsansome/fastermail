@@ -14,8 +14,13 @@ public struct HTMLSanitizer: Sendable, Equatable {
     /// (for example `"https://proxy.fastermail.app"` or `"http://127.0.0.1:8787"`).
     public let proxyOrigin: String?
 
+    /// When `true` and `proxyOrigin == nil`, permits direct `https:` image loads in CSP `img-src`
+    /// (after `TrackerStripper` has stripped known trackers and spy pixels) while keeping all other
+    /// resource types locked under `default-src 'none'`.
+    public let allowDirectRemoteImages: Bool
+
     /// Creates a sanitizer using an HTTPS proxy host (e.g. `"proxy.fastermail.app"`).
-    public init(proxyHost: String? = nil) {
+    public init(proxyHost: String? = nil, allowDirectRemoteImages: Bool = false) {
         if let host = proxyHost?.trimmingCharacters(in: .whitespacesAndNewlines), !host.isEmpty {
             if host.lowercased().hasPrefix("https://") || host.lowercased().hasPrefix("http://") {
                 self.proxyOrigin = Self.normalizeOrigin(from: host)
@@ -26,11 +31,12 @@ public struct HTMLSanitizer: Sendable, Equatable {
         } else {
             self.proxyOrigin = nil
         }
+        self.allowDirectRemoteImages = allowDirectRemoteImages
     }
 
     /// Creates a sanitizer using a full proxy base URL (supports both `https://` in production
     /// and `http://127.0.0.1:<port>` for local testing).
-    public init(proxyBaseURL: URL?) {
+    public init(proxyBaseURL: URL?, allowDirectRemoteImages: Bool = false) {
         if let url = proxyBaseURL, let scheme = url.scheme?.lowercased(), let host = url.host,
            (scheme == "https" || scheme == "http"), !host.isEmpty {
             if let port = url.port {
@@ -41,12 +47,15 @@ public struct HTMLSanitizer: Sendable, Equatable {
         } else {
             self.proxyOrigin = nil
         }
+        self.allowDirectRemoteImages = allowDirectRemoteImages
     }
 
     /// The exact Content-Security-Policy directive value emitted in `<head>`.
     public var contentSecurityPolicy: String {
         if let origin = proxyOrigin {
             return "default-src 'none'; img-src fastermail-cid: \(origin) data:; style-src 'unsafe-inline';"
+        } else if allowDirectRemoteImages {
+            return "default-src 'none'; img-src fastermail-cid: https: data:; style-src 'unsafe-inline';"
         } else {
             return "default-src 'none'; img-src fastermail-cid: data:; style-src 'unsafe-inline';"
         }

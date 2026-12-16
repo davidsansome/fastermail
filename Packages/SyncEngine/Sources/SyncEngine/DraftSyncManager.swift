@@ -64,6 +64,15 @@ public actor DraftSyncManager {
         dirtyDuringSync.remove(clientId)
     }
 
+    /// Retires a draft and awaits any currently in-flight remote sync for `clientId` so no
+    /// background `Email/set` can race with submission or leave an orphaned server draft.
+    public func retireDraftAndAwaitInFlightSync(clientId: String) async {
+        retireDraft(clientId: clientId)
+        if let activeSync = inFlightSyncTasks[clientId] {
+            _ = try? await activeSync.value
+        }
+    }
+
     /// Removes the retirement tombstone (used when a pre-send server rejection leaves the draft editable).
     func unretireDraft(clientId: String) {
         retiredDraftIds.remove(clientId)

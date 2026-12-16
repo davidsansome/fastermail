@@ -1,6 +1,7 @@
 import Foundation
 import JMAPClient
 import Observation
+import OSLog
 import Storage
 import SyncEngine
 @preconcurrency import UserNotifications
@@ -29,6 +30,7 @@ public final class PushAndBackgroundCoordinator {
     /// True while two-step push registration or renewal is actively in flight.
     public private(set) var isRegistering: Bool = false
 
+    private static let logger = Logger(subsystem: "com.davidsansome.fastermail", category: "Push")
     private static var didRegisterProcessBackgroundTasks = false
     private static weak var activeCoordinator: PushAndBackgroundCoordinator?
 
@@ -281,6 +283,8 @@ public final class PushAndBackgroundCoordinator {
             try? env.keychain.setString(normalized, forKey: PushKeychainKey.apnsDeviceToken)
         }
 
+        Self.logger.info("Received APNs device token (rotated: \(rotated), initial: \(needsInitialRegistration))")
+
         guard environment?.settings.notificationsEnabled ?? true else { return }
 
         Task { @MainActor [weak self] in
@@ -290,6 +294,7 @@ public final class PushAndBackgroundCoordinator {
 
     /// Called by `UIApplicationDelegate.application(_:didFailToRegisterForRemoteNotificationsWithError:)`.
     public func didFailToRegisterForRemoteNotifications(error: Error) {
+        Self.logger.error("Failed to register for remote notifications: \(error.localizedDescription, privacy: .public)")
         healthStatus.lastError = error.localizedDescription
         healthStatus.lastCheckedAt = Date()
         if healthStatus.state == .registering {
@@ -380,6 +385,15 @@ public final class PushAndBackgroundCoordinator {
         )
     }
 
+    /// Called when the user finishes signing in (`isAuthenticated` transitions to `true`) or on launch
+    /// to ensure notification permission, APNs device token delivery, and Worker/JMAP subscriptions are active.
+    public func bootstrapPushOnAuthenticatedLaunch(
+        on center: UNUserNotificationCenter = .current()
+    ) async {
+        await refreshAuthorizationStatus(on: center)
+        await checkAndRenewOnLaunchIfAuthenticated(on: center)
+    }
+
     /// Handles an interactive notification response (Archive, Mark Read, Delete, or tap-to-open).
     public func handleNotificationResponse(
         actionIdentifier: String,
@@ -456,7 +470,9 @@ public final class PushAndBackgroundCoordinator {
                 // Keep in-memory settings mirror synced with Keychain without persisting to UserDefaults.
                 env.settings.deviceProxyKey = result.deviceKey
                 healthStatus = result.healthStatus
+                Self.logger.info("Push registration succeeded (state: \(result.healthStatus.state.rawValue, privacy: .public), env: \(result.healthStatus.apnsEnvironment.rawValue, privacy: .public))")
             } catch {
+                Self.logger.error("Push registration failed: \(error.localizedDescription, privacy: .public)")
                 healthStatus.state = .failed
                 healthStatus.lastError = error.localizedDescription
                 healthStatus.lastCheckedAt = Date()
@@ -476,6 +492,7 @@ public final class PushAndBackgroundCoordinator {
                     _ = await refreshPushHealth()
                 }
             } catch {
+                Self.logger.error("Push renewal check failed: \(error.localizedDescription, privacy: .public)")
                 if surfaceErrors {
                     healthStatus.lastError = error.localizedDescription
                     healthStatus.lastCheckedAt = Date()
@@ -484,15 +501,49 @@ public final class PushAndBackgroundCoordinator {
         }
     }
 
-    private func checkAndRenewOnLaunchIfAuthenticated() async {
-        if let env = environment,
-           env.isAuthenticated,
-           env.settings.notificationsEnabled,
-           (authorizationStatus == .authorized || authorizationStatus == .provisional || authorizationStatus == .ephemeral),
-           (deviceTokenHex?.isEmpty ?? true)
+    private func shouldAutoPromptForNotifications(in env: AppEnvironment) -> Bool {
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+            return false
+        }
+        #if DEBUG
+        if let url = env.launchConfiguration.jmapSessionURL,
+           let host = url.host?.lowercased(),
+           host == "127.0.0.1" || host == "localhost" || host == "::1"
         {
+            return false
+        }
+        #endif
+        return true
+    }
+
+    private func checkAndRenewOnLaunchIfAuthenticated(
+        on center: UNUserNotificationCenter = .current()
+    ) async {
+        guard let env = environment,
+              env.isAuthenticated,
+              env.settings.notificationsEnabled
+        else {
+            return
+        }
+
+        switch authorizationStatus {
+        case .notDetermined:
+            if shouldAutoPromptForNotifications(in: env) {
+                Self.logger.info("Notification permission undetermined on authenticated launch; requesting authorization")
+                _ = await enablePushNotifications(on: center)
+            }
+            return
+        case .denied:
+            Self.logger.info("Notification permission denied in iOS Settings; syncing toggle off")
+            revertNotificationsEnabledAfterDenial()
+            return
+        case .authorized, .provisional, .ephemeral:
+            // Always call registerForRemoteNotifications() on launch so iOS delivers any rotated APNs token.
+            registerForRemoteNotificationsHandler()
+        @unknown default:
             registerForRemoteNotificationsHandler()
         }
+
         await runGatedPushAction(.renew(refreshHealthOnSuccess: true, surfaceErrors: true))
     }
 

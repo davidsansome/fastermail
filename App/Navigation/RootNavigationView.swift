@@ -16,8 +16,14 @@ public struct RootNavigationView: View {
 
     @State private var drawerDragOffset: CGFloat = 0
     @State private var isDraggingDrawer: Bool = false
+    @State private var reportedBottomBarHeight: CGFloat = 0
+    @State private var isDetailToolbarActive: Bool = false
+    @State private var detailPopClearanceBannerID: UUID?
 
     private static let drawerAnimation: Animation = .spring(response: 0.32, dampingFraction: 0.88)
+    /// Fallback height matching `ThreadDetailView.bottomActionToolbar` and `SidebarView.bottomQuickBar`
+    /// (`1pt` hairline + `4pt` top + `44pt` buttons + `4pt` bottom + Dynamic Type headroom).
+    private static let standardBottomToolbarHeight: CGFloat = 58
 
     public init() {}
 
@@ -26,6 +32,21 @@ public struct RootNavigationView: View {
             || router.presentedAttachment != nil
             || router.isSearchPresented
             || router.isSettingsPresented
+    }
+
+    private var effectiveToastBottomPadding: CGFloat {
+        var bottomBarHeight = reportedBottomBarHeight
+        if router.selectedThreadID != nil
+            || isDetailToolbarActive
+            || (horizontalSizeClass == .compact && router.isSidebarDrawerOpen)
+            || (detailPopClearanceBannerID != nil && detailPopClearanceBannerID == router.activeUndoBanner?.id)
+        {
+            bottomBarHeight = max(bottomBarHeight, Self.standardBottomToolbarHeight)
+        }
+        if bottomBarHeight > 0 {
+            return bottomBarHeight + DesignMetrics.spacingMD
+        }
+        return DesignMetrics.spacingLG
     }
 
     private var syncErrorMessage: String? {
@@ -74,12 +95,31 @@ public struct RootNavigationView: View {
                 router.closeSidebarDrawer()
             }
         }
-        .onChange(of: router.selectedThreadID) { _, newThreadID in
+        .onChange(of: router.selectedThreadID) { oldThreadID, newThreadID in
             if horizontalSizeClass == .compact && newThreadID != nil && router.isSidebarDrawerOpen {
                 drawerDragOffset = 0
                 isDraggingDrawer = false
                 router.closeSidebarDrawer()
             }
+            if newThreadID != nil {
+                isDetailToolbarActive = true
+                detailPopClearanceBannerID = nil
+            } else {
+                if oldThreadID != nil, let bannerID = router.activeUndoBanner?.id {
+                    detailPopClearanceBannerID = bannerID
+                }
+                isDetailToolbarActive = false
+            }
+        }
+        .onChange(of: router.activeUndoBanner?.id) { _, newBannerID in
+            if newBannerID == nil || newBannerID != detailPopClearanceBannerID {
+                if router.selectedThreadID == nil {
+                    detailPopClearanceBannerID = nil
+                }
+            }
+        }
+        .onPreferenceChange(ToastBottomBarHeightPreferenceKey.self) { height in
+            reportedBottomBarHeight = height
         }
         .sheet(item: $bindableRouter.composeContext) { context in
             ComposeSheetView(context: context)
@@ -112,7 +152,7 @@ public struct RootNavigationView: View {
                     }
                 )
                 .padding(.horizontal, DesignMetrics.spacingLG)
-                .padding(.bottom, DesignMetrics.spacingLG)
+                .padding(.bottom, effectiveToastBottomPadding)
                 .frame(maxWidth: 480)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
@@ -120,6 +160,7 @@ public struct RootNavigationView: View {
         .animation(.easeInOut(duration: 0.2), value: environment.isOffline)
         .animation(.easeInOut(duration: 0.2), value: syncErrorMessage)
         .animation(.spring(response: 0.3, dampingFraction: 0.85), value: router.activeUndoBanner?.id)
+        .animation(.easeInOut(duration: 0.2), value: effectiveToastBottomPadding)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("rootNavigation")
     }
@@ -458,5 +499,15 @@ public struct RootNavigationView: View {
             )
             _ = try? await engine.flushOutbox()
         }
+    }
+}
+
+/// Reports the rendered height of a visible bottom action bar (e.g., `ThreadListView.bulkActionToolbar`)
+/// so `RootNavigationView`'s floating `UndoToastView` always clears it cleanly.
+struct ToastBottomBarHeightPreferenceKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
     }
 }

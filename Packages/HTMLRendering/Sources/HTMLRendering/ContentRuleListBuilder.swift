@@ -23,12 +23,16 @@ public struct ContentRuleListBuilder: Sendable, Equatable {
     public let proxyPathPrefix: String?
     /// Whether proxied remote images are allowed (set to `false` when remote image loading is disabled).
     public let allowProxiedImages: Bool
+    /// When `true` and no proxy host rule is emitted, permits direct `https://` image loads (`resourceType: ["image"]`)
+    /// so remote images still load when the optional image proxy has not been configured/registered yet.
+    public let allowDirectHTTPSImages: Bool
 
     /// Creates a rule builder allowing `fastermail-cid:` and optionally an HTTPS proxy host.
     public init(
         proxyHost: String? = nil,
         proxyPathPrefix: String? = "/img",
-        allowProxiedImages: Bool = true
+        allowProxiedImages: Bool = true,
+        allowDirectHTTPSImages: Bool = false
     ) {
         if let raw = proxyHost?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
             if raw.lowercased().hasPrefix("http://") || raw.lowercased().hasPrefix("https://"),
@@ -51,6 +55,7 @@ public struct ContentRuleListBuilder: Sendable, Equatable {
         }
         self.proxyPathPrefix = proxyPathPrefix
         self.allowProxiedImages = allowProxiedImages
+        self.allowDirectHTTPSImages = allowDirectHTTPSImages
     }
 
     /// Creates a rule builder from a full proxy base URL (supports both production `https://`
@@ -58,7 +63,8 @@ public struct ContentRuleListBuilder: Sendable, Equatable {
     public init(
         proxyBaseURL: URL?,
         proxyPathPrefix: String? = "/img",
-        allowProxiedImages: Bool = true
+        allowProxiedImages: Bool = true,
+        allowDirectHTTPSImages: Bool = false
     ) {
         if let url = proxyBaseURL,
            let scheme = url.scheme?.lowercased(),
@@ -82,6 +88,7 @@ public struct ContentRuleListBuilder: Sendable, Equatable {
             self.proxyPathPrefix = proxyPathPrefix
         }
         self.allowProxiedImages = allowProxiedImages
+        self.allowDirectHTTPSImages = allowDirectHTTPSImages
     }
 
     /// Structured representation of a single WebKit content-blocking rule.
@@ -164,7 +171,8 @@ public struct ContentRuleListBuilder: Sendable, Equatable {
             )
         }
 
-        // 5. Allow image loads from the configured Fastermail proxy host only.
+        // 5. Allow image loads from the configured Fastermail proxy host, or direct HTTPS images
+        //    when remote images are enabled without an active proxy key.
         if allowProxiedImages, let scheme = proxyScheme, let host = proxyHost, !host.isEmpty {
             let escapedHost = Self.escapeRegexLiteral(host)
             let portPattern = proxyPort.map { ":\($0)" } ?? ""
@@ -179,6 +187,13 @@ public struct ContentRuleListBuilder: Sendable, Equatable {
             rules.append(
                 Rule(
                     trigger: .init(urlFilter: filter, resourceType: ["image"]),
+                    action: .init(type: "ignore-previous-rules")
+                )
+            )
+        } else if allowDirectHTTPSImages {
+            rules.append(
+                Rule(
+                    trigger: .init(urlFilter: "^https://", resourceType: ["image"]),
                     action: .init(type: "ignore-previous-rules")
                 )
             )
@@ -208,6 +223,8 @@ public struct ContentRuleListBuilder: Sendable, Equatable {
         if allowProxiedImages, let scheme = proxyScheme, let host = proxyHost {
             let portPart = proxyPort.map { "-\($0)" } ?? ""
             originPart = "\(scheme)-\(host)\(portPart)"
+        } else if allowDirectHTTPSImages {
+            originPart = "direct-https-images"
         } else {
             originPart = "no-remote-images"
         }

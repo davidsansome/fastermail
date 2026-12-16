@@ -1679,8 +1679,7 @@ final class ComposeViewModel {
         // Retire any pending draft auto-save/remote-sync timers BEFORE submitting so no stale
         // draft copy can be written or uploaded after Send.
         let sendTask = Task<SendSubmissionResult, Error> {
-            await engine.draftSync.retireDraft(clientId: draftSnapshot.clientId)
-            return try await engine.submissionManager.send(
+            try await engine.submissionManager.send(
                 draft: draftSnapshot,
                 mode: .undoSend(holdForSeconds: delay),
                 fromEmailOverride: fromOverride.isEmpty ? nil : fromOverride,
@@ -1777,8 +1776,7 @@ final class ComposeViewModel {
         let formattedWhen = formatter.string(from: date)
 
         let sendTask = Task<SendSubmissionResult, Error> {
-            await engine.draftSync.retireDraft(clientId: capturedDraft.clientId)
-            return try await engine.submissionManager.send(
+            try await engine.submissionManager.send(
                 draft: capturedDraft,
                 mode: .scheduled(sendAt: date),
                 fromEmailOverride: fromOverride.isEmpty ? nil : fromOverride,
