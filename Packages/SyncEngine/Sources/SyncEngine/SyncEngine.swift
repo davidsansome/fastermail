@@ -1,7 +1,69 @@
 import Foundation
 import HTMLRendering
 import JMAPClient
+#if canImport(Network)
+import Network
+#endif
 import Storage
+import Synchronization
+
+/// Snapshot of system power & network constraints governing background prefetching.
+struct PrefetchEnvironmentSnapshot: Sendable, Equatable {
+    let isLowPowerMode: Bool
+    let isConstrained: Bool
+    let isExpensive: Bool
+
+    var shouldSkipPrefetch: Bool {
+        isLowPowerMode || isConstrained
+    }
+
+    var defaultMaxAttachmentBytes: Int {
+        isExpensive ? (1 * 1024 * 1024) : (5 * 1024 * 1024)
+    }
+}
+
+/// Lightweight thread-safe `NWPathMonitor` wrapper tracking Low Data Mode (`isConstrained`)
+/// and cellular/metered paths (`isExpensive`) for adaptive prefetching.
+private final class NetworkPathStateMonitor: Sendable {
+    private struct State: Sendable {
+        var isConstrained: Bool = false
+        var isExpensive: Bool = false
+    }
+
+    private let state = Mutex(State())
+    #if canImport(Network)
+    private let monitor: NWPathMonitor
+    #endif
+
+    init() {
+        #if canImport(Network)
+        let monitor = NWPathMonitor()
+        self.monitor = monitor
+        monitor.pathUpdateHandler = { [weak self] path in
+            self?.state.withLock { s in
+                s.isConstrained = path.isConstrained
+                s.isExpensive = path.isExpensive
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "com.davidsansome.fastermail.sync-prefetch-path", qos: .utility))
+        #endif
+    }
+
+    deinit {
+        #if canImport(Network)
+        monitor.cancel()
+        #endif
+    }
+
+    func currentSnapshot() -> PrefetchEnvironmentSnapshot {
+        let net = state.withLock { $0 }
+        return PrefetchEnvironmentSnapshot(
+            isLowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
+            isConstrained: net.isConstrained,
+            isExpensive: net.isExpensive
+        )
+    }
+}
 
 /// Single serialized coordinator for Fastermail's offline-first sync engine.
 ///
@@ -31,9 +93,26 @@ public actor SyncEngine {
 
     private let ftsIndexer = FTS5Indexer()
     private let dkimValidator = DKIMUnsubscribeValidator()
+    private let networkMonitor = NetworkPathStateMonitor()
+    private struct InFlightBodyFetch: Hashable, Sendable {
+        let token: UUID
+        let isUncapped: Bool
+        let task: Task<Set<String>, Error>
+    }
+
+    private struct InFlightAttachmentDownload: Sendable {
+        let token: UUID
+        let task: Task<URL, Error>
+    }
+
     private var sseTask: Task<Void, Never>?
     private var activeSyncTask: Task<DeltaSyncResult, Error>?
     private var pendingSyncRequested = false
+    private var inFlightBodyFetches: [String: InFlightBodyFetch] = [:]
+    private var inFlightAttachmentDownloads: [String: InFlightAttachmentDownload] = [:]
+    private var activeInboxPrefetch: (token: UUID, task: Task<Void, Never>)?
+    private var scheduledInboxPrefetchTask: Task<Void, Never>?
+    private var prefetchEnvironmentOverride: PrefetchEnvironmentSnapshot?
 
     public init(
         accountId: String,
@@ -89,6 +168,12 @@ public actor SyncEngine {
         self.searchCoordinator = searchCoordinator
     }
 
+    deinit {
+        sseTask?.cancel()
+        scheduledInboxPrefetchTask?.cancel()
+        activeInboxPrefetch?.task.cancel()
+    }
+
     // MARK: - Bootstrap & Sync
 
     /// Bootstraps the account on startup:
@@ -118,6 +203,7 @@ public actor SyncEngine {
                 }
                 _ = try await outbox.flush()
                 status = sseTask != nil ? .listening : .idle
+                scheduleBackgroundInboxPrefetch()
                 return result
             } catch {
                 status = .failed(error.localizedDescription)
@@ -185,6 +271,9 @@ public actor SyncEngine {
             } while pendingSyncRequested
 
             status = sseTask != nil ? .listening : .idle
+            if combinedResult.emailsCreatedOrUpdated > 0 {
+                scheduleBackgroundInboxPrefetch()
+            }
             return combinedResult
         } catch {
             status = .failed(error.localizedDescription)
@@ -227,10 +316,14 @@ public actor SyncEngine {
         }
     }
 
-    /// Stops the live SSE listener cleanly.
+    /// Stops the live SSE listener and any background Inbox prefetch tasks cleanly.
     public func stopListening() {
         sseTask?.cancel()
         sseTask = nil
+        scheduledInboxPrefetchTask?.cancel()
+        scheduledInboxPrefetchTask = nil
+        activeInboxPrefetch?.task.cancel()
+        activeInboxPrefetch = nil
         if status == .listening {
             status = .idle
         }
@@ -274,38 +367,368 @@ public actor SyncEngine {
     }
 
     /// Fetches the full body (`textBody`, `htmlBody`, `attachments`, `inlineParts`) for `emailId`
-    /// on demand, persists it to SQLite (`bodyFetched = true`, `needsFtsIndex = true`), and returns it.
+    /// on demand (uncapped), persists it to SQLite (`bodyFetched = true`, `needsFtsIndex = true`),
+    /// and returns it. Delegates to `fetchEmailBodies(emailIds:maxBodyValueBytes: nil)` so
+    /// concurrent foreground taps share one request, and throws `SyncEngineError.emailNotFound`
+    /// if the server reports `notFound`.
     @discardableResult
     public func fetchEmailBody(emailId: String) async throws -> EmailRecord {
-        let response = try await client.getEmails(
-            accountId: accountId,
-            ids: [emailId],
-            properties: SyncEmailProperties.fullBody,
-            fetchTextBodyValues: true,
-            fetchHTMLBodyValues: true
-        )
-        guard let email = response.list.first else {
+        let notFoundIds = try await fetchEmailBodiesInternal(emailIds: [emailId], maxBodyValueBytes: nil)
+        if notFoundIds.contains(emailId) {
             throw SyncEngineError.emailNotFound(emailId)
         }
+        guard let record = try await database.reader.read({ db in
+            try EmailRecord.fetchOne(accountId: accountId, id: emailId, in: db)
+        }) else {
+            throw SyncEngineError.emailNotFound(emailId)
+        }
+        return record
+    }
 
-        let record = SyncRecordMapper.emailRecord(
-            from: email,
-            accountId: accountId,
-            bodyFetched: true,
-            validator: dkimValidator
-        )
+    /// Fetches full bodies (`textBody`, `htmlBody`, `attachments`, `inlineParts`) for `emailIds`
+    /// in batched chunks of up to 20 (`Email/get`), deduplicating against any in-flight fetches for
+    /// the same `emailId`.
+    ///
+    /// Pass `maxBodyValueBytes: nil` (the default) for foreground loads so large emails are fetched
+    /// completely. Background prefetches pass an explicit cap (e.g. `512_000` / `128_000`) — any
+    /// email whose returned `bodyValues` report `isTruncated == true` is NOT marked `bodyFetched = true`
+    /// so opening it later always fetches the complete uncapped body.
+    public func fetchEmailBodies(
+        emailIds: [String],
+        maxBodyValueBytes: Int? = nil
+    ) async throws {
+        _ = try await fetchEmailBodiesInternal(emailIds: emailIds, maxBodyValueBytes: maxBodyValueBytes)
+    }
 
-        try await database.writer.write { db in
-            try record.upsert(in: db, preserveFetchedBody: false, syncMailboxIndex: true, forceReindex: true)
-            let rebasedThreads = try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db)
-            var affected = rebasedThreads
-            affected.insert(record.threadId)
-            try ThreadSummaryProjector().recompute(accountId: accountId, threadIds: affected, in: db)
+    @discardableResult
+    private func fetchEmailBodiesInternal(
+        emailIds: [String],
+        maxBodyValueBytes: Int?
+    ) async throws -> Set<String> {
+        // Deduplicate preserving order and dropping empty IDs.
+        var seen = Set<String>()
+        var uniqueIds: [String] = []
+        uniqueIds.reserveCapacity(emailIds.count)
+        for id in emailIds where !id.isEmpty {
+            if seen.insert(id).inserted {
+                uniqueIds.append(id)
+            }
+        }
+        guard !uniqueIds.isEmpty else { return [] }
+        let immutableIds = uniqueIds
+
+        // Filter out emails already cached with `bodyFetched == 1` in local SQLite.
+        let uncachedIds = try await database.reader.read { db -> [String] in
+            let placeholders = Array(repeating: "?", count: immutableIds.count).joined(separator: ",")
+            var arguments: [DatabaseValueConvertible] = [accountId]
+            arguments.append(contentsOf: immutableIds)
+            let alreadyFetched = Set(
+                try String.fetchAll(
+                    db,
+                    sql: """
+                        SELECT id FROM emails
+                        WHERE accountId = ? AND bodyFetched = 1 AND id IN (\(placeholders))
+                    """,
+                    arguments: StatementArguments(arguments)
+                )
+            )
+            return immutableIds.filter { !alreadyFetched.contains($0) }
+        }
+        guard !uncachedIds.isEmpty else { return [] }
+
+        // Read `maxObjectsInGet` BEFORE inspecting/mutating `inFlightBodyFetches` so there is
+        // zero actor suspension point between check and insert.
+        let maxInGet = await client.currentSession()?.maxObjectsInGet ?? 20
+        let chunkSize = min(20, max(1, maxInGet))
+        let isUncappedRequest = (maxBodyValueBytes == nil)
+
+        // Separate IDs already being fetched from brand-new IDs to batch into chunks.
+        // Note: an uncapped foreground request joins an existing in-flight task only if that
+        // task is also uncapped, so foreground opens never get stuck behind a truncated prefetch.
+        var tasksToAwait: [Task<Set<String>, Error>] = []
+        var seenTokens = Set<UUID>()
+        var idsToFetchNow: [String] = []
+
+        for id in uncachedIds {
+            if let existing = inFlightBodyFetches[id],
+               existing.isUncapped || !isUncappedRequest
+            {
+                if seenTokens.insert(existing.token).inserted {
+                    tasksToAwait.append(existing.task)
+                }
+            } else {
+                idsToFetchNow.append(id)
+            }
         }
 
-        return try await database.reader.read { db in
-            try EmailRecord.fetchOne(accountId: accountId, id: emailId, in: db) ?? record
+        if !idsToFetchNow.isEmpty {
+            var chunkStart = 0
+            while chunkStart < idsToFetchNow.count {
+                let chunkEnd = min(chunkStart + chunkSize, idsToFetchNow.count)
+                let chunk = Array(idsToFetchNow[chunkStart..<chunkEnd])
+                chunkStart = chunkEnd
+                let fetchToken = UUID()
+
+                let chunkTask = Task<Set<String>, Error> { [weak self, client, database, accountId, dkimValidator] in
+                    do {
+                        let response = try await client.getEmails(
+                            accountId: accountId,
+                            ids: chunk,
+                            properties: SyncEmailProperties.fullBody,
+                            fetchTextBodyValues: true,
+                            fetchHTMLBodyValues: true,
+                            maxBodyValueBytes: maxBodyValueBytes
+                        )
+                        let notFound = Set(response.notFound)
+
+                        if !response.list.isEmpty {
+                            var completeRecords: [EmailRecord] = []
+                            var truncatedRecords: [EmailRecord] = []
+
+                            for email in response.list {
+                                let isTruncated = email.bodyValues?.values.contains(where: { $0.isTruncated == true }) == true
+                                if isTruncated {
+                                    // Never permanently persist truncated HTML/text as `bodyFetched = true`:
+                                    // keep `bodyFetched = false` so opening the message fetches the full body.
+                                    var record = SyncRecordMapper.emailRecord(
+                                        from: email,
+                                        accountId: accountId,
+                                        bodyFetched: false,
+                                        validator: dkimValidator
+                                    )
+                                    record.bodyFetched = false
+                                    record.plainTextExtracted = nil
+                                    record.textBody = nil
+                                    record.htmlBody = nil
+                                    truncatedRecords.append(record)
+                                } else {
+                                    let record = SyncRecordMapper.emailRecord(
+                                        from: email,
+                                        accountId: accountId,
+                                        bodyFetched: true,
+                                        validator: dkimValidator
+                                    )
+                                    completeRecords.append(record)
+                                }
+                            }
+
+                            let immutableComplete = completeRecords
+                            let immutableTruncated = truncatedRecords
+                            try await database.writer.write { db in
+                                var affectedThreads = Set<String>()
+                                for record in immutableComplete {
+                                    try record.upsert(
+                                        in: db,
+                                        preserveFetchedBody: false,
+                                        syncMailboxIndex: true,
+                                        forceReindex: true
+                                    )
+                                    affectedThreads.insert(record.threadId)
+                                }
+                                for record in immutableTruncated {
+                                    try record.upsert(
+                                        in: db,
+                                        preserveFetchedBody: true,
+                                        syncMailboxIndex: true,
+                                        forceReindex: false
+                                    )
+                                    affectedThreads.insert(record.threadId)
+                                }
+                                let rebasedThreads = try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db)
+                                affectedThreads.formUnion(rebasedThreads)
+                                if !affectedThreads.isEmpty {
+                                    try ThreadSummaryProjector().recompute(accountId: accountId, threadIds: affectedThreads, in: db)
+                                }
+                            }
+                        }
+                        await self?.clearInFlightBodyFetches(ids: chunk, token: fetchToken)
+                        return notFound
+                    } catch {
+                        await self?.clearInFlightBodyFetches(ids: chunk, token: fetchToken)
+                        throw error
+                    }
+                }
+
+                let entry = InFlightBodyFetch(token: fetchToken, isUncapped: isUncappedRequest, task: chunkTask)
+                for id in chunk {
+                    inFlightBodyFetches[id] = entry
+                }
+                tasksToAwait.append(chunkTask)
+            }
         }
+
+        var firstError: Error?
+        var combinedNotFound = Set<String>()
+        for task in tasksToAwait {
+            do {
+                let notFound = try await task.value
+                combinedNotFound.formUnion(notFound)
+            } catch {
+                if firstError == nil {
+                    firstError = error
+                }
+            }
+        }
+        if let firstError {
+            throw firstError
+        }
+        return combinedNotFound
+    }
+
+    private func clearInFlightBodyFetches(ids: [String], token: UUID) {
+        for id in ids {
+            if inFlightBodyFetches[id]?.token == token {
+                inFlightBodyFetches.removeValue(forKey: id)
+            }
+        }
+    }
+
+    /// Prefetches bodies for uncached emails belonging to `threadIds` (e.g. from list viewport prefetching),
+    /// skipping emails larger than `maxEmailSizeBytes` (capped to 128 KB on cellular) and respecting
+    /// Low Power / Low Data Mode.
+    public func prefetchBodiesForThreads(
+        threadIds: [String],
+        maxEmailSizeBytes: Int = 512_000
+    ) async {
+        guard !Task.isCancelled else { return }
+        let env = currentPrefetchEnvironment()
+        guard !env.shouldSkipPrefetch else { return }
+
+        let effectiveMaxBytes = env.isExpensive ? min(maxEmailSizeBytes, 128_000) : maxEmailSizeBytes
+
+        var seen = Set<String>()
+        var uniqueThreads: [String] = []
+        uniqueThreads.reserveCapacity(threadIds.count)
+        for tid in threadIds where !tid.isEmpty {
+            if seen.insert(tid).inserted {
+                uniqueThreads.append(tid)
+            }
+        }
+        guard !uniqueThreads.isEmpty else { return }
+        let immutableThreads = uniqueThreads
+
+        let candidateIds: [String] = (try? await database.reader.read { db in
+            let placeholders = Array(repeating: "?", count: immutableThreads.count).joined(separator: ",")
+            var arguments: [DatabaseValueConvertible] = [accountId, effectiveMaxBytes]
+            arguments.append(contentsOf: immutableThreads)
+            return try String.fetchAll(
+                db,
+                sql: """
+                    SELECT id FROM emails
+                    WHERE accountId = ?
+                      AND bodyFetched = 0
+                      AND (size = 0 OR size <= ?)
+                      AND threadId IN (\(placeholders))
+                    ORDER BY receivedAt DESC
+                """,
+                arguments: StatementArguments(arguments)
+            )
+        }) ?? []
+
+        guard !candidateIds.isEmpty, !Task.isCancelled else { return }
+        try? await fetchEmailBodies(emailIds: candidateIds, maxBodyValueBytes: effectiveMaxBytes)
+    }
+
+    /// Single-flight background prefetch of the newest `limit` uncached Inbox email bodies.
+    /// Respects Low Power Mode, Low Data Mode, and cellular caps (10 emails / 128 KB max on cellular),
+    /// batching in chunks of 20 at `.utility` priority.
+    public func prefetchInboxBodies(
+        limit: Int = 40,
+        maxEmailSizeBytes: Int = 512_000
+    ) async {
+        guard limit > 0 else { return }
+        let env = currentPrefetchEnvironment()
+        guard !env.shouldSkipPrefetch else { return }
+
+        let effectiveLimit = env.isExpensive ? min(limit, 10) : limit
+        let effectiveMaxBytes = env.isExpensive ? min(maxEmailSizeBytes, 128_000) : maxEmailSizeBytes
+
+        if let existing = activeInboxPrefetch {
+            await existing.task.value
+            return
+        }
+
+        let token = UUID()
+        let task = Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            await self.performInboxBodyPrefetch(limit: effectiveLimit, maxEmailSizeBytes: effectiveMaxBytes)
+        }
+        activeInboxPrefetch = (token: token, task: task)
+        defer {
+            if activeInboxPrefetch?.token == token {
+                activeInboxPrefetch = nil
+            }
+        }
+        await task.value
+    }
+
+    private func scheduleBackgroundInboxPrefetch() {
+        guard !currentPrefetchEnvironment().shouldSkipPrefetch else { return }
+        scheduledInboxPrefetchTask?.cancel()
+        scheduledInboxPrefetchTask = Task(priority: .utility) { [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled, let self else { return }
+            await self.prefetchInboxBodies()
+        }
+    }
+
+    private func performInboxBodyPrefetch(
+        limit: Int,
+        maxEmailSizeBytes: Int
+    ) async {
+        guard !Task.isCancelled else { return }
+        guard !currentPrefetchEnvironment().shouldSkipPrefetch else { return }
+
+        let inboxEmailIds: [String] = (try? await database.reader.read { db in
+            guard let inboxId = try String.fetchOne(
+                db,
+                sql: """
+                    SELECT id FROM mailboxes
+                    WHERE accountId = ? AND LOWER(role) = ?
+                    LIMIT 1
+                """,
+                arguments: [accountId, StorageConstants.MailboxRole.inbox]
+            ) else {
+                return []
+            }
+            return try String.fetchAll(
+                db,
+                sql: """
+                    SELECT e.id
+                    FROM emails e
+                    INNER JOIN email_mailboxes em
+                        ON em.accountId = e.accountId AND em.emailId = e.id
+                    WHERE e.accountId = ?
+                      AND em.mailboxId = ?
+                      AND e.bodyFetched = 0
+                      AND (e.size = 0 OR e.size <= ?)
+                    ORDER BY e.receivedAt DESC
+                    LIMIT ?
+                """,
+                arguments: [accountId, inboxId, maxEmailSizeBytes, limit]
+            )
+        }) ?? []
+
+        guard !inboxEmailIds.isEmpty else { return }
+
+        let chunkSize = 20
+        var offset = 0
+        while offset < inboxEmailIds.count {
+            guard !Task.isCancelled else { return }
+            guard !currentPrefetchEnvironment().shouldSkipPrefetch else { return }
+            let end = min(offset + chunkSize, inboxEmailIds.count)
+            let batch = Array(inboxEmailIds[offset..<end])
+            offset = end
+            try? await fetchEmailBodies(emailIds: batch, maxBodyValueBytes: maxEmailSizeBytes)
+        }
+    }
+
+    private func currentPrefetchEnvironment() -> PrefetchEnvironmentSnapshot {
+        prefetchEnvironmentOverride ?? networkMonitor.currentSnapshot()
+    }
+
+    func setPrefetchEnvironmentOverride(_ override: PrefetchEnvironmentSnapshot?) {
+        prefetchEnvironmentOverride = override
     }
 
     /// Fetches all emails belonging to `threadId` from the JMAP server (`Thread/get` + chunked `Email/get`),
@@ -358,7 +781,8 @@ public actor SyncEngine {
     }
 
     /// Downloads an attachment blob on demand via `JMAPBlobTransfer`, caching it in `AttachmentDiskCache`.
-    /// Returns the cached file URL immediately on cache hit.
+    /// Returns the cached file URL immediately on cache hit and deduplicates concurrent in-flight
+    /// downloads by `blobId` so foreground taps join any active background prefetch cleanly.
     public func downloadAttachment(
         blobId: String,
         filename: String,
@@ -368,23 +792,178 @@ public actor SyncEngine {
             return cachedURL
         }
 
-        let transfer = try await client.blobTransfer()
-        let (tempFileURL, _) = try await transfer.downloadToFile(
-            accountId: accountId,
-            blobId: blobId,
-            type: contentType,
-            name: filename
-        )
+        if let existing = inFlightAttachmentDownloads[blobId] {
+            return try await existing.task.value
+        }
 
-        if let cache = attachmentCache {
+        let downloadToken = UUID()
+        let task = Task<URL, Error> { [weak self, client, attachmentCache, accountId] in
             do {
-                return try cache.store(blobId: blobId, filename: filename, movingFileAt: tempFileURL)
+                let transfer = try await client.blobTransfer()
+                let (tempFileURL, _) = try await transfer.downloadToFile(
+                    accountId: accountId,
+                    blobId: blobId,
+                    type: contentType,
+                    name: filename
+                )
+
+                let finalURL: URL
+                if let cache = attachmentCache {
+                    do {
+                        finalURL = try cache.store(blobId: blobId, filename: filename, movingFileAt: tempFileURL)
+                    } catch {
+                        try? FileManager.default.removeItem(at: tempFileURL)
+                        throw error
+                    }
+                } else {
+                    finalURL = tempFileURL
+                }
+                await self?.clearInFlightAttachmentDownload(blobId: blobId, token: downloadToken)
+                return finalURL
             } catch {
-                try? FileManager.default.removeItem(at: tempFileURL)
+                await self?.clearInFlightAttachmentDownload(blobId: blobId, token: downloadToken)
                 throw error
             }
         }
-        return tempFileURL
+
+        inFlightAttachmentDownloads[blobId] = InFlightAttachmentDownload(token: downloadToken, task: task)
+        return try await task.value
+    }
+
+    private func clearInFlightAttachmentDownload(blobId: String, token: UUID) {
+        if inFlightAttachmentDownloads[blobId]?.token == token {
+            inFlightAttachmentDownloads.removeValue(forKey: blobId)
+        }
+    }
+
+    /// Prefetches inline `cid:` parts and small attachments for `emailIds` into `AttachmentDiskCache`
+    /// with bounded concurrency (max 3) at `.utility` priority.
+    ///
+    /// Respects Low Power Mode & Low Data Mode, skips already-cached blobs, and defaults
+    /// `maxAttachmentBytes` to 5 MB on Wi-Fi / 1 MB on cellular when `nil`.
+    public func prefetchAttachments(
+        for emailIds: [String],
+        includeInlineCIDs: Bool = true,
+        maxAttachmentBytes: Int? = nil,
+        maxInlineBytes: Int = 2_000_000
+    ) async {
+        guard !Task.isCancelled else { return }
+        guard let cache = attachmentCache else { return }
+        let env = currentPrefetchEnvironment()
+        guard !env.shouldSkipPrefetch else { return }
+
+        var seenIds = Set<String>()
+        var uniqueEmailIds: [String] = []
+        uniqueEmailIds.reserveCapacity(emailIds.count)
+        for id in emailIds where !id.isEmpty {
+            if seenIds.insert(id).inserted {
+                uniqueEmailIds.append(id)
+            }
+        }
+        guard !uniqueEmailIds.isEmpty else { return }
+        let immutableEmailIds = uniqueEmailIds
+
+        let effectiveMaxAttachmentBytes = maxAttachmentBytes ?? env.defaultMaxAttachmentBytes
+
+        struct AttachmentCandidate: Sendable {
+            let blobId: String
+            let filename: String
+            let contentType: String
+        }
+
+        let attachmentRows: [(attachmentsJson: String, inlinePartsJson: String)] = (try? await database.reader.read { db in
+            let placeholders = Array(repeating: "?", count: immutableEmailIds.count).joined(separator: ",")
+            var arguments: [DatabaseValueConvertible] = [accountId]
+            arguments.append(contentsOf: immutableEmailIds)
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT attachmentsJson, inlinePartsJson FROM emails
+                    WHERE accountId = ? AND id IN (\(placeholders))
+                """,
+                arguments: StatementArguments(arguments)
+            )
+            return rows.map { ($0["attachmentsJson"] as? String ?? "[]", $0["inlinePartsJson"] as? String ?? "[]") }
+        }) ?? []
+
+        var seenBlobs = Set<String>()
+        var candidates: [AttachmentCandidate] = []
+
+        func consider(_ part: EmailAttachmentValue, maxBytes: Int) {
+            guard !part.blobId.isEmpty else { return }
+            guard part.size <= Int64(maxBytes) else { return }
+            guard !cache.contains(blobId: part.blobId) else { return }
+            guard seenBlobs.insert(part.blobId).inserted else { return }
+            candidates.append(
+                AttachmentCandidate(
+                    blobId: part.blobId,
+                    filename: part.name ?? "attachment",
+                    contentType: part.type.isEmpty ? "application/octet-stream" : part.type
+                )
+            )
+        }
+
+        for row in attachmentRows {
+            if includeInlineCIDs {
+                let inlineParts = StorageJSON.decode([EmailAttachmentValue].self, from: row.inlinePartsJson) ?? []
+                for part in inlineParts {
+                    consider(part, maxBytes: maxInlineBytes)
+                }
+            }
+            let attachments = StorageJSON.decode([EmailAttachmentValue].self, from: row.attachmentsJson) ?? []
+            for part in attachments {
+                let isInline = (part.disposition?.lowercased() == "inline" && part.cid != nil)
+                if isInline {
+                    if includeInlineCIDs {
+                        consider(part, maxBytes: maxInlineBytes)
+                    }
+                } else {
+                    consider(part, maxBytes: effectiveMaxAttachmentBytes)
+                }
+            }
+        }
+
+        guard !candidates.isEmpty, !Task.isCancelled else { return }
+
+        let maxConcurrency = 3
+        await withTaskGroup(of: Void.self) { group in
+            var nextIndex = 0
+            while nextIndex < min(maxConcurrency, candidates.count) {
+                let item = candidates[nextIndex]
+                nextIndex += 1
+                group.addTask(priority: .utility) { [weak self] in
+                    guard !Task.isCancelled, let self else { return }
+                    _ = try? await self.downloadAttachment(
+                        blobId: item.blobId,
+                        filename: item.filename,
+                        contentType: item.contentType
+                    )
+                }
+            }
+
+            while await group.next() != nil {
+                guard !Task.isCancelled else {
+                    group.cancelAll()
+                    return
+                }
+                guard !currentPrefetchEnvironment().shouldSkipPrefetch else {
+                    group.cancelAll()
+                    return
+                }
+                if nextIndex < candidates.count {
+                    let item = candidates[nextIndex]
+                    nextIndex += 1
+                    group.addTask(priority: .utility) { [weak self] in
+                        guard !Task.isCancelled, let self else { return }
+                        _ = try? await self.downloadAttachment(
+                            blobId: item.blobId,
+                            filename: item.filename,
+                            contentType: item.contentType
+                        )
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - Maintenance Helpers (FTS5 & Cache)

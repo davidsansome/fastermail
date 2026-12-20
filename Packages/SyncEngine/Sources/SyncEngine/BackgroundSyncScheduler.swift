@@ -162,6 +162,7 @@ public final class BackgroundSyncScheduler: Sendable {
             do {
                 _ = try await engine.flushOutbox()
                 _ = try await engine.syncNow()
+                await engine.prefetchInboxBodies()
                 completion.finish(success: true)
             } catch {
                 completion.finish(success: false)
@@ -186,6 +187,7 @@ public final class BackgroundSyncScheduler: Sendable {
             do {
                 _ = try await engine.flushOutbox()
                 _ = try await engine.syncNow()
+                await engine.prefetchInboxBodies()
                 _ = try await engine.indexAllPendingSearchEntries()
                 await engine.evictAttachmentCacheIfNeeded()
                 completion.finish(success: true)

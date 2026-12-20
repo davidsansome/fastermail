@@ -510,6 +510,8 @@ public actor ComposeSubmissionManager {
                             finalKeywords = [EmailKeyword.seen: true]
                         }
 
+                        let resolvedPlainText = emailCreate.bodyValues?["text"]?.value ?? savedDraft.bodyMarkdown
+                        let resolvedHtmlBody = emailCreate.bodyValues?["html"]?.value ?? savedDraft.bodyHtml
                         let localEmail = EmailRecord(
                             accountId: accountId,
                             id: createdEmail.id,
@@ -523,16 +525,16 @@ public actor ComposeSubmissionManager {
                             toJson: savedDraft.toJson,
                             ccJson: savedDraft.ccJson,
                             bccJson: "[]",
-                            preview: String(savedDraft.bodyMarkdown.prefix(200)),
+                            preview: String(resolvedPlainText.prefix(200)),
                             size: createdEmail.size ?? 0,
                             hasAttachment: !(StorageJSON.decode([EmailAttachmentValue].self, from: savedDraft.attachmentsJson) ?? []).isEmpty,
                             keywordsJson: StorageJSON.encode(finalKeywords),
                             mailboxIdsJson: StorageJSON.encode([finalMailboxId: true]),
                             bodyFetched: true,
                             needsFtsIndex: true,
-                            plainTextExtracted: savedDraft.bodyMarkdown,
-                            textBody: savedDraft.bodyMarkdown,
-                            htmlBody: savedDraft.bodyHtml,
+                            plainTextExtracted: resolvedPlainText,
+                            textBody: resolvedPlainText,
+                            htmlBody: resolvedHtmlBody,
                             attachmentsJson: savedDraft.attachmentsJson,
                             inReplyToJson: resolvedThreading.inReplyTo.isEmpty ? nil : StorageJSON.encode(resolvedThreading.inReplyTo),
                             referencesJson: resolvedThreading.references.isEmpty ? nil : StorageJSON.encode(resolvedThreading.references)
@@ -565,13 +567,14 @@ public actor ComposeSubmissionManager {
                         try db.execute(
                             sql: """
                                 DELETE FROM pending_mutations
-                                WHERE accountId = ? AND mutationType = ? AND targetId = ? AND state = ?
+                                WHERE accountId = ? AND mutationType = ? AND targetId = ? AND state IN (?, ?)
                             """,
                             arguments: [
                                 accountId,
                                 MutationType.draftSync.rawValue,
                                 savedDraft.clientId,
                                 PendingMutationState.queued.rawValue,
+                                PendingMutationState.needsReconcile.rawValue,
                             ]
                         )
                         try db.execute(

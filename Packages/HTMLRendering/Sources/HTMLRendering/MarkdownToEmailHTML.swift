@@ -25,28 +25,7 @@ public struct EmailComposedBody: Sendable, Equatable {
 /// - Unordered lists (`- `, `* `, `+ `) and ordered lists (`1. `)
 /// - Lightweight plain-text fast path returning `html == nil` when no Markdown syntax is present
 public struct MarkdownToEmailHTML: Sendable, Equatable {
-    public let fontFamily: String
-    public let textColor: String
-    public let linkColor: String
-    public let quoteBorderColor: String
-    public let quoteTextColor: String
-    public let codeBackgroundColor: String
-
-    public init(
-        fontFamily: String = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif",
-        textColor: String = "#1c1e21",
-        linkColor: String = "#1a66cc",
-        quoteBorderColor: String = "#cbd5e1",
-        quoteTextColor: String = "#52606d",
-        codeBackgroundColor: String = "#f1f5f9"
-    ) {
-        self.fontFamily = fontFamily
-        self.textColor = textColor
-        self.linkColor = linkColor
-        self.quoteBorderColor = quoteBorderColor
-        self.quoteTextColor = quoteTextColor
-        self.codeBackgroundColor = codeBackgroundColor
-    }
+    public init() {}
 
     /// Compiles a composed message (and optional quoted reply block) into `plainText` and inline-styled `html`.
     ///
@@ -99,8 +78,8 @@ public struct MarkdownToEmailHTML: Sendable, Equatable {
         let fullHTML = """
         <!DOCTYPE html>
         <html>
-        <head><meta charset="utf-8"></head>
-        <body style="margin:0;padding:0;font-family:\(fontFamily);font-size:15px;line-height:1.5;color:\(textColor);">
+        <head><meta charset="utf-8"><title></title></head>
+        <body>
         \(bodyContent)
         </body>
         </html>
@@ -109,7 +88,8 @@ public struct MarkdownToEmailHTML: Sendable, Equatable {
         return EmailComposedBody(plainText: finalPlainText, html: fullHTML)
     }
 
-    /// Formats a quoted reply section with clean email-safe inline styles.
+    /// Formats a quoted plain-text reply section with clean, style-free semantic HTML compatible with
+    /// Fastmail Web UI and recipient dark-mode adaptation.
     public func renderQuotedReplyHTML(_ quotedText: String, attribution: String? = nil) -> String {
         let normalized = normalizeLineEndings(quotedText)
         let escapedBody = HTMLTokenizer.escapeHTMLText(normalized)
@@ -117,10 +97,45 @@ public struct MarkdownToEmailHTML: Sendable, Equatable {
         var out = ""
         if let attribution, !attribution.isEmpty {
             let escapedAttr = HTMLTokenizer.escapeHTMLText(attribution)
-            out += "<div style=\"margin:16px 0 6px 0;font-size:13px;color:\(quoteTextColor);\">\(escapedAttr)</div>\n"
+            out += "<div>\(escapedAttr)</div>\n"
         }
-        out += "<blockquote type=\"cite\" style=\"margin:8px 0 0 0;padding:4px 0 4px 12px;border-left:3px solid \(quoteBorderColor);color:\(quoteTextColor);\">\(escapedBody)</blockquote>"
+        out += "<blockquote type=\"cite\" id=\"qt\">\(escapedBody)</blockquote>"
         return out
+    }
+
+    /// Formats a quoted HTML fragment inside `<blockquote type="cite" id="qt">`, stripping any
+    /// nested `id="qt"` attributes from inner quoted elements so DOM IDs remain unique.
+    public func renderQuotedHTMLFragment(_ quotedHTML: String, attribution: String? = nil) -> String {
+        let cleanedInner = Self.stripNestedQuoteIDs(from: quotedHTML)
+        var out = ""
+        if let attribution, !attribution.isEmpty {
+            let escapedAttr = HTMLTokenizer.escapeHTMLText(attribution)
+            out += "<div>\(escapedAttr)</div>\n"
+        }
+        out += "<blockquote type=\"cite\" id=\"qt\">\(cleanedInner)</blockquote>"
+        return out
+    }
+
+    /// Removes `id="qt"` (case-insensitive) from elements inside quoted HTML so nested quotes
+    /// do not collide with the outer `<blockquote type="cite" id="qt">` wrapper.
+    public static func stripNestedQuoteIDs(from html: String) -> String {
+        guard html.range(of: "qt", options: .caseInsensitive) != nil else {
+            return html
+        }
+        let tokens = HTMLTokenizer.tokenize(html)
+        var updated: [HTMLToken] = []
+        updated.reserveCapacity(tokens.count)
+        for token in tokens {
+            if case .startTag(let name, let attrs, let selfClosing) = token {
+                let filtered = attrs.filter { attr in
+                    !(attr.name == "id" && attr.value?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "qt")
+                }
+                updated.append(.startTag(name: name, attributes: filtered, selfClosing: selfClosing))
+            } else {
+                updated.append(token)
+            }
+        }
+        return HTMLTokenizer.serialize(updated)
     }
 
     // MARK: - Block Parser
@@ -163,7 +178,7 @@ public struct MarkdownToEmailHTML: Sendable, Equatable {
                 let rawCode = codeLines.joined(separator: "\n")
                 let escaped = HTMLTokenizer.escapeHTMLText(rawCode)
                 htmlBlocks.append(
-                    "<pre style=\"margin:0 0 12px 0;padding:10px 12px;background-color:\(codeBackgroundColor);border-radius:6px;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:13px;line-height:1.45;\"><code>\(escaped)</code></pre>"
+                    "<pre><code>\(escaped)</code></pre>"
                 )
                 plainBlocks.append(rawCode)
                 continue
@@ -173,16 +188,8 @@ public struct MarkdownToEmailHTML: Sendable, Equatable {
             if let heading = parseHeading(line) {
                 foundMarkdown = true
                 let inline = renderInline(heading.text)
-                let fontSize: Int
-                switch heading.level {
-                case 1: fontSize = 22
-                case 2: fontSize = 19
-                case 3: fontSize = 17
-                case 4: fontSize = 15
-                default: fontSize = 14
-                }
                 htmlBlocks.append(
-                    "<h\(heading.level) style=\"margin:0 0 10px 0;font-size:\(fontSize)px;font-weight:700;line-height:1.3;color:\(textColor);\">\(inline.html)</h\(heading.level)>"
+                    "<h\(heading.level)>\(inline.html)</h\(heading.level)>"
                 )
                 plainBlocks.append(inline.plainText)
                 i += 1
@@ -192,7 +199,7 @@ public struct MarkdownToEmailHTML: Sendable, Equatable {
             // 3. Horizontal rule (---, ***, ___)
             if isHorizontalRule(trimmed) {
                 foundMarkdown = true
-                htmlBlocks.append("<hr style=\"border:none;border-top:1px solid \(quoteBorderColor);margin:14px 0;\">")
+                htmlBlocks.append("<hr>")
                 plainBlocks.append("---")
                 i += 1
                 continue
@@ -208,7 +215,7 @@ public struct MarkdownToEmailHTML: Sendable, Equatable {
                 }
                 let inner = renderBlocks(quoteLines.joined(separator: "\n"))
                 htmlBlocks.append(
-                    "<blockquote type=\"cite\" style=\"margin:0 0 12px 0;padding:4px 0 4px 12px;border-left:3px solid \(quoteBorderColor);color:\(quoteTextColor);\">\(inner.html)</blockquote>"
+                    "<blockquote type=\"cite\">\(inner.html)</blockquote>"
                 )
                 let plainQuoted = inner.plainText
                     .split(separator: "\n", omittingEmptySubsequences: false)
@@ -225,12 +232,12 @@ public struct MarkdownToEmailHTML: Sendable, Equatable {
                 var itemsPlain: [String] = []
                 while i < count, let itemText = parseUnorderedListItem(lines[i]) {
                     let inline = renderInline(itemText)
-                    itemsHTML.append("<li style=\"margin:0 0 4px 0;\">\(inline.html)</li>")
+                    itemsHTML.append("<li>\(inline.html)</li>")
                     itemsPlain.append("- \(inline.plainText)")
                     i += 1
                 }
                 htmlBlocks.append(
-                    "<ul style=\"margin:0 0 12px 0;padding-left:22px;\">\(itemsHTML.joined())</ul>"
+                    "<ul>\(itemsHTML.joined())</ul>"
                 )
                 plainBlocks.append(itemsPlain.joined(separator: "\n"))
                 continue
@@ -245,13 +252,13 @@ public struct MarkdownToEmailHTML: Sendable, Equatable {
                 while i < count, let item = parseOrderedListItem(lines[i]) {
                     if startNumber == nil { startNumber = item.number }
                     let inline = renderInline(item.text)
-                    itemsHTML.append("<li style=\"margin:0 0 4px 0;\">\(inline.html)</li>")
+                    itemsHTML.append("<li>\(inline.html)</li>")
                     itemsPlain.append("\(item.number). \(inline.plainText)")
                     i += 1
                 }
                 let startAttr = (startNumber ?? 1) != 1 ? " start=\"\(startNumber!)\"" : ""
                 htmlBlocks.append(
-                    "<ol\(startAttr) style=\"margin:0 0 12px 0;padding-left:22px;\">\(itemsHTML.joined())</ol>"
+                    "<ol\(startAttr)>\(itemsHTML.joined())</ol>"
                 )
                 plainBlocks.append(itemsPlain.joined(separator: "\n"))
                 continue
@@ -287,7 +294,7 @@ public struct MarkdownToEmailHTML: Sendable, Equatable {
             }
 
             htmlBlocks.append(
-                "<p style=\"margin:0 0 12px 0;\">\(renderedHTML.joined(separator: "<br>"))</p>"
+                "<p>\(renderedHTML.joined(separator: "<br>"))</p>"
             )
             plainBlocks.append(renderedPlain.joined(separator: "\n"))
         }
@@ -334,9 +341,7 @@ public struct MarkdownToEmailHTML: Sendable, Equatable {
                 if let closeIdx = findClosingChar("`", in: chars, from: i + 1), closeIdx > i + 1 {
                     let codeContent = String(chars[(i + 1)..<closeIdx])
                     let escaped = HTMLTokenizer.escapeHTMLText(codeContent)
-                    html.append(
-                        "<code style=\"padding:1px 5px;background-color:\(codeBackgroundColor);border-radius:4px;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:13px;\">\(escaped)</code>"
-                    )
+                    html.append("<code>\(escaped)</code>")
                     plain.append(codeContent)
                     foundMarkdown = true
                     i = closeIdx + 1
@@ -352,7 +357,7 @@ public struct MarkdownToEmailHTML: Sendable, Equatable {
                     if HTMLSanitizer.isAllowedURL(rawURL, allowRasterData: false),
                        isNavigableLinkURL(rawURL) {
                         let escapedHref = HTMLTokenizer.escapeAttributeValue(rawURL)
-                        html.append("<a href=\"\(escapedHref)\" style=\"color:\(linkColor);text-decoration:underline;\">\(inner.html)</a>")
+                        html.append("<a href=\"\(escapedHref)\">\(inner.html)</a>")
                         plain.append("\(inner.plainText) (\(rawURL))")
                     } else {
                         // Unsafe link scheme (e.g. javascript:): render text only.
@@ -371,7 +376,7 @@ public struct MarkdownToEmailHTML: Sendable, Equatable {
                     // Don't match if whitespace immediately borders delimiters
                     if !innerStr.hasPrefix(" ") && !innerStr.hasSuffix(" ") {
                         let inner = renderInline(innerStr)
-                        html.append("<strong style=\"font-weight:700;\">\(inner.html)</strong>")
+                        html.append("<strong>\(inner.html)</strong>")
                         plain.append(inner.plainText)
                         foundMarkdown = true
                         i = closeIdx + 2

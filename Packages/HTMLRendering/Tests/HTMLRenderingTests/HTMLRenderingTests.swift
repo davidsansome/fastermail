@@ -1174,21 +1174,30 @@ struct MarkdownToEmailHTMLTests {
         )
         let html = try #require(body.html)
 
-        #expect(html.contains("<h1 "))
-        #expect(html.contains("Weekly Update</h1>"))
-        #expect(html.contains("<strong style=\"font-weight:700;\">bold</strong>"))
+        #expect(html.contains("<body>"))
+        #expect(!html.contains("style="))
+        #expect(html.contains("<h1>Weekly Update</h1>"))
+        #expect(html.contains("<p>Here is "))
+        #expect(html.contains("<strong>bold</strong>"))
         #expect(html.contains("<em>italic</em>"))
-        #expect(html.contains("<code "))
-        #expect(html.contains("inlineCode()</code>"))
-        #expect(html.contains("href=\"https://www.fastmail.com\""))
+        #expect(html.contains("<code>inlineCode()</code>"))
+        #expect(html.contains("<pre><code>let x = 1 &lt; 2</code></pre>"))
+        #expect(html.contains("<a href=\"https://www.fastmail.com\">Fastmail</a>"))
         #expect(!html.contains("javascript:"))
-        #expect(html.contains("<ul "))
-        #expect(html.contains("<ol "))
-        #expect(html.contains("<blockquote type=\"cite\""))
+        #expect(html.contains("<ul><li>First item</li>"))
+        #expect(html.contains("<ol><li>Step one</li>"))
+        #expect(html.contains("<blockquote type=\"cite\">"))
+        #expect(html.contains("<blockquote type=\"cite\" id=\"qt\">"))
         #expect(html.contains("Nested quote"))
-        #expect(html.contains("let x = 1 &lt; 2"))
         #expect(html.contains("On Dec 14, 2026, Alice wrote:"))
         #expect(html.contains("Original message<br>Line 2"))
+
+        // Verify nested `id="qt"` is stripped from quoted HTML while outer wrapper keeps `id="qt"`.
+        let nestedQuoted = compiler.renderQuotedHTMLFragment(
+            "<div>Prior reply</div><blockquote type=\"cite\" id=\"qt\"><p>Earlier message</p></blockquote>",
+            attribution: "On Dec 15, Bob wrote:"
+        )
+        #expect(nestedQuoted.contains("<blockquote type=\"cite\" id=\"qt\"><div>Prior reply</div><blockquote type=\"cite\"><p>Earlier message</p></blockquote></blockquote>"))
 
         // Clean plainText fallback
         #expect(body.plainText.contains("Weekly Update"))

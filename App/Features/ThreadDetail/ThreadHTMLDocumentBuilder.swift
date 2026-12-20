@@ -16,6 +16,8 @@ enum ThreadWebAction: Sendable, Equatable {
     case showTrackers(emailId: String)
     case toggleLightMode(emailId: String)
     case attachment(emailId: String, blobId: String)
+    case editDraft(emailId: String)
+    case discardDraft(emailId: String)
     case unsubscribe
 }
 
@@ -64,6 +66,7 @@ struct ThreadMessageRenderItem: Sendable, Equatable {
     let hasReplyHeader: Bool
     let attachments: [ThreadAttachmentItem]
     var isRecipientsOpen: Bool = false
+    var isDraft: Bool = false
 }
 
 struct ThreadDocumentRenderInput: Sendable, Equatable {
@@ -276,6 +279,12 @@ enum ThreadHTMLDocumentBuilder {
         case "attachment":
             guard args.count >= 2, !args[0].isEmpty, !args[1].isEmpty else { return nil }
             return .attachment(emailId: args[0], blobId: args[1])
+        case "edit-draft":
+            guard let id = args.first, !id.isEmpty else { return nil }
+            return .editDraft(emailId: id)
+        case "discard-draft":
+            guard let id = args.first, !id.isEmpty else { return nil }
+            return .discardDraft(emailId: id)
         case "unsubscribe":
             return .unsubscribe
         default:
@@ -494,11 +503,13 @@ enum ThreadHTMLDocumentBuilder {
         var classes = ["fm-msg"]
         if item.isExpanded { classes.append("is-expanded") }
         if item.isUnread { classes.append("is-unread") }
+        if item.isDraft { classes.append("is-draft") }
         if meta.hasQuotedText { classes.append("has-quoted-text") }
         if item.showQuotedText { classes.append("is-quoted-open") }
         if item.isRecipientsOpen { classes.append("is-recipients-open") }
 
         let avatarStyle = "background:\(escapeAttr(item.avatarBackgroundHex));color:\(escapeAttr(item.avatarTextHex));"
+        let draftBadge = item.isDraft ? "<span class=\"fm-draft-badge\">Draft</span>" : ""
         let pinChip = item.isPinned ? "<span class=\"fm-pin-dot\" aria-label=\"Pinned\">\(Self.pinIconSVG)</span>" : ""
         let attIcon = item.attachments.isEmpty ? "" : "<span class=\"fm-att-dot\" aria-label=\"Has attachments\">\(Self.paperclipIconSVG)</span>"
 
@@ -508,6 +519,7 @@ enum ThreadHTMLDocumentBuilder {
           <a class="fm-collapsed-link" href="\(actionScheme)://\(actionNonce)/toggle-message/\(encodedId)">
             <span class="fm-avatar fm-avatar-sm fm-collapsed-avatar" style="\(avatarStyle)">\(escapeHTML(item.senderInitials))</span>
             <span class="fm-collapsed-line">
+              \(draftBadge)
               <span class="fm-sender">\(escapeHTML(item.senderName))</span>
               <span class="fm-snippet">\(escapeHTML(item.collapsedSnippet))</span>
               \(pinChip)\(attIcon)
@@ -548,6 +560,7 @@ enum ThreadHTMLDocumentBuilder {
               <span class="fm-avatar fm-avatar-md" style="\(avatarStyle)">\(escapeHTML(item.senderInitials))</span>
               <span class="fm-expanded-meta">
                 <span class="fm-expanded-top">
+                  \(draftBadge)
                   <span class="fm-sender">\(escapeHTML(item.senderName))</span>
                   \(pinChip)
                 </span>
@@ -586,6 +599,19 @@ enum ThreadHTMLDocumentBuilder {
             forceLightMode: item.forceLightMode
         )
         let bannersHTML = "<div class=\"fm-banners\">\(bannersInner)</div>"
+
+        // Draft action bar (Resume / Discard) when this message is a `$draft`
+        let draftBarHTML = item.isDraft
+            ? """
+            <div class="fm-draft-bar">
+              <span class="fm-draft-bar-label">Unsent draft</span>
+              <div class="fm-draft-bar-actions">
+                <a class="fm-draft-btn fm-draft-btn-primary" href="\(actionScheme)://\(actionNonce)/edit-draft/\(encodedId)">Resume</a>
+                <a class="fm-draft-btn fm-draft-btn-destructive" href="\(actionScheme)://\(actionNonce)/discard-draft/\(encodedId)">Discard</a>
+              </div>
+            </div>
+            """
+            : ""
 
         // Loading indicator when body is still fetching from server
         let loadingHTML = (!item.bodyFetched && item.isLoadingBody)
@@ -639,6 +665,7 @@ enum ThreadHTMLDocumentBuilder {
           <div class="fm-body-wrap">
             <div class="fm-body-inner">
               <div class="fm-divider"></div>
+              \(draftBarHTML)
               \(bannersHTML)
               \(loadingHTML)
               <div class="fm-body-surface\(forceLightClass)">
@@ -666,6 +693,9 @@ enum ThreadHTMLDocumentBuilder {
         let cardBorderWidth = isDarkMode ? "1px" : "0.5px"
         let separator = isDarkMode ? "rgba(255, 255, 255, 0.09)" : ThemePalette.Tokens.separator.light.hexString
         let pinHighlight = isDarkMode ? ThemePalette.Tokens.pinHighlight.dark.hexString : ThemePalette.Tokens.pinHighlight.light.hexString
+        let draftBg = isDarkMode ? "rgba(255, 107, 107, 0.18)" : "rgba(217, 48, 37, 0.12)"
+        let draftText = isDarkMode ? "#ff7b7b" : "#c5221f"
+        let draftBorder = isDarkMode ? "rgba(255, 107, 107, 0.35)" : "rgba(217, 48, 37, 0.25)"
 
         let cardLayoutCSS = isCompactWidth
             ? """
@@ -812,6 +842,61 @@ enum ThreadHTMLDocumentBuilder {
         }
         .fm-pin-dot { color: \(pinHighlight); display: inline-flex; align-items: center; flex-shrink: 0; }
         .fm-att-dot { color: \(textTertiary); display: inline-flex; align-items: center; flex-shrink: 0; }
+        .fm-draft-badge {
+          display: inline-flex;
+          align-items: center;
+          flex-shrink: 0;
+          padding: 1px 6px;
+          border-radius: 5px;
+          background: \(draftBg);
+          border: 0.5px solid \(draftBorder);
+          color: \(draftText);
+          font-size: 11px;
+          font-weight: 700;
+          letter-spacing: 0.01em;
+          line-height: 1.4;
+        }
+        .fm-draft-bar {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+          margin: 0 16px 12px;
+          padding: 8px 12px;
+          border-radius: 10px;
+          background: \(draftBg);
+          border: 0.5px solid \(draftBorder);
+        }
+        .fm-draft-bar-label {
+          font-size: 13px;
+          font-weight: 600;
+          color: \(draftText);
+        }
+        .fm-draft-bar-actions {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          flex-shrink: 0;
+        }
+        .fm-draft-btn {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          padding: 5px 12px;
+          border-radius: 999px;
+          font-size: 13px;
+          font-weight: 600;
+          line-height: 1.2;
+        }
+        .fm-draft-btn-primary {
+          background: \(accent);
+          color: #ffffff;
+        }
+        .fm-draft-btn-destructive {
+          background: \(bgSecondary);
+          border: 0.5px solid \(draftBorder);
+          color: \(draftText);
+        }
         .fm-status-pill {
           display: inline-flex;
           align-items: center;

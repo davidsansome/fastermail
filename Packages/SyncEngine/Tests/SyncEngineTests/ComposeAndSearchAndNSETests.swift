@@ -1008,4 +1008,254 @@ struct ComposeAndSearchAndNSETests {
         let decoded = try #require(payloadJson.flatMap { StorageJSON.decode(SubmitEmailPayload.self, from: $0) })
         #expect(decoded.previousDraftServerEmailId == syncedServerDraftId)
     }
+
+    @Test("Replacing draft D1 with D2 immediately deletes D1 from local emails and recomputes thread summaries")
+    func replacedDraftDeletesOldLocalEmailImmediately() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+        await backend.putIdentity(Identity(id: "id-1", name: "Alice", email: "alice@example.com"))
+
+        let db = try AppGroupDatabase.openInMemory()
+        defer { try? db.close() }
+        let client = await backend.makeClient()
+        defer { Task { await backend.teardown() } }
+        let config = SyncEngineConfiguration(now: { now })
+        let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
+        _ = try await engine.bootstrap()
+
+        let clientId = "draft-replace-local-1"
+        var draft = LocalDraftRecord(
+            accountId: "acc-test",
+            clientId: clientId,
+            identityId: "id-1",
+            subject: "Re: Status",
+            toJson: StorageJSON.encode([EmailAddressValue(name: "Bob", email: "bob@example.com")]),
+            bodyMarkdown: "Half-finished v1",
+            updatedAt: now.timeIntervalSince1970
+        )
+        _ = try await engine.draftSync.saveLocalDraft(draft)
+        let d1Id = try #require(try await engine.draftSync.syncDraftNow(clientId: clientId))
+
+        // Simulate SSE/delta sync caching server draft D1 into local `emails` + `thread_mailbox_summaries`.
+        let projector = ThreadSummaryProjector()
+        try await db.writer.write { db in
+            let cachedD1 = EmailRecord(
+                accountId: "acc-test",
+                id: d1Id,
+                threadId: "th-reply-1",
+                receivedAt: now.timeIntervalSince1970,
+                subject: "Re: Status",
+                keywordsJson: StorageJSON.encode(["$draft": true, "$seen": true]),
+                mailboxIdsJson: StorageJSON.encode(["mb-drafts": true])
+            )
+            try cachedD1.upsert(in: db, preserveFetchedBody: false, syncMailboxIndex: true)
+            try projector.recompute(accountId: "acc-test", threadIds: ["th-reply-1"], in: db)
+        }
+
+        // Second draft sync replaces D1 with D2 on the server AND must immediately remove D1 locally.
+        draft.bodyMarkdown = "Updated v2"
+        _ = try await engine.draftSync.saveLocalDraft(draft)
+        let d2Id = try #require(try await engine.draftSync.syncDraftNow(clientId: clientId))
+        #expect(d2Id != d1Id)
+
+        let (d1Local, summaryExists) = try await db.reader.read { db -> (EmailRecord?, Bool) in
+            let row = try EmailRecord.fetchOne(accountId: "acc-test", id: d1Id, in: db)
+            let summary = try Int.fetchOne(
+                db,
+                sql: "SELECT 1 FROM thread_mailbox_summaries WHERE accountId = 'acc-test' AND threadId = 'th-reply-1' AND mailboxId = 'mb-drafts'"
+            ) != nil
+            return (row, summary)
+        }
+        #expect(d1Local == nil)
+        #expect(summaryExists == false)
+    }
+
+    @Test("Mid-flight retired draft sync immediately destroys server draft and cleans local cache")
+    func midFlightRetiredDraftImmediatelyDestroyed() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+        await backend.putIdentity(Identity(id: "id-1", name: "Alice", email: "alice@example.com"))
+
+        // Delay the first Email/set (draft create) slightly so retirement lands mid-flight.
+        await backend.setCustomMethodHandler { call, _ in
+            if call.name == "Email/set", call.arguments["create"] != nil {
+                try? await Task.sleep(for: .milliseconds(60))
+            }
+            return nil
+        }
+
+        let db = try AppGroupDatabase.openInMemory()
+        defer { try? db.close() }
+        let client = await backend.makeClient()
+        defer { Task { await backend.teardown() } }
+        let config = SyncEngineConfiguration(now: { now })
+        let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
+        _ = try await engine.bootstrap()
+
+        let clientId = "draft-midflight-retire-1"
+        let draft = LocalDraftRecord(
+            accountId: "acc-test",
+            clientId: clientId,
+            identityId: "id-1",
+            subject: "Mid-flight test",
+            toJson: StorageJSON.encode([EmailAddressValue(name: "Bob", email: "bob@example.com")]),
+            bodyMarkdown: "Typing...",
+            updatedAt: now.timeIntervalSince1970
+        )
+        _ = try await engine.draftSync.saveLocalDraft(draft)
+
+        let syncTask = Task {
+            try? await engine.draftSync.syncDraftNow(clientId: clientId)
+        }
+        try await Task.sleep(for: .milliseconds(15))
+        await engine.draftSync.retireDraftAndAwaitInFlightSync(clientId: clientId)
+        let returnedId = await syncTask.value
+        #expect(returnedId == nil)
+
+        // Server must have ZERO lingering drafts (destroyed immediately without waiting for outbox flush).
+        let serverDrafts = await backend.emails.values.filter { $0.keywords?["$draft"] == true }
+        #expect(serverDrafts.isEmpty)
+
+        // Outbox should not even have a queued deletePermanently fallback because immediate destroy succeeded.
+        let pendingDeletes = try await db.reader.read { db in
+            try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM pending_mutations WHERE accountId = 'acc-test' AND mutationType = ?",
+                arguments: [MutationType.emailDestroy.rawValue]
+            ) ?? 0
+        }
+        #expect(pendingDeletes == 0)
+    }
+
+    @Test("Offline outbox submit deletes previous server draft locally and clears needsReconcile draftSync rows")
+    func offlineOutboxSubmitDeletesLocalDraftAndNeedsReconcileRows() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+        await backend.putIdentity(Identity(id: "id-1", name: "Alice", email: "alice@example.com"))
+
+        let db = try AppGroupDatabase.openInMemory()
+        defer { try? db.close() }
+        let client = await backend.makeClient()
+        defer { Task { await backend.teardown() } }
+        let config = SyncEngineConfiguration(now: { now })
+        let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
+        _ = try await engine.bootstrap()
+
+        let clientId = "draft-outbox-clean-1"
+        let draft = LocalDraftRecord(
+            accountId: "acc-test",
+            clientId: clientId,
+            identityId: "id-1",
+            subject: "Re: Offline",
+            toJson: StorageJSON.encode([EmailAddressValue(name: "Bob", email: "bob@example.com")]),
+            bodyMarkdown: "Sent from outbox",
+            updatedAt: now.timeIntervalSince1970
+        )
+        _ = try await engine.draftSync.saveLocalDraft(draft)
+        let prevDraftId = try #require(try await engine.draftSync.syncDraftNow(clientId: clientId))
+
+        // Cache prevDraftId locally in `emails` + insert a stale `needsReconcile` draftSync row.
+        let projector = ThreadSummaryProjector()
+        try await db.writer.write { db in
+            let cachedDraft = EmailRecord(
+                accountId: "acc-test",
+                id: prevDraftId,
+                threadId: "th-outbox-1",
+                receivedAt: now.timeIntervalSince1970,
+                subject: "Re: Offline",
+                keywordsJson: StorageJSON.encode(["$draft": true, "$seen": true]),
+                mailboxIdsJson: StorageJSON.encode(["mb-drafts": true])
+            )
+            try cachedDraft.upsert(in: db, preserveFetchedBody: false, syncMailboxIndex: true)
+            try projector.recompute(accountId: "acc-test", threadIds: ["th-outbox-1"], in: db)
+
+            let staleDraftSync = PendingMutationRecord(
+                accountId: "acc-test",
+                mutationType: MutationType.draftSync.rawValue,
+                targetId: clientId,
+                payloadJson: "{}",
+                state: .needsReconcile,
+                createdAt: now.timeIntervalSince1970,
+                updatedAt: now.timeIntervalSince1970
+            )
+            try staleDraftSync.insert(db)
+        }
+
+        // Send offline (immediate) then flush outbox.
+        _ = try await engine.submissionManager.send(
+            draft: draft,
+            mode: .immediate,
+            isOffline: true
+        )
+        _ = try await engine.outbox.flush()
+
+        let (remainingLocalDraftEmail, remainingDraftSyncMutations) = try await db.reader.read { db -> (EmailRecord?, Int) in
+            let emailRow = try EmailRecord.fetchOne(accountId: "acc-test", id: prevDraftId, in: db)
+            let mutCount = try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM pending_mutations WHERE accountId = 'acc-test' AND mutationType = ? AND targetId = ?",
+                arguments: [MutationType.draftSync.rawValue, clientId]
+            ) ?? 0
+            return (emailRow, mutCount)
+        }
+        #expect(remainingLocalDraftEmail == nil)
+        #expect(remainingDraftSyncMutations == 0)
+    }
+
+    @Test("Rich HTML draft sends clean bodyHtml and plain text verbatim without Markdown compilation")
+    func richHTMLDraftSendsCleanHTMLVerbatim() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+        await backend.putIdentity(Identity(id: "id-1", name: "Alice", email: "alice@example.com"))
+
+        let db = try AppGroupDatabase.openInMemory()
+        defer { try? db.close() }
+        let client = await backend.makeClient()
+        defer { Task { await backend.teardown() } }
+        let config = SyncEngineConfiguration(now: { now })
+        let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
+        _ = try await engine.bootstrap()
+
+        let cleanRichHTML = """
+        <!DOCTYPE html><html><head><meta charset="utf-8"><title></title></head><body><div>Hello <b>team</b></div><div><br></div><blockquote type="cite" id="qt"><p>Original HTML quote</p></blockquote></body></html>
+        """
+        let derivedPlainText = "Hello team\n\n> Original HTML quote"
+
+        let draft = LocalDraftRecord(
+            accountId: "acc-test",
+            clientId: "draft-rich-html-1",
+            identityId: "id-1",
+            subject: "Re: Rich HTML",
+            toJson: StorageJSON.encode([EmailAddressValue(name: "Bob", email: "bob@example.com")]),
+            bodyMarkdown: derivedPlainText,
+            bodyHtml: cleanRichHTML,
+            updatedAt: now.timeIntervalSince1970
+        )
+
+        let result = try await engine.submissionManager.send(
+            draft: draft,
+            mode: .immediate,
+            isOffline: false
+        )
+        guard case .submittedOnline(_, let sentEmailId) = result.state else {
+            Issue.record("Expected submittedOnline result")
+            return
+        }
+
+        // Verify the Email/set create payload sent to JMAP used cleanRichHTML verbatim (zero inline body styles).
+        let serverEmail = try #require(await backend.emails[sentEmailId])
+        #expect(serverEmail.bodyValues?["html"]?.value == cleanRichHTML)
+        #expect(serverEmail.bodyValues?["text"]?.value == derivedPlainText)
+
+        // Verify the optimistic local sent EmailRecord also persisted the exact clean HTML and plain text.
+        let localSent = try await db.reader.read { db in
+            try EmailRecord.fetchOne(accountId: "acc-test", id: sentEmailId, in: db)
+        }
+        #expect(localSent?.htmlBody == cleanRichHTML)
+        #expect(localSent?.textBody == derivedPlainText)
+    }
 }

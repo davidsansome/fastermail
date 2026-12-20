@@ -191,16 +191,6 @@ enum DraftSaveStatus: Equatable, Sendable {
     }
 }
 
-// MARK: - Markdown Formatting Actions
-
-enum MarkdownFormatAction: String, CaseIterable, Sendable {
-    case bold
-    case italic
-    case link
-    case bulletList
-    case blockquote
-}
-
 // MARK: - Scheduled Send Presets
 
 struct ScheduledSendPreset: Identifiable, Equatable, Sendable {
@@ -734,88 +724,5 @@ enum ComposeHelpers {
             .replacingOccurrences(of: "&#39;", with: "'")
         text = text.replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    /// Applies a Markdown formatting action to `text` at `selectedRange`, returning the updated text and selection range.
-    static func applyMarkdown(
-        _ action: MarkdownFormatAction,
-        to text: String,
-        selectedRange: NSRange
-    ) -> (text: String, newRange: NSRange) {
-        let nsText = text as NSString
-        let safeLocation = min(max(0, selectedRange.location), nsText.length)
-        let safeLength = min(max(0, selectedRange.length), nsText.length - safeLocation)
-        let safeRange = NSRange(location: safeLocation, length: safeLength)
-        let selected = nsText.substring(with: safeRange)
-
-        switch action {
-        case .bold:
-            if selected.isEmpty {
-                let replacement = "**bold text**"
-                let updated = nsText.replacingCharacters(in: safeRange, with: replacement)
-                return (updated, NSRange(location: safeRange.location + 2, length: 9))
-            } else {
-                let replacement = "**\(selected)**"
-                let updated = nsText.replacingCharacters(in: safeRange, with: replacement)
-                return (updated, NSRange(location: safeRange.location + 2, length: (selected as NSString).length))
-            }
-
-        case .italic:
-            if selected.isEmpty {
-                let replacement = "*italic text*"
-                let updated = nsText.replacingCharacters(in: safeRange, with: replacement)
-                return (updated, NSRange(location: safeRange.location + 1, length: 11))
-            } else {
-                let replacement = "*\(selected)*"
-                let updated = nsText.replacingCharacters(in: safeRange, with: replacement)
-                return (updated, NSRange(location: safeRange.location + 1, length: (selected as NSString).length))
-            }
-
-        case .link:
-            let label = selected.isEmpty ? "link text" : selected
-            let replacement = "[\(label)](https://)"
-            let updated = nsText.replacingCharacters(in: safeRange, with: replacement)
-            // Place cursor inside `https://` URL so the user can paste/type URL immediately
-            let urlOffset = safeRange.location + 1 + (label as NSString).length + 2
-            return (updated, NSRange(location: urlOffset, length: 8))
-
-        case .bulletList:
-            return applyLinePrefix("- ", to: nsText, range: safeRange)
-
-        case .blockquote:
-            return applyLinePrefix("> ", to: nsText, range: safeRange)
-        }
-    }
-
-    private static func applyLinePrefix(
-        _ prefix: String,
-        to nsText: NSString,
-        range: NSRange
-    ) -> (text: String, newRange: NSRange) {
-        if range.length == 0 {
-            let lineRange = nsText.lineRange(for: range)
-            let lineText = nsText.substring(with: lineRange)
-            if lineText.hasPrefix(prefix) {
-                let stripped = String(lineText.dropFirst(prefix.count))
-                let updated = nsText.replacingCharacters(in: lineRange, with: stripped)
-                let newLoc = max(lineRange.location, range.location - prefix.count)
-                return (updated, NSRange(location: newLoc, length: 0))
-            } else {
-                let updated = nsText.replacingCharacters(
-                    in: NSRange(location: lineRange.location, length: 0),
-                    with: prefix
-                )
-                return (updated, NSRange(location: range.location + prefix.count, length: 0))
-            }
-        } else {
-            let lineRange = nsText.lineRange(for: range)
-            let segment = nsText.substring(with: lineRange)
-            let lines = segment.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-            let prefixed = lines.map { line -> String in
-                line.isEmpty ? line : "\(prefix)\(line)"
-            }.joined(separator: "\n")
-            let updated = nsText.replacingCharacters(in: lineRange, with: prefixed)
-            return (updated, NSRange(location: lineRange.location, length: (prefixed as NSString).length))
-        }
     }
 }

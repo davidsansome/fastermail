@@ -25,6 +25,7 @@ public actor DraftSyncManager {
     public let configuration: SyncEngineConfiguration
 
     private let markdownCompiler = MarkdownToEmailHTML()
+    private let projector = ThreadSummaryProjector()
     private var autoSaveTasks: [String: Task<Void, Never>] = [:]
     private var remoteSyncTasks: [String: Task<Void, Never>] = [:]
     private var pendingDraftSnapshots: [String: LocalDraftRecord] = [:]
@@ -383,14 +384,49 @@ public actor DraftSyncManager {
             // Re-check whether the draft was discarded or sent/retired while the request was in flight!
             let wasRetired = retiredDraftIds.contains(clientId)
             let now = configuration.now().timeIntervalSince1970
-            let stillActive = try await database.writer.write { db -> Bool in
-                guard !wasRetired else { return false }
+            let notDestroyedIds = Set((response.notDestroyed ?? [:]).keys)
+            let replacedOldIds = (destroyOld ?? []).filter {
+                !$0.isEmpty && $0 != created.id && !notDestroyedIds.contains($0)
+            }
+            let stillActive = try await database.writer.write { [projector] db -> Bool in
+                if !replacedOldIds.isEmpty {
+                    let deletedThreads = try EmailRecord.deleteEmails(
+                        accountId: accountId,
+                        ids: replacedOldIds,
+                        in: db
+                    )
+                    if !deletedThreads.isEmpty {
+                        try projector.recompute(accountId: accountId, threadIds: deletedThreads, in: db)
+                    }
+                }
+
+                guard !wasRetired else {
+                    let retiredThreads = try EmailRecord.deleteEmails(
+                        accountId: accountId,
+                        ids: [created.id],
+                        in: db
+                    )
+                    if !retiredThreads.isEmpty {
+                        try projector.recompute(accountId: accountId, threadIds: retiredThreads, in: db)
+                    }
+                    return false
+                }
                 let exists = try Int.fetchOne(
                     db,
                     sql: "SELECT 1 FROM local_drafts WHERE accountId = ? AND clientId = ?",
                     arguments: [accountId, clientId]
                 ) != nil
-                guard exists else { return false }
+                guard exists else {
+                    let orphanThreads = try EmailRecord.deleteEmails(
+                        accountId: accountId,
+                        ids: [created.id],
+                        in: db
+                    )
+                    if !orphanThreads.isEmpty {
+                        try projector.recompute(accountId: accountId, threadIds: orphanThreads, in: db)
+                    }
+                    return false
+                }
 
                 try db.execute(
                     sql: "UPDATE local_drafts SET serverEmailId = ?, updatedAt = ? WHERE accountId = ? AND clientId = ?",
@@ -408,8 +444,32 @@ public actor DraftSyncManager {
             }
 
             if !stillActive {
-                // Draft was discarded or sent mid-flight: destroy the just-created server draft so it is never orphaned!
-                _ = try? await outbox.deletePermanently(emailIds: [created.id])
+                // Draft was discarded or sent mid-flight: destroy the just-created server draft
+                // immediately on the server so it cannot be synced back via SSE, falling back to
+                // the durable outbox unless `SetResponse<Email>.destroyed` confirms removal.
+                var destroyBuilder = JMAPRequestBuilder(using: [JMAPCapability.core, JMAPCapability.mail])
+                let destroyCallId = destroyBuilder.addRaw(
+                    method: "Email/set",
+                    arguments: [
+                        "accountId": .string(accountId),
+                        "destroy": .array([.string(created.id)]),
+                    ]
+                )
+                var confirmedDestroyed = false
+                do {
+                    let destroyBatch = try await client.execute(destroyBuilder.build())
+                    let destroyResp: SetResponse<Email> = try destroyBatch.decodeResponse(
+                        SetResponse<Email>.self,
+                        forCallId: destroyCallId,
+                        expectedMethod: "Email/set"
+                    )
+                    confirmedDestroyed = (destroyResp.destroyed ?? []).contains(created.id)
+                } catch {
+                    confirmedDestroyed = false
+                }
+                if !confirmedDestroyed {
+                    _ = try? await outbox.deletePermanently(emailIds: [created.id])
+                }
                 return nil
             }
 
@@ -580,11 +640,23 @@ public actor DraftSyncManager {
         let bccAddresses = StorageJSON.parseAddresses(from: draft.bccJson)
             .map { EmailAddress(name: $0.name, email: $0.email) }
 
-        let compiled = markdownCompiler.compile(draft.bodyMarkdown)
-        let htmlContent = draft.bodyHtml ?? compiled.html
+        let plainText: String
+        let htmlContent: String?
+        if let rawHtml = draft.bodyHtml,
+           !rawHtml.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            // Rich HTML draft (e.g. Squire): send clean HTML + derived plain text directly
+            // without running through `MarkdownToEmailHTML`.
+            plainText = draft.bodyMarkdown
+            htmlContent = rawHtml
+        } else {
+            // Legacy Markdown draft fallback
+            let compiled = markdownCompiler.compile(draft.bodyMarkdown)
+            plainText = compiled.plainText
+            htmlContent = compiled.html
+        }
 
         var bodyValues: [String: EmailBodyValue] = [
-            "text": EmailBodyValue(value: compiled.plainText),
+            "text": EmailBodyValue(value: plainText),
         ]
         let textBodyParts = [EmailBodyPart(partId: "text", type: "text/plain")]
 

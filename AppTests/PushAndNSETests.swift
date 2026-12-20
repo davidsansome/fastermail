@@ -1834,4 +1834,362 @@ struct PushAndNSETests {
         reloaded.resetToDefaults()
         #expect(reloaded.appearanceMode == .system)
     }
+
+    @Test("Cold-launch AppEnvironment hydrates JMAPClient session immediately from persisted AccountRecord")
+    @MainActor
+    func coldLaunchSessionHydrationFromAccountRecord() async throws {
+        let host = "cold-seed-\(UUID().uuidString.lowercased()).test"
+        PushTestURLProtocol.register(host: host) { request in
+            let url = request.url!
+            let data = try JSONSerialization.data(withJSONObject: [
+                "capabilities": ["urn:ietf:params:jmap:core": [:], "urn:ietf:params:jmap:mail": [:]],
+                "accounts": ["acc-cold": ["name": "Alex Example", "isPersonal": true, "isReadOnly": false, "accountCapabilities": ["urn:ietf:params:jmap:mail": [:]]]],
+                "primaryAccounts": ["urn:ietf:params:jmap:mail": "acc-cold"],
+                "username": "alex@example.com",
+                "apiUrl": "https://\(host)/jmap/api/",
+                "downloadUrl": "https://\(host)/dl/{accountId}/{blobId}/{name}",
+                "uploadUrl": "https://\(host)/ul/{accountId}/",
+                "eventSourceUrl": "https://\(host)/events",
+                "state": "live-s1",
+            ])
+            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+            return (resp, data)
+        }
+        defer { PushTestURLProtocol.unregister(host: host) }
+
+        let db = try AppGroupDatabase.openInMemory()
+        let keychain = InMemoryKeychain()
+        let cacheDir = FileManager.default.temporaryDirectory.appendingPathComponent("cold-seed-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: cacheDir) }
+        let cache = try AttachmentDiskCache(rootDirectory: cacheDir, maxBytes: 10 * 1024 * 1024)
+        let suiteName = "cold-seed-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let account = AccountRecord(
+            accountId: "acc-cold",
+            displayName: "Alex Example",
+            email: "alex@example.com",
+            username: "alex@example.com",
+            sessionUrl: "https://\(host)/jmap/session",
+            apiUrl: "https://\(host)/jmap/api/",
+            downloadUrl: "https://\(host)/dl/{accountId}/{blobId}/{name}",
+            uploadUrl: "https://\(host)/ul/{accountId}/",
+            eventSourceUrl: "https://\(host)/events",
+            capabilitiesJson: StorageJSON.encode([
+                JMAPCapability.core: true,
+                JMAPCapability.mail: true,
+                JMAPCapability.submission: true,
+                JMAPCapability.contacts: true,
+            ]),
+            limitsJson: StorageJSON.encode([
+                "maxSizeUpload": Int64(50_000_000),
+                "maxSizeRequest": Int64(10_000_000),
+                "maxCallsInRequest": Int64(32),
+                "maxObjectsInGet": Int64(100),
+                "maxObjectsInSet": Int64(250),
+                "maxDelayedSend": Int64(3600),
+            ]),
+            mailboxMode: MailboxMode.folders.rawValue
+        )
+
+        let seeded = try #require(AppEnvironment.makeSeededSession(from: account))
+        #expect(seeded.apiUrl == "https://\(host)/jmap/api/")
+        #expect(seeded.downloadUrl == "https://\(host)/dl/{accountId}/{blobId}/{name}")
+        #expect(seeded.uploadUrl == "https://\(host)/ul/{accountId}/")
+        #expect(seeded.eventSourceUrl == "https://\(host)/events")
+        #expect(seeded.primaryMailAccountId == "acc-cold")
+        #expect(seeded.primarySubmissionAccountId == "acc-cold")
+        #expect(seeded.primaryContactsAccountId == "acc-cold")
+        #expect(seeded.maxCallsInRequest == 32)
+        #expect(seeded.maxObjectsInGet == 100)
+        #expect(seeded.maxDelayedSend(for: "acc-cold") == 3600)
+        #expect(seeded.mailCapability(for: "acc-cold")?.maxMailboxesPerEmail == 1)
+
+        // Incomplete AccountRecord (missing apiUrl) returns nil safely
+        var incomplete = account
+        incomplete.apiUrl = nil
+        #expect(AppEnvironment.makeSeededSession(from: incomplete) == nil)
+
+        // End-to-end cold launch restoration seeds JMAPClient immediately using mock URLSession (zero real network!)
+        try await db.writer.write { db in
+            try account.save(db)
+        }
+        try keychain.setString("tok-cold", forKey: AppEnvironment.CredentialKey.apiToken)
+        try keychain.setString("acc-cold", forKey: AppEnvironment.CredentialKey.accountId)
+        try keychain.setString("https://\(host)/jmap/session", forKey: AppEnvironment.CredentialKey.sessionURL)
+        try keychain.setString("alex@example.com", forKey: AppEnvironment.CredentialKey.accountEmail)
+        try keychain.setString("Alex Example", forKey: AppEnvironment.CredentialKey.accountDisplayName)
+
+        let env = AppEnvironment(
+            database: db,
+            keychain: keychain,
+            attachmentCache: cache,
+            settings: AppSettings(defaults: defaults),
+            router: AppRouter(),
+            jmapURLSession: PushTestURLProtocol.makeSession()
+        )
+        env.start()
+        #expect(env.isAuthenticated == true)
+        let restoredClient = try #require(env.jmapClient)
+        let current = await restoredClient.currentSession()
+        #expect(current?.apiUrl == "https://\(host)/jmap/api/")
+        #expect(current?.downloadUrl == "https://\(host)/dl/{accountId}/{blobId}/{name}")
+    }
+
+    @Test("NSESyncHelper performs two-phase memory-bounded fetch and marks bodyFetched=true only for small complete untruncated emails")
+    func nseSyncHelperSmallBodyFetchAndTruncationGuard() async throws {
+        // Unit check: shouldMarkBodyFetched rejects hasAttachment==true when attachments is nil
+        let missingAttachmentsEmail = Email(
+            id: "em-no-att",
+            size: 4096,
+            hasAttachment: true,
+            bodyValues: ["t1": EmailBodyValue(value: "hi", isTruncated: false)],
+            textBody: [EmailBodyPart(partId: "t1", type: "text/plain")],
+            attachments: nil
+        )
+        #expect(NSESyncHelper.shouldMarkBodyFetched(for: missingAttachmentsEmail) == false)
+
+        struct CapturedGetCall: Sendable {
+            var ids: [String]?
+            var fetchHTMLBodyValues: Bool?
+            var fetchTextBodyValues: Bool?
+            var maxBodyValueBytes: Int?
+            var properties: [String]
+        }
+
+        let host = "nse-small-\(UUID().uuidString.lowercased()).test"
+        let recordedGetCalls = Mutex<[CapturedGetCall]>([])
+
+        PushTestURLProtocol.register(host: host) { request in
+            let url = request.url!
+            let path = url.path
+            func jsonResp(_ obj: Any) throws -> (HTTPURLResponse, Data) {
+                let data = try JSONSerialization.data(withJSONObject: obj)
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+                return (resp, data)
+            }
+            if path == "/.well-known/jmap" {
+                return try jsonResp([
+                    "capabilities": ["urn:ietf:params:jmap:core": [:], "urn:ietf:params:jmap:mail": [:]],
+                    "accounts": ["acc-nse": ["name": "NSE", "isPersonal": true, "isReadOnly": false, "accountCapabilities": ["urn:ietf:params:jmap:mail": [:]]]],
+                    "primaryAccounts": ["urn:ietf:params:jmap:mail": "acc-nse"],
+                    "username": "nse@example.com",
+                    "apiUrl": "https://\(host)/jmap/api",
+                    "downloadUrl": "https://\(host)/dl/{accountId}/{blobId}/{name}",
+                    "uploadUrl": "https://\(host)/ul/{accountId}/",
+                    "eventSourceUrl": "https://\(host)/es",
+                    "state": "s1",
+                ])
+            }
+            if path == "/jmap/api" {
+                let bodyObj = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as! [String: Any]
+                let calls = bodyObj["methodCalls"] as! [[Any]]
+
+                // Phase 1: Email/query + Email/get (metadata)
+                if calls.count == 2 {
+                    let getCall = calls[1]
+                    let getArgs = getCall[1] as! [String: Any]
+                    let captured = CapturedGetCall(
+                        ids: getArgs["ids"] as? [String],
+                        fetchHTMLBodyValues: getArgs["fetchHTMLBodyValues"] as? Bool,
+                        fetchTextBodyValues: getArgs["fetchTextBodyValues"] as? Bool,
+                        maxBodyValueBytes: getArgs["maxBodyValueBytes"] as? Int,
+                        properties: (getArgs["properties"] as? [String]) ?? []
+                    )
+                    recordedGetCalls.withLock { $0.append(captured) }
+
+                    let qCallId = calls[0][2] as! String
+                    let gCallId = getCall[2] as! String
+                    return try jsonResp([
+                        "methodResponses": [
+                            ["Email/query", [
+                                "accountId": "acc-nse",
+                                "queryState": "qs1",
+                                "canCalculateChanges": true,
+                                "position": 0,
+                                "ids": ["em-small", "em-large", "em-trunc"],
+                            ], qCallId],
+                            ["Email/get", [
+                                "accountId": "acc-nse",
+                                "state": "es1",
+                                "list": [
+                                    [
+                                        "id": "em-small",
+                                        "threadId": "th-small",
+                                        "mailboxIds": ["mb-inbox": true],
+                                        "keywords": [:],
+                                        "size": 8192,
+                                        "receivedAt": "2026-06-01T12:00:00Z",
+                                        "from": [["name": "Sam", "email": "sam@example.com"]],
+                                        "subject": "Small HTML Email",
+                                        "preview": "Hello world",
+                                        "hasAttachment": true,
+                                    ],
+                                    [
+                                        "id": "em-large",
+                                        "threadId": "th-large",
+                                        "mailboxIds": ["mb-inbox": true],
+                                        "keywords": [:],
+                                        "size": 300_000,
+                                        "receivedAt": "2026-06-01T12:01:00Z",
+                                        "from": [["name": "Big", "email": "big@example.com"]],
+                                        "subject": "Large Email",
+                                        "preview": "Large body",
+                                        "textBody": [["partId": "t2", "type": "text/plain"]],
+                                        "bodyValues": [
+                                            "t2": ["value": "Truncated snippet...", "isEncodingProblem": false, "isTruncated": true],
+                                        ],
+                                    ],
+                                    [
+                                        "id": "em-trunc",
+                                        "threadId": "th-trunc",
+                                        "mailboxIds": ["mb-inbox": true],
+                                        "keywords": [:],
+                                        "size": 120_000,
+                                        "receivedAt": "2026-06-01T12:02:00Z",
+                                        "from": [["name": "Trunc", "email": "trunc@example.com"]],
+                                        "subject": "Truncated HTML",
+                                        "preview": "Truncated",
+                                    ],
+                                ],
+                                "notFound": [],
+                            ], gCallId],
+                        ],
+                        "sessionState": "s1",
+                    ])
+                }
+
+                // Phase 2: Email/get (fullBody ONLY for small candidates <= 256 KB within 512 KB budget)
+                let getCall = calls[0]
+                let getArgs = getCall[1] as! [String: Any]
+                let captured = CapturedGetCall(
+                    ids: getArgs["ids"] as? [String],
+                    fetchHTMLBodyValues: getArgs["fetchHTMLBodyValues"] as? Bool,
+                    fetchTextBodyValues: getArgs["fetchTextBodyValues"] as? Bool,
+                    maxBodyValueBytes: getArgs["maxBodyValueBytes"] as? Int,
+                    properties: (getArgs["properties"] as? [String]) ?? []
+                )
+                recordedGetCalls.withLock { $0.append(captured) }
+
+                let gCallId = getCall[2] as! String
+                return try jsonResp([
+                    "methodResponses": [
+                        ["Email/get", [
+                            "accountId": "acc-nse",
+                            "state": "es1",
+                            "list": [
+                                [
+                                    "id": "em-small",
+                                    "threadId": "th-small",
+                                    "mailboxIds": ["mb-inbox": true],
+                                    "keywords": [:],
+                                    "size": 8192,
+                                    "receivedAt": "2026-06-01T12:00:00Z",
+                                    "from": [["name": "Sam", "email": "sam@example.com"]],
+                                    "subject": "Small HTML Email",
+                                    "preview": "Hello world",
+                                    "hasAttachment": true,
+                                    "textBody": [["partId": "t1", "type": "text/plain"]],
+                                    "htmlBody": [["partId": "h1", "type": "text/html"]],
+                                    "attachments": [["partId": "a1", "blobId": "b-pdf", "name": "notes.pdf", "type": "application/pdf", "size": 1024]],
+                                    "bodyValues": [
+                                        "t1": ["value": "Hello world", "isEncodingProblem": false, "isTruncated": false],
+                                        "h1": ["value": "<p>Hello <b>world</b></p>", "isEncodingProblem": false, "isTruncated": false],
+                                    ],
+                                ],
+                                [
+                                    "id": "em-trunc",
+                                    "threadId": "th-trunc",
+                                    "mailboxIds": ["mb-inbox": true],
+                                    "keywords": [:],
+                                    "size": 120_000,
+                                    "receivedAt": "2026-06-01T12:02:00Z",
+                                    "from": [["name": "Trunc", "email": "trunc@example.com"]],
+                                    "subject": "Truncated HTML",
+                                    "preview": "Truncated",
+                                    "textBody": [["partId": "t3", "type": "text/plain"]],
+                                    "htmlBody": [["partId": "h3", "type": "text/html"]],
+                                    "bodyValues": [
+                                        "t3": ["value": "Short text", "isEncodingProblem": false, "isTruncated": false],
+                                        "h3": ["value": "<p>Cut off...", "isEncodingProblem": false, "isTruncated": true],
+                                    ],
+                                ],
+                            ],
+                            "notFound": [],
+                        ], gCallId],
+                    ],
+                    "sessionState": "s1",
+                ])
+            }
+            return try jsonResp(["error": "unexpected"])
+        }
+        defer { PushTestURLProtocol.unregister(host: host) }
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("nse-small-\(UUID().uuidString)")
+        let dbURL = tempDir.appendingPathComponent("fastermail.sqlite")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let mainDB = try AppGroupDatabase.openMainApp(at: dbURL, observesDarwinChanges: false)
+        try await mainDB.writer.write { db in
+            try AccountRecord(accountId: "acc-nse", email: "nse@example.com", username: "nse@example.com").save(db)
+            try MailboxRecord(accountId: "acc-nse", id: "mb-inbox", name: "Inbox", role: "inbox").save(db)
+        }
+        try mainDB.close()
+
+        let client = JMAPClient(
+            sessionURL: URL(string: "https://\(host)/.well-known/jmap")!,
+            bearerToken: "tok-nse",
+            urlSession: PushTestURLProtocol.makeSession()
+        )
+        let helper = NSESyncHelper(accountId: "acc-nse", client: client)
+        let result = try await helper.syncNewInboxMessages(databaseURL: dbURL)
+        #expect(result.wroteToDatabase == true)
+        #expect(result.fetchedEmails.count == 3)
+
+        // Verify two-phase bounded fetch:
+        // Phase 1: lightweight NSE metadata (4096 B cap)
+        // Phase 2: fullBody ONLY for em-small & em-trunc (em-large excluded BEFORE fetching!)
+        let capturedCalls = recordedGetCalls.withLock { $0 }
+        #expect(capturedCalls.count == 2)
+        #expect(capturedCalls[0].maxBodyValueBytes == SyncEngineConfiguration.default.nseMaxBodyValueBytes)
+        #expect(capturedCalls[0].fetchHTMLBodyValues == nil)
+
+        #expect(capturedCalls[1].ids == ["em-small", "em-trunc"])
+        #expect(capturedCalls[1].fetchHTMLBodyValues == true)
+        #expect(capturedCalls[1].fetchTextBodyValues == true)
+        #expect(capturedCalls[1].maxBodyValueBytes == NSESyncHelper.maxSmallBodyBytes)
+        let fullProps = Set(capturedCalls[1].properties)
+        #expect(fullProps.contains(EmailProperty.htmlBody))
+        #expect(fullProps.contains(EmailProperty.attachments))
+
+        // Verify persisted SQLite records
+        let checkDB = try AppGroupDatabase.openMainApp(at: dbURL, observesDarwinChanges: false)
+        defer { try? checkDB.close() }
+        let (smallRec, largeRec, truncRec) = try await checkDB.reader.read { db in
+            (
+                try EmailRecord.fetchOne(accountId: "acc-nse", id: "em-small", in: db),
+                try EmailRecord.fetchOne(accountId: "acc-nse", id: "em-large", in: db),
+                try EmailRecord.fetchOne(accountId: "acc-nse", id: "em-trunc", in: db)
+            )
+        }
+
+        // Small untruncated email: bodyFetched == true with HTML, text, and attachments persisted!
+        #expect(smallRec?.bodyFetched == true)
+        #expect(smallRec?.htmlBody == "<p>Hello <b>world</b></p>")
+        #expect(smallRec?.textBody == "Hello world")
+        let smallAttachments = StorageJSON.decode([EmailAttachmentValue].self, from: smallRec?.attachmentsJson) ?? []
+        #expect(smallAttachments.map(\.blobId) == ["b-pdf"])
+
+        // Large (> 256 KB) and truncated emails: bodyFetched == false AND zero truncated body values stored!
+        #expect(largeRec?.bodyFetched == false)
+        #expect(largeRec?.htmlBody == nil)
+        #expect(largeRec?.textBody == nil)
+        #expect(largeRec?.preview == "Large body")
+
+        #expect(truncRec?.bodyFetched == false)
+        #expect(truncRec?.htmlBody == nil)
+        #expect(truncRec?.textBody == nil)
+        #expect(truncRec?.preview == "Truncated")
+    }
 }

@@ -20,6 +20,8 @@ public struct ComposeSheetView: View {
     @State private var isScheduleSheetPresented: Bool = false
     @State private var pendingScheduledSendDate: Date?
     @State private var isDiscardDialogPresented: Bool = false
+    @State private var isLinkAlertPresented: Bool = false
+    @State private var linkURLInput: String = ""
 
     public init(context: ComposeContext) {
         self.context = context
@@ -54,8 +56,13 @@ public struct ComposeSheetView: View {
                             attachmentsStrip
                         }
 
-                        // Native Markdown Editor / Sandboxed HTML Preview
-                        MarkdownEditorView(viewModel: viewModel)
+                        // Rich Text Editor (fastmail/Squire + DOMPurify)
+                        SquireEditorView(
+                            viewModel: viewModel,
+                            onEditorFocus: {
+                                focusedField = .body
+                            }
+                        )
                     }
 
                     if let activeField = RecipientSectionView.activeAutocompleteField(
@@ -82,15 +89,31 @@ public struct ComposeSheetView: View {
             .background(ThemePalette.backgroundPrimary)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 ComposeFormattingBar(
-                    isPreviewMode: $viewModel.isPreviewMode,
+                    formatState: viewModel.editorController.formatState,
                     selectedPhotoItems: $selectedPhotoItems,
                     onFormat: { action in
-                        viewModel.applyMarkdownAction(action, environment: environment)
+                        handleFormatAction(action)
                     },
                     onAttachFile: {
                         isFileImporterPresented = true
                     }
                 )
+            }
+            .alert("Insert Link", isPresented: $isLinkAlertPresented) {
+                TextField("https://example.com", text: $linkURLInput)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled(true)
+                    .keyboardType(.URL)
+                Button("Insert") {
+                    guard let safeURL = Self.normalizedSafeLinkURL(from: linkURLInput) else {
+                        viewModel.validationError = "Please enter a valid http, https, mailto, or tel link."
+                        return
+                    }
+                    viewModel.editorController.exec(.link, arg: safeURL)
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Enter the web address for the selected text.")
             }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -134,12 +157,17 @@ public struct ComposeSheetView: View {
                     .accessibilityIdentifier("compose.scheduleButton")
 
                     Button {
+                        guard viewModel.beginSendPreparation() else { return }
                         focusedField = nil
-                        viewModel.sendWithUndo(
-                            environment: environment,
-                            router: router,
-                            dismiss: dismiss
-                        )
+                        viewModel.editorController.blur()
+                        Task { @MainActor in
+                            await viewModel.refreshFromEditorSnapshot()
+                            viewModel.sendWithUndo(
+                                environment: environment,
+                                router: router,
+                                dismiss: dismiss
+                            )
+                        }
                     } label: {
                         Image(systemName: "arrow.up.circle.fill")
                             .font(.title3.weight(.semibold))
@@ -197,12 +225,16 @@ public struct ComposeSheetView: View {
                 onDismiss: {
                     if let selectedDate = pendingScheduledSendDate {
                         pendingScheduledSendDate = nil
-                        viewModel.sendScheduled(
-                            at: selectedDate,
-                            environment: environment,
-                            router: router,
-                            dismiss: dismiss
-                        )
+                        guard viewModel.beginSendPreparation() else { return }
+                        Task { @MainActor in
+                            await viewModel.refreshFromEditorSnapshot()
+                            viewModel.sendScheduled(
+                                at: selectedDate,
+                                environment: environment,
+                                router: router,
+                                dismiss: dismiss
+                            )
+                        }
                     }
                 }
             ) {
@@ -244,6 +276,7 @@ public struct ComposeSheetView: View {
                 .submitLabel(.next)
                 .onSubmit {
                     focusedField = .body
+                    viewModel.editorController.focus()
                 }
                 .accessibilityIdentifier("compose.subjectField")
             }
@@ -323,14 +356,67 @@ public struct ComposeSheetView: View {
 
     // MARK: - Actions
 
+    private func handleFormatAction(_ action: RichTextFormatAction) {
+        if action == .link {
+            if viewModel.editorController.formatState.link {
+                viewModel.editorController.exec(.link, arg: nil)
+            } else {
+                linkURLInput = ""
+                isLinkAlertPresented = true
+            }
+        } else {
+            viewModel.editorController.exec(action)
+        }
+    }
+
     private func handleCancelTapped() {
         focusedField = nil
+        viewModel.editorController.blur()
         viewModel.commitAllPendingRecipientInputs(environment: environment)
-        if viewModel.isDirty && viewModel.hasAnyContent {
-            isDiscardDialogPresented = true
-        } else {
-            dismiss()
+        Task { @MainActor in
+            await viewModel.refreshFromEditorSnapshot()
+            if viewModel.isDirty && viewModel.hasAnyContent {
+                isDiscardDialogPresented = true
+            } else {
+                dismiss()
+            }
         }
+    }
+
+    /// Validates and normalizes user-entered link URLs, allowing ONLY `http`, `https`, `mailto`, and `tel`
+    /// schemes (rejecting `javascript:`, `file:`, `data:`, etc.) and prefixing `https://` when no scheme is present.
+    private static func normalizedSafeLinkURL(from rawInput: String) -> String? {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let allowedSchemes: Set<String> = ["http", "https", "mailto", "tel"]
+
+        if let components = URLComponents(string: trimmed), let scheme = components.scheme?.lowercased() {
+            guard allowedSchemes.contains(scheme), let urlString = components.url?.absoluteString else {
+                return nil
+            }
+            return urlString
+        }
+
+        // Reject explicit disallowed scheme syntax like `javascript:...` or `data:...` that URLComponents might fail on.
+        if let colonIndex = trimmed.firstIndex(of: ":") {
+            let candidateScheme = String(trimmed[..<colonIndex]).lowercased()
+            let isSchemeChars = !candidateScheme.isEmpty && candidateScheme.allSatisfy { ch in
+                ch.isLetter || ch.isNumber || ch == "+" || ch == "-" || ch == "."
+            }
+            if isSchemeChars && !allowedSchemes.contains(candidateScheme) {
+                return nil
+            }
+        }
+
+        let prefixed = "https://\(trimmed)"
+        guard let components = URLComponents(string: prefixed),
+              components.scheme?.lowercased() == "https",
+              let host = components.host, !host.isEmpty,
+              let urlString = components.url?.absoluteString
+        else {
+            return nil
+        }
+        return urlString
     }
 }
 

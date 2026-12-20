@@ -352,4 +352,195 @@ struct SessionAndRequestTests {
         #expect(r1 == r2)
         #expect(transport.requests.count == 1)
     }
+
+    @Test("Seeded session executes Email/get immediately without blocking on /jmap/session and refreshes lazily on state drift")
+    func seededSessionSkipsInitialDiscoveryAndRefreshesLazily() async throws {
+        let baseSession = TestFixtures.makeSession()
+        let seeded = JMAPSession(
+            capabilities: baseSession.capabilities,
+            accounts: baseSession.accounts,
+            primaryAccounts: baseSession.primaryAccounts,
+            username: "user@example.com",
+            apiUrl: "https://api.example.test/jmap/api/",
+            downloadUrl: "https://api.example.test/dl/{accountId}/{blobId}/{name}",
+            uploadUrl: "https://api.example.test/ul/{accountId}/",
+            eventSourceUrl: "https://api.example.test/events",
+            state: ""
+        )
+        let refreshedSession = JMAPSession(
+            capabilities: baseSession.capabilities,
+            accounts: baseSession.accounts,
+            primaryAccounts: baseSession.primaryAccounts,
+            username: "user@example.com",
+            apiUrl: "https://api.example.test/jmap/api/",
+            downloadUrl: "https://api.example.test/dl/{accountId}/{blobId}/{name}",
+            uploadUrl: "https://api.example.test/ul/{accountId}/",
+            eventSourceUrl: "https://api.example.test/events",
+            state: "live-state-42"
+        )
+        let refreshedSessionData = try JMAPCoding.makeEncoder().encode(refreshedSession)
+
+        let transport = MockTransport(handler: { request in
+            if request.url?.path.contains("/session") == true {
+                return .response(MockHTTPResponse(body: refreshedSessionData))
+            }
+            return .response(MockHTTPResponse(string: """
+            {
+              "methodResponses": [
+                ["Email/get", {"accountId": "acc-1", "state": "s1", "list": [{"id": "e1", "subject": "Instant"}], "notFound": []}, "c0"]
+              ],
+              "sessionState": "live-state-42"
+            }
+            """))
+        })
+
+        let client = JMAPClient(
+            sessionURL: URL(string: "https://api.example.test/jmap/session")!,
+            bearerToken: "tok-seed",
+            urlSession: transport.urlSession,
+            initialSession: seeded
+        )
+        #expect(await client.isUsingSeededSession() == true)
+
+        let emails = try await client.getEmails(ids: ["e1"])
+        #expect(emails.list.map(\.subject) == ["Instant"])
+        // First request MUST go straight to /jmap/api/ (NOT /jmap/session).
+        #expect(transport.requests.first?.url?.absoluteString == "https://api.example.test/jmap/api/")
+        // Seeded session stays hot immediately (not cleared to nil) while background refresh runs.
+        #expect(await client.currentSession() != nil)
+
+        // Wait briefly for the background /jmap/session refresh triggered by state drift.
+        for _ in 0..<50 {
+            if await client.isUsingSeededSession() == false {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await client.isUsingSeededSession() == false)
+        #expect(await client.currentSession()?.state == "live-state-42")
+    }
+
+    @Test("Seeded session automatically refreshes /jmap/session and retries once on 401 or 404")
+    func seededSessionRecoversFromStaleEndpoint() async throws {
+        let baseSession = TestFixtures.makeSession()
+        let staleSeed = JMAPSession(
+            capabilities: baseSession.capabilities,
+            accounts: baseSession.accounts,
+            primaryAccounts: baseSession.primaryAccounts,
+            username: "user@example.com",
+            apiUrl: "https://stale.example.test/jmap/api/",
+            downloadUrl: "https://stale.example.test/dl/{accountId}/{blobId}/{name}",
+            uploadUrl: "https://stale.example.test/ul/{accountId}/",
+            eventSourceUrl: "https://stale.example.test/events",
+            state: ""
+        )
+        let freshSession = JMAPSession(
+            capabilities: baseSession.capabilities,
+            accounts: baseSession.accounts,
+            primaryAccounts: baseSession.primaryAccounts,
+            username: "user@example.com",
+            apiUrl: "https://fresh.example.test/jmap/api/",
+            downloadUrl: "https://fresh.example.test/dl/{accountId}/{blobId}/{name}",
+            uploadUrl: "https://fresh.example.test/ul/{accountId}/",
+            eventSourceUrl: "https://fresh.example.test/events",
+            state: "fresh-state-1"
+        )
+        let freshSessionData = try JMAPCoding.makeEncoder().encode(freshSession)
+
+        let transport = MockTransport(handler: { request in
+            let host = request.url?.host ?? ""
+            if host == "stale.example.test" {
+                return .response(MockHTTPResponse(statusCode: 404, string: "Not Found"))
+            }
+            if request.url?.path.contains("/session") == true {
+                return .response(MockHTTPResponse(body: freshSessionData))
+            }
+            if host == "fresh.example.test" {
+                return .response(MockHTTPResponse(string: """
+                {
+                  "methodResponses": [
+                    ["Email/get", {"accountId": "acc-1", "state": "s2", "list": [{"id": "e9", "subject": "Recovered"}], "notFound": []}, "c0"]
+                  ],
+                  "sessionState": "fresh-state-1"
+                }
+                """))
+            }
+            return .response(MockHTTPResponse(statusCode: 500, string: "Unexpected"))
+        })
+
+        let client = JMAPClient(
+            sessionURL: URL(string: "https://api.example.test/jmap/session")!,
+            bearerToken: "tok-recover",
+            urlSession: transport.urlSession
+        )
+        await client.seedSession(staleSeed)
+
+        let result = try await client.getEmails(ids: ["e9"])
+        #expect(result.list.map(\.subject) == ["Recovered"])
+        #expect(transport.requests.map { $0.url?.absoluteString } == [
+            "https://stale.example.test/jmap/api/",
+            "https://api.example.test/jmap/session",
+            "https://fresh.example.test/jmap/api/",
+        ])
+        #expect(await client.isUsingSeededSession() == false)
+        #expect(await client.currentSession()?.apiUrl == "https://fresh.example.test/jmap/api/")
+    }
+
+    @Test("Concurrent forced session refreshes coalesce into a single /jmap/session request and invoke refresh callback")
+    func concurrentForcedRefreshesCoalesceAndInvokeCallback() async throws {
+        let baseSession = TestFixtures.makeSession()
+        let refreshedSession = JMAPSession(
+            capabilities: baseSession.capabilities,
+            accounts: baseSession.accounts,
+            primaryAccounts: baseSession.primaryAccounts,
+            username: "user@example.com",
+            apiUrl: "https://fresh.example.test/jmap/api/",
+            downloadUrl: "https://fresh.example.test/dl/{accountId}/{blobId}/{name}",
+            uploadUrl: "https://fresh.example.test/ul/{accountId}/",
+            eventSourceUrl: "https://fresh.example.test/events",
+            state: "coalesced-state"
+        )
+        let refreshedData = try JMAPCoding.makeEncoder().encode(refreshedSession)
+
+        let transport = MockTransport(handler: { request in
+            if request.url?.path.contains("/session") == true {
+                return .response(MockHTTPResponse(body: refreshedData))
+            }
+            return .response(MockHTTPResponse(statusCode: 404, string: "Not Found"))
+        })
+
+        let callbackActor = CallbackRecorder()
+        let client = JMAPClient(
+            sessionURL: URL(string: "https://api.example.test/jmap/session")!,
+            bearerToken: "tok-coalesce",
+            urlSession: transport.urlSession,
+            initialSession: baseSession,
+            onSessionRefreshed: { session in
+                Task { await callbackActor.record(session.state) }
+            }
+        )
+
+        async let r1 = client.discoverSession(forceRefresh: true)
+        async let r2 = client.discoverSession(forceRefresh: true)
+        async let r3 = client.discoverSession(forceRefresh: true)
+        let (s1, s2, s3) = try await (r1, r2, r3)
+
+        #expect(s1.state == "coalesced-state")
+        #expect(s2.state == "coalesced-state")
+        #expect(s3.state == "coalesced-state")
+        #expect(transport.requests.count == 1)
+
+        for _ in 0..<30 {
+            if await callbackActor.states.contains("coalesced-state") { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(await callbackActor.states.contains("coalesced-state"))
+    }
+}
+
+private actor CallbackRecorder {
+    var states: [String] = []
+    func record(_ state: String) {
+        states.append(state)
+    }
 }

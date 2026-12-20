@@ -196,6 +196,18 @@ public enum JMAPCoding: Sendable {
         date.formatted(.iso8601.year().month().day().time(includingFractionalSeconds: false).timeZone(separator: .omitted))
     }
 
+    /// Formats a `Date` as an RFC 3339 timestamp with explicit timezone offset (`2026-12-17T17:33:40+11:00`),
+    /// suitable for RFC 8621 §4.1.1 `Date` properties such as `Email.sentAt` (`Date:` header).
+    public static func formatLocalDate(_ date: Date, timeZone: TimeZone = .current) -> String {
+        let style = Date.ISO8601FormatStyle(timeZone: timeZone)
+            .year()
+            .month()
+            .day()
+            .time(includingFractionalSeconds: false)
+            .timeZone(separator: .colon)
+        return date.formatted(style)
+    }
+
     /// Parses RFC 3339 / ISO 8601 timestamps with `Z` or numeric offsets (`+02:00`, `-0500`), with or without fractional seconds.
     public static func parseRFC3339Date(_ string: String) -> Date? {
         if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(string) {

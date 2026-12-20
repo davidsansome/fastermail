@@ -28,11 +28,21 @@ public struct NSESyncResult: Sendable, Equatable {
 /// - Posts `Database.resumeNotification` on entry and `Database.suspendNotification` on BOTH
 ///   normal completion AND `handleExpiration()` (`serviceExtensionTimeWillExpire`) so iOS
 ///   never terminates the extension with `0xdead10cc`.
-/// - Executes a single bounded JMAP round-trip: `Email/query { inMailbox: inboxId, after: maxLocalReceivedAt, limit: 5 }`
-///   back-referenced into `Email/get` with `maxBodyValueBytes`.
+/// - Executes a memory-bounded two-phase JMAP fetch:
+///   1) `Email/query { inMailbox: inboxId, after: maxLocalReceivedAt, limit: 5 }` back-referenced
+///      into `Email/get` (`SyncEmailProperties.nse`, capped at `min(configuration.nseMaxBodyValueBytes, 256 KB)`).
+///   2) Optional second `Email/get` (`SyncEmailProperties.fullBody`, capped at `256 KB`) ONLY for
+///      emails with `0 < size <= 256 KB` within a strict `512 KB` combined per-wake byte budget,
+///      marking `bodyFetched = true` only when untruncated and complete (never persisting truncated bodies).
 /// - Writes fetched rows with `needsFtsIndex = true` **WITHOUT advancing `sync_states`**.
 /// - Records `accounts.lastSuccessfulNSEWriteAt` and posts `DarwinNotifier.postDatabaseDidChange()`.
 public final class NSESyncHelper: Sendable {
+    /// Strict per-email size and `maxBodyValueBytes` ceiling (256 KB) for NSE small-body caching
+    /// to stay safely within iOS's 24 MB Notification Service Extension memory budget.
+    public static let maxSmallBodyBytes: Int = 256_000
+    /// Strict combined total size budget (512 KB) across all full-body fetches in a single NSE wake.
+    public static let maxTotalSmallBodyBudgetBytes: Int64 = 512_000
+
     public let accountId: String
     public let client: JMAPClient
     public let configuration: SyncEngineConfiguration
@@ -171,6 +181,71 @@ public final class NSESyncHelper: Sendable {
         }
     }
 
+    /// Evaluates whether an email fetched during an NSE wake is small and untruncated enough
+    /// to persist with `bodyFetched = true` (so tapping the notification opens immediately without
+    /// a follow-up `Email/get`). Returns `false` for emails with unknown size or exceeding
+    /// `maxSizeBytes`, emails with `hasAttachment == true` lacking `attachments`, emails with
+    /// any truncated HTML/text body value (`isTruncated == true`), or missing body values.
+    public static func shouldMarkBodyFetched(
+        for email: Email,
+        maxSizeBytes: Int = NSESyncHelper.maxSmallBodyBytes
+    ) -> Bool {
+        guard let size = email.size, size > 0, size <= Int64(maxSizeBytes) else {
+            return false
+        }
+
+        if email.hasAttachment == true && email.attachments == nil {
+            return false
+        }
+
+        let htmlPartIds = (email.htmlBody ?? []).compactMap(\.partId)
+        let textPartIds = (email.textBody ?? []).compactMap(\.partId)
+        let allPartIds = htmlPartIds + textPartIds
+        guard !allPartIds.isEmpty, let bodyValues = email.bodyValues else {
+            return false
+        }
+
+        var foundAnyValue = false
+        for partId in allPartIds {
+            guard let bodyValue = bodyValues[partId] else {
+                // A declared HTML or text part was omitted from bodyValues; let main app fetch cleanly.
+                return false
+            }
+            if bodyValue.isTruncated == true {
+                return false
+            }
+            foundAnyValue = true
+        }
+        return foundAnyValue
+    }
+
+    private var metadataMaxBodyValueBytes: Int {
+        min(configuration.nseMaxBodyValueBytes, Self.maxSmallBodyBytes)
+    }
+
+    private static func selectSmallBodyCandidateIds(
+        from emails: [Email],
+        maxEmailBytes: Int = NSESyncHelper.maxSmallBodyBytes,
+        maxCombinedBudgetBytes: Int64 = NSESyncHelper.maxTotalSmallBodyBudgetBytes
+    ) -> [String] {
+        var selected: [String] = []
+        var usedBudget: Int64 = 0
+        for email in emails {
+            guard let size = email.size,
+                  size > 0,
+                  size <= Int64(maxEmailBytes)
+            else {
+                continue
+            }
+            guard usedBudget + size <= maxCombinedBudgetBytes else {
+                continue
+            }
+            selected.append(email.id)
+            usedBudget += size
+        }
+        return selected
+    }
+
     private func performBoundedSync(using database: AppGroupDatabase) async throws -> NSESyncResult {
         // 1. Read inboxId, maxLocalReceivedAt, and lastNotifiedReceivedAt inside a guarded extension access scope
         //    (posts Database.resumeNotification on entry, Database.suspendNotification on exit
@@ -234,7 +309,7 @@ public final class NSESyncHelper: Sendable {
             "accountId": .string(accountId),
             "properties": .array(SyncEmailProperties.nse.map { .string($0) }),
             "fetchTextBodyValues": .bool(true),
-            "maxBodyValueBytes": .int(Int64(configuration.nseMaxBodyValueBytes)),
+            "maxBodyValueBytes": .int(Int64(metadataMaxBodyValueBytes)),
         ]
         let getCallId = builder.addRaw(
             method: "Email/get",
@@ -253,11 +328,63 @@ public final class NSESyncHelper: Sendable {
 
         try checkNotExpiredOrCancelled(database: database)
 
-        let mappedRecords: [EmailRecord] = getResp.list.map { email in
-            // Keep `bodyFetched = false` so the main app fetches full HTML/attachments on open,
-            // while still preserving preview and truncated text snippet (`needsFtsIndex = true`).
-            var record = SyncRecordMapper.emailRecord(from: email, accountId: accountId, bodyFetched: false)
+        // 2b. Optional second Email/get (`fullBody`, capped at 256 KB) ONLY for emails whose known
+        //     `size <= 256 KB` within a strict 512 KB combined per-wake budget so NSE stays well
+        //     inside iOS's 24 MB memory limit. Falls back cleanly to phase-1 metadata on failure.
+        let smallCandidateIds = Self.selectSmallBodyCandidateIds(from: getResp.list)
+        var fullSmallEmailsById: [String: Email] = [:]
+        if !smallCandidateIds.isEmpty {
+            var bodyBuilder = JMAPRequestBuilder(using: [JMAPCapability.core, JMAPCapability.mail])
+            let fullGetCallId = bodyBuilder.addRaw(
+                method: "Email/get",
+                arguments: [
+                    "accountId": .string(accountId),
+                    "ids": .array(smallCandidateIds.map { .string($0) }),
+                    "properties": .array(SyncEmailProperties.fullBody.map { .string($0) }),
+                    "fetchTextBodyValues": .bool(true),
+                    "fetchHTMLBodyValues": .bool(true),
+                    "maxBodyValueBytes": .int(Int64(Self.maxSmallBodyBytes)),
+                ]
+            )
+            if let bodyResponse = try? await client.execute(bodyBuilder.build()),
+               let fullGetResp: GetResponse<Email> = try? bodyResponse.decodeResponse(
+                   GetResponse<Email>.self,
+                   forCallId: fullGetCallId,
+                   expectedMethod: "Email/get"
+               )
+            {
+                for fullEmail in fullGetResp.list {
+                    fullSmallEmailsById[fullEmail.id] = fullEmail
+                }
+            }
+            try checkNotExpiredOrCancelled(database: database)
+        }
+
+        let mappedRecords: [EmailRecord] = getResp.list.map { metadataEmail in
+            if let fullEmail = fullSmallEmailsById[metadataEmail.id],
+               Self.shouldMarkBodyFetched(for: fullEmail, maxSizeBytes: Self.maxSmallBodyBytes)
+            {
+                var record = SyncRecordMapper.emailRecord(
+                    from: fullEmail,
+                    accountId: accountId,
+                    bodyFetched: true
+                )
+                record.bodyFetched = true
+                record.needsFtsIndex = true
+                return record
+            }
+
+            // Never persist truncated/partial body values onto records left at `bodyFetched = false`;
+            // keep `preview` intact for notification display and let the main app fetch full body on open.
+            var record = SyncRecordMapper.emailRecord(
+                from: metadataEmail,
+                accountId: accountId,
+                bodyFetched: false
+            )
             record.bodyFetched = false
+            record.htmlBody = nil
+            record.textBody = nil
+            record.plainTextExtracted = nil
             record.needsFtsIndex = true
             return record
         }

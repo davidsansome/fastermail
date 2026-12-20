@@ -851,13 +851,14 @@ public actor MutationOutbox {
                         WHERE accountId = ?
                           AND mutationType = ?
                           AND targetId = ?
-                          AND state = ?
+                          AND state IN (?, ?)
                     """,
                     arguments: [
                         accountId,
                         MutationType.draftSync.rawValue,
                         localDraftId,
                         PendingMutationState.queued.rawValue,
+                        PendingMutationState.needsReconcile.rawValue,
                     ]
                 )
             }
@@ -2247,6 +2248,7 @@ public actor MutationOutbox {
         let batchResponse = try await client.execute(builder.build())
 
         var createdServerEmailId = payload.existingServerEmailId
+        var notDestroyedDraftIds = Set<String>()
         if let emailCallId {
             let emailResp: SetResponse<Email> = try batchResponse.decodeResponse(
                 SetResponse<Email>.self,
@@ -2255,6 +2257,9 @@ public actor MutationOutbox {
             )
             if let notCreated = emailResp.notCreated, !notCreated.isEmpty {
                 throw JMAPError.setErrors(notCreated: notCreated, notUpdated: [:], notDestroyed: [:])
+            }
+            if let notDestroyed = emailResp.notDestroyed {
+                notDestroyedDraftIds = Set(notDestroyed.keys)
             }
             createdServerEmailId = emailResp.created?[payload.emailCreationId]?.id ?? createdServerEmailId
         }
@@ -2300,11 +2305,25 @@ public actor MutationOutbox {
         )
 
         payload.serverSubmissionId = resolvedSub.id
+        var destroyedDraftIds: [String] = []
+        if let dynamicPrevDraftId,
+           !dynamicPrevDraftId.isEmpty,
+           !notDestroyedDraftIds.contains(dynamicPrevDraftId) {
+            destroyedDraftIds.append(dynamicPrevDraftId)
+        }
+        if let fallbackId = payload.previousDraftServerEmailId,
+           !fallbackId.isEmpty,
+           !notDestroyedDraftIds.contains(fallbackId),
+           !destroyedDraftIds.contains(fallbackId) {
+            destroyedDraftIds.append(fallbackId)
+        }
         try await recordReconciledSubmission(
             mutationId: row.id,
             payload: payload,
             submission: resolvedSub,
-            newState: subResp.newState
+            newState: subResp.newState,
+            destroyedDraftIds: destroyedDraftIds,
+            notDestroyedDraftIds: notDestroyedDraftIds
         )
     }
 
@@ -2762,14 +2781,29 @@ public actor MutationOutbox {
         mutationId: String,
         payload: SubmitEmailPayload,
         submission: EmailSubmission,
-        newState: String?
+        newState: String?,
+        destroyedDraftIds: [String] = [],
+        notDestroyedDraftIds: Set<String> = []
     ) async throws {
         let now = configuration.now()
         var payloadWithSubId = payload
         payloadWithSubId.serverSubmissionId = submission.id
         let updatedPayloadJson = StorageJSON.encode(payloadWithSubId)
 
-        try await Self.runUninterruptible { [database, accountId] in
+        var localDraftIdsToDelete = destroyedDraftIds.filter { !notDestroyedDraftIds.contains($0) }
+        if let prevId = payload.previousDraftServerEmailId,
+           !prevId.isEmpty,
+           !notDestroyedDraftIds.contains(prevId),
+           !localDraftIdsToDelete.contains(prevId) {
+            localDraftIdsToDelete.append(prevId)
+        }
+        if let sentEmailId = submission.emailId, !sentEmailId.isEmpty {
+            localDraftIdsToDelete.removeAll { $0 == sentEmailId }
+        }
+
+        let idsToDelete = localDraftIdsToDelete
+
+        try await Self.runUninterruptible { [database, accountId, projector] in
             try await database.writer.write { db in
                 let record = SyncRecordMapper.submissionRecord(from: submission, accountId: accountId, now: now)
                 try record.save(db)
@@ -2785,10 +2819,34 @@ public actor MutationOutbox {
                     try emailMapping.save(db)
                 }
 
+                if !idsToDelete.isEmpty {
+                    let deletedThreads = try EmailRecord.deleteEmails(
+                        accountId: accountId,
+                        ids: idsToDelete,
+                        in: db
+                    )
+                    if !deletedThreads.isEmpty {
+                        try projector.recompute(accountId: accountId, threadIds: deletedThreads, in: db)
+                    }
+                }
+
                 if let localDraftId = payload.localDraftId {
                     try db.execute(
                         sql: "DELETE FROM local_drafts WHERE accountId = ? AND clientId = ?",
                         arguments: [accountId, localDraftId]
+                    )
+                    try db.execute(
+                        sql: """
+                            DELETE FROM pending_mutations
+                            WHERE accountId = ? AND mutationType = ? AND targetId = ? AND state IN (?, ?)
+                        """,
+                        arguments: [
+                            accountId,
+                            MutationType.draftSync.rawValue,
+                            localDraftId,
+                            PendingMutationState.queued.rawValue,
+                            PendingMutationState.needsReconcile.rawValue,
+                        ]
                     )
                 }
 

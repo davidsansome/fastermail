@@ -522,4 +522,35 @@ struct MailModelsAndMethodsTests {
         let futureUndo = try JMAPCoding.makeDecoder().decode(UndoStatus.self, from: Data("\"deferred\"".utf8))
         #expect(futureUndo == .unknown("deferred"))
     }
+
+    @Test("EmailCreate encodes sentAt with local timezone offset while receivedAt remains UTC")
+    func emailCreateEncodesLocalSentAtAndUTCReceivedAt() throws {
+        let fixedDate = try #require(JMAPCoding.parseRFC3339Date("2026-12-17T06:33:40Z"))
+        let sydneyTZ = try #require(TimeZone(secondsFromGMT: 11 * 3600))
+        let nycTZ = try #require(TimeZone(secondsFromGMT: -5 * 3600))
+
+        #expect(JMAPCoding.formatLocalDate(fixedDate, timeZone: sydneyTZ) == "2026-12-17T17:33:40+11:00")
+        #expect(JMAPCoding.formatLocalDate(fixedDate, timeZone: nycTZ) == "2026-12-17T01:33:40-05:00")
+
+        let emailCreate = EmailCreate(
+            mailboxIds: ["mb-drafts": true],
+            receivedAt: fixedDate,
+            subject: "Local timezone test",
+            sentAt: fixedDate
+        )
+        let data = try JMAPCoding.makeEncoder().encode(emailCreate)
+        let json = try JMAPCoding.makeDecoder().decode(JSONValue.self, from: data)
+
+        #expect(json["receivedAt"] == .string("2026-12-17T06:33:40Z"))
+        #expect(json["sentAt"] == .string(JMAPCoding.formatLocalDate(fixedDate, timeZone: .current)))
+        let decoded = try JMAPCoding.makeDecoder().decode(EmailCreate.self, from: data)
+        #expect(decoded.sentAt == fixedDate)
+        #expect(decoded.receivedAt == fixedDate)
+
+        // Also verify default JSONEncoder/JSONDecoder (used by StorageJSON for outbox payloads) round-trips cleanly.
+        let defaultData = try JSONEncoder().encode(emailCreate)
+        let defaultDecoded = try JSONDecoder().decode(EmailCreate.self, from: defaultData)
+        #expect(defaultDecoded.sentAt == fixedDate)
+        #expect(defaultDecoded.receivedAt == fixedDate)
+    }
 }

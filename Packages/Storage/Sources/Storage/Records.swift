@@ -464,6 +464,11 @@ public struct EmailRecord: Codable, Equatable, Sendable, FetchableRecord, Persis
         return keywords["$flagged"] == true || keywords["$pinned"] == true
     }
 
+    /// True when `$draft` is set to `true` in `keywordsJson`.
+    public var isDraft: Bool {
+        parsedKeywords["$draft"] == true
+    }
+
     // MARK: - Safe Upsert (Preserves Stable rowid)
 
     /// Inserts or updates this email using `ON CONFLICT(accountId, id) DO UPDATE`,

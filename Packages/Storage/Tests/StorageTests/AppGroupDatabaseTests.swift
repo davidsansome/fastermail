@@ -599,6 +599,35 @@ struct AppGroupDatabaseTests {
             #expect(untouched?.sidebarVisibility == .alwaysHide)
         }
     }
+
+    @Test("EmailRecord.isDraft accurately reflects $draft keyword")
+    func emailRecordIsDraft() {
+        let draftEmail = EmailRecord(
+            accountId: "acc-1",
+            id: "em-draft",
+            threadId: "th-1",
+            receivedAt: 1_750_000_000,
+            keywordsJson: StorageJSON.encode(["$draft": true, "$seen": true])
+        )
+        let sentEmail = EmailRecord(
+            accountId: "acc-1",
+            id: "em-sent",
+            threadId: "th-1",
+            receivedAt: 1_750_000_010,
+            keywordsJson: StorageJSON.encode(["$seen": true])
+        )
+        let clearedDraft = EmailRecord(
+            accountId: "acc-1",
+            id: "em-cleared",
+            threadId: "th-1",
+            receivedAt: 1_750_000_020,
+            keywordsJson: StorageJSON.encode(["$draft": false, "$seen": true])
+        )
+
+        #expect(draftEmail.isDraft == true)
+        #expect(sentEmail.isDraft == false)
+        #expect(clearedDraft.isDraft == false)
+    }
 }
 
 private final class CounterBox: Sendable {

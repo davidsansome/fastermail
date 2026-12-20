@@ -69,27 +69,42 @@ public actor JMAPClient {
     public let urlSession: URLSession
 
     private var cachedSession: JMAPSession?
+    private var isSessionSeeded: Bool = false
     private var inFlightDiscovery: Task<JMAPSession, Error>?
+    private var inFlightForcedRefresh: Task<JMAPSession, Error>?
+    private var inFlightBackgroundRefresh: Task<Void, Never>?
+    private var onSessionRefreshed: (@Sendable (JMAPSession) -> Void)?
 
     public init(
         configuration: JMAPClientConfiguration = JMAPClientConfiguration(),
         authProvider: any JMAPAuthProvider,
-        urlSession: URLSession = .shared
+        urlSession: URLSession = .shared,
+        initialSession: JMAPSession? = nil,
+        onSessionRefreshed: (@Sendable (JMAPSession) -> Void)? = nil
     ) {
         self.configuration = configuration
         self.authProvider = authProvider
         self.urlSession = urlSession
+        self.onSessionRefreshed = onSessionRefreshed
+        if let initialSession {
+            self.cachedSession = initialSession
+            self.isSessionSeeded = true
+        }
     }
 
     public init(
         sessionURL: URL = JMAPClientConfiguration.defaultFastmailSessionURL,
         bearerToken: String,
-        urlSession: URLSession = .shared
+        urlSession: URLSession = .shared,
+        initialSession: JMAPSession? = nil,
+        onSessionRefreshed: (@Sendable (JMAPSession) -> Void)? = nil
     ) {
         self.init(
             configuration: JMAPClientConfiguration(sessionURL: sessionURL),
             authProvider: BearerTokenAuthProvider(token: bearerToken),
-            urlSession: urlSession
+            urlSession: urlSession,
+            initialSession: initialSession,
+            onSessionRefreshed: onSessionRefreshed
         )
     }
 
@@ -100,29 +115,106 @@ public actor JMAPClient {
         cachedSession
     }
 
+    /// Returns `true` when the currently cached session came from persisted cold-launch seeding
+    /// and has not yet been confirmed by a live `/jmap/session` fetch.
+    public func isUsingSeededSession() -> Bool {
+        isSessionSeeded && cachedSession != nil
+    }
+
+    /// Registers a callback invoked whenever a fresh `JMAPSession` is fetched from `/jmap/session`
+    /// (including launch, drift-triggered, and 401/404 recovery refreshes).
+    public func setSessionRefreshHandler(_ handler: (@Sendable (JMAPSession) -> Void)?) {
+        onSessionRefreshed = handler
+    }
+
+    /// Seeds a persisted cold-launch `JMAPSession` so initial API and blob requests execute
+    /// immediately without waiting on `GET /jmap/session`.
+    ///
+    /// Seeded sessions automatically recover via `/jmap/session` refresh on 401/404/410 errors
+    /// and refresh lazily in the background when `sessionState` drifts.
+    public func seedSession(_ session: JMAPSession) {
+        cachedSession = session
+        isSessionSeeded = true
+        inFlightDiscovery?.cancel()
+        inFlightDiscovery = nil
+        inFlightForcedRefresh?.cancel()
+        inFlightForcedRefresh = nil
+    }
+
     /// Injects a pre-loaded `JMAPSession` (useful for restoring persisted session state or testing).
     public func setSession(_ session: JMAPSession) {
         cachedSession = session
+        isSessionSeeded = false
         inFlightDiscovery?.cancel()
         inFlightDiscovery = nil
+        inFlightForcedRefresh?.cancel()
+        inFlightForcedRefresh = nil
+        inFlightBackgroundRefresh?.cancel()
+        inFlightBackgroundRefresh = nil
     }
 
     /// Clears the cached session so the next call triggers fresh session discovery.
     public func invalidateSession() {
         cachedSession = nil
+        isSessionSeeded = false
         inFlightDiscovery?.cancel()
         inFlightDiscovery = nil
+        inFlightForcedRefresh?.cancel()
+        inFlightForcedRefresh = nil
+        inFlightBackgroundRefresh?.cancel()
+        inFlightBackgroundRefresh = nil
+    }
+
+    /// Triggers a single-flight, non-blocking background `/jmap/session` refresh without clearing
+    /// the currently cached/seeded session while the refresh is in flight.
+    public func refreshSessionInBackground(
+        onSuccess: (@Sendable (JMAPSession) -> Void)? = nil
+    ) {
+        guard inFlightBackgroundRefresh == nil else { return }
+        inFlightBackgroundRefresh = Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            defer { Task { await self.clearBackgroundRefreshTask() } }
+            if let refreshed = try? await self.discoverSession(forceRefresh: true) {
+                onSuccess?(refreshed)
+            }
+        }
+    }
+
+    private func clearBackgroundRefreshTask() {
+        inFlightBackgroundRefresh = nil
     }
 
     /// Discovers the JMAP session via `GET /.well-known/jmap` (or configured custom session URL).
-    /// Concurrent callers share a single in-flight discovery request.
+    /// Concurrent callers (including concurrent `forceRefresh: true` callers) share a single
+    /// in-flight discovery request.
     @discardableResult
     public func discoverSession(forceRefresh: Bool = false) async throws -> JMAPSession {
         if !forceRefresh, let cachedSession {
             return cachedSession
         }
 
-        if !forceRefresh, let existing = inFlightDiscovery {
+        if forceRefresh {
+            if let existingForced = inFlightForcedRefresh {
+                return try await existingForced.value
+            }
+            let task = Task<JMAPSession, Error> {
+                try await self.fetchSessionFromNetwork()
+            }
+            inFlightForcedRefresh = task
+            defer {
+                if inFlightForcedRefresh == task {
+                    inFlightForcedRefresh = nil
+                }
+            }
+
+            let session = try await task.value
+            self.cachedSession = session
+            self.isSessionSeeded = false
+            self.onSessionRefreshed?(session)
+            return session
+        }
+
+        if let existing = inFlightForcedRefresh ?? inFlightDiscovery {
             return try await existing.value
         }
 
@@ -130,16 +222,17 @@ public actor JMAPClient {
             try await self.fetchSessionFromNetwork()
         }
         inFlightDiscovery = task
-
-        do {
-            let session = try await task.value
-            self.cachedSession = session
-            self.inFlightDiscovery = nil
-            return session
-        } catch {
-            self.inFlightDiscovery = nil
-            throw error
+        defer {
+            if inFlightDiscovery == task {
+                inFlightDiscovery = nil
+            }
         }
+
+        let session = try await task.value
+        self.cachedSession = session
+        self.isSessionSeeded = false
+        self.onSessionRefreshed?(session)
+        return session
     }
 
     private func fetchSessionFromNetwork() async throws -> JMAPSession {
@@ -176,8 +269,9 @@ public actor JMAPClient {
 
     /// Executes a `JMAPRequest`, automatically splitting into multiple HTTP requests if `methodCalls.count > maxCallsInRequest`.
     public func execute(_ request: JMAPRequest) async throws -> JMAPResponse {
-        let session = try await discoverSession()
-        guard let apiURL = session.apiURL else {
+        var session = try await discoverSession()
+        var usingSeededSession = isSessionSeeded
+        guard var apiURL = session.apiURL else {
             throw JMAPError.invalidRequest("Session apiUrl is not a valid URL: \(session.apiUrl)")
         }
 
@@ -197,11 +291,48 @@ public actor JMAPClient {
                 methodCalls: chunk.methodCalls,
                 createdIds: mergedCreatedIds.isEmpty ? nil : mergedCreatedIds
             )
-            let singleResponse = try await sendSingleHTTPRequest(
-                chunkWithCreatedIds,
-                to: apiURL,
-                maxSizeRequest: session.maxSizeRequest
-            )
+            let singleResponse: JMAPResponse
+            do {
+                singleResponse = try await sendSingleHTTPRequest(
+                    chunkWithCreatedIds,
+                    to: apiURL,
+                    maxSizeRequest: session.maxSizeRequest
+                )
+            } catch {
+                // If a cold-launch seeded session fails with 401/404/410 on the first chunk
+                // (e.g., rotated apiUrl or stale session), refresh `/jmap/session` and retry once.
+                let shouldRetryWithFreshSession: Bool
+                if usingSeededSession && mergedResponses.isEmpty {
+                    switch error {
+                    case JMAPError.unauthorized:
+                        shouldRetryWithFreshSession = true
+                    case JMAPError.httpStatus(let code, _) where code == 404 || code == 410:
+                        shouldRetryWithFreshSession = true
+                    default:
+                        shouldRetryWithFreshSession = false
+                    }
+                } else {
+                    shouldRetryWithFreshSession = false
+                }
+
+                guard shouldRetryWithFreshSession else {
+                    throw error
+                }
+
+                let refreshed = try await discoverSession(forceRefresh: true)
+                guard let refreshedApiURL = refreshed.apiURL else {
+                    throw JMAPError.invalidRequest("Session apiUrl is not a valid URL: \(refreshed.apiUrl)")
+                }
+                session = refreshed
+                apiURL = refreshedApiURL
+                usingSeededSession = false
+                latestSessionState = refreshed.state
+                singleResponse = try await sendSingleHTTPRequest(
+                    chunkWithCreatedIds,
+                    to: refreshedApiURL,
+                    maxSizeRequest: refreshed.maxSizeRequest
+                )
+            }
             mergedResponses.append(contentsOf: singleResponse.methodResponses)
             if let created = singleResponse.createdIds {
                 mergedCreatedIds.merge(created) { _, new in new }
@@ -212,9 +343,14 @@ public actor JMAPClient {
             }
         }
 
-        // RFC 8620 §3.4: invalidate cached session if server reports a changed sessionState.
+        // RFC 8620 §3.4: handle server sessionState drift.
         if sessionStateDrifted, cachedSession?.state == session.state {
-            cachedSession = nil
+            if isSessionSeeded {
+                // Keep the seeded session available for immediate follow-up calls while refreshing lazily.
+                refreshSessionInBackground()
+            } else {
+                cachedSession = nil
+            }
         }
 
         return JMAPResponse(

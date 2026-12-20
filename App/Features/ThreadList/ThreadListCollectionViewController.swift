@@ -11,11 +11,13 @@ struct ThreadListCollectionCallbacks {
     let onSwipeAction: (SwipeAction, ThreadRowModel) -> Bool
     let onPullToRefresh: (@escaping @MainActor () -> Void) -> Void
     let onReachBottom: () -> Void
+    let onPrefetchThreads: ([String]) -> Void
+    let onCancelPrefetchThreads: ([String]) -> Void
 }
 
 /// Pure UIKit 120Hz `UICollectionView` controller using `UICollectionLayoutListConfiguration`
 /// + `UICollectionViewDiffableDataSource` with sticky Pinned section headers and configurable swipes.
-final class ThreadListCollectionViewController: UIViewController, UICollectionViewDelegate {
+final class ThreadListCollectionViewController: UIViewController, UICollectionViewDelegate, UICollectionViewDataSourcePrefetching {
     private var collectionView: UICollectionView!
     private var dataSource: UICollectionViewDiffableDataSource<ThreadListSection, String>!
     private let refreshControl = UIRefreshControl()
@@ -117,6 +119,8 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
         collectionView.translatesAutoresizingMaskIntoConstraints = false
         collectionView.backgroundColor = ThemePalette.UIKit.backgroundPrimary
         collectionView.delegate = self
+        collectionView.prefetchDataSource = self
+        collectionView.isPrefetchingEnabled = true
         collectionView.alwaysBounceVertical = true
         collectionView.keyboardDismissMode = .onDrag
         collectionView.accessibilityIdentifier = "threadList.collectionView"
@@ -368,6 +372,37 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
             hasNotifiedBottomForCurrentCount = total
             callbacks?.onReachBottom()
         }
+    }
+
+    // MARK: - Viewport Prefetching (`UICollectionViewDataSourcePrefetching`)
+
+    func collectionView(_ collectionView: UICollectionView, prefetchItemsAt indexPaths: [IndexPath]) {
+        guard dataSource != nil, !indexPaths.isEmpty else { return }
+        let visiblePaths = collectionView.indexPathsForVisibleItems.sorted()
+        let upcomingPaths = indexPaths.sorted()
+        let threadIds = deduplicatedThreadIds(for: visiblePaths + upcomingPaths, limit: 16)
+        guard !threadIds.isEmpty else { return }
+        callbacks?.onPrefetchThreads(threadIds)
+    }
+
+    func collectionView(_ collectionView: UICollectionView, cancelPrefetchingForItemsAt indexPaths: [IndexPath]) {
+        guard dataSource != nil, !indexPaths.isEmpty else { return }
+        let threadIds = deduplicatedThreadIds(for: indexPaths, limit: indexPaths.count)
+        guard !threadIds.isEmpty else { return }
+        callbacks?.onCancelPrefetchThreads(threadIds)
+    }
+
+    private func deduplicatedThreadIds(for indexPaths: [IndexPath], limit: Int) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        result.reserveCapacity(min(indexPaths.count, limit))
+        for indexPath in indexPaths {
+            guard result.count < limit else { break }
+            if let threadId = dataSource.itemIdentifier(for: indexPath), seen.insert(threadId).inserted {
+                result.append(threadId)
+            }
+        }
+        return result
     }
 
     // MARK: - Configurable Swipe Actions

@@ -85,6 +85,7 @@ public final class AppEnvironment {
     private static let logger = Logger(subsystem: "com.davidsansome.fastermail", category: "AppEnvironment")
 
     private var hasStarted = false
+    private let jmapURLSession: URLSession
     private var isInBackground = false
     private var darwinToken: DarwinNotificationToken?
     private var metricsObservationCancellable: AnyDatabaseCancellable?
@@ -107,7 +108,8 @@ public final class AppEnvironment {
         router: AppRouter? = nil,
         launchConfiguration: LaunchConfiguration = .fromProcessInfo(),
         pushCoordinator: PushAndBackgroundCoordinator? = nil,
-        fatalStorageErrorMessage: String? = nil
+        fatalStorageErrorMessage: String? = nil,
+        jmapURLSession: URLSession = .shared
     ) {
         self.database = database
         self.keychain = keychain
@@ -118,6 +120,7 @@ public final class AppEnvironment {
         self.launchConfiguration = launchConfiguration
         self.pushCoordinator = pushCoordinator ?? PushAndBackgroundCoordinator()
         self.fatalStorageErrorMessage = fatalStorageErrorMessage
+        self.jmapURLSession = jmapURLSession
     }
 
     /// Creates the default production/simulator environment backed by the App Group container.
@@ -576,7 +579,44 @@ public final class AppEnvironment {
         let storedEmail = (try? keychain.string(forKey: CredentialKey.accountEmail)) ?? ""
         let storedName = (try? keychain.string(forKey: CredentialKey.accountDisplayName)) ?? storedEmail
 
-        let client = JMAPClient(sessionURL: sessionURL, bearerToken: token)
+        let storedAccountRecord = try? database.reader.read { db in
+            try AccountRecord.fetchOne(
+                db,
+                sql: "SELECT * FROM accounts WHERE accountId = ?",
+                arguments: [storedAccountId]
+            )
+        }
+        let seededSession = storedAccountRecord.flatMap(Self.makeSeededSession(from:))
+
+        let db = database
+        let acctId = storedAccountId
+        let sessURL = sessionURL
+        let persistRefreshedSession: @Sendable (JMAPSession) -> Void = { refreshed in
+            Task.detached(priority: .utility) {
+                try? await db.writer.write { db in
+                    let existing = try AccountRecord.fetchOne(
+                        db,
+                        sql: "SELECT * FROM accounts WHERE accountId = ?",
+                        arguments: [acctId]
+                    )
+                    let updated = SyncRecordMapper.accountRecord(
+                        from: refreshed,
+                        accountId: acctId,
+                        sessionUrl: sessURL,
+                        existing: existing
+                    )
+                    try updated.save(db)
+                }
+            }
+        }
+
+        let client = JMAPClient(
+            sessionURL: sessionURL,
+            bearerToken: token,
+            urlSession: jmapURLSession,
+            initialSession: seededSession,
+            onSessionRefreshed: persistRefreshedSession
+        )
         // Subsequent launches open cached SQLite immediately with zero loading blocker.
         isAwaitingInitialInboxLoad = false
         activateAccount(
@@ -586,7 +626,125 @@ public final class AppEnvironment {
             sessionURL: sessionURL,
             client: client
         )
+
+        if seededSession != nil {
+            Task(priority: .utility) {
+                await client.refreshSessionInBackground()
+            }
+        }
+
         kickOffBackgroundSync(runBootstrap: true)
+    }
+
+    /// Reconstructs a cold-launch `JMAPSession` from a persisted `AccountRecord` so initial
+    /// `Email/get` and attachment downloads can execute immediately without waiting on `GET /jmap/session`.
+    public nonisolated static func makeSeededSession(from account: AccountRecord) -> JMAPSession? {
+        guard let apiUrl = account.apiUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !apiUrl.isEmpty,
+              URL(string: apiUrl) != nil,
+              let downloadUrl = account.downloadUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !downloadUrl.isEmpty,
+              let uploadUrl = account.uploadUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !uploadUrl.isEmpty,
+              let eventSourceUrl = account.eventSourceUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !eventSourceUrl.isEmpty
+        else {
+            return nil
+        }
+
+        let coreCap = StorageJSON.decode(CoreCapability.self, from: account.limitsJson) ?? CoreCapability()
+        let coreCapJSON: JSONValue = [
+            "maxSizeUpload": .int(coreCap.maxSizeUpload),
+            "maxConcurrentUpload": .int(Int64(coreCap.maxConcurrentUpload)),
+            "maxSizeRequest": .int(coreCap.maxSizeRequest),
+            "maxConcurrentRequests": .int(Int64(coreCap.maxConcurrentRequests)),
+            "maxCallsInRequest": .int(Int64(coreCap.maxCallsInRequest)),
+            "maxObjectsInGet": .int(Int64(coreCap.maxObjectsInGet)),
+            "maxObjectsInSet": .int(Int64(coreCap.maxObjectsInSet)),
+            "collationAlgorithms": .array(coreCap.collationAlgorithms.map { .string($0) }),
+        ]
+
+        // `capabilitiesJson` may be either `[String: JSONValue]` (from `persistAccountAndCredentials`)
+        // or `[String: Bool]` (from `SyncRecordMapper.accountRecord`). Support both seamlessly.
+        var supportsContacts = false
+        var capabilities: [String: JSONValue] = [
+            JMAPCapability.core: coreCapJSON,
+            JMAPCapability.mail: .object([:]),
+            JMAPCapability.submission: .object([:]),
+        ]
+        if let rawCaps = StorageJSON.decode([String: JSONValue].self, from: account.capabilitiesJson) {
+            for (key, value) in rawCaps {
+                if case .bool(let flag) = value {
+                    if flag {
+                        if key == JMAPCapability.contacts { supportsContacts = true }
+                        if capabilities[key] == nil {
+                            capabilities[key] = .object([:])
+                        }
+                    }
+                } else {
+                    if key == JMAPCapability.contacts { supportsContacts = true }
+                    if key != JMAPCapability.core {
+                        capabilities[key] = value
+                    }
+                }
+            }
+        }
+        if supportsContacts {
+            capabilities[JMAPCapability.contacts] = capabilities[JMAPCapability.contacts] ?? .object([:])
+        }
+
+        let maxDelayedSend: Int = {
+            if let limits = StorageJSON.decode([String: Int64].self, from: account.limitsJson),
+               let delayed = limits["maxDelayedSend"], delayed > 0
+            {
+                return Int(delayed)
+            }
+            return 0
+        }()
+
+        var mailCapDict: [String: JSONValue] = [:]
+        if account.parsedMailboxMode == .folders {
+            mailCapDict["maxMailboxesPerEmail"] = .int(1)
+        }
+        var submissionCapDict: [String: JSONValue] = [:]
+        if maxDelayedSend > 0 {
+            submissionCapDict["maxDelayedSend"] = .int(Int64(maxDelayedSend))
+        }
+
+        var accountCapabilities: [String: JSONValue] = [
+            JMAPCapability.mail: .object(mailCapDict),
+            JMAPCapability.submission: .object(submissionCapDict),
+        ]
+        var primaryAccounts: [String: String] = [
+            JMAPCapability.mail: account.accountId,
+            JMAPCapability.submission: account.accountId,
+        ]
+        if supportsContacts {
+            accountCapabilities[JMAPCapability.contacts] = .object([:])
+            primaryAccounts[JMAPCapability.contacts] = account.accountId
+        }
+
+        let resolvedUsername = account.username.isEmpty ? account.email : account.username
+        let resolvedName = account.displayName.isEmpty ? resolvedUsername : account.displayName
+
+        return JMAPSession(
+            capabilities: capabilities,
+            accounts: [
+                account.accountId: JMAPAccount(
+                    name: resolvedName,
+                    isPersonal: true,
+                    isReadOnly: false,
+                    accountCapabilities: accountCapabilities
+                )
+            ],
+            primaryAccounts: primaryAccounts,
+            username: resolvedUsername,
+            apiUrl: apiUrl,
+            downloadUrl: downloadUrl,
+            uploadUrl: uploadUrl,
+            eventSourceUrl: eventSourceUrl,
+            state: ""
+        )
     }
 
     #if DEBUG

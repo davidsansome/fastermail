@@ -44,6 +44,8 @@ public struct ThreadDetailView: View {
     @State private var webViewReloadGeneration: Int = 0
     @State private var terminationRetryCount: Int = 0
     @State private var terminationRetryTask: Task<Void, Never>?
+    @State private var attachmentPrefetchTask: Task<Void, Never>?
+    @State private var prefetchedAttachmentEmailIds: Set<String> = []
 
     @State private var unsubscribeCoordinator = MessageUnsubscribeCoordinator()
     @State private var activeUnsubscribeEmailId: String?
@@ -70,7 +72,9 @@ public struct ThreadDetailView: View {
 
     @State private var activePickerSheet: PickerSheetMode?
     @State private var showDeleteConfirmation = false
+    @State private var pendingDiscardDraftEmail: EmailRecord?
     @State private var suspiciousLinkWarning: SuspiciousLinkWarning?
+    @State private var discardDraftErrorMessage: String?
     @State private var observationCancellable: AnyDatabaseCancellable?
 
     public init(threadId: String?) {
@@ -156,6 +160,7 @@ public struct ThreadDetailView: View {
         let subject: String
         let labelSignature: String
         let attachmentSignature: String
+        let draftSignature: String
         let isDarkMode: Bool
         let isCompactWidth: Bool
         let trackerBlockingEnabled: Bool
@@ -192,6 +197,7 @@ public struct ThreadDetailView: View {
     private var documentBuildKey: DocumentBuildKey {
         let labelSig = displayedThreadLabels.map { "\($0.mailbox.id):\($0.mailbox.name):\($0.mailbox.localColor ?? "")" }.joined(separator: "|")
         let attSig = emails.map { "\($0.id):\($0.visibleAttachments.count)" }.joined(separator: ",")
+        let draftSig = emails.map { "\($0.id):\($0.isDraft ? 1 : 0)" }.joined(separator: ",")
         let needsRemoteProxy = environment.settings.loadRemoteImagesAutomatically || !loadRemoteImagesEmailIds.isEmpty
         return DocumentBuildKey(
             threadId: threadId,
@@ -199,6 +205,7 @@ public struct ThreadDetailView: View {
             subject: threadSubject,
             labelSignature: labelSig,
             attachmentSignature: attSig,
+            draftSignature: draftSig,
             isDarkMode: colorScheme == .dark,
             isCompactWidth: isFullWidthCompact,
             trackerBlockingEnabled: environment.settings.trackerBlockingEnabled,
@@ -271,6 +278,27 @@ public struct ThreadDetailView: View {
                     : "All messages in this conversation will be moved to Trash."
             )
         }
+        .confirmationDialog(
+            "Discard Draft?",
+            isPresented: Binding(
+                get: { pendingDiscardDraftEmail != nil },
+                set: { if !$0 { pendingDiscardDraftEmail = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("Discard Draft", role: .destructive) {
+                if let draftEmail = pendingDiscardDraftEmail {
+                    pendingDiscardDraftEmail = nil
+                    discardDraft(for: draftEmail)
+                }
+            }
+            .accessibilityIdentifier("threadDetail.discardDraft.confirm")
+            Button("Cancel", role: .cancel) {
+                pendingDiscardDraftEmail = nil
+            }
+        } message: {
+            Text("This unsent draft will be permanently deleted.")
+        }
         .alert(
             "Check Link Destination",
             isPresented: Binding(
@@ -293,6 +321,21 @@ public struct ThreadDetailView: View {
         } message: {
             if let warning = suspiciousLinkWarning {
                 Text("\(warning.reason)\n\nFull URL:\n\(warning.destinationURL.absoluteString)")
+            }
+        }
+        .alert(
+            "Couldn’t Discard Draft",
+            isPresented: Binding(
+                get: { discardDraftErrorMessage != nil },
+                set: { if !$0 { discardDraftErrorMessage = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) {
+                discardDraftErrorMessage = nil
+            }
+        } message: {
+            if let message = discardDraftErrorMessage {
+                Text(message)
             }
         }
         .sheet(item: $trackerSheetInfo) { info in
@@ -375,6 +418,8 @@ public struct ThreadDetailView: View {
             observationCancellable = nil
             terminationRetryTask?.cancel()
             terminationRetryTask = nil
+            attachmentPrefetchTask?.cancel()
+            attachmentPrefetchTask = nil
             cancelAllInPlaceUpdates()
         }
         .accessibilityElement(children: .contain)
@@ -550,7 +595,8 @@ public struct ThreadDetailView: View {
             subject: email.subject,
             hasReplyHeader: !priorMessages.isEmpty,
             attachments: attachments,
-            isRecipientsOpen: recipientsOpenEmailIds.contains(email.id)
+            isRecipientsOpen: recipientsOpenEmailIds.contains(email.id),
+            isDraft: email.isDraft
         )
     }
 
@@ -836,11 +882,140 @@ public struct ThreadDetailView: View {
                 )
             )
 
+        case .editDraft(let emailId):
+            guard let email = emails.first(where: { $0.id == emailId }) else { return }
+            resumeDraft(for: email)
+
+        case .discardDraft(let emailId):
+            guard let email = emails.first(where: { $0.id == emailId }) else { return }
+            pendingDiscardDraftEmail = email
+
         case .unsubscribe:
             if let email = emails.last(where: {
                 !unsubscribedEmailIds.contains($0.id) && evaluateUnsubscribeDecision(for: $0) != .unavailable
             }) {
                 triggerUnsubscribe(for: email)
+            }
+        }
+    }
+
+    private func resumeDraft(for email: EmailRecord) {
+        let localDraftId: String?
+        if let accountId = environment.accountId {
+            localDraftId = try? environment.database.reader.read { db in
+                try String.fetchOne(
+                    db,
+                    sql: "SELECT clientId FROM local_drafts WHERE accountId = ? AND serverEmailId = ? LIMIT 1",
+                    arguments: [accountId, email.id]
+                )
+            }
+        } else {
+            localDraftId = nil
+        }
+        router.presentCompose(
+            .editDraft(
+                localDraftId: localDraftId,
+                serverEmailId: email.id,
+                threadId: email.threadId
+            )
+        )
+    }
+
+    private func discardDraft(for email: EmailRecord) {
+        let emailId = email.id
+        let accountId = environment.accountId
+        let isOnlyMessageInThread = emails.count <= 1
+        let engine = environment.syncEngine
+
+        Task {
+            do {
+                var emailIdsToDelete: Set<String> = [emailId]
+
+                if let accountId {
+                    let matchingClientIds = try await environment.database.reader.read { db in
+                        try String.fetchAll(
+                            db,
+                            sql: "SELECT clientId FROM local_drafts WHERE accountId = ? AND serverEmailId = ?",
+                            arguments: [accountId, emailId]
+                        )
+                    }
+
+                    if let engine {
+                        for clientId in matchingClientIds {
+                            await engine.draftSync.retireDraftAndAwaitInFlightSync(clientId: clientId)
+                        }
+                    }
+
+                    let updatedServerIds: Set<String> = try await environment.database.reader.read { db in
+                        var extraIds = Set<String>()
+                        for clientId in matchingClientIds {
+                            if let updatedServerId = try String.fetchOne(
+                                db,
+                                sql: "SELECT serverEmailId FROM local_drafts WHERE accountId = ? AND clientId = ?",
+                                arguments: [accountId, clientId]
+                            ), !updatedServerId.isEmpty {
+                                extraIds.insert(updatedServerId)
+                            }
+                        }
+                        return extraIds
+                    }
+                    emailIdsToDelete.formUnion(updatedServerIds)
+
+                    // Enqueue permanent deletion BEFORE removing local draft rows so a failed
+                    // enqueue never leaves an orphaned live draft hidden from the user.
+                    let finalEmailIds = Array(emailIdsToDelete)
+                    if let engine {
+                        _ = try await engine.outbox.deletePermanently(emailIds: finalEmailIds)
+                    } else {
+                        try await environment.database.writer.write { db in
+                            _ = try EmailRecord.deleteEmails(accountId: accountId, ids: finalEmailIds, in: db)
+                        }
+                    }
+
+                    try await environment.database.writer.write { db in
+                        for clientId in matchingClientIds {
+                            try db.execute(
+                                sql: """
+                                    DELETE FROM pending_mutations
+                                    WHERE accountId = ? AND mutationType = ? AND targetId = ? AND state IN (?, ?)
+                                """,
+                                arguments: [
+                                    accountId,
+                                    MutationType.draftSync.rawValue,
+                                    clientId,
+                                    PendingMutationState.queued.rawValue,
+                                    PendingMutationState.needsReconcile.rawValue,
+                                ]
+                            )
+                            try db.execute(
+                                sql: "DELETE FROM local_drafts WHERE accountId = ? AND clientId = ?",
+                                arguments: [accountId, clientId]
+                            )
+                        }
+                        try db.execute(
+                            sql: "DELETE FROM local_drafts WHERE accountId = ? AND serverEmailId = ?",
+                            arguments: [accountId, emailId]
+                        )
+                    }
+
+                    if let engine {
+                        _ = try? await engine.flushOutbox()
+                    }
+                } else if let engine {
+                    _ = try await engine.outbox.deletePermanently(emailIds: Array(emailIdsToDelete))
+                    _ = try? await engine.flushOutbox()
+                }
+
+                router.showUndoBanner(
+                    message: "Draft discarded",
+                    systemImage: "trash",
+                    duration: 3.0
+                )
+                if isOnlyMessageInThread {
+                    clearSelectionIfCompact()
+                }
+            } catch {
+                discardDraftErrorMessage = error.localizedDescription
             }
         }
     }
@@ -969,11 +1144,31 @@ public struct ThreadDetailView: View {
             }
         ]
 
-        return UIMenu(children: [
+        var menuSections: [UIMenuElement] = []
+
+        if email.isDraft {
+            let draftGroup: [UIMenuElement] = [
+                UIAction(title: "Resume Draft", image: UIImage(systemName: "square.and.pencil")) { _ in
+                    resumeDraft(for: email)
+                },
+                UIAction(
+                    title: "Discard Draft",
+                    image: UIImage(systemName: "trash"),
+                    attributes: .destructive
+                ) { _ in
+                    pendingDiscardDraftEmail = email
+                },
+            ]
+            menuSections.append(UIMenu(options: .displayInline, children: draftGroup))
+        }
+
+        menuSections.append(contentsOf: [
             UIMenu(options: .displayInline, children: replyGroup),
             UIMenu(options: .displayInline, children: statusGroup),
             UIMenu(options: .displayInline, children: destructiveGroup),
         ])
+
+        return UIMenu(children: menuSections)
     }
 
     private func presentFallbackMenu(for emailId: String) {
@@ -983,11 +1178,24 @@ public struct ThreadDetailView: View {
         let isUnsubscribed = unsubscribedEmailIds.contains(email.id)
         let isForceLight = forceLightModeEmailIds.contains(email.id)
 
-        var actions: [UIAlertAction] = [
+        var actions: [UIAlertAction] = []
+        if email.isDraft {
+            actions.append(
+                UIAlertAction(title: "Resume Draft", style: .default) { _ in
+                    resumeDraft(for: email)
+                }
+            )
+            actions.append(
+                UIAlertAction(title: "Discard Draft", style: .destructive) { _ in
+                    pendingDiscardDraftEmail = email
+                }
+            )
+        }
+        actions.append(
             UIAlertAction(title: "Reply", style: .default) { _ in
                 router.presentCompose(.reply(emailId: email.id, threadId: email.threadId))
             }
-        ]
+        )
         if hasMultipleRecipients {
             actions.append(
                 UIAlertAction(title: "Reply All", style: .default) { _ in
@@ -1238,6 +1446,9 @@ public struct ThreadDetailView: View {
             terminationRetryCount = 0
             terminationRetryTask?.cancel()
             terminationRetryTask = nil
+            attachmentPrefetchTask?.cancel()
+            attachmentPrefetchTask = nil
+            prefetchedAttachmentEmailIds = []
             cancelAllInPlaceUpdates()
             hasLoadedOnce = false
             return
@@ -1260,6 +1471,9 @@ public struct ThreadDetailView: View {
             terminationRetryCount = 0
             terminationRetryTask?.cancel()
             terminationRetryTask = nil
+            attachmentPrefetchTask?.cancel()
+            attachmentPrefetchTask = nil
+            prefetchedAttachmentEmailIds = []
             cancelAllInPlaceUpdates()
             webViewRenderFailure = nil
             hasLoadedOnce = false
@@ -1363,8 +1577,11 @@ public struct ThreadDetailView: View {
             }
         }
 
-        // 3. Kick off non-blocking background body fetch for any message with `bodyFetched == false`.
+        // 3. Kick off non-blocking batched background body fetch for any message with `bodyFetched == false`.
         triggerMissingBodyFetches(for: loadedEmails)
+
+        // 3b. Prefetch inline CID images & small attachments for hydrated messages at utility priority.
+        triggerAttachmentPrefetchIfNeeded(for: loadedEmails)
 
         // 4. Synchronously render small threads on Frame 0 so WKWebView starts parsing & painting
         // during the NavigationStack push transition (eliminating the post-push blank gap).
@@ -1390,7 +1607,7 @@ public struct ThreadDetailView: View {
         guard let engine = environment.syncEngine else { return }
 
         // Prioritize currently expanded messages first so visible bodies hydrate immediately.
-        let prioritized = loadedEmails
+        let prioritizedIds = loadedEmails
             .filter { !$0.bodyFetched && !fetchingBodyIds.contains($0.id) }
             .sorted { lhs, rhs in
                 let lExp = expandedEmailIds.contains(lhs.id)
@@ -1398,18 +1615,45 @@ public struct ThreadDetailView: View {
                 if lExp != rExp { return lExp }
                 return lhs.receivedAt > rhs.receivedAt
             }
+            .map(\.id)
 
-        for email in prioritized {
-            let emailId = email.id
-            fetchingBodyIds.insert(emailId)
-            Task {
-                defer {
-                    Task { @MainActor in
-                        fetchingBodyIds.remove(emailId)
-                    }
+        guard !prioritizedIds.isEmpty else { return }
+
+        fetchingBodyIds.formUnion(prioritizedIds)
+        Task {
+            defer {
+                Task { @MainActor in
+                    fetchingBodyIds.subtract(prioritizedIds)
                 }
-                _ = try? await engine.fetchEmailBody(emailId: emailId)
             }
+            try? await engine.fetchEmailBodies(emailIds: prioritizedIds)
+        }
+    }
+
+    private func triggerAttachmentPrefetchIfNeeded(for loadedEmails: [EmailRecord]) {
+        guard let engine = environment.syncEngine else { return }
+
+        let hydratedWithMedia = loadedEmails
+            .filter { email in
+                email.bodyFetched
+                    && (email.hasAttachment || !email.allInlineCIDParts.isEmpty || !email.visibleAttachments.isEmpty)
+            }
+            .sorted { lhs, rhs in
+                let lExp = expandedEmailIds.contains(lhs.id)
+                let rExp = expandedEmailIds.contains(rhs.id)
+                if lExp != rExp { return lExp }
+                return lhs.receivedAt > rhs.receivedAt
+            }
+            .map(\.id)
+
+        let newlyReady = hydratedWithMedia.filter { !prefetchedAttachmentEmailIds.contains($0) }
+        guard !newlyReady.isEmpty else { return }
+
+        prefetchedAttachmentEmailIds.formUnion(newlyReady)
+        attachmentPrefetchTask?.cancel()
+        attachmentPrefetchTask = Task(priority: .utility) {
+            guard !Task.isCancelled else { return }
+            await engine.prefetchAttachments(for: hydratedWithMedia)
         }
     }
 

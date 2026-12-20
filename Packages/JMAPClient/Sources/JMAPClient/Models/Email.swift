@@ -448,6 +448,64 @@ public struct EmailCreate: Sendable, Equatable, Codable {
         self.attachments = attachments
         self.headers = headers
     }
+
+    enum CodingKeys: String, CodingKey {
+        case mailboxIds, keywords, receivedAt, from, sender, to, cc, bcc, replyTo
+        case subject, sentAt, inReplyTo, references, bodyStructure, bodyValues
+        case textBody, htmlBody, attachments, headers
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.mailboxIds = try container.decode([String: Bool].self, forKey: .mailboxIds)
+        self.keywords = try container.decodeIfPresent([String: Bool].self, forKey: .keywords)
+        self.receivedAt = try container.decodeIfPresent(Date.self, forKey: .receivedAt)
+        self.from = try container.decodeIfPresent([EmailAddress].self, forKey: .from)
+        self.sender = try container.decodeIfPresent([EmailAddress].self, forKey: .sender)
+        self.to = try container.decodeIfPresent([EmailAddress].self, forKey: .to)
+        self.cc = try container.decodeIfPresent([EmailAddress].self, forKey: .cc)
+        self.bcc = try container.decodeIfPresent([EmailAddress].self, forKey: .bcc)
+        self.replyTo = try container.decodeIfPresent([EmailAddress].self, forKey: .replyTo)
+        self.subject = try container.decodeIfPresent(String.self, forKey: .subject)
+        if let sentAtString = try? container.decodeIfPresent(String.self, forKey: .sentAt) {
+            self.sentAt = JMAPCoding.parseRFC3339Date(sentAtString)
+        } else {
+            self.sentAt = try container.decodeIfPresent(Date.self, forKey: .sentAt)
+        }
+        self.inReplyTo = try container.decodeIfPresent([String].self, forKey: .inReplyTo)
+        self.references = try container.decodeIfPresent([String].self, forKey: .references)
+        self.bodyStructure = try container.decodeIfPresent(EmailBodyPart.self, forKey: .bodyStructure)
+        self.bodyValues = try container.decodeIfPresent([String: EmailBodyValue].self, forKey: .bodyValues)
+        self.textBody = try container.decodeIfPresent([EmailBodyPart].self, forKey: .textBody)
+        self.htmlBody = try container.decodeIfPresent([EmailBodyPart].self, forKey: .htmlBody)
+        self.attachments = try container.decodeIfPresent([EmailBodyPart].self, forKey: .attachments)
+        self.headers = try container.decodeIfPresent([EmailHeader].self, forKey: .headers)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(mailboxIds, forKey: .mailboxIds)
+        try container.encodeIfPresent(keywords, forKey: .keywords)
+        try container.encodeIfPresent(receivedAt, forKey: .receivedAt)
+        try container.encodeIfPresent(from, forKey: .from)
+        try container.encodeIfPresent(sender, forKey: .sender)
+        try container.encodeIfPresent(to, forKey: .to)
+        try container.encodeIfPresent(cc, forKey: .cc)
+        try container.encodeIfPresent(bcc, forKey: .bcc)
+        try container.encodeIfPresent(replyTo, forKey: .replyTo)
+        try container.encodeIfPresent(subject, forKey: .subject)
+        if let sentAt {
+            try container.encode(JMAPCoding.formatLocalDate(sentAt), forKey: .sentAt)
+        }
+        try container.encodeIfPresent(inReplyTo, forKey: .inReplyTo)
+        try container.encodeIfPresent(references, forKey: .references)
+        try container.encodeIfPresent(bodyStructure, forKey: .bodyStructure)
+        try container.encodeIfPresent(bodyValues, forKey: .bodyValues)
+        try container.encodeIfPresent(textBody, forKey: .textBody)
+        try container.encodeIfPresent(htmlBody, forKey: .htmlBody)
+        try container.encodeIfPresent(attachments, forKey: .attachments)
+        try container.encodeIfPresent(headers, forKey: .headers)
+    }
 }
 
 /// RFC 8621 §4.4.1 `Email/query` FilterCondition.

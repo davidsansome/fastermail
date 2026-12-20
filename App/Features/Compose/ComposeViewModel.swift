@@ -44,12 +44,13 @@ final class ComposeViewModel {
 
     private(set) var contactIndex: [ComposeContactSuggestion] = []
 
-    // MARK: - Subject, Body & Preview
+    // MARK: - Subject & Rich Text Body (Squire)
 
+    let editorController = SquireEditorController()
     var subject: String = ""
     var bodyMarkdown: String = ""
-    var selectedBodyRange = NSRange(location: 0, length: 0)
-    var isPreviewMode: Bool = false
+    var bodyHTMLInner: String = ""
+    var isBodyEmpty: Bool = true
 
     // MARK: - Attachments
 
@@ -67,6 +68,7 @@ final class ComposeViewModel {
     private(set) var isLoaded: Bool = false
     private(set) var isDirty: Bool = false
     private(set) var isSending: Bool = false
+    private(set) var isPreparingSend: Bool = false
     private(set) var draftSaveStatus: DraftSaveStatus = .idle
     var validationError: String?
 
@@ -157,6 +159,9 @@ final class ComposeViewModel {
     }
 
     private var bodyWithoutSignatureIsEmpty: Bool {
+        if isBodyEmpty && bodyMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
         var stripped = bodyMarkdown
         if let sig = appliedSignature,
            !sig.isEmpty,
@@ -166,6 +171,25 @@ final class ComposeViewModel {
             stripped.removeSubrange(swiftRange)
         }
         return stripped.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    func handleEditorContentChange(_ snapshot: SquireSnapshot, environment: AppEnvironment) {
+        bodyHTMLInner = snapshot.html
+        isBodyEmpty = snapshot.isEmpty
+        updateBodyMarkdown(snapshot.plainText, environment: environment)
+    }
+
+    func refreshFromEditorSnapshot() async {
+        if let snapshot = await editorController.captureSnapshot() {
+            let didChange = snapshot.html != bodyHTMLInner || snapshot.plainText != bodyMarkdown
+            bodyHTMLInner = snapshot.html
+            isBodyEmpty = snapshot.isEmpty
+            bodyMarkdown = snapshot.plainText
+            editorController.recordKnownHTML(snapshot.html)
+            if didChange && !suppressDirtyTracking && !isClosed {
+                isDirty = true
+            }
+        }
     }
 
     func updateBodyMarkdown(_ newValue: String, environment: AppEnvironment) {
@@ -193,7 +217,19 @@ final class ComposeViewModel {
     }
 
     var canSend: Bool {
-        !isSending && !hasUploadingAttachments
+        !isSending && !isPreparingSend && !isClosed && !hasUploadingAttachments
+    }
+
+    /// Synchronously claims the send/schedule critical section BEFORE awaiting `refreshFromEditorSnapshot()`
+    /// so rapid double-taps cannot spawn concurrent sends.
+    func beginSendPreparation() -> Bool {
+        guard !isSending, !isPreparingSend, !isClosed else { return false }
+        isPreparingSend = true
+        return true
+    }
+
+    func endSendPreparation() {
+        isPreparingSend = false
     }
 
     // MARK: - Initial Load
@@ -328,6 +364,11 @@ final class ComposeViewModel {
         }
         subject = context.subject
         bodyMarkdown = context.body
+        if !context.body.isEmpty {
+            bodyHTMLInner = Self.escapePlainTextToHTML(context.body)
+            isBodyEmpty = false
+            editorController.setHTML(bodyHTMLInner, moveCursorToStart: false)
+        }
     }
 
     private func resolveDefaultIdentity(accountEmail: String?) -> IdentityRecord? {
@@ -349,23 +390,31 @@ final class ComposeViewModel {
     }
 
     private func insertInitialSignatureIfPresent() {
+        let sigHTML = Self.signatureHTML(for: selectedIdentity)
         guard let sig = selectedIdentity?.textSignature.trimmingCharacters(in: .whitespacesAndNewlines),
-              !sig.isEmpty
+              !sig.isEmpty || !sigHTML.isEmpty
         else {
             appliedSignature = nil
             appliedSignatureRange = nil
+            if bodyHTMLInner.isEmpty {
+                editorController.setHTML("", moveCursorToStart: true)
+            }
             return
         }
         let swapped = ComposeHelpers.swapSignature(
             in: bodyMarkdown,
             previousSignature: nil,
             previousRange: nil,
-            newSignature: sig
+            newSignature: sig.isEmpty ? nil : sig
         )
         bodyMarkdown = swapped.text
-        appliedSignature = sig
+        appliedSignature = sig.isEmpty ? nil : sig
         appliedSignatureRange = swapped.signatureRange
-        selectedBodyRange = NSRange(location: 0, length: 0)
+
+        let prefixHTML = bodyHTMLInner.isEmpty ? "<div><br></div><div><br></div>" : "\(bodyHTMLInner)<div><br></div>"
+        bodyHTMLInner = "\(prefixHTML)\(sigHTML)"
+        isBodyEmpty = false
+        editorController.setHTML(bodyHTMLInner, moveCursorToStart: true)
     }
 
     // MARK: - Reply / Reply All / Forward Hydration
@@ -481,7 +530,8 @@ final class ComposeViewModel {
 
             let bodyText = extractReadableBody(from: source)
             let quotedBlock = formatQuotedReply(source: source, bodyText: bodyText)
-            setInitialBodyWithSignature(trailingBlock: quotedBlock)
+            let quotedHTML = Self.formatQuotedReplyHTML(source: source, plainBodyText: bodyText)
+            setInitialBodyWithSignature(trailingBlock: quotedBlock, trailingHTML: quotedHTML)
 
         case .replyAll:
             inReplyToEmailId = source.id
@@ -518,7 +568,8 @@ final class ComposeViewModel {
 
             let bodyText = extractReadableBody(from: source)
             let quotedBlock = formatQuotedReply(source: source, bodyText: bodyText)
-            setInitialBodyWithSignature(trailingBlock: quotedBlock)
+            let quotedHTML = Self.formatQuotedReplyHTML(source: source, plainBodyText: bodyText)
+            setInitialBodyWithSignature(trailingBlock: quotedBlock, trailingHTML: quotedHTML)
 
         case .forward:
             inReplyToEmailId = nil
@@ -527,7 +578,8 @@ final class ComposeViewModel {
 
             let bodyText = extractReadableBody(from: source)
             let forwardedBlock = formatForwardedBlock(source: source, bodyText: bodyText)
-            setInitialBodyWithSignature(trailingBlock: forwardedBlock)
+            let forwardedHTML = Self.formatForwardedHTML(source: source, plainBodyText: bodyText)
+            setInitialBodyWithSignature(trailingBlock: forwardedBlock, trailingHTML: forwardedHTML)
 
             // Carry forward existing attachments by reusing their `blobId`s directly (zero re-upload!),
             // preserving disposition/cid and sanitizing filenames.
@@ -550,19 +602,23 @@ final class ComposeViewModel {
         }
     }
 
-    private func setInitialBodyWithSignature(trailingBlock: String) {
+    private func setInitialBodyWithSignature(trailingBlock: String, trailingHTML: String) {
         let sig = selectedIdentity?.textSignature.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if sig.isEmpty {
+        let sigHTML = Self.signatureHTML(for: selectedIdentity)
+        if sig.isEmpty && sigHTML.isEmpty {
             bodyMarkdown = "\n\n\(trailingBlock)"
+            bodyHTMLInner = "<div><br></div><div><br></div>\(trailingHTML)"
             appliedSignature = nil
             appliedSignatureRange = nil
         } else {
             let prefix = "\n\n"
             bodyMarkdown = "\(prefix)\(sig)\n\n\(trailingBlock)"
-            appliedSignature = sig
-            appliedSignatureRange = NSRange(location: (prefix as NSString).length, length: (sig as NSString).length)
+            bodyHTMLInner = "<div><br></div><div><br></div>\(sigHTML)<div><br></div>\(trailingHTML)"
+            appliedSignature = sig.isEmpty ? nil : sig
+            appliedSignatureRange = sig.isEmpty ? nil : NSRange(location: (prefix as NSString).length, length: (sig as NSString).length)
         }
-        selectedBodyRange = NSRange(location: 0, length: 0)
+        isBodyEmpty = false
+        editorController.setHTML(bodyHTMLInner, moveCursorToStart: true)
     }
 
     // MARK: - Edit Draft Hydration
@@ -611,6 +667,17 @@ final class ComposeViewModel {
             }
             subject = draft.subject
             bodyMarkdown = draft.bodyMarkdown
+            if let existingHTML = draft.bodyHtml, !existingHTML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                bodyHTMLInner = Self.sanitizeAndExtractBodyHTML(existingHTML)
+                isBodyEmpty = false
+            } else if !draft.bodyMarkdown.isEmpty {
+                bodyHTMLInner = Self.escapePlainTextToHTML(draft.bodyMarkdown)
+                isBodyEmpty = false
+            } else {
+                bodyHTMLInner = ""
+                isBodyEmpty = true
+            }
+            editorController.setHTML(bodyHTMLInner, moveCursorToStart: true)
             let storedAtts = StorageJSON.decode([EmailAttachmentValue].self, from: draft.attachmentsJson) ?? []
             attachments = storedAtts.map { att in
                 ComposeAttachmentItem(
@@ -689,6 +756,17 @@ final class ComposeViewModel {
         }
         subject = draftEmail.subject
         bodyMarkdown = extractReadableBody(from: draftEmail)
+        if let existingHTML = draftEmail.htmlBody, !existingHTML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            bodyHTMLInner = Self.sanitizeAndExtractBodyHTML(existingHTML)
+            isBodyEmpty = false
+        } else if !bodyMarkdown.isEmpty {
+            bodyHTMLInner = Self.escapePlainTextToHTML(bodyMarkdown)
+            isBodyEmpty = false
+        } else {
+            bodyHTMLInner = ""
+            isBodyEmpty = true
+        }
+        editorController.setHTML(bodyHTMLInner, moveCursorToStart: true)
 
         if let match = ComposeHelpers.bestMatchingIdentity(in: identities, for: draftEmail.parsedFrom) {
             selectedIdentityId = match.identity.id
@@ -928,6 +1006,8 @@ final class ComposeViewModel {
         bodyMarkdown = swapped.text
         appliedSignature = newSig.isEmpty ? nil : newSig
         appliedSignatureRange = swapped.signatureRange
+        let newSigHTML = Self.signatureHTML(for: identity)
+        editorController.replaceSignature(newSigHTML)
         validationError = nil
         markDirtyAndScheduleAutoSave(environment: environment)
     }
@@ -1113,14 +1193,6 @@ final class ComposeViewModel {
         }
 
         return Array(scored.prefix(6).map(\.suggestion))
-    }
-
-    // MARK: - Markdown Formatting
-
-    func applyMarkdownAction(_ action: MarkdownFormatAction, environment: AppEnvironment) {
-        let result = ComposeHelpers.applyMarkdown(action, to: bodyMarkdown, selectedRange: selectedBodyRange)
-        selectedBodyRange = result.newRange
-        updateBodyMarkdown(result.text, environment: environment)
     }
 
     // MARK: - Attachments (Files & Photos)
@@ -1513,6 +1585,7 @@ final class ComposeViewModel {
 
     func saveDraftAndSyncNow(environment: AppEnvironment) async {
         commitAllPendingRecipientInputs(environment: environment, triggerAutoSave: false)
+        await refreshFromEditorSnapshot()
         autoSaveDebounceTask?.cancel()
         autoSaveDebounceTask = nil
         guard let accountId = environment.accountId,
@@ -1573,7 +1646,11 @@ final class ComposeViewModel {
             return candidate
         }()
 
-        // Leave `bodyHtml: nil` so `DraftSyncManager` compiles `bodyMarkdown` lazily off the main actor.
+        let trimmedHTML = bodyHTMLInner.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fullHTMLDocument: String? = (isBodyEmpty && trimmedHTML.isEmpty)
+            ? nil
+            : Self.wrapFastmailHTMLDocument(bodyInnerHTML: bodyHTMLInner)
+
         return LocalDraftRecord(
             accountId: accountId,
             clientId: localDraftId,
@@ -1586,7 +1663,7 @@ final class ComposeViewModel {
             ccJson: StorageJSON.encode(ccRecipients),
             bccJson: StorageJSON.encode(bccRecipients),
             bodyMarkdown: bodyMarkdown,
-            bodyHtml: nil,
+            bodyHtml: fullHTMLDocument,
             attachmentsJson: StorageJSON.encode(readyAttachments),
             scheduledSendAt: nil,
             updatedAt: Date().timeIntervalSince1970,
@@ -1652,16 +1729,25 @@ final class ComposeViewModel {
         router: AppRouter,
         dismiss: DismissAction
     ) {
-        guard validateForSend(environment: environment) else { return }
+        guard !isSending, !isClosed else {
+            endSendPreparation()
+            return
+        }
+        guard validateForSend(environment: environment) else {
+            endSendPreparation()
+            return
+        }
         guard let accountId = environment.accountId,
               let engine = environment.syncEngine
         else {
             validationError = "Account not connected."
+            endSendPreparation()
             return
         }
 
         isClosed = true
         isSending = true
+        isPreparingSend = false
         autoSaveDebounceTask?.cancel()
         autoSaveDebounceTask = nil
         statusBadgeResetTask?.cancel()
@@ -1746,16 +1832,25 @@ final class ComposeViewModel {
         router: AppRouter,
         dismiss: DismissAction
     ) {
-        guard validateForSend(environment: environment) else { return }
+        guard !isSending, !isClosed else {
+            endSendPreparation()
+            return
+        }
+        guard validateForSend(environment: environment) else {
+            endSendPreparation()
+            return
+        }
         guard let accountId = environment.accountId,
               let engine = environment.syncEngine
         else {
             validationError = "Account not connected."
+            endSendPreparation()
             return
         }
 
         isClosed = true
         isSending = true
+        isPreparingSend = false
         autoSaveDebounceTask?.cancel()
         autoSaveDebounceTask = nil
         statusBadgeResetTask?.cancel()
@@ -2228,6 +2323,156 @@ final class ComposeViewModel {
         lines.append("")
         lines.append(bodyText)
         return lines.joined(separator: "\n")
+    }
+
+    // MARK: - Clean Fastmail-Style HTML & Verbatim Quoting Helpers
+
+    /// Wraps inner Squire HTML in a minimal, style-free HTML5 document matching Fastmail Web UI
+    /// (zero inline styles on `<body>`, no `margin:0;padding:0`, no hardcoded font/color).
+    static func wrapFastmailHTMLDocument(bodyInnerHTML: String) -> String {
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title></title></head><body>\(bodyInnerHTML)</body></html>"
+    }
+
+    /// Sanitizes third-party/draft HTML by stripping tracking pixels (`TrackerStripper`),
+    /// sanitizing via `HTMLSanitizer(allowDirectRemoteImages: false)` (blocking scripts, event handlers,
+    /// dangerous URLs, and remote image leaks), removing `<style>` blocks, optionally stripping nested
+    /// `id="qt"` and unattached `cid:` `<img>` tags, and extracting the inner `<body>` contents so it
+    /// nests cleanly inside Squire or `<blockquote type="cite" id="qt">`.
+    static func sanitizeAndExtractBodyHTML(
+        _ rawHTML: String,
+        stripCIDImages: Bool = false,
+        stripQuoteIds: Bool = false
+    ) -> String {
+        let trackerStripped = TrackerStripper().strip(rawHTML).html
+        let sanitizer = HTMLSanitizer(proxyHost: nil, allowDirectRemoteImages: false)
+        let sanitized = sanitizer.sanitize(trackerStripped)
+        var cleaned = sanitized.replacingOccurrences(
+            of: "<style\\b[^>]*>[\\s\\S]*?</style>",
+            with: "",
+            options: [.regularExpression, .caseInsensitive]
+        )
+        if stripQuoteIds {
+            cleaned = cleaned.replacingOccurrences(
+                of: #"\s+id\s*=\s*(?:"qt"|'qt'|qt\b)"#,
+                with: "",
+                options: [.regularExpression, .caseInsensitive]
+            )
+        }
+        if stripCIDImages {
+            cleaned = cleaned.replacingOccurrences(
+                of: #"<img\b[^>]*\bsrc\s*=\s*(?:"cid:[^"]*"|'cid:[^']*'|cid:[^\s>]+)[^>]*>"#,
+                with: "",
+                options: [.regularExpression, .caseInsensitive]
+            )
+        }
+        return extractInnerBodyHTML(from: cleaned)
+    }
+
+    private static func extractInnerBodyHTML(from html: String) -> String {
+        // Extract contents between <body ...> and </body> if present.
+        if let openRange = html.range(of: "<body[^>]*>", options: [.regularExpression, .caseInsensitive]) {
+            let afterOpen = html[openRange.upperBound...]
+            if let closeRange = afterOpen.range(of: "</body>", options: [.caseInsensitive, .backwards]) {
+                return String(afterOpen[..<closeRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return String(afterOpen).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return html.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func escapeHTML(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+    }
+
+    /// Converts plain text into clean semantic `<div>` lines without any Markdown parsing.
+    static func escapePlainTextToHTML(_ plainText: String) -> String {
+        let normalized = plainText.replacingOccurrences(of: "\r\n", with: "\n")
+        let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false)
+        return lines.map { line -> String in
+            if line.isEmpty {
+                return "<div><br></div>"
+            }
+            return "<div>\(escapeHTML(String(line)))</div>"
+        }.joined()
+    }
+
+    static func signatureHTML(for identity: IdentityRecord?) -> String {
+        guard let identity else { return "" }
+        let rawHTML = identity.htmlSignature.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rawHTML.isEmpty {
+            let inner = sanitizeAndExtractBodyHTML(rawHTML)
+            return inner.isEmpty ? "" : "<div data-fm-signature=\"true\">\(inner)</div>"
+        }
+        let rawText = identity.textSignature.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rawText.isEmpty {
+            return "<div data-fm-signature=\"true\">\(escapePlainTextToHTML(rawText))</div>"
+        }
+        return ""
+    }
+
+    /// Builds a Fastmail-compatible quoted reply block preserving the original email's sanitized HTML
+    /// verbatim inside `<blockquote type="cite" id="qt">` (or HTML-escaped plain text for plain-text emails).
+    static func formatQuotedReplyHTML(source: EmailRecord, plainBodyText: String) -> String {
+        let date = Date(timeIntervalSince1970: source.sentAt ?? source.receivedAt)
+        let formatter = DateFormatter()
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .short
+        let sender = source.parsedFrom.first.map { addr -> String in
+            if let name = addr.name, !name.isEmpty {
+                return "\(name) <\(addr.email)>"
+            }
+            return addr.email
+        } ?? "Sender"
+
+        let attribution = "On \(formatter.string(from: date)), \(sender) wrote:"
+        let quotedInner: String
+        if let rawHTML = source.htmlBody, !rawHTML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            quotedInner = sanitizeAndExtractBodyHTML(rawHTML, stripCIDImages: true, stripQuoteIds: true)
+        } else {
+            quotedInner = escapePlainTextToHTML(plainBodyText)
+        }
+        return "<div>\(escapeHTML(attribution))</div><blockquote type=\"cite\" id=\"qt\">\(quotedInner)</blockquote>"
+    }
+
+    /// Builds a clean HTML forwarded message block preserving the original email's sanitized HTML verbatim.
+    static func formatForwardedHTML(source: EmailRecord, plainBodyText: String) -> String {
+        let date = Date(timeIntervalSince1970: source.sentAt ?? source.receivedAt)
+        let formatter = DateFormatter()
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .short
+
+        func formatList(_ list: [EmailAddressValue]) -> String {
+            list.map { addr in
+                if let name = addr.name, !name.isEmpty {
+                    return "\(name) <\(addr.email)>"
+                }
+                return addr.email
+            }.joined(separator: ", ")
+        }
+
+        var headerLines: [String] = [
+            "---------- Forwarded message ----------",
+            "From: \(formatList(source.parsedFrom))",
+            "Date: \(formatter.string(from: date))",
+            "Subject: \(source.subject)",
+            "To: \(formatList(source.parsedTo))",
+        ]
+        if !source.parsedCc.isEmpty {
+            headerLines.append("Cc: \(formatList(source.parsedCc))")
+        }
+
+        let headersHTML = headerLines.map { "<div>\(escapeHTML($0))</div>" }.joined()
+        let forwardedInner: String
+        if let rawHTML = source.htmlBody, !rawHTML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            forwardedInner = sanitizeAndExtractBodyHTML(rawHTML, stripCIDImages: true, stripQuoteIds: true)
+        } else {
+            forwardedInner = escapePlainTextToHTML(plainBodyText)
+        }
+        return "\(headersHTML)<div><br></div><blockquote type=\"cite\" id=\"qt\">\(forwardedInner)</blockquote>"
     }
 }
 
