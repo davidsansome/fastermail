@@ -6,6 +6,17 @@ import { buildAlertApnsPayload, sendAlertPush, sendSyncPush } from "./apnsSender
 import { base64Decode, base64Encode, base64UrlEncode } from "./crypto.js";
 import { jsonResponse, readBoundedBytes } from "./http.js";
 import {
+  decryptCredentials,
+  encryptCredentials,
+  fetchEmailState,
+  fetchNewMail,
+  InboxCheckError,
+  shouldAlert,
+  type EncryptedFastmailCredentials,
+  type FastmailCredentials,
+  type InboxCheckState,
+} from "./inboxCheck.js";
+import {
   ALERT_RATE_LIMIT_PER_MINUTE,
   ALERT_RATE_WINDOW_MS,
   ATTEST_CHALLENGE_TTL_MS,
@@ -25,6 +36,8 @@ import {
 
 const CHANNEL_KEY = "channel";
 const VERIFICATIONS_KEY = "verifications";
+const FASTMAIL_KEY = "fastmail";
+const INBOX_CHECK_KEY = "inbox_check";
 const ATTEST_KEY_KEY = "attested_key";
 const ATTEST_CHALLENGE_KEY = "attest_challenge";
 const MAX_BUFFERED_VERIFICATIONS = 5;
@@ -32,23 +45,41 @@ const MAX_BACKOFF_SECONDS = 15 * 60; // 15 minutes
 const BASE_BACKOFF_SECONDS = 60;
 const MAX_ALARM_ERROR_RETRIES = 5;
 const MAX_TRACKED_CHANNELS_PER_KEY = 2;
+/** How long to wait before looking again when Fastmail does not list the new mail yet. */
+const NEW_MAIL_RETRY_DELAY_MS = 1_500;
+/** An alert that finds nothing new belongs to mail an earlier alert found within this time. */
+const RECENT_NEW_MAIL_MS = 2 * 60_000;
+
+/** `reason` is safe to log. */
+interface InboxCheckResult {
+  forward: boolean;
+  reason: string;
+}
 
 export class PushChannelDO {
   private readonly state: DurableObjectState;
   private readonly env: Env;
   private readonly fetchFn: typeof fetch;
   private readonly nowFn: () => number;
+  private readonly sleepFn: (ms: number) => Promise<void>;
   private stateQueue: Promise<unknown> = Promise.resolve();
+  private inboxCheckQueue: Promise<unknown> = Promise.resolve();
 
   constructor(
     state: DurableObjectState,
     env: Env,
-    deps?: { fetchFn?: typeof fetch; nowFn?: () => number },
+    deps?: {
+      fetchFn?: typeof fetch;
+      nowFn?: () => number;
+      sleepFn?: (ms: number) => Promise<void>;
+    },
   ) {
     this.state = state;
     this.env = env;
     this.fetchFn = deps?.fetchFn ?? fetch;
     this.nowFn = deps?.nowFn ?? (() => Date.now());
+    this.sleepFn =
+      deps?.sleepFn ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   }
 
   /**
@@ -291,7 +322,15 @@ export class PushChannelDO {
       apnsEnvironment: ApnsEnvironment;
       channelType: ChannelType;
       attestedKeyId?: string;
+      fastmail?: FastmailCredentials;
     };
+    const encryptedCredentials = body.fastmail
+      ? await encryptCredentials(
+          this.env.FASTERMAIL_MASTER_SECRET,
+          body.channelId,
+          body.fastmail,
+        )
+      : undefined;
 
     return this.runSerialized(async () => {
       const existing = await this.state.storage.get<ChannelRecord>(CHANNEL_KEY);
@@ -319,6 +358,12 @@ export class PushChannelDO {
 
       await this.state.storage.put(CHANNEL_KEY, record);
       await this.state.storage.put(VERIFICATIONS_KEY, [] as BufferedVerification[]);
+      await this.state.storage.delete(INBOX_CHECK_KEY);
+      if (encryptedCredentials) {
+        await this.state.storage.put(FASTMAIL_KEY, encryptedCredentials);
+      } else {
+        await this.state.storage.delete(FASTMAIL_KEY);
+      }
       // Auto-expire unactivated pendingVerification channels after 15 minutes
       await this.state.storage.setAlarm(pendingExpiresAt);
 
@@ -384,7 +429,7 @@ export class PushChannelDO {
 
   private async handleActivate(request: Request): Promise<Response> {
     const body = (await request.json()) as { deviceId: string };
-    return this.runSerialized(async () => {
+    const response = await this.runSerialized(async () => {
       const record = await this.state.storage.get<ChannelRecord>(CHANNEL_KEY);
       if (!record) {
         return jsonResponse({ error: "Channel not found" }, 404);
@@ -413,6 +458,13 @@ export class PushChannelDO {
         activatedAt: record.activatedAt,
       });
     });
+    if (response.ok) {
+      // Remember where the mailbox stands now, so the first alert can already be checked.
+      await this.runInboxCheck((credentials, check) =>
+        this.startInboxCheck(credentials, check),
+      ).catch(() => undefined);
+    }
+    return response;
   }
 
   private async handleGetStatus(url: URL): Promise<Response> {
@@ -505,7 +557,146 @@ export class PushChannelDO {
     );
   }
 
+  /**
+   * Runs `fn` with this channel's decrypted Fastmail credentials and stores the check state it
+   * returns. Runs are queued so that two alerts never count the same mail, but the Fastmail
+   * request stays outside `runSerialized`. Returns undefined if the channel has no credentials.
+   */
+  private runInboxCheck<T>(
+    fn: (
+      credentials: FastmailCredentials,
+      check: InboxCheckState,
+    ) => Promise<{ check: InboxCheckState; result: T }>,
+  ): Promise<T | undefined> {
+    const run = async (): Promise<T | undefined> => {
+      const loaded = await this.runSerialized(async () => ({
+        record: await this.state.storage.get<ChannelRecord>(CHANNEL_KEY),
+        stored: await this.state.storage.get<EncryptedFastmailCredentials>(FASTMAIL_KEY),
+        check: (await this.state.storage.get<InboxCheckState>(INBOX_CHECK_KEY)) ?? {},
+      }));
+      const { record, stored } = loaded;
+      if (!record || record.state !== "active" || !stored) return undefined;
+
+      const credentials = await decryptCredentials(
+        this.env.FASTERMAIL_MASTER_SECRET,
+        record.channelId,
+        stored,
+      );
+      const { check, result } = await fn(credentials, loaded.check);
+      // `alertOwed` may have been set by another alert while Fastmail was answering.
+      await this.putInboxCheck(record.generation, ({ alertOwed }) => ({ ...check, alertOwed }));
+      return result;
+    };
+    const next = this.inboxCheckQueue.then(run, run);
+    this.inboxCheckQueue = next.catch(() => undefined);
+    return next;
+  }
+
+  /** Updates the check state unless the channel was deleted or replaced in the meantime. */
+  private putInboxCheck(
+    generation: number,
+    update: (current: InboxCheckState) => InboxCheckState,
+  ): Promise<void> {
+    return this.runSerialized(async () => {
+      const record = await this.state.storage.get<ChannelRecord>(CHANNEL_KEY);
+      if (record?.generation !== generation) return;
+      const current = (await this.state.storage.get<InboxCheckState>(INBOX_CHECK_KEY)) ?? {};
+      await this.state.storage.put(INBOX_CHECK_KEY, update(current));
+    });
+  }
+
+  private async startInboxCheck(
+    credentials: FastmailCredentials,
+    check: InboxCheckState,
+  ): Promise<{ check: InboxCheckState; result: void }> {
+    const emailState = await fetchEmailState(credentials, this.fetchFn);
+    return { check: { ...check, emailState }, result: undefined };
+  }
+
+  /**
+   * Asks Fastmail whether this alert is about new Inbox mail. Forwards whenever the answer is
+   * unknown: an unnecessary notification is better than a missed email.
+   */
+  private async checkInbox(): Promise<InboxCheckResult> {
+    const attempt = () =>
+      this.runInboxCheck<InboxCheckResult | "nothingNew">(async (credentials, check) => {
+        if (check.emailState === undefined) {
+          const started = await this.startInboxCheck(credentials, check);
+          return { check: started.check, result: { forward: true, reason: "noBaseline" } };
+        }
+        const mail = await fetchNewMail(credentials, check.emailState, this.fetchFn);
+        const next: InboxCheckState = { ...check, emailState: mail.emailState };
+        if (mail.emails.length > 0) next.lastNewMailAt = this.nowFn();
+        if (shouldAlert(mail)) {
+          return { check: next, result: { forward: true, reason: "inbox" } };
+        }
+        if (check.alertOwed) {
+          return { check: next, result: { forward: true, reason: "owed" } };
+        }
+        if (mail.emails.length > 0) {
+          return { check: next, result: { forward: false, reason: "notInbox" } };
+        }
+        return { check: next, result: "nothingNew" };
+      });
+
+    try {
+      let result = await attempt();
+      if (result === "nothingNew") {
+        await this.sleepFn(NEW_MAIL_RETRY_DELAY_MS);
+        result = await attempt();
+      }
+      if (result === "nothingNew") {
+        const lastNewMailAt = await this.runSerialized(
+          async () =>
+            (await this.state.storage.get<InboxCheckState>(INBOX_CHECK_KEY))?.lastNewMailAt,
+        );
+        return lastNewMailAt !== undefined &&
+          this.nowFn() - lastNewMailAt < RECENT_NEW_MAIL_MS
+          ? { forward: false, reason: "alreadyChecked" }
+          : { forward: true, reason: "nothingNew" };
+      }
+      return result ?? { forward: true, reason: "off" };
+    } catch (error) {
+      const reason = error instanceof InboxCheckError ? error.code : "failed";
+      if (reason === "cannotCalculateChanges" || reason === "tooManyChanges") {
+        await this.runInboxCheck((credentials, check) =>
+          this.startInboxCheck(credentials, check),
+        ).catch(() => undefined);
+      }
+      return { forward: true, reason };
+    }
+  }
+
+  /** Forwards an alert to APNs, but only for new Inbox mail once the channel is active. */
   private async handleAlertWebhook(request: Request): Promise<Response> {
+    const generation = await this.runSerialized(async () => {
+      const record = await this.state.storage.get<ChannelRecord>(CHANNEL_KEY);
+      return record?.state === "active" ? record.generation : undefined;
+    });
+    if (generation === undefined) {
+      return this.deliverAlert(request);
+    }
+
+    const { forward, reason } = await this.checkInbox();
+    if (!forward) {
+      await request.body?.cancel();
+      return jsonResponse({ ok: true, delivered: false, inboxCheck: reason }, 200);
+    }
+
+    const response = await this.deliverAlert(request);
+    if (reason === "inbox" || reason === "owed") {
+      // The mail counts as looked at now, so remember if its alert still has to go out.
+      await this.putInboxCheck(generation, (check) => ({ ...check, alertOwed: !response.ok }));
+    }
+    const body = (await response.json()) as Record<string, unknown>;
+    return jsonResponse(
+      { ...body, inboxCheck: reason },
+      response.status,
+      Object.fromEntries(response.headers),
+    );
+  }
+
+  private async deliverAlert(request: Request): Promise<Response> {
     const rawBody = await readBoundedBytes(request, MAX_WEBHOOK_BODY_BYTES);
     if (rawBody === null) {
       return jsonResponse({ error: "Webhook payload too large" }, 413);

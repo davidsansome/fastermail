@@ -1,8 +1,9 @@
+import CryptoKit
 import Foundation
 import JMAPClient
 import Storage
 
-/// Errors thrown during two-step zero-knowledge push registration and renewal.
+/// Errors thrown during two-step push registration and renewal.
 public enum PushRegistrationError: Error, Equatable, Sendable, LocalizedError {
     case missingWorkerBaseURL
     case invalidDeviceToken
@@ -77,7 +78,7 @@ public struct PushSubscriptionManagerConfiguration: Sendable {
     public static let `default` = PushSubscriptionManagerConfiguration()
 }
 
-/// Outcome of a successful two-step zero-knowledge push registration.
+/// Outcome of a successful two-step push registration.
 public struct PushRegistrationResult: Equatable, Sendable {
     public let channelId: String
     public let deviceId: String
@@ -97,12 +98,13 @@ public enum PushRenewalOutcome: Equatable, Sendable {
     case skippedNotRegistered
 }
 
-/// Manages two-step zero-knowledge Push registration, local RFC 8291 `PushVerification` decryption,
+/// Manages two-step Push registration, local RFC 8291 `PushVerification` decryption,
 /// proactive JMAP subscription renewal, APNs token rotation, and live Worker health status checks.
 ///
-/// Zero-knowledge guarantee:
-/// - NEVER sends Fastmail API tokens, JMAP credentials, email content, or RFC 8291 private/auth
-///   secrets to `cloud/fastermail-worker`.
+/// What `cloud/fastermail-worker` receives:
+/// - The Fastmail token, so it can check that new mail is in the Inbox before alerting. The Worker
+///   stores it encrypted and deletes it with the channel.
+/// - NEVER email content or the RFC 8291 private/auth secrets.
 /// - Stores RFC 8291 keys, `deviceClientId`, and `deviceKey` (for `ImageProxyRewriter`) in the
 ///   shared App Group Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`).
 public actor PushSubscriptionManager {
@@ -165,9 +167,41 @@ public actor PushSubscriptionManager {
         try? keychain.string(forKey: PushKeychainKey.workerDeviceId)
     }
 
-    // MARK: - Two-Step Zero-Knowledge Push Registration
+    // MARK: - Fastmail Credentials for the Worker
 
-    /// Executes the full two-step zero-knowledge push registration flow:
+    /// The signed-in account's credentials, or nil if it is not on Fastmail's own server, which is
+    /// the only one the Worker talks to.
+    private func fastmailCredentials() -> WorkerFastmailCredentials? {
+        guard let token = try? keychain.string(forKey: AppEnvironment.CredentialKey.apiToken),
+              !token.isEmpty,
+              let accountId = try? keychain.string(forKey: AppEnvironment.CredentialKey.accountId),
+              !accountId.isEmpty
+        else {
+            return nil
+        }
+        let fastmailURL = JMAPClientConfiguration.defaultFastmailSessionURL
+        let sessionURL = (try? keychain.string(forKey: AppEnvironment.CredentialKey.sessionURL)) ?? fastmailURL.absoluteString
+        guard let url = URL(string: sessionURL), url.scheme == "https", url.host() == fastmailURL.host() else {
+            return nil
+        }
+        return WorkerFastmailCredentials(accountId: accountId, token: token)
+    }
+
+    /// Whether the current channel was registered with the account's current credentials.
+    private func workerHasCurrentCredentials() -> Bool {
+        let registered = try? keychain.string(forKey: PushKeychainKey.workerFastmailCredentialsHash)
+        return registered == fastmailCredentials().map(Self.hash(of:))
+    }
+
+    private static func hash(of credentials: WorkerFastmailCredentials) -> String {
+        SHA256.hash(data: Data("\(credentials.accountId)|\(credentials.token)".utf8))
+            .map { String(format: "%02x", $0) }
+            .joined()
+    }
+
+    // MARK: - Two-Step Push Registration
+
+    /// Executes the full two-step push registration flow:
     /// 1. Loads or generates RFC 8291 keypair (`p256dh` + `auth`) in shared Keychain.
     /// 2. Registers dual push channel with `cloud/fastermail-worker` (`POST /push/register`), storing
     ///    the returned `deviceKey` in shared Keychain for `ImageProxyRewriter`.
@@ -266,8 +300,11 @@ public actor PushSubscriptionManager {
         let previousAlertSubId = try? keychain.string(forKey: PushKeychainKey.jmapAlertSubscriptionId)
         let previousSyncSubId = try? keychain.string(forKey: PushKeychainKey.jmapSyncSubscriptionId)
 
+        let fastmail = fastmailCredentials()
+
         // If already registered with the exact same APNs token + environment and not forced, check health/renewal instead.
         if !force,
+           workerHasCurrentCredentials(),
            previousRegisteredToken == token,
            previousEnv == apnsEnvironment.rawValue,
            let existingChannelId = previousChannelId, Self.isValidWorkerIdentifier(existingChannelId),
@@ -304,14 +341,14 @@ public actor PushSubscriptionManager {
         let keyPair = try RFC8291Crypto.loadOrGenerateKeyPair(keychain: keychain)
 
         // Step 2: Register dual channel with Worker (`POST /push/register`).
-        // Notice: strictly zero-knowledge — only deviceId, APNs token, environment, and channelType.
         // Keep ALL new channel & subscription state in locals until `postWorkerActivate` succeeds!
         let preferredDeviceId = (try? keychain.string(forKey: PushKeychainKey.workerDeviceId)) ?? clientId
         let registerResp = try await postWorkerRegister(
             workerBaseURL: workerBaseURL,
             preferredDeviceId: preferredDeviceId,
             deviceTokenHex: token,
-            apnsEnvironment: apnsEnvironment
+            apnsEnvironment: apnsEnvironment,
+            fastmail: fastmail
         )
 
         guard Self.isValidWorkerIdentifier(registerResp.channelId) else {
@@ -430,6 +467,11 @@ public actor PushSubscriptionManager {
         try keychain.setString(syncSubId, forKey: PushKeychainKey.jmapSyncSubscriptionId)
         try keychain.setString(apnsEnvironment.rawValue, forKey: PushKeychainKey.apnsEnvironment)
         try keychain.setString(token, forKey: PushKeychainKey.apnsDeviceToken)
+        if let fastmail {
+            try keychain.setString(Self.hash(of: fastmail), forKey: PushKeychainKey.workerFastmailCredentialsHash)
+        } else {
+            try keychain.delete(forKey: PushKeychainKey.workerFastmailCredentialsHash)
+        }
         try keychain.setString(token, forKey: PushKeychainKey.lastRegisteredApnsToken)
 
         // Best-effort cleanup of superseded JMAP subscriptions & old Worker channel after rotation.
@@ -484,10 +526,14 @@ public actor PushSubscriptionManager {
             return .reRegistered(result)
         }
 
-        // If the APNs token rotated since last successful registration, re-register immediately.
+        // If the APNs token rotated or the user signed in with another Fastmail token since the last
+        // successful registration, re-register immediately. This also hands the Fastmail token to the
+        // Worker for channels registered by app versions that did not send it.
         let currentToken = try? keychain.string(forKey: PushKeychainKey.apnsDeviceToken)
         let lastRegisteredToken = try? keychain.string(forKey: PushKeychainKey.lastRegisteredApnsToken)
-        if let currentToken, !currentToken.isEmpty, currentToken != lastRegisteredToken {
+        if let currentToken, !currentToken.isEmpty,
+           currentToken != lastRegisteredToken || !workerHasCurrentCredentials()
+        {
             let result = try await registerPush(
                 deviceTokenHex: currentToken,
                 workerBaseURL: workerBaseURL,
@@ -697,6 +743,7 @@ public actor PushSubscriptionManager {
             PushKeychainKey.jmapAlertSubscriptionId,
             PushKeychainKey.jmapSyncSubscriptionId,
             PushKeychainKey.lastRegisteredApnsToken,
+            PushKeychainKey.workerFastmailCredentialsHash,
         ] {
             try? keychain.delete(forKey: key)
         }
@@ -724,7 +771,8 @@ public actor PushSubscriptionManager {
         workerBaseURL: URL,
         preferredDeviceId: String,
         deviceTokenHex: String,
-        apnsEnvironment: APNsEnvironment
+        apnsEnvironment: APNsEnvironment,
+        fastmail: WorkerFastmailCredentials?
     ) async throws -> WorkerRegisterResponse {
         try await executeWithAuthRetry {
             let path = "/push/register"
@@ -737,7 +785,8 @@ public actor PushSubscriptionManager {
                     deviceId: preferredDeviceId,
                     deviceToken: deviceTokenHex,
                     apnsEnvironment: apnsEnvironment,
-                    channelType: "dual"
+                    channelType: "dual",
+                    fastmail: fastmail
                 )
             )
             var auth = try await authProvider.authHeaders(
@@ -756,7 +805,8 @@ public actor PushSubscriptionManager {
                         deviceId: attestedDeviceId,
                         deviceToken: deviceTokenHex,
                         apnsEnvironment: apnsEnvironment,
-                        channelType: "dual"
+                        channelType: "dual",
+                        fastmail: fastmail
                     )
                 )
                 auth = try await authProvider.authHeaders(

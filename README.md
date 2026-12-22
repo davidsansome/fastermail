@@ -60,6 +60,6 @@ Detailed technical documentation—including architecture, database & sync inter
 - [**`docs/architecture.md`**](docs/architecture.md) — Module structure, Xcode setup, and JMAP details
 - [**`docs/storage-and-sync.md`**](docs/storage-and-sync.md) — Offline storage, delta sync, outbox, and search
 - [**`docs/rendering-and-security.md`**](docs/rendering-and-security.md) — HTML sanitization, attachments, and quoted reply collapsing
-- [**`docs/push-and-worker.md`**](docs/push-and-worker.md) — Zero-knowledge push relay and Notification Service Extension
+- [**`docs/push-and-worker.md`**](docs/push-and-worker.md) — Push relay and Notification Service Extension
 - [**`docs/decisions.md`**](docs/decisions.md) — Design and product decision log
 - [**`docs/testing-and-workflow.md`**](docs/testing-and-workflow.md) — Running tests, simulator workflow, and deployment

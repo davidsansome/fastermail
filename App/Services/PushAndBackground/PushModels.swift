@@ -59,7 +59,7 @@ public enum APNsEnvironment: String, Codable, Hashable, Sendable {
     }
 }
 
-/// Lifecycle state of the zero-knowledge Push Worker + JMAP PushSubscription pipeline.
+/// Lifecycle state of the Push Worker + JMAP PushSubscription pipeline.
 public enum PushRegistrationState: String, Codable, Hashable, Sendable {
     case unregistered
     case registering
@@ -187,24 +187,32 @@ public struct PushHealthStatus: Codable, Equatable, Sendable {
 
 // MARK: - Cloudflare Worker Wire DTOs (matching cloud/fastermail-worker/src/index.ts & types.ts)
 
-/// Zero-knowledge `POST /push/register` body.
-/// Strictly NEVER carries Fastmail tokens, JMAP credentials, or RFC 8291 private/auth secrets.
+/// Fastmail access handed to the Worker so it can check whether new mail is in the Inbox.
+public struct WorkerFastmailCredentials: Codable, Equatable, Sendable {
+    public let accountId: String
+    public let token: String
+}
+
+/// `POST /push/register` body. Never carries RFC 8291 private/auth secrets.
 public struct WorkerRegisterRequest: Codable, Equatable, Sendable {
     public let deviceId: String
     public let deviceToken: String
     public let apnsEnvironment: String
     public let channelType: String
+    public let fastmail: WorkerFastmailCredentials?
 
     public init(
         deviceId: String,
         deviceToken: String,
         apnsEnvironment: APNsEnvironment,
-        channelType: String = "dual"
+        channelType: String = "dual",
+        fastmail: WorkerFastmailCredentials? = nil
     ) {
         self.deviceId = deviceId
         self.deviceToken = deviceToken
         self.apnsEnvironment = apnsEnvironment.rawValue
         self.channelType = channelType
+        self.fastmail = fastmail
     }
 }
 

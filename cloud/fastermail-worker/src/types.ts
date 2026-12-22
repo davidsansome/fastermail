@@ -78,9 +78,8 @@ export interface AttestChallengeRecord {
 }
 
 /**
- * Zero-knowledge channel metadata stored in PushChannelDO.
- * Strictly NEVER stores Fastmail API tokens, JMAP credentials, email plaintext,
- * or RFC 8291 private/auth keys.
+ * Channel metadata stored in PushChannelDO. Never holds email content or RFC 8291 private/auth
+ * keys. The Fastmail token is stored apart from this record, encrypted (see inboxCheck.ts).
  */
 export interface ChannelRecord {
   channelId: string;
@@ -120,6 +119,8 @@ export interface RegisterRequestBody {
   deviceToken: string;
   apnsEnvironment: ApnsEnvironment;
   channelType?: ChannelType;
+  /** Lets the Worker check whether new mail is in the Inbox before alerting. */
+  fastmail?: { accountId: string; token: string };
 }
 
 export interface ActivateRequestBody {

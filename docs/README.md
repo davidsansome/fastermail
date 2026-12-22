@@ -9,7 +9,7 @@ Fastermail is an alternative native iOS 26 (iPhone + iPad) email client for Fast
 1. **Instant startup & zero network blocking:** Every screen renders immediately from local SQLite WAL storage; all user mutations are optimistic and persisted via an offline outbox.
 2. **Email-only Fastmail parity:** Threading, labels & folders modes, pinning (`$flagged`), archive/delete/spam/move, reply/reply-all/forward, Markdown compose, undo & scheduled send (`FUTURERELEASE`), hybrid offline+remote search, and trailing-only quoted reply collapsing. Non-email features (calendar, full contacts UI) and non-JMAP features (e.g. Fastmail web snoozing) are explicitly out of scope.
 3. **Native read-only attachments & recursive `.eml` viewing:** PDF (with search), `.doc`/`.docx`/`.xls`/`.xlsx` (QuickLook read-only), zoomable images, and offline recursive `.eml` popups via a pure-Swift RFC 5322 parser.
-4. **Proactive background fetch & zero-knowledge push:** Background pre-fetching (`BGAppRefreshTask`, `BGProcessingTask`) plus a Cloudflare Worker + Durable Objects relay that forwards encrypted RFC 8291 payloads to APNs without ever holding Fastmail tokens or email plaintext.
+4. **Proactive background fetch & push:** Background pre-fetching (`BGAppRefreshTask`, `BGProcessingTask`) plus a Cloudflare Worker + Durable Objects relay that forwards encrypted RFC 8291 payloads to APNs, only for mail in the Inbox, without ever reading email content.
 5. **Defense-in-depth email security:** Pure-Swift HTML tokenization/sanitization (mXSS-hardened, CSP-first, JS-disabled pooled `WKWebView`), tracker stripping, stateless HMAC-signed SSRF-hardened image/unsubscribe proxy, and DKIM-verified RFC 8058 unsubscribe.
 
 ## Document Map
@@ -19,7 +19,7 @@ Fastermail is an alternative native iOS 26 (iPhone + iPad) email client for Fast
 | [`architecture.md`](architecture.md) | Repo layout, Swift 6 packages & dependency graph, `project.yml` / XcodeGen (`syncedFolder` caveats), `NavigationSplitView` shell, `DesignSystem`, and JMAP protocol specifics |
 | [`storage-and-sync.md`](storage-and-sync.md) | App Group GRDB SQLite WAL schema v4 (14 tables), contentless FTS5, `thread_mailbox_summaries`, offline `MutationOutbox`, delta sync, SSE, hybrid search, and background fetch |
 | [`rendering-and-security.md`](rendering-and-security.md) | `HTMLRendering` pipeline, `HTMLTokenizer`/`HTMLSanitizer`, `WebViewPool`, `TrackerStripper`, `DarkModeStyler`, DKIM unsubscribe, native attachments, `MIMEParser`, and `QuotedTextCollapser` |
-| [`push-and-worker.md`](push-and-worker.md) | Zero-knowledge Cloudflare Worker (`PushChannelDO`, `ApnsTokenDO`), Apple App Attest, stateless proxy HMACs, iOS Notification Service Extension (RFC 8291, `0xdead10cc` safety), and deployment |
+| [`push-and-worker.md`](push-and-worker.md) | Cloudflare Worker (`PushChannelDO`, `ApnsTokenDO`), Apple App Attest, stateless proxy HMACs, iOS Notification Service Extension (RFC 8291, `0xdead10cc` safety), and deployment |
 | [`decisions.md`](decisions.md) | Architecture & UX Decision Log — every major design choice, real-device polish round, and *why* it was made |
 | [`testing-and-workflow.md`](testing-and-workflow.md) | Running all 9 test suites, `FakeJMAPServer` usage & `/__test/*` hooks, ephemeral iOS Simulator lifecycle, physical iPhone builds, and toolchain gotchas |
 

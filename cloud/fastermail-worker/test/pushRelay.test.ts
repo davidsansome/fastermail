@@ -19,7 +19,7 @@ const DEV_HEADERS = {
   "x-dev-attest-bypass": "local-dev-bypass-secret",
 };
 
-describe("Zero-Knowledge Push Relay & PushChannelDO", () => {
+describe("Push Relay & PushChannelDO", () => {
   let apnsKey: Awaited<ReturnType<typeof generateTestP256KeyPair>>;
   let rootCaKey: Awaited<ReturnType<typeof generateTestP256KeyPair>>;
   let attestKey: Awaited<ReturnType<typeof generateTestP256KeyPair>>;
@@ -294,7 +294,7 @@ describe("Zero-Knowledge Push Relay & PushChannelDO", () => {
     expect(noAppIdRes.status).toBe(401);
   });
 
-  it("rejects zero-knowledge violations (Fastmail tokens / RFC 8291 private keys) on registration", async () => {
+  it("rejects push payload keys and misplaced Fastmail tokens on registration", async () => {
     const { env } = createTestEnv({ apnsPrivateKeyPem: apnsKey.pkcs8Pem });
     const res = await handleRequest(
       new Request("https://push.fastermail.test/push/register", {
@@ -313,7 +313,8 @@ describe("Zero-Knowledge Push Relay & PushChannelDO", () => {
     );
     expect(res.status).toBe(400);
     const body = (await res.json()) as { error: string };
-    expect(body.error).toContain("Zero-knowledge");
+    expect(body.error).toContain("forbidden");
+    expect(body.error).not.toContain("fmu1");
   });
 
   it("auto-expires abandoned pendingVerification channels after 15-minute TTL alarm", async () => {

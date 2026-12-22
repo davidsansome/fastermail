@@ -10,6 +10,7 @@ import {
   generateHighEntropyChannelId,
   utf8Decode,
 } from "./crypto.js";
+import { parseFastmailCredentials } from "./inboxCheck.js";
 import { jsonResponse, readBoundedBytes } from "./http.js";
 import { handleImageProxy, type ImageProxyDeps } from "./imageProxy.js";
 import { PushChannelDO } from "./pushChannelDO.js";
@@ -38,8 +39,11 @@ const RATE_WINDOW_MS = 60_000;
 const MAX_CONTROL_JSON_BYTES = 16 * 1024;
 const MAX_ATTESTATION_JSON_BYTES = 32 * 1024;
 
-/** Fields that MUST NEVER be sent to or stored by the zero-knowledge Worker. */
-const FORBIDDEN_ZERO_KNOWLEDGE_FIELDS = new Set([
+/**
+ * Fields that must never be sent to the Worker: the push payload keys, and a Fastmail token
+ * anywhere but in `fastmail`, which is stored encrypted.
+ */
+const FORBIDDEN_FIELDS = new Set([
   "fastmailToken",
   "apiToken",
   "jmapToken",
@@ -322,9 +326,9 @@ async function handlePushRegister(
   }
 
   for (const key of Object.keys(parsed)) {
-    if (FORBIDDEN_ZERO_KNOWLEDGE_FIELDS.has(key)) {
+    if (FORBIDDEN_FIELDS.has(key)) {
       return jsonResponse(
-        { error: `Zero-knowledge violation: field '${key}' is forbidden` },
+        { error: `Field '${key}' is forbidden` },
         400,
       );
     }
@@ -376,6 +380,12 @@ async function handlePushRegister(
     );
   }
 
+  const fastmail =
+    body.fastmail === undefined ? undefined : parseFastmailCredentials(body.fastmail);
+  if (fastmail === null) {
+    return jsonResponse({ error: "Invalid fastmail credentials" }, 400);
+  }
+
   // Per-device rate limit
   const devRate = rateLimiter.check(
     `reg-dev:${deviceId}`,
@@ -406,6 +416,7 @@ async function handlePushRegister(
       apnsEnvironment,
       channelType,
       attestedKeyId: auth.mode === "app-attest" ? auth.keyId : undefined,
+      fastmail,
     }),
   });
 
@@ -778,7 +789,7 @@ async function logPushOutcome(request: Request, response: Response): Promise<voi
     push: `${request.method} ${route}`,
     status: response.status,
   };
-  for (const key of ["error", "apnsStatus", "reason", "buffered", "delivered", "coalesced"]) {
+  for (const key of ["error", "apnsStatus", "reason", "buffered", "delivered", "coalesced", "inboxCheck"]) {
     if (body?.[key] !== undefined) entry[key] = body[key];
   }
   const line = JSON.stringify(entry);

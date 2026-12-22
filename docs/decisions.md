@@ -86,9 +86,14 @@ Driven directly by hands-on iPhone testing against a real Fastmail account:
 
 ## 5. Security, Push & Cloudflare Worker Decisions
 
-### Zero-Knowledge Worker + Official Apple App Attest Root CA SPKI
-- **Decision:** Worker relays only opaque RFC 8291 ciphertexts and authenticates control endpoints using Apple `DCAppAttestService` verified against Apple's official App Attestation Root CA SPKI (`dc6e204`).
-- **Why:** Even a fully compromised Worker cannot read email contents or call Fastmail JMAP APIs, and App Attest blocks unauthenticated abuse of APNs push channels and `/img` / `/unsub` proxy bandwidth.
+### Worker Holds the Fastmail Token to Alert Only for Inbox Mail
+- **Decision:** The app hands its Fastmail token to the Worker at push registration. The Worker stores it encrypted and asks Fastmail which mailbox new mail is in before alerting. This replaces the original zero-knowledge design.
+- **Why:** Fastmail pushes for every delivery, and an app without Apple's notification-filtering entitlement must show something for each one ("Mailbox updated"). The payload holds only state strings, so decrypting it would not reveal the mailbox. Fastmail does not yet offer the JMAP `emailpush` extension, which could filter by mailbox itself. A separate token for the Worker was rejected because the user should only sign in once.
+- **Trade-off:** A compromised Worker could now read mail with the token. The Worker is run by the user and considered trusted.
+
+### Official Apple App Attest Root CA SPKI
+- **Decision:** Worker relays opaque RFC 8291 ciphertexts and authenticates control endpoints using Apple `DCAppAttestService` verified against Apple's official App Attestation Root CA SPKI (`dc6e204`).
+- **Why:** The payloads stay hidden from Apple, and App Attest blocks unauthenticated abuse of APNs push channels and `/img` / `/unsub` proxy bandwidth.
 
 ### `FASTERMAIL_*` Secret Naming, `workers_dev = true`, `preview_urls = false`
 - **Decision:** Prefixed all Wrangler secrets with `FASTERMAIL_` (`dc6e204`), explicitly set `workers_dev = true` and `preview_urls = false` (`8352493`), set `WORKER_HOSTNAMES = "fastermail-worker.davidsansome.workers.dev"`, and upgraded to `wrangler@4` (`a0012c2`).

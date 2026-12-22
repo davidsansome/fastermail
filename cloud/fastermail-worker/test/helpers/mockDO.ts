@@ -503,6 +503,7 @@ export function createTestEnv(params: {
       new PushChannelDO(state as unknown as DurableObjectState, env, {
         fetchFn: params.fetchFn,
         nowFn,
+        sleepFn: async () => {},
       }),
   );
 

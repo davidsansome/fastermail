@@ -15,7 +15,7 @@ public enum PushEnableOutcome: Equatable, Sendable {
     case denied
 }
 
-/// Coordinates Push Notifications (APNs token lifecycle, two-step zero-knowledge Cloudflare Worker +
+/// Coordinates Push Notifications (APNs token lifecycle, two-step Cloudflare Worker +
 /// JMAP `PushSubscription` registration, interactive notification categories/actions, silent push
 /// sync, and live push health for Settings) and `BGTaskScheduler` background sync tasks.
 @Observable
@@ -260,7 +260,7 @@ public final class PushAndBackgroundCoordinator {
     // MARK: - APNs Device Token & Silent Push Handlers
 
     /// Called by `UIApplicationDelegate.application(_:didRegisterForRemoteNotificationsWithDeviceToken:)`.
-    /// Persists the rotated APNs token and runs two-step zero-knowledge registration if authenticated.
+    /// Persists the rotated APNs token and runs two-step registration if authenticated.
     public func didRegisterForRemoteNotifications(deviceToken: Data) {
         let hex = deviceToken.map { String(format: "%02x", $0) }.joined()
         didRegisterForRemoteNotifications(deviceTokenHex: hex)
@@ -344,7 +344,7 @@ public final class PushAndBackgroundCoordinator {
         case renew(refreshHealthOnSuccess: Bool, surfaceErrors: Bool)
     }
 
-    /// Runs two-step zero-knowledge push registration (or proactive renewal if already active).
+    /// Runs two-step push registration (or proactive renewal if already active).
     /// Serialized through one gated coordinator path with a pending `force` flag so token
     /// rotations arriving mid-flight are never dropped.
     public func ensurePushRegisteredAndRenewed(force: Bool = false) async {

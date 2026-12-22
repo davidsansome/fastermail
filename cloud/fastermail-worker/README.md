@@ -1,10 +1,11 @@
 # Fastermail Cloudflare Worker (`fastermail-worker`)
 
-Lightweight, **zero-knowledge** Cloudflare Worker + Durable Objects service powering push relay, stateless per-device signed image proxying, and RFC 8058 one-click unsubscribe proxying for Fastermail (`com.davidsansome.fastermail`).
+Lightweight Cloudflare Worker + Durable Objects service powering push relay, stateless per-device signed image proxying, and RFC 8058 one-click unsubscribe proxying for Fastermail (`com.davidsansome.fastermail`).
 
-## Zero-Knowledge Architecture
+## Security Model
 
-- **Never stores** Fastmail API tokens, JMAP credentials, email plaintext, or RFC 8291 private/auth keys.
+- Holds the Fastmail token AES-GCM encrypted and deletes it with the channel. It is used only to check that new mail is in the Inbox before alerting (`src/inboxCheck.ts`).
+- **Never stores** email content or RFC 8291 private/auth keys.
 - Fastmail JMAP push payloads are relayed strictly as opaque RFC 8291 ciphertexts decrypted only on-device inside Fastermail's Notification Service Extension (NSE).
 - Per-device proxy HMAC keys are derived statelessly via `deviceKey = HMAC-SHA256(FASTERMAIL_MASTER_SECRET, deviceId)` — zero database lookup required on `/img` or `/unsub`.
 
@@ -25,12 +26,12 @@ Lightweight, **zero-knowledge** Cloudflare Worker + Durable Objects service powe
 | `GET /health` | None | Liveness probe |
 | `POST /push/attest/challenge` | Per-IP rate limit | Issues single-use 5-min server challenge for one-time App Attest key attestation |
 | `POST /push/attest` | Apple App Attest x5c | Verifies `DCAppAttestService` attestation (cert chain, Apple nonce OID, AAGUID, `keyId == SHA256(pubKey)`) and binds a server-derived `deviceId` |
-| `POST /push/register` | App Attest (or dev bypass) | Registers APNs token + `apnsEnvironment` using server-stored attested key, returns 192-bit `channelId`, `deviceId`, `alertUrl`, `syncUrl`, and stateless `deviceKey` |
+| `POST /push/register` | App Attest (or dev bypass) | Registers APNs token + `apnsEnvironment` + optional `fastmail` credentials using server-stored attested key, returns 192-bit `channelId`, `deviceId`, `alertUrl`, `syncUrl`, and stateless `deviceKey` |
 | `GET /push/verification/:channelId` | App Attest | Polls buffered Fastmail `PushVerification` ciphertext while `pendingVerification` |
 | `POST /push/activate` | App Attest | Transitions channel to `active` and clears buffered verification payloads |
 | `GET /push/status/:channelId` | App Attest | Returns channel health/counters for Settings diagnostics |
 | `DELETE /push/channel/:channelId` | App Attest | Deletes channel state and pending alarms |
-| `POST /push/alert/:channelId` | Unguessable channel ID | Fastmail alert webhook (`apns-push-type: alert`, `apns-priority: 10`, `mutable-content: 1`, 10/min rate cap) |
+| `POST /push/alert/:channelId` | Unguessable channel ID | Fastmail alert webhook (`apns-push-type: alert`, `apns-priority: 10`, `mutable-content: 1`, 10/min rate cap), only for Inbox mail |
 | `POST /push/sync/:channelId` | Unguessable channel ID | Fastmail sync webhook (`apns-push-type: background`, `apns-priority: 5`, `content-available: 1`, 2-min trailing-edge `alarm()` coalescing) |
 | `GET /img?did=&u=&exp=&sig=` | Per-device HMAC (`v1\|u\|exp`) | SSRF-hardened raster-only image proxy with 10 MB streaming cap & `caches.default` |
 | `POST /unsub` | Per-device HMAC (`v1\|unsub\|u\|exp`) | SSRF-hardened RFC 8058 one-click unsubscribe proxy (`List-Unsubscribe=One-Click`) |

@@ -346,6 +346,7 @@ struct PushAndNSETests {
 
         struct ServerState: Sendable {
             var registerCalls: [[String: AnySendable]] = []
+            var registeredFastmail: [WorkerFastmailCredentials?] = []
             var verificationPollCount: Int = 0
             var activateCalls: [(channelId: String, deviceId: String)] = []
             var deletedChannelIds: [String] = []
@@ -579,7 +580,7 @@ struct PushAndNSETests {
             // Worker POST /push/register
             if method == "POST" && path == "/push/register" {
                 let bodyObj = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as! [String: Any]
-                // Zero-knowledge assertion: NEVER allow secrets/tokens to be sent to Worker.
+                // The payload keys never go to the Worker, and the Fastmail token only in `fastmail`.
                 for forbidden in ["fastmailToken", "apiToken", "jmapToken", "bearerToken", "authSecret", "privateKey"] {
                     #expect(bodyObj[forbidden] == nil)
                 }
@@ -587,6 +588,7 @@ struct PushAndNSETests {
                 let deviceId = bodyObj["deviceId"] as! String
                 let apnsEnv = bodyObj["apnsEnvironment"] as! String
                 let channelType = bodyObj["channelType"] as! String
+                let fastmail = try JSONDecoder().decode(WorkerRegisterRequest.self, from: request.httpBody ?? Data()).fastmail
 
                 let channelId = server.withLock { st -> String in
                     st.channelCounter += 1
@@ -601,6 +603,7 @@ struct PushAndNSETests {
                         snapshot[k] = (v as? String).map(AnySendable.string) ?? .other
                     }
                     st.registerCalls.append(snapshot)
+                    st.registeredFastmail.append(fastmail)
                     return cid
                 }
 
@@ -762,6 +765,43 @@ struct PushAndNSETests {
         #expect(reg2.channelId != reg1.channelId)
         #expect(server.withLock { $0.deletedChannelIds.contains(reg1.channelId) })
         #expect(server.withLock { Set($0.destroyedSubIds) == Set([reg1.alertSubscriptionId, reg1.syncSubscriptionId]) })
+
+        // Fastmail token handover: a channel registered without the current token is replaced once,
+        // both for installs that predate the handover and after signing in with another token.
+        #expect(server.withLock { $0.registeredFastmail } == [nil, nil])
+        func renew() async throws -> Bool {
+            let outcome = try await manager.checkAndRenewSubscriptionsIfNeeded(
+                workerBaseURL: workerBaseURL,
+                jmapClient: jmapClient,
+                apnsEnvironment: .sandbox
+            )
+            if case .reRegistered = outcome { return true }
+            return false
+        }
+        let credentials = AppEnvironment.CredentialKey.self
+        try keychain.setString("u1", forKey: credentials.accountId)
+        try keychain.setString("https://api.fastmail.com/jmap/session", forKey: credentials.sessionURL)
+        for token in ["first-token", "second-token"] {
+            try keychain.setString(token, forKey: credentials.apiToken)
+            #expect(try await renew())
+            #expect(server.withLock { $0.registeredFastmail.last } == WorkerFastmailCredentials(accountId: "u1", token: token))
+            #expect(try await !renew())
+            #expect(try keychain.string(forKey: PushKeychainKey.workerFastmailCredentialsHash)?.contains(token) == false)
+        }
+        #expect(server.withLock { $0.registeredFastmail.count } == 4)
+
+        // The Worker only talks to Fastmail, so a token for another server is never handed over.
+        try keychain.setString("https://mail.example.com/jmap/session", forKey: credentials.sessionURL)
+        #expect(try await renew())
+        #expect(server.withLock { $0.registeredFastmail.last } == .some(nil))
+
+        // Signing out deletes the Worker channel, and the token with it.
+        try keychain.setString("https://api.fastmail.com/jmap/session", forKey: credentials.sessionURL)
+        #expect(try await renew())
+        let lastChannelId = try #require(try keychain.string(forKey: PushKeychainKey.workerChannelId))
+        await manager.unregister(workerBaseURL: workerBaseURL, jmapClient: jmapClient)
+        #expect(server.withLock { $0.deletedChannelIds.contains(lastChannelId) })
+        #expect(try keychain.string(forKey: PushKeychainKey.workerFastmailCredentialsHash) == nil)
     }
 
     // MARK: 3. Notification Categories & Background Actions

@@ -18,6 +18,8 @@ public enum PushKeychainKey: Sendable {
     public static let jmapSyncSubscriptionId = "push.jmap.syncSubscriptionId"
     public static let apnsDeviceToken = "push.apns.deviceToken"
     public static let lastRegisteredApnsToken = "push.apns.lastRegisteredToken"
+    /// Hash of the Fastmail credentials the Worker channel was registered with.
+    public static let workerFastmailCredentialsHash = "push.worker.fastmailCredentialsHash"
     public static let apnsEnvironment = "push.apns.environment"
     public static let appAttestKeyId = "push.appAttest.keyId"
     public static let appAttestVerified = "push.appAttest.verified"

@@ -1,14 +1,16 @@
-# Zero-Knowledge Push Notifications & Cloudflare Worker
+# Push Notifications & Cloudflare Worker
 
 Fastermail delivers rich, real-time push notifications and safe remote image/unsubscribe proxying via a lightweight Cloudflare Worker (`cloud/fastermail-worker/`, deployed at `https://fastermail-worker.davidsansome.workers.dev`) paired with an iOS Notification Service Extension (`App/Extensions/NotificationService/`).
 
 ---
 
-## Zero-Knowledge Security Model
+## Security Model
 
-The Worker is intentionally **blind to user mail and credentials**:
+The Worker is trusted with the user's **Fastmail token**, which it needs for the Inbox check below. It never reads or stores mail:
 
-- **Never stores** Fastmail API tokens, JMAP session credentials, email plaintext, sender/subject metadata, or RFC 8291 private/auth decryption keys.
+- **The token** is sent by the app in `POST /push/register` (`fastmail: { accountId, token }`). `PushChannelDO` stores it AES-GCM encrypted, with a key derived from `FASTERMAIL_MASTER_SECRET` and bound to the channel. It is never logged or returned, and is only ever sent to `https://api.fastmail.com/jmap/api/`.
+- **Deletion:** the token is deleted with its channel, when the user signs out, turns notifications off, or APNs reports the app as uninstalled. If the phone is offline at sign-out the Worker cannot be told, so its encrypted copy stays; revoking the token in Fastmail makes it useless.
+- **Never stores** email content, sender/subject metadata, or RFC 8291 private/auth decryption keys, and never requests the first two.
 - Fastmail pushes JMAP WebPush notifications (RFC 8291 `aes128gcm` encrypted `StateChange` / `PushVerification` payloads) to the Worker's unguessable per-device webhook URLs.
 - The Worker forwards the **opaque ciphertext** directly inside the APNs payload (`userInfo`). Only Fastermail's on-device Notification Service Extension (NSE) holds the RFC 8291 P-256 private key + auth secret in the App Group Keychain to decrypt it.
 - Per-device proxy HMAC keys are derived statelessly via `deviceKey = HMAC-SHA256(FASTERMAIL_MASTER_SECRET, deviceId)` — zero database lookup on `/img` or `/unsub` requests.
@@ -21,11 +23,23 @@ The Worker is intentionally **blind to user mail and credentials**:
 1. **`PushChannelDO` (`src/pushChannelDO.ts`)** — keyed by a 192-bit high-entropy `channelId`:
    - Stores APNs device token, runtime-derived `apnsEnvironment` (`production` | `sandbox`), channel verification state (`pendingVerification` → `active`), alert rate-limit counters, trailing-edge sync coalescing state, and APNs health/backoff metadata.
    - **Two-step verification:** While `pendingVerification`, incoming Fastmail `PushVerification` ciphertexts are buffered in the DO without alerting APNs. The iOS app polls `GET /push/verification/:channelId`, decrypts the `verificationCode` on-device, completes `PushSubscription/set` with Fastmail, and calls `POST /push/activate` to activate live APNs delivery and purge buffered payloads.
-   - **Alert webhook (`POST /push/alert/:channelId`):** Sends `apns-push-type: alert`, `apns-priority: 10`, `mutable-content: 1` (waking the NSE) with a 10/min rate cap and payload size cap (returns `413` on oversized bodies).
+   - **Alert webhook (`POST /push/alert/:channelId`):** Sends `apns-push-type: alert`, `apns-priority: 10`, `mutable-content: 1` (waking the NSE) with a 10/min rate cap and payload size cap (returns `413` on oversized bodies). Skipped when the Inbox check says the mail is not in the Inbox.
    - **Sync webhook (`POST /push/sync/:channelId`):** Sends silent background pushes (`apns-push-type: background`, `apns-priority: 5`, `content-available: 1`) coalesced via Durable Object `alarm()` to **at most 1 push per 2 minutes** per channel without ever dropping the final trailing update.
    - **APNs feedback handling:** Automatically deletes channel state on APNs `410 Unregistered` / `BadDeviceToken` and backs off exponentially on `429`.
 2. **`ApnsTokenDO` (`src/apnsTokenDO.ts`)** — global singleton (`"singleton"`):
    - Imports Apple's PKCS#8 `.p8` key (`FASTERMAIL_APNS_PRIVATE_KEY_P8`) via WebCrypto, signs `ES256` APNs provider JWTs (`kid: APNS_KEY_ID`, `iss: APNS_TEAM_ID`), and caches the token for **30 minutes** across all Worker isolates so APNs `429 TooManyProviderTokenUpdates` is never triggered.
+
+### Inbox Check (`src/inboxCheck.ts`)
+Fastmail pushes `EmailDelivery` for every delivery, including mail that rules archive and spam. Without Apple's notification-filtering entitlement the NSE cannot drop a notification, so it would show "Mailbox updated" for those. The Worker therefore checks before it alerts:
+
+1. `POST /push/activate` records the account's current JMAP Email state.
+2. Each alert webhook asks Fastmail for the emails created since that state (`Email/changes` + `Email/get` with only `mailboxIds` and `keywords`) and advances the state.
+3. `shouldAlert` forwards the alert if any of them is in the Inbox. Per-label notification rules would go there.
+
+- **When in doubt, it forwards:** Fastmail errors, a 5-second timeout, a missing token or mail it cannot find all lead to an alert.
+- **One alert per batch:** when several pushes arrive together, the first check finds all their mail and the NSE shows the newest, so the others stay silent.
+- **Failed alerts are owed:** if APNs or the rate cap stops an alert for Inbox mail, the next alert goes out whatever it is about.
+- **Handover:** the app keeps a hash of the credentials it registered with and re-registers when they change, on launch or background renewal.
 
 ### Apple App Attest Authentication (`src/appAttest.ts`, `AppAttestProvider.swift`)
 Control endpoints (`/push/register`, `/push/verification/:channelId`, `/push/activate`, `/push/status/:channelId`, `DELETE /push/channel/:channelId`) require **Apple App Attest** (`DCAppAttestService`):
@@ -37,7 +51,7 @@ Control endpoints (`/push/register`, `/push/verification/:channelId`, `/push/act
 
 ### Diagnosing Push Failures
 - **On the phone:** Settings → Notifications shows the registration status and the last error.
-- **On the Worker:** `npx wrangler tail` prints one line per `/push/*` request with its status and error (channel IDs are redacted).
+- **On the Worker:** `npx wrangler tail` prints one line per `/push/*` request with its status and error (channel IDs are redacted). For alerts, `inboxCheck` gives the result: `inbox`, `owed`, `notInbox` or `alreadyChecked`; anything else means it forwarded without an answer.
 - **JMAP `alreadyExists`:** Fastmail allows one live `PushSubscription` per `deviceClientId`, so the alert and sync subscriptions each use their own ID, unique to each registration attempt.
 - **App Attest chain:** Apple signs the P-256 leaf with SHA-256 using a **P-384** intermediate key, so a certificate's signature hash never implies the issuer's curve. `test/appAttest.test.ts` covers this chain shape.
 
