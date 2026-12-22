@@ -473,9 +473,11 @@ public struct RootNavigationView: View {
         else { return }
 
         Task {
-            _ = try? await engine.outbox.archiveThread(threadId: threadId)
-            router.showUndoBanner(message: "Archived conversation", systemImage: "archivebox")
-            _ = try? await engine.flushOutbox()
+            await router.perform("archive the conversation", engine: engine, write: {
+                try await $0.archiveThread(threadId: threadId)
+            }) {
+                router.showUndoBanner(message: "Archived conversation", systemImage: "archivebox")
+            }
         }
     }
 
@@ -486,21 +488,23 @@ public struct RootNavigationView: View {
         else { return }
 
         Task {
-            let currentlyPinned = (try? await environment.database.reader.read { db -> Bool in
-                let emails = try EmailRecord.fetchAll(
-                    db,
-                    sql: "SELECT * FROM emails WHERE accountId = ? AND threadId = ?",
-                    arguments: [accountId, threadId]
+            var pin = true
+            await router.perform("change the pin", engine: engine, write: { outbox in
+                pin = try await !environment.database.reader.read { db -> Bool in
+                    let emails = try EmailRecord.fetchAll(
+                        db,
+                        sql: "SELECT * FROM emails WHERE accountId = ? AND threadId = ?",
+                        arguments: [accountId, threadId]
+                    )
+                    return emails.contains(where: \.isPinned)
+                }
+                return [try await outbox.setThreadPinned(threadId: threadId, isPinned: pin)]
+            }) {
+                router.showUndoBanner(
+                    message: pin ? "Conversation pinned" : "Conversation unpinned",
+                    systemImage: "pin"
                 )
-                return emails.contains(where: \.isPinned)
-            }) ?? false
-            let nextPinned = !currentlyPinned
-            _ = try? await engine.outbox.setThreadPinned(threadId: threadId, isPinned: nextPinned)
-            router.showUndoBanner(
-                message: nextPinned ? "Conversation pinned" : "Conversation unpinned",
-                systemImage: "pin"
-            )
-            _ = try? await engine.flushOutbox()
+            }
         }
     }
 }

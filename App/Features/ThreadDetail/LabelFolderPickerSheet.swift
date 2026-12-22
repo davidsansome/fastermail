@@ -229,18 +229,12 @@ struct LabelFolderPickerSheet: View {
         errorMessage = nil
         defer { isApplying = false }
 
-        do {
+        await router.perform("update labels", engine: engine, report: { errorMessage = $0 }, write: { outbox in
             if currentlyApplied {
-                _ = try await engine.outbox.removeLabel(emailIds: emailIds, mailboxId: mailbox.id)
-            } else {
-                _ = try await engine.outbox.addLabel(emailIds: emailIds, mailboxId: mailbox.id)
+                return try await outbox.removeLabel(emailIds: emailIds, mailboxId: mailbox.id)
             }
-            Task {
-                _ = try? await engine.flushOutbox()
-            }
-        } catch {
-            errorMessage = error.localizedDescription
-        }
+            return [try await outbox.addLabel(emailIds: emailIds, mailboxId: mailbox.id)]
+        })
     }
 
     private func moveThread(to destination: MailboxRecord) async {
@@ -256,18 +250,14 @@ struct LabelFolderPickerSheet: View {
         errorMessage = nil
         defer { isApplying = false }
 
-        do {
-            _ = try await engine.outbox.moveToMailbox(emailIds: emailIds, toMailboxId: destination.id)
+        await router.perform("move the conversation", engine: engine, report: { errorMessage = $0 }, write: {
+            try await $0.moveToMailbox(emailIds: emailIds, toMailboxId: destination.id)
+        }) {
             router.showUndoBanner(
                 message: "Moved to \(destination.name)",
                 systemImage: "folder"
             )
-            Task {
-                _ = try? await engine.flushOutbox()
-            }
             dismiss()
-        } catch {
-            errorMessage = error.localizedDescription
         }
     }
 
@@ -279,18 +269,15 @@ struct LabelFolderPickerSheet: View {
         errorMessage = nil
         defer { isCreatingLabel = false }
 
-        do {
-            let (created, _) = try await engine.outbox.createMailbox(name: trimmed)
-            let emailIds = emails.map(\.id)
-            if !emailIds.isEmpty {
-                _ = try await engine.outbox.addLabel(emailIds: emailIds, mailboxId: created.id)
-            }
+        await router.perform("create the label", engine: engine, report: { errorMessage = $0 }, write: { outbox in
+            let (created, creation) = try await outbox.createMailbox(name: trimmed)
+            // It exists now, so Add mustn't make a second one.
             newLabelName = ""
-            Task {
-                _ = try? await engine.flushOutbox()
+            do {
+                return [creation, try await outbox.addLabel(emailIds: emails.map(\.id), mailboxId: created.id)]
+            } catch {
+                throw ActionRefusal(message: "Created the label, but couldn't apply it.")
             }
-        } catch {
-            errorMessage = error.localizedDescription
-        }
+        })
     }
 }

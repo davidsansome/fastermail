@@ -1136,6 +1136,29 @@ public struct ThreadListView: View {
         }
     }
 
+    /// What every action does once recorded: the selection has been acted on and the list is stale.
+    private func finishListAction(closing threadIds: [String] = []) {
+        if let active = router.selectedThreadID, threadIds.contains(active) {
+            router.selectedThreadID = nil
+        }
+        exitMultiSelectIfNeeded()
+        localReloadToken &+= 1
+    }
+
+    private func showMovedBanner(_ message: String, systemImage: String, snapshots: [EmailMailboxUndoSnapshot]) {
+        let undoGuard = OneShotUndoGuard()
+        router.showUndoBanner(
+            message: message,
+            systemImage: systemImage,
+            onUndo: {
+                guard undoGuard.tryInvoke() else { return }
+                Task {
+                    await restoreMailboxes(snapshots: snapshots)
+                }
+            }
+        )
+    }
+
     private func executeArchive(threadIds: [String]) async {
         guard !threadIds.isEmpty,
               resolvedInfo.canArchive,
@@ -1144,63 +1167,37 @@ public struct ThreadListView: View {
               let engine = environment.syncEngine
         else { return }
 
-        do {
-            let snapshots = try await ThreadListDataLoader.snapshotEmails(
+        let isInbox = resolvedInfo.isInbox
+        var snapshots: [EmailMailboxUndoSnapshot] = []
+        await router.perform("archive", engine: engine, write: { outbox in
+            snapshots = try await ThreadListDataLoader.snapshotEmails(
                 accountId: accountId,
                 threadIds: threadIds,
                 inMailboxId: currentMailboxId,
                 from: environment.database.reader
             )
             let emailIds = snapshots.map(\.emailId)
-            guard !emailIds.isEmpty else { return }
-
-            if resolvedInfo.isInbox {
-                _ = try await engine.outbox.archive(emailIds: emailIds)
-            } else {
-                guard let archiveId = try await ThreadListDataLoader.fetchArchiveMailboxId(
-                    accountId: accountId,
-                    from: environment.database.reader
-                ) else {
-                    router.showUndoBanner(
-                        message: "Archive mailbox not found",
-                        systemImage: "exclamationmark.triangle.fill",
-                        duration: 4.0
-                    )
-                    return
-                }
-                _ = try await engine.outbox.moveToMailbox(
-                    emailIds: emailIds,
-                    toMailboxId: archiveId,
-                    fromMailboxId: currentMailboxId
-                )
+            if isInbox {
+                return try await outbox.archive(emailIds: emailIds)
             }
-
-            if let active = router.selectedThreadID, threadIds.contains(active) {
-                router.selectedThreadID = nil
+            guard let archiveId = try await ThreadListDataLoader.fetchArchiveMailboxId(
+                accountId: accountId,
+                from: environment.database.reader
+            ) else {
+                throw SyncEngineError.mailboxNotFound(StorageConstants.MailboxRole.archive)
             }
-            exitMultiSelectIfNeeded()
-            localReloadToken &+= 1
-
-            let count = threadIds.count
-            let undoGuard = OneShotUndoGuard()
-            router.showUndoBanner(
-                message: count == 1 ? "Archived conversation" : "Archived \(count) conversations",
-                systemImage: "archivebox",
-                onUndo: {
-                    guard undoGuard.tryInvoke() else { return }
-                    Task {
-                        await restoreMailboxes(snapshots: snapshots)
-                    }
-                }
+            return try await outbox.moveToMailbox(
+                emailIds: emailIds,
+                toMailboxId: archiveId,
+                fromMailboxId: currentMailboxId
             )
-            Task {
-                _ = try? await engine.flushOutbox()
-            }
-        } catch {
-            router.showUndoBanner(
-                message: "Could not archive: \(error.localizedDescription)",
-                systemImage: "exclamationmark.triangle.fill",
-                duration: 4.5
+        }) {
+            finishListAction(closing: threadIds)
+            let count = threadIds.count
+            showMovedBanner(
+                count == 1 ? "Archived conversation" : "Archived \(count) conversations",
+                systemImage: "archivebox",
+                snapshots: snapshots
             )
         }
     }
@@ -1217,78 +1214,65 @@ public struct ThreadListView: View {
             return
         }
 
-        do {
-            if resolvedInfo.isTrashOrJunk {
-                // CRITICAL: Always scope permanent deletion strictly to the current Trash/Spam mailbox
-                // so messages from the same conversation living in Inbox, Sent, or Archive are never destroyed.
-                guard resolvedInfo.isRealMailbox, let currentMailboxId = resolvedInfo.mailboxId else { return }
+        let count = threadIds.count
+        if resolvedInfo.isTrashOrJunk {
+            // CRITICAL: Always scope permanent deletion strictly to the current Trash/Spam mailbox
+            // so messages from the same conversation living in Inbox, Sent, or Archive are never destroyed.
+            guard resolvedInfo.isRealMailbox, let currentMailboxId = resolvedInfo.mailboxId else { return }
+            await router.perform("delete", engine: engine, write: { outbox in
                 let snapshots = try await ThreadListDataLoader.snapshotEmails(
                     accountId: accountId,
                     threadIds: threadIds,
                     inMailboxId: currentMailboxId,
                     from: environment.database.reader
                 )
-                let emailIds = snapshots.map(\.emailId)
-                guard !emailIds.isEmpty else { return }
-
-                _ = try await engine.outbox.deletePermanently(emailIds: emailIds)
-                if let active = router.selectedThreadID, threadIds.contains(active) {
-                    router.selectedThreadID = nil
-                }
-                exitMultiSelectIfNeeded()
-                localReloadToken &+= 1
-
-                let count = threadIds.count
+                return [try await outbox.deletePermanently(emailIds: snapshots.map(\.emailId))]
+            }) {
+                finishListAction(closing: threadIds)
                 router.showUndoBanner(
                     message: count == 1 ? "Deleted permanently" : "Deleted \(count) conversations permanently",
                     systemImage: "trash",
                     onUndo: nil
                 )
-            } else {
-                // Scope move-to-trash to the current mailbox when viewing a concrete mailbox.
-                let scopedMailboxId: String? = resolvedInfo.isRealMailbox ? resolvedInfo.mailboxId : nil
-                let excludedRoles: Set<String> = scopedMailboxId == nil ? [StorageConstants.MailboxRole.trash] : []
-                let snapshots = try await ThreadListDataLoader.snapshotEmails(
+            }
+        } else {
+            // Scope move-to-trash to the current mailbox when viewing a concrete mailbox.
+            let scopedMailboxId: String? = resolvedInfo.isRealMailbox ? resolvedInfo.mailboxId : nil
+            let excludedRoles: Set<String> = scopedMailboxId == nil ? [StorageConstants.MailboxRole.trash] : []
+            var snapshots: [EmailMailboxUndoSnapshot] = []
+            await router.perform("move to Trash", engine: engine, write: { outbox in
+                snapshots = try await ThreadListDataLoader.snapshotEmails(
                     accountId: accountId,
                     threadIds: threadIds,
                     inMailboxId: scopedMailboxId,
                     excludingRoles: excludedRoles,
                     from: environment.database.reader
                 )
-                let emailIds = snapshots.map(\.emailId)
-                guard !emailIds.isEmpty else { return }
-
-                _ = try await engine.outbox.moveToTrash(emailIds: emailIds)
-                if let active = router.selectedThreadID, threadIds.contains(active) {
-                    router.selectedThreadID = nil
-                }
-                exitMultiSelectIfNeeded()
-                localReloadToken &+= 1
-
-                let count = threadIds.count
-                let undoGuard = OneShotUndoGuard()
-                router.showUndoBanner(
-                    message: count == 1 ? "Moved to Trash" : "Moved \(count) conversations to Trash",
+                return try await outbox.moveToTrash(emailIds: snapshots.map(\.emailId))
+            }) {
+                finishListAction(closing: threadIds)
+                showMovedBanner(
+                    count == 1 ? "Moved to Trash" : "Moved \(count) conversations to Trash",
                     systemImage: "trash",
-                    onUndo: {
-                        guard undoGuard.tryInvoke() else { return }
-                        Task {
-                            await restoreMailboxes(snapshots: snapshots)
-                        }
-                    }
+                    snapshots: snapshots
                 )
             }
-
-            Task {
-                _ = try? await engine.flushOutbox()
-            }
-        } catch {
-            router.showUndoBanner(
-                message: "Could not delete: \(error.localizedDescription)",
-                systemImage: "exclamationmark.triangle.fill",
-                duration: 4.5
-            )
         }
+    }
+
+    /// The messages of these threads that the list's read and pin actions apply to.
+    private func listScopedEmailIds(threadIds: [String], accountId: String) async throws -> [String] {
+        let scopedMailboxId: String? = resolvedInfo.isRealMailbox ? resolvedInfo.mailboxId : nil
+        let excludedRoles: Set<String> = scopedMailboxId == nil
+            ? [StorageConstants.MailboxRole.trash, StorageConstants.MailboxRole.junk]
+            : []
+        return try await ThreadListDataLoader.snapshotEmails(
+            accountId: accountId,
+            threadIds: threadIds,
+            inMailboxId: scopedMailboxId,
+            excludingRoles: excludedRoles,
+            from: environment.database.reader
+        ).map(\.emailId)
     }
 
     private func executeSetRead(threadIds: [String], isRead: Bool) async {
@@ -1297,34 +1281,11 @@ public struct ThreadListView: View {
               let engine = environment.syncEngine
         else { return }
 
-        do {
-            let scopedMailboxId: String? = resolvedInfo.isRealMailbox ? resolvedInfo.mailboxId : nil
-            let excludedRoles: Set<String> = scopedMailboxId == nil
-                ? [StorageConstants.MailboxRole.trash, StorageConstants.MailboxRole.junk]
-                : []
-            let snapshots = try await ThreadListDataLoader.snapshotEmails(
-                accountId: accountId,
-                threadIds: threadIds,
-                inMailboxId: scopedMailboxId,
-                excludingRoles: excludedRoles,
-                from: environment.database.reader
-            )
-            let emailIds = snapshots.map(\.emailId)
-            guard !emailIds.isEmpty else { return }
-
-            _ = try await engine.outbox.markRead(emailIds: emailIds, isRead: isRead)
-            exitMultiSelectIfNeeded()
-            localReloadToken &+= 1
-
-            Task {
-                _ = try? await engine.flushOutbox()
-            }
-        } catch {
-            router.showUndoBanner(
-                message: "Could not update read status: \(error.localizedDescription)",
-                systemImage: "exclamationmark.triangle.fill",
-                duration: 4.0
-            )
+        await router.perform("update read status", engine: engine, write: { outbox in
+            let emailIds = try await listScopedEmailIds(threadIds: threadIds, accountId: accountId)
+            return [try await outbox.markRead(emailIds: emailIds, isRead: isRead)]
+        }) {
+            finishListAction()
         }
     }
 
@@ -1334,34 +1295,11 @@ public struct ThreadListView: View {
               let engine = environment.syncEngine
         else { return }
 
-        do {
-            let scopedMailboxId: String? = resolvedInfo.isRealMailbox ? resolvedInfo.mailboxId : nil
-            let excludedRoles: Set<String> = scopedMailboxId == nil
-                ? [StorageConstants.MailboxRole.trash, StorageConstants.MailboxRole.junk]
-                : []
-            let snapshots = try await ThreadListDataLoader.snapshotEmails(
-                accountId: accountId,
-                threadIds: threadIds,
-                inMailboxId: scopedMailboxId,
-                excludingRoles: excludedRoles,
-                from: environment.database.reader
-            )
-            let emailIds = snapshots.map(\.emailId)
-            guard !emailIds.isEmpty else { return }
-
-            _ = try await engine.outbox.setPinned(emailIds: emailIds, isPinned: isPinned)
-            exitMultiSelectIfNeeded()
-            localReloadToken &+= 1
-
-            Task {
-                _ = try? await engine.flushOutbox()
-            }
-        } catch {
-            router.showUndoBanner(
-                message: "Could not update pin status: \(error.localizedDescription)",
-                systemImage: "exclamationmark.triangle.fill",
-                duration: 4.0
-            )
+        await router.perform("update pin status", engine: engine, write: { outbox in
+            let emailIds = try await listScopedEmailIds(threadIds: threadIds, accountId: accountId)
+            return [try await outbox.setPinned(emailIds: emailIds, isPinned: isPinned)]
+        }) {
+            finishListAction()
         }
     }
 
@@ -1370,24 +1308,15 @@ public struct ThreadListView: View {
               let engine = environment.syncEngine
         else { return }
 
-        do {
-            _ = try await engine.outbox.emptyMailbox(mailboxId: mailboxId)
+        await router.perform("empty the mailbox", engine: engine, write: {
+            try await $0.emptyMailbox(mailboxId: mailboxId)
+        }) {
             router.selectedThreadID = nil
-            exitMultiSelectIfNeeded()
-            localReloadToken &+= 1
+            finishListAction()
             router.showUndoBanner(
                 message: resolvedInfo.isTrash ? "Emptied Trash" : "Emptied Spam",
                 systemImage: "trash",
                 onUndo: nil
-            )
-            Task {
-                _ = try? await engine.flushOutbox()
-            }
-        } catch {
-            router.showUndoBanner(
-                message: "Could not empty mailbox: \(error.localizedDescription)",
-                systemImage: "exclamationmark.triangle.fill",
-                duration: 4.5
             )
         }
     }
@@ -1400,7 +1329,7 @@ public struct ThreadListView: View {
               !snapshots.isEmpty
         else { return }
 
-        do {
+        await router.perform("undo everything", engine: engine, write: { outbox in
             let emailIds = snapshots.map(\.emailId)
             let currentByEmailId: [String: Set<String>] = try await environment.database.reader.read { db in
                 let placeholders = Array(repeating: "?", count: emailIds.count).joined(separator: ", ")
@@ -1435,20 +1364,13 @@ public struct ThreadListView: View {
                 }
             }
 
+            var records: [PendingMutationRecord?] = []
             for (patch, ids) in groupedPatches {
-                _ = try await engine.outbox.enqueueEmailPatch(emailIds: ids, patch: patch)
+                records.append(try await outbox.enqueueEmailPatch(emailIds: ids, patch: patch))
             }
-
+            return records
+        }) {
             localReloadToken &+= 1
-            Task {
-                _ = try? await engine.flushOutbox()
-            }
-        } catch {
-            router.showUndoBanner(
-                message: "Could not undo: \(error.localizedDescription)",
-                systemImage: "exclamationmark.triangle.fill",
-                duration: 4.5
-            )
         }
     }
 }

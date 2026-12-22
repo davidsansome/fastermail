@@ -37,7 +37,7 @@ public struct ThreadDetailView: View {
     /// Earlier messages arrived, so each load targets the opening position again until the user takes over.
     @State private var retargetsScrollOnLoad = false
     @State private var userInteractedWithExpansion = false
-    @State private var autoMarkedReadThreadId: String?
+    @State private var autoRead = AutoReadState()
     @State private var fetchingBodyIds: Set<String> = []
     @State private var unsubscribedEmailIds: Set<String> = []
     @State private var forceLightModeEmailIds: Set<String> = []
@@ -1430,9 +1430,9 @@ public struct ThreadDetailView: View {
                 image: UIImage(systemName: isThreadUnread ? "envelope.open" : "envelope.badge")
             ) { _ in
                 if isThreadUnread {
-                    performMarkRead()
+                    performSetRead(true)
                 } else {
-                    performMarkUnread()
+                    performSetRead(false)
                 }
             },
         ]
@@ -1540,7 +1540,7 @@ public struct ThreadDetailView: View {
         )
         actions.append(
             UIAlertAction(title: isThreadUnread ? "Mark Read" : "Mark Unread", style: .default) { _ in
-                if isThreadUnread { performMarkRead() } else { performMarkUnread() }
+                performSetRead(isThreadUnread)
             }
         )
         if colorScheme == .dark {
@@ -1627,14 +1627,14 @@ public struct ThreadDetailView: View {
 
             if isThreadUnread {
                 Button {
-                    performMarkRead()
+                    performSetRead(true)
                 } label: {
                     Label("Mark read", systemImage: "envelope.open")
                 }
                 .accessibilityIdentifier("threadDetail.more.markRead")
             } else {
                 Button {
-                    performMarkUnread()
+                    performSetRead(false)
                 } label: {
                     Label("Mark unread", systemImage: "envelope.badge")
                 }
@@ -1759,7 +1759,7 @@ public struct ThreadDetailView: View {
             retargetsScrollOnLoad = false
             webViewController.hasUserScrolled = false
             userInteractedWithExpansion = false
-            autoMarkedReadThreadId = nil
+            autoRead.reset()
             forceLightModeEmailIds = []
             renderedDocument = nil
             renderedDocumentKey = nil
@@ -1795,7 +1795,7 @@ public struct ThreadDetailView: View {
             retargetsScrollOnLoad = false
             webViewController.hasUserScrolled = false
             userInteractedWithExpansion = false
-            autoMarkedReadThreadId = nil
+            autoRead.reset()
             fetchingBodyIds = []
             forceLightModeEmailIds = []
             renderedDocument = nil
@@ -1961,14 +1961,8 @@ public struct ThreadDetailView: View {
         #endif
 
         // 2. Automatically mark unread threads read on open (optimistic local write).
-        if autoMarkedReadThreadId != threadId, loadedEmails.contains(where: \.isUnread) {
-            autoMarkedReadThreadId = threadId
-            if let engine = environment.syncEngine {
-                Task {
-                    _ = try? await engine.outbox.markThreadRead(threadId: threadId, isRead: true)
-                    _ = try? await engine.flushOutbox()
-                }
-            }
+        if loadedEmails.contains(where: \.isUnread), autoRead.claim(threadId: threadId) {
+            autoMarkRead(threadId: threadId) { _ = try await $0.markThreadRead(threadId: threadId, isRead: true) }
         }
 
         // 3. Kick off non-blocking batched background body fetch for any message with `bodyFetched == false`.
@@ -2027,11 +2021,8 @@ public struct ThreadDetailView: View {
             retargetsScrollOnLoad = true
         }
         // If nothing was unread until now, the automatic mark-read below covers these.
-        if autoMarkedReadThreadId == threadId, !unreadIds.isEmpty, let engine = environment.syncEngine {
-            Task {
-                _ = try? await engine.outbox.markRead(emailIds: unreadIds, isRead: true)
-                _ = try? await engine.flushOutbox()
-            }
+        if autoRead.state == .marked(threadId: threadId), !unreadIds.isEmpty {
+            autoMarkRead(threadId: threadId) { _ = try await $0.markRead(emailIds: unreadIds, isRead: true) }
         }
     }
 
@@ -2194,23 +2185,42 @@ public struct ThreadDetailView: View {
         }
     }
 
+    /// Runs a user action through `AppRouter.perform`, so success is only shown if it was recorded.
+    private func record(
+        _ action: String,
+        write: @escaping @MainActor (MutationOutbox) async throws -> [PendingMutationRecord?],
+        onRecorded: @escaping @MainActor () -> Void = {}
+    ) {
+        guard let engine = environment.syncEngine else { return }
+        Task {
+            await router.perform(action, engine: engine, write: write, onRecorded: onRecorded)
+        }
+    }
+
+    /// Silent, as the user did not ask for it. A failed write is tried again on the next load.
+    private func autoMarkRead(threadId: String, write: @escaping @MainActor (MutationOutbox) async throws -> Void) {
+        guard let engine = environment.syncEngine else { return }
+        Task {
+            do {
+                try await write(engine.outbox)
+                _ = try? await engine.flushOutbox()
+            } catch {
+                autoRead.release(threadId: threadId)
+            }
+        }
+    }
+
     private func performArchive() {
-        guard let threadId, let engine = environment.syncEngine else { return }
+        guard let threadId else { return }
         let snapshot = captureMailboxSnapshot(emails)
 
-        Task {
-            _ = try? await engine.outbox.archiveThread(threadId: threadId)
+        record("archive the conversation", write: { try await $0.archiveThread(threadId: threadId) }) {
             router.showUndoBanner(
                 message: "Conversation archived",
                 systemImage: "archivebox",
-                onUndo: {
-                    Task {
-                        await restoreMailboxSnapshot(snapshot, using: engine)
-                    }
-                }
+                onUndo: { undoMove(snapshot) }
             )
             clearSelectionIfCompact()
-            _ = try? await engine.flushOutbox()
         }
     }
 
@@ -2224,152 +2234,115 @@ public struct ThreadDetailView: View {
     }
 
     private func performDelete(_ confirmed: ThreadDeletePlan) {
-        guard let engine = environment.syncEngine,
-              let plan = confirmed.revalidated(emails: emails, mailboxes: mailboxes)
-        else { return }
+        guard let plan = confirmed.revalidated(emails: emails, mailboxes: mailboxes) else { return }
 
         switch plan {
         case .deleteForever(let ids, _, _):
-            Task {
-                _ = try? await engine.outbox.deletePermanently(emailIds: ids)
-                router.showUndoBanner(
-                    message: plan.bannerMessage,
-                    systemImage: "trash",
-                    duration: 3.5
-                )
+            record("delete", write: { [try await $0.deletePermanently(emailIds: ids)] }) {
+                router.showUndoBanner(message: plan.bannerMessage, systemImage: "trash", duration: 3.5)
                 clearSelectionIfCompact()
-                _ = try? await engine.flushOutbox()
             }
 
         case .moveToTrash(let ids):
             guard !ids.isEmpty else { return }
             let snapshot = captureMailboxSnapshot(emails.filter { ids.contains($0.id) })
-            Task {
-                _ = try? await engine.outbox.moveToTrash(emailIds: ids)
+            record("move to Trash", write: { try await $0.moveToTrash(emailIds: ids) }) {
                 router.showUndoBanner(
                     message: plan.bannerMessage,
                     systemImage: "trash",
-                    onUndo: {
-                        Task {
-                            await restoreMailboxSnapshot(snapshot, using: engine)
-                        }
-                    }
+                    onUndo: { undoMove(snapshot) }
                 )
                 clearSelectionIfCompact()
-                _ = try? await engine.flushOutbox()
             }
         }
     }
 
     private func performTogglePin() {
-        guard let threadId, let engine = environment.syncEngine else { return }
-        let nextPinned = !isThreadPinned
+        guard let threadId else { return }
+        let pin = !isThreadPinned
+        let action = pin ? "pin the conversation" : "unpin the conversation"
 
-        Task {
-            _ = try? await engine.outbox.setThreadPinned(threadId: threadId, isPinned: nextPinned)
+        record(action, write: { [try await $0.setThreadPinned(threadId: threadId, isPinned: pin)] }) {
             router.showUndoBanner(
-                message: nextPinned ? "Conversation pinned" : "Conversation unpinned",
-                systemImage: nextPinned ? "pin.fill" : "pin.slash",
+                message: pin ? "Conversation pinned" : "Conversation unpinned",
+                systemImage: pin ? "pin.fill" : "pin.slash",
                 duration: 3.0,
                 onUndo: {
-                    Task {
-                        _ = try? await engine.outbox.setThreadPinned(threadId: threadId, isPinned: !nextPinned)
-                        _ = try? await engine.flushOutbox()
-                    }
+                    record("undo", write: { [try await $0.setThreadPinned(threadId: threadId, isPinned: !pin)] })
                 }
             )
-            _ = try? await engine.flushOutbox()
         }
     }
 
-    private func performMarkRead() {
-        guard let threadId, let engine = environment.syncEngine else { return }
+    private func performSetRead(_ isRead: Bool) {
+        guard let threadId else { return }
 
-        Task {
-            _ = try? await engine.outbox.markThreadRead(threadId: threadId, isRead: true)
+        record(isRead ? "mark as read" : "mark as unread", write: { outbox in
+            [try await setThreadRead(isRead, threadId: threadId, using: outbox)]
+        }) {
             router.showUndoBanner(
-                message: "Marked as read",
-                systemImage: "envelope.open",
+                message: isRead ? "Marked as read" : "Marked as unread",
+                systemImage: isRead ? "envelope.open" : "envelope.badge",
                 onUndo: {
-                    Task {
-                        _ = try? await engine.outbox.markThreadRead(threadId: threadId, isRead: false)
-                        _ = try? await engine.flushOutbox()
-                    }
+                    record("undo", write: { outbox in
+                        [try await setThreadRead(!isRead, threadId: threadId, using: outbox)]
+                    })
                 }
             )
-            _ = try? await engine.flushOutbox()
+            if !isRead { clearSelectionIfCompact() }
         }
     }
 
-    private func performMarkUnread() {
-        guard let threadId, let engine = environment.syncEngine else { return }
-
-        Task {
-            _ = try? await engine.outbox.markThreadRead(threadId: threadId, isRead: false)
-            router.showUndoBanner(
-                message: "Marked as unread",
-                systemImage: "envelope.badge",
-                onUndo: {
-                    Task {
-                        _ = try? await engine.outbox.markThreadRead(threadId: threadId, isRead: true)
-                        _ = try? await engine.flushOutbox()
-                    }
-                }
-            )
-            clearSelectionIfCompact()
-            _ = try? await engine.flushOutbox()
+    /// Marking unread also stops the thread on show from being marked read again at once.
+    private func setThreadRead(
+        _ isRead: Bool,
+        threadId: String,
+        using outbox: MutationOutbox
+    ) async throws -> PendingMutationRecord? {
+        guard !isRead else { return try await outbox.markThreadRead(threadId: threadId, isRead: true) }
+        // Not `self.threadId`: an Undo outlives the thread it was offered on.
+        return try await autoRead.suppressing(threadId: threadId, showing: observingKey?.threadId) {
+            try await outbox.markThreadRead(threadId: threadId, isRead: false)
         }
     }
 
     private func performReportSpam() {
-        guard let engine = environment.syncEngine else { return }
         let reportable = SpamActionScope.reportable(emails, mailboxes: mailboxes)
         let ids = reportable.map(\.id)
         guard !ids.isEmpty else { return }
         let snapshot = captureMailboxSnapshot(reportable)
 
-        Task {
-            _ = try? await engine.outbox.reportSpam(emailIds: ids)
+        record("report as spam", write: { try await $0.reportSpam(emailIds: ids) }) {
             router.showUndoBanner(
                 message: "Reported as spam",
                 systemImage: "exclamationmark.octagon",
-                onUndo: {
-                    Task {
-                        await restoreMailboxSnapshot(snapshot, using: engine, clearJunk: true)
-                    }
-                }
+                onUndo: { undoMove(snapshot, clearJunk: true) }
             )
             clearSelectionIfCompact()
-            _ = try? await engine.flushOutbox()
         }
     }
 
     private func performMarkNotSpam() {
-        guard let engine = environment.syncEngine else { return }
         let (move, unmark) = SpamActionScope.notSpam(emails, mailboxes: mailboxes)
         let moveIds = move.map(\.id)
         let unmarkIds = unmark.map(\.id)
         guard !moveIds.isEmpty || !unmarkIds.isEmpty else { return }
         let snapshot = captureMailboxSnapshot(move + unmark)
 
-        Task {
-            _ = try? await engine.outbox.markNotSpam(emailIds: moveIds)
-            if !unmarkIds.isEmpty {
-                var patch = PatchObject()
-                patch.setKeyword(EmailKeyword.junk, present: false)
-                _ = try? await engine.outbox.enqueueEmailPatch(emailIds: unmarkIds, patch: patch)
-            }
+        record("finish marking as not spam", write: { outbox in
+            var patch = PatchObject()
+            patch.setKeyword(EmailKeyword.junk, present: false)
+            return [
+                try await outbox.markNotSpam(emailIds: moveIds),
+                try await outbox.enqueueEmailPatch(emailIds: unmarkIds, patch: patch),
+            ]
+        }) {
             router.showUndoBanner(
                 message: moveIds.isEmpty ? "Marked as not spam" : "Moved to Inbox",
                 systemImage: "checkmark.shield",
-                onUndo: {
-                    Task {
-                        await restoreMailboxSnapshot(snapshot, using: engine, restoreJunk: true)
-                    }
-                }
+                onUndo: { undoMove(snapshot, restoreJunk: true) }
             )
             clearSelectionIfCompact()
-            _ = try? await engine.flushOutbox()
         }
     }
 
@@ -2382,18 +2355,25 @@ public struct ThreadDetailView: View {
         records.map { EmailMailboxSnapshot(emailId: $0.id, previousMailboxIds: $0.parsedMailboxIds) }
     }
 
+    private func undoMove(_ snapshot: [EmailMailboxSnapshot], clearJunk: Bool = false, restoreJunk: Bool = false) {
+        record("undo everything", write: { outbox in
+            try await restoreMailboxSnapshot(snapshot, using: outbox, clearJunk: clearJunk, restoreJunk: restoreJunk)
+        })
+    }
+
     private func restoreMailboxSnapshot(
         _ snapshots: [EmailMailboxSnapshot],
-        using engine: SyncEngine,
-        clearJunk: Bool = false,
-        restoreJunk: Bool = false
-    ) async {
-        let accountId = engine.accountId
+        using outbox: MutationOutbox,
+        clearJunk: Bool,
+        restoreJunk: Bool
+    ) async throws -> [PendingMutationRecord?] {
+        guard let accountId = environment.accountId else { return [] }
+        var records: [PendingMutationRecord?] = []
         for item in snapshots {
-            let currentMailboxes = (try? await engine.database.reader.read { db -> Set<String> in
+            let currentMailboxes = try await environment.database.reader.read { db -> Set<String> in
                 let rec = try EmailRecord.fetchOne(accountId: accountId, id: item.emailId, in: db)
                 return rec?.parsedMailboxIds ?? []
-            }) ?? []
+            }
 
             var patch = PatchObject()
             for mb in currentMailboxes where !item.previousMailboxIds.contains(mb) {
@@ -2410,11 +2390,9 @@ public struct ThreadDetailView: View {
                 patch.setKeyword(EmailKeyword.junk, present: true)
             }
 
-            if !patch.isEmpty {
-                _ = try? await engine.outbox.enqueueEmailPatch(emailIds: [item.emailId], patch: patch)
-            }
+            records.append(try await outbox.enqueueEmailPatch(emailIds: [item.emailId], patch: patch))
         }
-        _ = try? await engine.flushOutbox()
+        return records
     }
 }
 

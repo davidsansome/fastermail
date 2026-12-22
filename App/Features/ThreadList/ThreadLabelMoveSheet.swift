@@ -299,7 +299,7 @@ struct ThreadLabelMoveSheet: View {
         errorMessage = nil
         defer { isApplying = false }
 
-        do {
+        await router.perform("update all labels", engine: engine, report: { errorMessage = $0 }, write: { outbox in
             // Exclude Trash/Junk messages when labeling from non-Trash/non-Junk views.
             let snapshots: [EmailMailboxUndoSnapshot]
             if target.isTrashOrJunk, let currentId = target.currentMailboxId {
@@ -319,33 +319,24 @@ struct ThreadLabelMoveSheet: View {
                 )
             }
             let emailIds = snapshots.map(\.emailId)
-            guard !emailIds.isEmpty else {
-                dismiss()
-                return
-            }
+            guard !emailIds.isEmpty else { return [] }
 
-            let toAdd = selectedLabelIds.subtracting(initialAppliedIds)
-            let toRemove = initialAppliedIds.subtracting(selectedLabelIds)
-
-            for mbId in toAdd {
-                _ = try await engine.outbox.addLabel(emailIds: emailIds, mailboxId: mbId)
+            var records: [PendingMutationRecord?] = []
+            for mbId in selectedLabelIds.subtracting(initialAppliedIds) {
+                records.append(try await outbox.addLabel(emailIds: emailIds, mailboxId: mbId))
             }
-            for mbId in toRemove {
-                _ = try await engine.outbox.removeLabel(emailIds: emailIds, mailboxId: mbId)
+            for mbId in initialAppliedIds.subtracting(selectedLabelIds) {
+                records += try await outbox.removeLabel(emailIds: emailIds, mailboxId: mbId)
             }
-
+            return records
+        }) {
             onApplied()
             router.showUndoBanner(
                 message: "Updated labels",
                 systemImage: "tag",
                 onUndo: nil
             )
-            Task {
-                _ = try? await engine.flushOutbox()
-            }
             dismiss()
-        } catch {
-            errorMessage = error.localizedDescription
         }
     }
 
@@ -358,7 +349,7 @@ struct ThreadLabelMoveSheet: View {
         errorMessage = nil
         defer { isApplying = false }
 
-        do {
+        await router.perform("move", engine: engine, report: { errorMessage = $0 }, write: { outbox in
             let scopedMailboxId: String? = target.isRealMailbox ? target.currentMailboxId : nil
             let excludedRoles: Set<String>
             if scopedMailboxId != nil {
@@ -381,24 +372,21 @@ struct ThreadLabelMoveSheet: View {
                 from: environment.database.reader
             )
             let emailIds = snapshots.map(\.emailId)
-            guard !emailIds.isEmpty else {
-                dismiss()
-                return
-            }
+            guard !emailIds.isEmpty else { return [] }
 
             switch destination.role?.lowercased() {
             case StorageConstants.MailboxRole.archive:
                 if target.currentMailboxRole?.lowercased() == StorageConstants.MailboxRole.inbox {
-                    _ = try await engine.outbox.archive(emailIds: emailIds)
+                    return try await outbox.archive(emailIds: emailIds)
                 } else {
-                    _ = try await engine.outbox.moveToMailbox(
+                    return try await outbox.moveToMailbox(
                         emailIds: emailIds,
                         toMailboxId: destination.id,
                         fromMailboxId: scopedMailboxId
                     )
                 }
             case StorageConstants.MailboxRole.trash:
-                _ = try await engine.outbox.moveToTrash(emailIds: emailIds)
+                return try await outbox.moveToTrash(emailIds: emailIds)
             case StorageConstants.MailboxRole.junk:
                 let mailboxes = try await environment.database.reader.read { db in
                     try MailboxRecord.fetchAll(db, sql: "SELECT * FROM mailboxes WHERE accountId = ?", arguments: [accountId])
@@ -412,31 +400,25 @@ struct ThreadLabelMoveSheet: View {
                     )
                 }.map(\.emailId)
                 guard !reportable.isEmpty else {
-                    errorMessage = "Your sent messages, drafts and mail in Trash are not moved to Spam."
-                    return
+                    throw ActionRefusal(message: "Your sent messages, drafts and mail in Trash are not moved to Spam.")
                 }
-                _ = try await engine.outbox.reportSpam(emailIds: reportable)
+                return try await outbox.reportSpam(emailIds: reportable)
             default:
                 // Pass `fromMailboxId` when viewing a concrete mailbox so Sent/Drafts/Trash copies remain intact.
-                _ = try await engine.outbox.moveToMailbox(
+                return try await outbox.moveToMailbox(
                     emailIds: emailIds,
                     toMailboxId: destination.id,
                     fromMailboxId: scopedMailboxId
                 )
             }
-
+        }) {
             onApplied()
             router.showUndoBanner(
                 message: "Moved to \(destination.name)",
                 systemImage: MailboxColorResolver.systemIcon(for: destination.role),
                 onUndo: nil
             )
-            Task {
-                _ = try? await engine.flushOutbox()
-            }
             dismiss()
-        } catch {
-            errorMessage = error.localizedDescription
         }
     }
 }
