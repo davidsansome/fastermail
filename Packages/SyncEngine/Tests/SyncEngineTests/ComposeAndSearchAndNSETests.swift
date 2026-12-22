@@ -705,13 +705,13 @@ struct ComposeAndSearchAndNSETests {
             return
         }
         let cancelRec = try await engine.submissionManager.cancelOfflineSubmission(mutationId: recMutId)
-        #expect(cancelRec == .canceledOffline)
+        #expect(cancelRec == .cancelPending)
 
-        // Now flush -> reconciliation honors `cancelRequested` and deletes the row without sending!
+        // Now flush -> reconciliation honors `cancelRequested` and drops the send!
         _ = try await engine.flushOutbox()
         #expect(await backend.submissions.isEmpty)
         let remaining = try await db.reader.read { db in
-            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM pending_mutations WHERE id = ?", arguments: [recMutId]) ?? 0
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM pending_mutations WHERE id = ? AND state != 'failed'", arguments: [recMutId]) ?? 0
         }
         #expect(remaining == 0)
     }

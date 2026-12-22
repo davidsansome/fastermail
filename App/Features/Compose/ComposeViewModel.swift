@@ -2069,6 +2069,15 @@ final class ComposeViewModel {
                     )
                 }
 
+            case .cancelPending:
+                // The outbox finds out and reports which way it went; the local draft stays until then.
+                router.showUndoBanner(
+                    message: "Will cancel if it hasn't been sent yet",
+                    systemImage: "hourglass",
+                    duration: 4.0
+                )
+                _ = try? await engine.flushOutbox()
+
             case .canceledOffline:
                 // The queued send left its local draft behind; it may know a newer server copy.
                 let queuedDraft = try? await database.reader.read { db in

@@ -534,8 +534,14 @@ public final class AppEnvironment {
     private nonisolated static func hasUnreportedFailure(accountId: String, in db: Database) throws -> Bool {
         try Int.fetchOne(
             db,
-            sql: "SELECT 1 FROM pending_mutations WHERE accountId = ? AND state = 'failed' AND attemptId = ?",
-            arguments: [accountId, MutationOutbox.unreportedFailureMarker]
+            sql: "SELECT 1 FROM pending_mutations WHERE accountId = ? AND state = 'failed' AND attemptId IN (?, ?, ?, ?)",
+            arguments: [
+                accountId,
+                MutationOutbox.unreportedFailureMarker,
+                OutboxFailure.UndoOutcome.canceled.rawValue,
+                OutboxFailure.UndoOutcome.alreadySent.rawValue,
+                OutboxFailure.UndoOutcome.cancelFailed.rawValue,
+            ]
         ) != nil
     }
 
@@ -566,12 +572,41 @@ public final class AppEnvironment {
         return !isInBackground
     }
 
+    private func editDraftAction(_ draftId: String?) -> (@MainActor @Sendable () -> Void)? {
+        guard let draftId else { return nil }
+        return { [weak self] in self?.router.presentCompose(.editDraft(localDraftId: draftId)) }
+    }
+
     private func showFailureBanner(for failures: [OutboxFailure], engine: SyncEngine) async {
         // Never replace a banner; this runs again once it has gone.
         guard router.activeUndoBanner == nil else { return }
 
         func wasOffered(_ failure: OutboxFailure) -> Bool {
             offeredFailureIds.isSuperset(of: failure.ids)
+        }
+
+        // The user is waiting to hear how an undo went.
+        if let result = failures.first(where: { $0.undo != nil }), let undo = result.undo {
+            switch undo {
+            case .canceled:
+                router.showUndoBanner(
+                    message: "Send canceled. It is in your drafts.",
+                    systemImage: "arrow.uturn.backward",
+                    undoTitle: "Edit Draft",
+                    duration: 10,
+                    onUndo: editDraftAction(result.draftId)
+                )
+            case .alreadySent:
+                router.showUndoBanner(message: "Already sent", systemImage: "checkmark.circle", duration: 5)
+            case .cancelFailed:
+                router.showUndoBanner(
+                    message: "Couldn't cancel the send. It may still go out.",
+                    systemImage: "exclamationmark.triangle",
+                    duration: 10
+                )
+            }
+            try? await engine.acknowledgeFailures(ids: result.ids)
+            return
         }
 
         if let failure = failures.first(where: { $0.isLocalOnly && !wasOffered($0) }), let draftId = failure.draftId {

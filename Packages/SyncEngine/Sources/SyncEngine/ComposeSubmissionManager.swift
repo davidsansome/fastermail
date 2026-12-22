@@ -48,6 +48,9 @@ public enum CancelSubmissionResult: Sendable, Equatable {
     case canceled(restoredEmailId: String)
     /// Offline queued submission was canceled locally before ever hitting the network.
     case canceledOffline
+    /// The send may already have reached the server. The cancel is recorded, and `unreportedFailures`
+    /// later says whether it was canceled or had already been sent.
+    case cancelPending
     /// Server returned `cannotUnsend`; message was already released and left untouched.
     case alreadySent
     /// Server no longer has the submission, so there is nothing to cancel. It was most likely sent, but may have
@@ -492,7 +495,7 @@ public actor ComposeSubmissionManager {
             )
 
             outboxPayload.serverSubmissionId = resolvedSub.id
-            let ackedPayloadJson = StorageJSON.encode(outboxPayload)
+            let ackedPayload = outboxPayload
             let ackedNewState = subResp.newState
 
             // Persist EmailSubmission, optimistic local Email copy, clean up LocalDraftRecord, AND mark
@@ -563,10 +566,25 @@ public actor ComposeSubmissionManager {
                             )
                             affectedThreadIds.formUnion(deletedThreadIds)
                         }
-                        try db.execute(
-                            sql: "DELETE FROM local_drafts WHERE accountId = ? AND clientId = ?",
-                            arguments: [accountId, savedDraft.clientId]
-                        )
+                        // An undo recorded on the row is left for reconciliation to carry out.
+                        var storedPayload = ackedPayload
+                        storedPayload.cancelRequested = try PendingMutationRecord.fetchOne(
+                            db,
+                            sql: "SELECT * FROM pending_mutations WHERE accountId = ? AND id = ?",
+                            arguments: [accountId, inFlightMutationId]
+                        ).flatMap { StorageJSON.decode(SubmitEmailPayload.self, from: $0.payloadJson) }?.cancelRequested
+                        if storedPayload.isCancelRequested {
+                            // The draft to restore is now the email just created.
+                            try db.execute(
+                                sql: "UPDATE local_drafts SET serverEmailId = ? WHERE accountId = ? AND clientId = ?",
+                                arguments: [createdEmail.id, accountId, savedDraft.clientId]
+                            )
+                        } else {
+                            try db.execute(
+                                sql: "DELETE FROM local_drafts WHERE accountId = ? AND clientId = ?",
+                                arguments: [accountId, savedDraft.clientId]
+                            )
+                        }
                         try db.execute(
                             sql: """
                                 DELETE FROM pending_mutations
@@ -587,9 +605,9 @@ public actor ComposeSubmissionManager {
                                 WHERE accountId = ? AND id = ?
                             """,
                             arguments: [
-                                PendingMutationState.acked.rawValue,
+                                (storedPayload.isCancelRequested ? PendingMutationState.needsReconcile : .acked).rawValue,
                                 ackedNewState,
-                                ackedPayloadJson,
+                                StorageJSON.encode(storedPayload),
                                 now.timeIntervalSince1970,
                                 accountId,
                                 inFlightMutationId,
@@ -697,8 +715,7 @@ public actor ComposeSubmissionManager {
             }
         }
 
-        // Step 1 succeeded! Immediately persist `undoStatus = canceled` locally AND durably enqueue
-        // the idempotent restore patch through `MutationOutbox` (optimistically moving email back to Drafts).
+        // Step 1 succeeded! Build the patch that moves the email back to Drafts.
         var restorePatch = PatchObject()
         if let sentMbId {
             restorePatch.setMailbox(sentMbId, included: false)
@@ -709,14 +726,12 @@ public actor ComposeSubmissionManager {
         restorePatch.setMailbox(draftsMbId, included: true)
         restorePatch.setKeyword(EmailKeyword.draft, present: true)
 
-        let now = configuration.now().timeIntervalSince1970
-        try await database.writer.write { db in
-            try db.execute(
-                sql: "UPDATE email_submissions SET undoStatus = ?, updatedAt = ? WHERE accountId = ? AND id = ?",
-                arguments: [SubmissionUndoStatus.canceled.rawValue, now, accountId, submissionId]
-            )
-        }
-        let durableRestoreMutation = try await outbox.enqueueEmailPatch(emailIds: [emailId], patch: restorePatch)
+        // Durable before Step 2 can destroy the submission, the only other proof of the cancel.
+        let durableRestoreMutation = try await outbox.recordConfirmedCancel(
+            submissionId: submissionId,
+            emailId: emailId,
+            restorePatch: restorePatch
+        )
 
         // Step 2: Best-effort immediate execution of submission destroy + email restore patch in one batch.
         // If this fails (network drop), the restore patch is ALREADY durable in `pending_mutations` and will
@@ -728,34 +743,41 @@ public actor ComposeSubmissionManager {
         )
         let destroySubCallId = try builder.add(method: "EmailSubmission/set", arguments: destroySubReq)
 
-        let patchEmailReq = SetRequest<EmailCreate>(
-            accountId: accountId,
-            update: [emailId: restorePatch]
-        )
-        let patchEmailCallId = try builder.add(method: "Email/set", arguments: patchEmailReq)
-
         do {
+            // Not ahead of an earlier queued change to the same email: the outbox sends both in order.
+            var patchEmailCallId: String?
+            if try await !outbox.isBlocked(durableRestoreMutation.id) {
+                let patchEmailReq = SetRequest<EmailCreate>(accountId: accountId, update: [emailId: restorePatch])
+                patchEmailCallId = try builder.add(method: "Email/set", arguments: patchEmailReq)
+            }
+
             let step2Resp = try await client.execute(builder.build())
             _ = try? step2Resp.decodeResponse(
                 SetResponse<EmailSubmission>.self,
                 forCallId: destroySubCallId,
                 expectedMethod: "EmailSubmission/set"
             )
-            let patchEmailResp: SetResponse<Email> = try step2Resp.decodeResponse(
-                SetResponse<Email>.self,
-                forCallId: patchEmailCallId,
-                expectedMethod: "Email/set"
-            )
-            try patchEmailResp.throwIfAnyErrors()
+            var patchedState: String?
+            if let patchEmailCallId {
+                let patchEmailResp: SetResponse<Email> = try step2Resp.decodeResponse(
+                    SetResponse<Email>.self,
+                    forCallId: patchEmailCallId,
+                    expectedMethod: "Email/set"
+                )
+                try patchEmailResp.throwIfAnyErrors()
+                patchedState = patchEmailResp.newState
+            }
 
             // Step 2 succeeded: mark durable restore mutation acked and remove local submission row.
             let ackTime = configuration.now().timeIntervalSince1970
+            let newState = patchedState
+            let ackedMutationId = patchEmailCallId == nil ? nil : durableRestoreMutation.id
             try await database.writer.write { db in
                 try db.execute(
                     sql: "DELETE FROM email_submissions WHERE accountId = ? AND id = ?",
                     arguments: [accountId, submissionId]
                 )
-                if let restoreMutId = durableRestoreMutation?.id {
+                if let restoreMutId = ackedMutationId {
                     try db.execute(
                         sql: """
                             UPDATE pending_mutations
@@ -764,7 +786,7 @@ public actor ComposeSubmissionManager {
                         """,
                         arguments: [
                             PendingMutationState.acked.rawValue,
-                            patchEmailResp.newState,
+                            newState,
                             ackTime,
                             accountId,
                             restoreMutId,
@@ -784,8 +806,10 @@ public actor ComposeSubmissionManager {
     public func cancelOfflineSubmission(mutationId: String) async throws -> CancelSubmissionResult {
         let outcome = try await outbox.cancelOrMarkSubmissionForCancel(mutationId: mutationId)
         switch outcome {
-        case .canceledQueued, .markedCancelRequested:
+        case .canceledQueued:
             return .canceledOffline
+        case .markedCancelRequested:
+            return .cancelPending
         case .alreadyAcked(let serverSubmissionId):
             if let serverSubmissionId, !serverSubmissionId.isEmpty {
                 return try await cancelSubmission(submissionId: serverSubmissionId)

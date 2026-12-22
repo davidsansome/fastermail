@@ -257,8 +257,16 @@ struct PreRequestStateSnapshot: Codable, Sendable, Equatable {
     }
 }
 
-/// A permanently failed change the user should hear about.
+/// A permanently failed change, or the outcome of a delayed undo, that the user should hear about.
 public struct OutboxFailure: Sendable, Equatable {
+    /// The raw value is the `attemptId` of the `failed` row holding the outcome until it is told.
+    public enum UndoOutcome: String, Sendable, Equatable {
+        case canceled = "undo-canceled"
+        case alreadySent = "undo-too-late"
+        /// The server refused to cancel, so it may still send it.
+        case cancelFailed = "undo-refused"
+    }
+
     /// Outbox rows to pass to `acknowledgeFailures` once told.
     public let ids: [String]
     public let isUnsentEmail: Bool
@@ -266,6 +274,8 @@ public struct OutboxFailure: Sendable, Equatable {
     public let draftId: String?
     /// The email exists only as that local draft, which no list shows.
     public let isLocalOnly: Bool
+    /// Set when this is not a failure but how an undone send turned out.
+    public var undo: UndoOutcome? = nil
 }
 
 /// Summary returned after flushing the mutation outbox.

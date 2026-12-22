@@ -354,6 +354,10 @@ struct ScheduledSubmissionsView: View {
                         systemImage: "doc.text"
                     )
                 }
+            case .cancelPending:
+                alertDraftContext = nil
+                alertTitle = "Not Canceled Yet"
+                alertMessage = "It will be canceled if it hasn't been sent."
             case .alreadySent:
                 alertDraftContext = nil
                 alertTitle = "Already Sent"
@@ -393,6 +397,13 @@ struct ScheduledSubmissionsView: View {
         }
 
         switch cancelResult {
+        case .cancelPending:
+            localReloadToken &+= 1
+            alertDraftContext = nil
+            alertTitle = "Not Rescheduled"
+            alertMessage = "It will be canceled if it hasn't been sent."
+            return
+
         case .alreadySent:
             localReloadToken &+= 1
             alertDraftContext = nil
