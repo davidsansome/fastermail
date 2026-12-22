@@ -298,7 +298,7 @@ public struct ThreadListView: View {
                                 if router.isSidebarDrawerOpen {
                                     router.closeSidebarDrawer()
                                 }
-                                router.selectedThreadID = threadId
+                                router.openThreadFromList(threadId)
                             },
                             onToggleMultiSelect: { threadId in
                                 toggleSelection(threadId)

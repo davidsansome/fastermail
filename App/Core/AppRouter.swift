@@ -209,7 +209,13 @@ public struct UndoBannerState: Identifiable, Sendable {
 @MainActor
 public final class AppRouter {
     public var selectedDestination: SidebarDestination?
-    public var selectedThreadID: String?
+    public var selectedThreadID: String? {
+        // Reset on every change, so a thread opened from search or a notification never inherits
+        // the list's Trash/Spam scope. `openThreadFromList` sets it afterwards.
+        didSet { threadSourceDestination = nil }
+    }
+    /// The list the open thread was picked from, or `nil` if it was opened any other way (or from the default Inbox).
+    public private(set) var threadSourceDestination: SidebarDestination?
     public var columnVisibility: NavigationSplitViewVisibility = .all
     public var isSidebarDrawerOpen: Bool = false
 
@@ -246,6 +252,11 @@ public final class AppRouter {
         if closeDrawer {
             isSidebarDrawerOpen = false
         }
+    }
+
+    public func openThreadFromList(_ threadId: String) {
+        selectedThreadID = threadId
+        threadSourceDestination = selectedDestination
     }
 
     public func presentCompose(_ context: ComposeContext) {

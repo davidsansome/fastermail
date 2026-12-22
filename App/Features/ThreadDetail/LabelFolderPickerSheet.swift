@@ -245,8 +245,12 @@ struct LabelFolderPickerSheet: View {
 
     private func moveThread(to destination: MailboxRecord) async {
         guard let engine = environment.syncEngine else { return }
-        let emailIds = emails.map(\.id)
-        guard !emailIds.isEmpty else { return }
+        let moving = destination.isJunk ? SpamActionScope.reportable(emails, mailboxes: mailboxes) : emails
+        let emailIds = moving.map(\.id)
+        guard !emailIds.isEmpty else {
+            errorMessage = "Your sent messages, drafts and mail in Trash are not moved to Spam."
+            return
+        }
 
         isApplying = true
         errorMessage = nil

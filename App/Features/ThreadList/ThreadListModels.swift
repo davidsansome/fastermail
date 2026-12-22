@@ -269,6 +269,7 @@ struct ResolvedDestinationInfo: Equatable, Sendable {
 struct EmailMailboxUndoSnapshot: Sendable {
     let emailId: String
     let previousMailboxIds: Set<String>
+    let isDraft: Bool
 }
 
 /// Fast, cached compact timestamp formatter matching Fastmail's thread list density.
@@ -650,7 +651,7 @@ enum ThreadListDataLoader {
                 let rows = try Row.fetchAll(
                     db,
                     sql: """
-                        SELECT DISTINCT e.id, e.mailboxIdsJson
+                        SELECT DISTINCT e.id, e.mailboxIdsJson, e.keywordsJson
                         FROM emails e
                         JOIN email_mailboxes em
                           ON em.accountId = e.accountId AND em.emailId = e.id
@@ -665,7 +666,8 @@ enum ThreadListDataLoader {
                     let mbJson: String = row["mailboxIdsJson"]
                     return EmailMailboxUndoSnapshot(
                         emailId: emailId,
-                        previousMailboxIds: StorageJSON.parseMailboxIDs(from: mbJson)
+                        previousMailboxIds: StorageJSON.parseMailboxIDs(from: mbJson),
+                        isDraft: StorageJSON.parseKeywords(from: row["keywordsJson"])["$draft"] == true
                     )
                 }
             }
@@ -689,7 +691,7 @@ enum ThreadListDataLoader {
             let rows = try Row.fetchAll(
                 db,
                 sql: """
-                    SELECT id, mailboxIdsJson
+                    SELECT id, mailboxIdsJson, keywordsJson
                     FROM emails
                     WHERE accountId = ? AND threadId IN (\(placeholders))
                 """,
@@ -704,7 +706,8 @@ enum ThreadListDataLoader {
                 }
                 return EmailMailboxUndoSnapshot(
                     emailId: emailId,
-                    previousMailboxIds: mailboxIds
+                    previousMailboxIds: mailboxIds,
+                    isDraft: StorageJSON.parseKeywords(from: row["keywordsJson"])["$draft"] == true
                 )
             }
         }

@@ -400,7 +400,22 @@ struct ThreadLabelMoveSheet: View {
             case StorageConstants.MailboxRole.trash:
                 _ = try await engine.outbox.moveToTrash(emailIds: emailIds)
             case StorageConstants.MailboxRole.junk:
-                _ = try await engine.outbox.reportSpam(emailIds: emailIds)
+                let mailboxes = try await environment.database.reader.read { db in
+                    try MailboxRecord.fetchAll(db, sql: "SELECT * FROM mailboxes WHERE accountId = ?", arguments: [accountId])
+                }
+                let reportable = snapshots.filter {
+                    SpamActionScope.canReport(
+                        mailboxIds: $0.previousMailboxIds,
+                        isDraft: $0.isDraft,
+                        mailboxes: mailboxes,
+                        viewedMailboxId: scopedMailboxId
+                    )
+                }.map(\.emailId)
+                guard !reportable.isEmpty else {
+                    errorMessage = "Your sent messages, drafts and mail in Trash are not moved to Spam."
+                    return
+                }
+                _ = try await engine.outbox.reportSpam(emailIds: reportable)
             default:
                 // Pass `fromMailboxId` when viewing a concrete mailbox so Sent/Drafts/Trash copies remain intact.
                 _ = try await engine.outbox.moveToMailbox(

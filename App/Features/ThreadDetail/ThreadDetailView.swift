@@ -81,7 +81,8 @@ public struct ThreadDetailView: View {
     }
 
     @State private var activePickerSheet: PickerSheetMode?
-    @State private var showDeleteConfirmation = false
+    /// The plan shown in the open confirmation dialog; confirming carries out this and nothing newer.
+    @State private var pendingDeletePlan: ThreadDeletePlan?
     @State private var pendingDiscardDraftEmail: EmailRecord?
     @State private var suspiciousLinkWarning: SuspiciousLinkWarning?
     @State private var discardDraftErrorMessage: String?
@@ -110,13 +111,8 @@ public struct ThreadDetailView: View {
         return emails.contains { $0.isMarkedSpam(mailboxesById: lookup) }
     }
 
-    private var isThreadInTrash: Bool {
-        let lookup = mailboxesById
-        return !emails.isEmpty && emails.allSatisfy { $0.isInTrash(mailboxesById: lookup) }
-    }
-
-    private var isPermanentDeleteContext: Bool {
-        isThreadInTrash || isThreadInJunk
+    private var deletePlan: ThreadDeletePlan {
+        ThreadDeletePlan.resolve(destination: router.threadSourceDestination, emails: emails, mailboxes: mailboxes)
     }
 
     private var renderState: ThreadRenderState {
@@ -256,20 +252,23 @@ public struct ThreadDetailView: View {
             }
         }
         .confirmationDialog(
-            isPermanentDeleteContext ? "Delete Conversation Forever?" : "Move Conversation to Trash?",
-            isPresented: $showDeleteConfirmation,
-            titleVisibility: .visible
-        ) {
-            Button(isPermanentDeleteContext ? "Delete Forever" : "Move to Trash", role: .destructive) {
-                performDelete()
+            pendingDeletePlan?.confirmationTitle ?? "",
+            isPresented: Binding(
+                get: { pendingDeletePlan != nil },
+                set: { if !$0 { pendingDeletePlan = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: pendingDeletePlan
+        ) { plan in
+            Button(plan.confirmationButtonTitle, role: .destructive) {
+                performDelete(plan)
             }
             Button("Cancel", role: .cancel) {}
-        } message: {
-            Text(
-                isPermanentDeleteContext
-                    ? "This conversation will be permanently removed from your account."
-                    : "All messages in this conversation will be moved to Trash."
-            )
+        } message: { plan in
+            Text(plan.confirmationMessage)
+        }
+        .onChange(of: threadId) {
+            pendingDeletePlan = nil
         }
         .confirmationDialog(
             "Discard Draft?",
@@ -1442,15 +1441,11 @@ public struct ThreadDetailView: View {
 
         let destructiveGroup: [UIMenuElement] = [
             UIAction(
-                title: isPermanentDeleteContext ? "Delete Forever" : "Delete",
+                title: deletePlan.menuTitle,
                 image: UIImage(systemName: "trash"),
                 attributes: .destructive
             ) { _ in
-                if environment.settings.confirmBeforeDelete || isPermanentDeleteContext {
-                    showDeleteConfirmation = true
-                } else {
-                    performDelete()
-                }
+                requestDelete()
             }
         ]
 
@@ -1544,14 +1539,10 @@ public struct ThreadDetailView: View {
         }
         actions.append(
             UIAlertAction(
-                title: isPermanentDeleteContext ? "Delete Forever" : "Delete",
+                title: deletePlan.menuTitle,
                 style: .destructive
             ) { _ in
-                if environment.settings.confirmBeforeDelete || isPermanentDeleteContext {
-                    showDeleteConfirmation = true
-                } else {
-                    performDelete()
-                }
+                requestDelete()
             }
         )
 
@@ -1577,16 +1568,12 @@ public struct ThreadDetailView: View {
                 }
 
                 toolbarActionItem(
-                    title: "Delete",
+                    title: deletePlan.toolbarTitle,
                     systemImage: "trash",
                     tint: ThemePalette.destructive,
                     id: "threadDetail.action.delete"
                 ) {
-                    if environment.settings.confirmBeforeDelete || isPermanentDeleteContext {
-                        showDeleteConfirmation = true
-                    } else {
-                        performDelete()
-                    }
+                    requestDelete()
                 }
 
                 toolbarActionItem(
@@ -1653,7 +1640,7 @@ public struct ThreadDetailView: View {
                     Label("Mark Not Spam", systemImage: "checkmark.shield")
                 }
                 .accessibilityIdentifier("threadDetail.more.markNotSpam")
-            } else {
+            } else if !SpamActionScope.reportable(emails, mailboxes: mailboxes).isEmpty {
                 Button(role: .destructive) {
                     performReportSpam()
                 } label: {
@@ -2169,38 +2156,50 @@ public struct ThreadDetailView: View {
         }
     }
 
-    private func performDelete() {
-        guard let threadId, let engine = environment.syncEngine else { return }
+    private func requestDelete() {
+        let plan = deletePlan
+        if environment.settings.confirmBeforeDelete || plan.isPermanent {
+            pendingDeletePlan = plan
+        } else {
+            performDelete(plan)
+        }
+    }
 
-        if isPermanentDeleteContext {
-            let ids = emails.map(\.id)
+    private func performDelete(_ confirmed: ThreadDeletePlan) {
+        guard let engine = environment.syncEngine,
+              let plan = confirmed.revalidated(emails: emails, mailboxes: mailboxes)
+        else { return }
+
+        switch plan {
+        case .deleteForever(let ids, _, _):
             Task {
                 _ = try? await engine.outbox.deletePermanently(emailIds: ids)
                 router.showUndoBanner(
-                    message: "Deleted permanently",
+                    message: plan.bannerMessage,
                     systemImage: "trash",
                     duration: 3.5
                 )
                 clearSelectionIfCompact()
                 _ = try? await engine.flushOutbox()
             }
-            return
-        }
 
-        let snapshot = captureMailboxSnapshot(emails)
-        Task {
-            _ = try? await engine.outbox.moveThreadToTrash(threadId: threadId)
-            router.showUndoBanner(
-                message: "Moved to Trash",
-                systemImage: "trash",
-                onUndo: {
-                    Task {
-                        await restoreMailboxSnapshot(snapshot, using: engine)
+        case .moveToTrash(let ids):
+            guard !ids.isEmpty else { return }
+            let snapshot = captureMailboxSnapshot(emails.filter { ids.contains($0.id) })
+            Task {
+                _ = try? await engine.outbox.moveToTrash(emailIds: ids)
+                router.showUndoBanner(
+                    message: plan.bannerMessage,
+                    systemImage: "trash",
+                    onUndo: {
+                        Task {
+                            await restoreMailboxSnapshot(snapshot, using: engine)
+                        }
                     }
-                }
-            )
-            clearSelectionIfCompact()
-            _ = try? await engine.flushOutbox()
+                )
+                clearSelectionIfCompact()
+                _ = try? await engine.flushOutbox()
+            }
         }
     }
 
@@ -2266,9 +2265,10 @@ public struct ThreadDetailView: View {
 
     private func performReportSpam() {
         guard let engine = environment.syncEngine else { return }
-        let ids = emails.map(\.id)
+        let reportable = SpamActionScope.reportable(emails, mailboxes: mailboxes)
+        let ids = reportable.map(\.id)
         guard !ids.isEmpty else { return }
-        let snapshot = captureMailboxSnapshot(emails)
+        let snapshot = captureMailboxSnapshot(reportable)
 
         Task {
             _ = try? await engine.outbox.reportSpam(emailIds: ids)
@@ -2288,14 +2288,21 @@ public struct ThreadDetailView: View {
 
     private func performMarkNotSpam() {
         guard let engine = environment.syncEngine else { return }
-        let ids = emails.map(\.id)
-        guard !ids.isEmpty else { return }
-        let snapshot = captureMailboxSnapshot(emails)
+        let (move, unmark) = SpamActionScope.notSpam(emails, mailboxes: mailboxes)
+        let moveIds = move.map(\.id)
+        let unmarkIds = unmark.map(\.id)
+        guard !moveIds.isEmpty || !unmarkIds.isEmpty else { return }
+        let snapshot = captureMailboxSnapshot(move + unmark)
 
         Task {
-            _ = try? await engine.outbox.markNotSpam(emailIds: ids)
+            _ = try? await engine.outbox.markNotSpam(emailIds: moveIds)
+            if !unmarkIds.isEmpty {
+                var patch = PatchObject()
+                patch.setKeyword(EmailKeyword.junk, present: false)
+                _ = try? await engine.outbox.enqueueEmailPatch(emailIds: unmarkIds, patch: patch)
+            }
             router.showUndoBanner(
-                message: "Moved to Inbox",
+                message: moveIds.isEmpty ? "Marked as not spam" : "Moved to Inbox",
                 systemImage: "checkmark.shield",
                 onUndo: {
                     Task {
