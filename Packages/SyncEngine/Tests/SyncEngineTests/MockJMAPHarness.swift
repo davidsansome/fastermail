@@ -52,15 +52,16 @@ final class MockURLProtocol: URLProtocol, @unchecked Sendable {
             reqCopy.httpBody = data
         }
 
-        let capturedClient = client
-        Task {
+        // `URLProtocol` isn't Sendable; the loading system lets its client be called from any thread.
+        nonisolated(unsafe) let (loader, capturedClient) = (self, client)
+        Task { [reqCopy] in
             do {
                 let (response, data) = try await handler(reqCopy)
-                capturedClient?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-                capturedClient?.urlProtocol(self, didLoad: data)
-                capturedClient?.urlProtocolDidFinishLoading(self)
+                capturedClient?.urlProtocol(loader, didReceive: response, cacheStoragePolicy: .notAllowed)
+                capturedClient?.urlProtocol(loader, didLoad: data)
+                capturedClient?.urlProtocolDidFinishLoading(loader)
             } catch {
-                capturedClient?.urlProtocol(self, didFailWithError: error)
+                capturedClient?.urlProtocol(loader, didFailWithError: error)
             }
         }
     }
@@ -577,6 +578,7 @@ actor MockJMAPBackend {
                         to: createObj.to,
                         cc: createObj.cc,
                         bcc: createObj.bcc,
+                        replyTo: createObj.replyTo,
                         subject: createObj.subject,
                         sentAt: createObj.sentAt,
                         hasAttachment: !(createObj.attachments ?? []).isEmpty,
@@ -837,6 +839,7 @@ actor MockJMAPBackend {
             to: email.to,
             cc: email.cc,
             bcc: email.bcc,
+            replyTo: email.replyTo,
             subject: email.subject,
             sentAt: email.sentAt,
             hasAttachment: email.hasAttachment,

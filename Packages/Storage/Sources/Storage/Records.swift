@@ -980,6 +980,8 @@ public struct LocalDraftRecord: Codable, Equatable, Sendable, FetchableRecord, P
     public var scheduledSendAt: Double?
     public var updatedAt: Double
     public var fromEmail: String?
+    /// The draft's own Reply-To; `nil` uses the sending identity's.
+    public var replyToJson: String?
 
     public init(
         accountId: String,
@@ -997,7 +999,8 @@ public struct LocalDraftRecord: Codable, Equatable, Sendable, FetchableRecord, P
         attachmentsJson: String = "[]",
         scheduledSendAt: Double? = nil,
         updatedAt: Double = Date().timeIntervalSince1970,
-        fromEmail: String? = nil
+        fromEmail: String? = nil,
+        replyToJson: String? = nil
     ) {
         self.accountId = accountId
         self.clientId = clientId
@@ -1015,6 +1018,7 @@ public struct LocalDraftRecord: Codable, Equatable, Sendable, FetchableRecord, P
         self.scheduledSendAt = scheduledSendAt
         self.updatedAt = updatedAt
         self.fromEmail = fromEmail
+        self.replyToJson = replyToJson
     }
 }
 

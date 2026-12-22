@@ -42,6 +42,15 @@ final class ComposeViewModel {
     var activeRecipientField: ComposeRecipientFieldKind?
     var showCcBcc: Bool = false
 
+    /// Bcc recipients that are there only because the identity adds them (lowercased).
+    private var identityBccKeys: Set<String> = []
+    /// Bcc recipients the user removed, which are not added again.
+    private var removedBccKeys: Set<String> = []
+    /// Off for a reopened draft, which keeps its recipients until the From identity changes.
+    private var followsIdentityBcc = false
+    /// The Reply-To of a draft made elsewhere; `nil` uses the identity's.
+    private var draftReplyToJson: String?
+
     private(set) var contactIndex: [ComposeContactSuggestion] = []
 
     // MARK: - Subject & Rich Text Body (Squire)
@@ -149,13 +158,17 @@ final class ComposeViewModel {
     var hasAnyContent: Bool {
         !toRecipients.isEmpty
             || !ccRecipients.isEmpty
-            || !bccRecipients.isEmpty
+            || !typedBccRecipients.isEmpty
             || !toInputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !ccInputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !bccInputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !subject.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !bodyWithoutSignatureIsEmpty
             || !attachments.isEmpty
+    }
+
+    private var typedBccRecipients: [EmailAddressValue] {
+        bccRecipients.filter { !identityBccKeys.contains($0.email.lowercased()) }
     }
 
     private var bodyWithoutSignatureIsEmpty: Bool {
@@ -331,7 +344,6 @@ final class ComposeViewModel {
         case .mailto:
             applyPrepopulatedContextFields()
             insertInitialSignatureIfPresent()
-            isDirty = hasAnyContent
 
         case .reply(let emailId):
             await hydrateReplyOrForward(emailId: emailId, mode: .reply, environment: environment)
@@ -348,6 +360,34 @@ final class ComposeViewModel {
                 serverEmailId: emailId,
                 environment: environment
             )
+            // Recognised so that switching From swaps them; nothing is added to a draft on opening.
+            identityBccKeys = Set(bccRecipients.map { $0.email.lowercased() })
+                .intersection(identityBcc.map { $0.email.lowercased() })
+            return
+        }
+
+        followsIdentityBcc = true
+        applyIdentityBcc()
+        if case .mailto = context.mode {
+            isDirty = hasAnyContent
+        }
+    }
+
+    private var identityBcc: [EmailAddressValue] {
+        deduplicateAddresses(StorageJSON.parseAddresses(from: selectedIdentity?.bccJson ?? "[]"))
+    }
+
+    /// Replaces the previous identity's automatic Bcc with the selected one's, leaving what the user typed.
+    private func applyIdentityBcc() {
+        bccRecipients.removeAll { identityBccKeys.contains($0.email.lowercased()) }
+        let taken = Set((toRecipients + ccRecipients + bccRecipients).map { $0.email.lowercased() })
+        let added = identityBcc.filter {
+            !taken.contains($0.email.lowercased()) && !removedBccKeys.contains($0.email.lowercased())
+        }
+        identityBccKeys = Set(added.map { $0.email.lowercased() })
+        bccRecipients += added
+        if !added.isEmpty {
+            showCcBcc = true
         }
     }
 
@@ -662,6 +702,7 @@ final class ComposeViewModel {
             toRecipients = deduplicateAddresses(StorageJSON.parseAddresses(from: draft.toJson))
             ccRecipients = deduplicateAddresses(StorageJSON.parseAddresses(from: draft.ccJson))
             bccRecipients = deduplicateAddresses(StorageJSON.parseAddresses(from: draft.bccJson))
+            draftReplyToJson = draft.replyToJson
             if !ccRecipients.isEmpty || !bccRecipients.isEmpty {
                 showCcBcc = true
             }
@@ -779,6 +820,8 @@ final class ComposeViewModel {
                 wildcardLocalPart = ""
             }
         }
+
+        draftReplyToJson = ComposeHelpers.chosenReplyTo(draftEmail.replyToJson, identity: selectedIdentity)
 
         // Restore RFC 5322 In-Reply-To & References from the server draft so reply drafts
         // started on another client preserve conversation threading when synced/sent.
@@ -984,6 +1027,8 @@ final class ComposeViewModel {
     // MARK: - Identity Switching & Signature Swapping
 
     func selectIdentity(_ identity: IdentityRecord, environment: AppEnvironment) {
+        // Tapping the current identity changes nothing, and must not bring back a removed Bcc.
+        guard identity.id != selectedIdentity?.id else { return }
         let previousSig = appliedSignature
         let previousRange = appliedSignatureRange
         selectedIdentityId = identity.id
@@ -1008,6 +1053,8 @@ final class ComposeViewModel {
         appliedSignatureRange = swapped.signatureRange
         let newSigHTML = Self.signatureHTML(for: identity)
         editorController.replaceSignature(newSigHTML)
+        followsIdentityBcc = true
+        applyIdentityBcc()
         validationError = nil
         markDirtyAndScheduleAutoSave(environment: environment)
     }
@@ -1120,6 +1167,12 @@ final class ComposeViewModel {
             if !bccRecipients.contains(where: { $0.email.lowercased() == key }) {
                 bccRecipients.append(normalized)
             }
+            // Typed, so it stays whatever the identity.
+            identityBccKeys.remove(key)
+            removedBccKeys.remove(key)
+        }
+        if field != .bcc, followsIdentityBcc {
+            applyIdentityBcc()
         }
         validationError = nil
         if triggerAutoSave {
@@ -1136,6 +1189,11 @@ final class ComposeViewModel {
             ccRecipients.removeAll { $0.email.lowercased() == key }
         case .bcc:
             bccRecipients.removeAll { $0.email.lowercased() == key }
+            identityBccKeys.remove(key)
+            removedBccKeys.insert(key)
+        }
+        if field != .bcc, followsIdentityBcc {
+            applyIdentityBcc()
         }
         validationError = nil
         markDirtyAndScheduleAutoSave(environment: environment)
@@ -1546,7 +1604,10 @@ final class ComposeViewModel {
     func markDirtyAndScheduleAutoSave(environment: AppEnvironment) {
         guard !suppressDirtyTracking, !isClosed else { return }
         isDirty = true
-        guard let accountId = environment.accountId,
+        // Closing an empty message asks nothing, so don't create a draft of one. A draft that already
+        // exists is still saved when emptied.
+        guard hasAnyContent || hasSavedDraftLocally || serverEmailId != nil,
+              let accountId = environment.accountId,
               let engine = environment.syncEngine
         else { return }
 
@@ -1666,7 +1727,8 @@ final class ComposeViewModel {
             attachmentsJson: StorageJSON.encode(readyAttachments),
             scheduledSendAt: nil,
             updatedAt: Date().timeIntervalSince1970,
-            fromEmail: resolvedFrom
+            fromEmail: resolvedFrom,
+            replyToJson: draftReplyToJson
         )
     }
 
@@ -1677,7 +1739,8 @@ final class ComposeViewModel {
         commitAllPendingRecipientInputs(environment: environment, triggerAutoSave: false)
 
         let allRecipients = toRecipients + ccRecipients + bccRecipients
-        guard !allRecipients.isEmpty else {
+        // The identity's Bcc is not someone the user chose to write to.
+        guard !(toRecipients + ccRecipients + typedBccRecipients).isEmpty else {
             validationError = "Add at least one recipient before sending."
             return false
         }

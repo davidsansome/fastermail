@@ -532,6 +532,16 @@ export function buildSeedData(
       mayDelete: true,
     },
     {
+      id: "id-team",
+      name: "David Sansome (Team)",
+      email: "team@fastermail.test",
+      replyTo: [{ name: "Team Replies", email: "replies@fastermail.test" }],
+      bcc: [{ name: "Team Archive", email: "archive@fastermail.test" }],
+      textSignature: "",
+      htmlSignature: "",
+      mayDelete: true,
+    },
+    {
       id: "id-wildcard",
       name: "David Alias",
       email: "*@fastermail.test",

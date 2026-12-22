@@ -9,11 +9,11 @@ Fastermail's core performance invariant is that **the UI reads exclusively from 
 - **Location:** App Group container `group.com.davidsansome.fastermail` → `fastermail.sqlite` (configured in `AppGroupDatabase.swift` + `StorageConstants.swift`).
 - **Concurrency Mode:** GRDB `DatabasePool` with SQLite **WAL mode** (`journal_mode = WAL`) so the main app and Notification Service Extension (NSE) can read concurrently and write safely without blocking UI reads.
 - **Multi-Account Scoping:** Every table is strictly partitioned by `accountId` in its primary/unique keys so multiple accounts never collide and sign-out cleanup is exact.
-- **Schema Versioning (`Migrations.currentSchemaVersion = 9`):**
+- **Schema Versioning (`Migrations.currentSchemaVersion = 10`):**
   - Every migration explicitly sets `PRAGMA user_version`.
   - **Why:** The NSE opens the shared database **without** running migrations (preventing migration lock contention and `0xdead10cc` watchdog crashes). Before writing, the NSE checks `PRAGMA user_version == Migrations.currentSchemaVersion`; on mismatch it skips DB writes and falls back to its DB-free notification fetch path.
 
-### Schema Tables (v9 — 17 Tables)
+### Schema Tables (v10 — 17 Tables)
 
 | # | Table | Purpose & Key Invariants |
 | --- | --- | --- |
@@ -27,7 +27,7 @@ Fastermail's core performance invariant is that **the UI reads exclusively from 
 | 8 | `identities` | JMAP `Identity` records (including wildcard `*@domain` identities, `replyTo`, `bcc`, text/HTML signatures) |
 | 9 | `contacts_cache` | Locally harvested + JMAP Contacts (`ContactCard`) recipient cache ranked by `(frequency DESC, lastUsedAt DESC)` for instant offline compose autocomplete |
 | 10 | `email_submissions` | Tracks `EmailSubmission` records (`sendAt`, `undoStatus`: `pending` / `final` / `canceled`, `deliveryStatusJson`) powering the Scheduled view and Undo Send |
-| 11 | `local_drafts` | Offline-first drafts keyed by `clientId` with optional `serverEmailId`, `fromEmail` (v2), `bodyMarkdown`, `bodyHtml`, attachments, and `scheduledSendAt` |
+| 11 | `local_drafts` | Offline-first drafts keyed by `clientId` with optional `serverEmailId`, `fromEmail` (v2), `bodyMarkdown`, `bodyHtml`, attachments, `scheduledSendAt`, and `replyToJson` (v10; set only for a draft with its own Reply-To) |
 | 12 | `id_mappings` | Maps offline `clientId`s to server-assigned IDs (`Email`, `Mailbox`, `EmailSubmission`) so chained offline mutations resolve cleanly |
 | 13 | `saved_searches` | Local saved search queries with `name`, `query`, `sortOrder`, and `symbolName` (v2) |
 | 14 | `pending_mutations` | Durable offline mutation queue (`state IN ('queued', 'inFlight', 'needsReconcile', 'acked', 'failed')`) with `messageIdHeader`, `preRequestState`, `ackedNewState`, `dependsOnClientId`, retry backoff, and `attemptId` |
@@ -93,6 +93,7 @@ Key reliability guarantees hardened during Claude code review (`23fe001`, `3674d
 - **Ordering:** a row never runs while an earlier unresolved row (`queued`, `inFlight` or `needsReconcile`, backed off or not) touches the same email, mailbox or draft (`MutationOrdering.swift`, ordered by `rowid`). Mailbox changes are also ordered among themselves, and a mailbox destroy waits for earlier email changes. Reconciliation obeys the same rule. Unrelated rows overtake a waiting one, and the row put off longest ago goes first; a row whose dependency nothing will create fails. A flush stops draining when the server is unreachable or after three server errors in a row.
 - **Dependency Chaining (`dependsOnClientId`):** Offline-created drafts or labels receive a `clientId` recorded in `id_mappings`; subsequent mutations (e.g., attaching a file or sending that draft, or applying a newly created label) block on `dependsOnClientId` and substitute the server ID once resolved.
 - **Undo & Scheduled Send (`FUTURERELEASE`):** Sends create an `EmailSubmission` with `holdFor` (Undo Send window, e.g. 5–10s) or `holdUntil` (Scheduled Send). Tapping Undo cancels the submission via `EmailSubmission/set` (`undoStatus: "canceled"`) and restores the draft cleanly without losing Bcc recipients or custom alias/wildcard `fromEmail`.
+- **Identity Reply-To and Bcc:** `DraftSyncManager.buildEmailCreate`, which builds every send and draft upload, sets `Reply-To` from `local_drafts.replyToJson`, else from the sending identity. The identity's `bcc` is only a default: compose adds it to the draft (`ComposeViewModel.applyIdentityBcc`), where the user sees and can remove it, so the sync engine never adds it. It goes out in `rcptTo` like any other Bcc.
 - **Undo Send timing:** `undoDeadline` is when the Undo offer ends; the mail is released `holdForBufferSeconds` (2 s) later (`SubmitSendMode.releaseAt`), by `HOLDFOR` or the outbox's local hold, on every route. A server with a short `maxDelayedSend` (kept in `accounts.limitsJson` from sign-in) ends the offer sooner. The `submitEmail` row is the only record of where a send has got: `UndoableSend` knows just its ID, so `undoSend` never waits for `send`. Undo is one write on the row: not yet requested (`requestStarted` unset), it is deleted; possibly out, it is marked `cancelRequested`, and looked up and cancelled (`chaseUndoneSend`, reconciliation); accepted, it is marked and cancelled on the server, to be retried if unreachable. Every sender checks the row in a write just before its request. The row is kept until the mail is released, so delta sync can't prune it from under an Undo. However an undone send ends, its draft comes back complete (`restoreUndoneDraft`), owed an upload unless the server holds it.
 
 ### Hybrid Search (`HybridSearchCoordinator.swift`)

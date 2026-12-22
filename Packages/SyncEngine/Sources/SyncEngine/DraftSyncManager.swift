@@ -471,6 +471,10 @@ public actor DraftSyncManager {
             .map { EmailAddress(name: $0.name, email: $0.email) }
         let bccAddresses = StorageJSON.parseAddresses(from: draft.bccJson)
             .map { EmailAddress(name: $0.name, email: $0.email) }
+        // Every send and draft upload is built here, so this is where the identity's Reply-To is applied.
+        // Its Bcc is not: compose adds that to the draft, where the user can remove it.
+        let replyToAddresses = StorageJSON.parseAddresses(from: draft.replyToJson ?? identity?.replyToJson ?? "[]")
+            .map { EmailAddress(name: $0.name, email: $0.email) }
 
         let plainText: String
         let htmlContent: String?
@@ -524,6 +528,7 @@ public actor DraftSyncManager {
             to: toAddresses.isEmpty ? nil : toAddresses,
             cc: ccAddresses.isEmpty ? nil : ccAddresses,
             bcc: (includeBccHeader && !bccAddresses.isEmpty) ? bccAddresses : nil,
+            replyTo: replyToAddresses.isEmpty ? nil : replyToAddresses,
             subject: draft.subject,
             sentAt: configuration.now(),
             inReplyTo: threading.inReplyTo.isEmpty ? nil : threading.inReplyTo,

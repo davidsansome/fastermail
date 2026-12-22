@@ -171,7 +171,11 @@ struct AppGroupDatabaseTests {
                 ("never", nil), ("edited", "s-edited"), ("unchanged", "s-unchanged"), ("elsewhere", "s-elsewhere"),
                 ("queued", nil), ("sending", nil), ("refused", nil), ("in-doubt", nil),
             ] as [(String, String?)] {
-                try LocalDraftRecord(accountId: "acc", clientId: id, serverEmailId: serverId, updatedAt: 100).insert(db)
+                // Not `LocalDraftRecord`, which has columns added since.
+                try db.execute(
+                    sql: "INSERT INTO local_drafts (accountId, clientId, serverEmailId, updatedAt) VALUES ('acc', ?, ?, 100)",
+                    arguments: [id, serverId]
+                )
             }
             for (serverId, uploadedAt) in [("s-edited", 50.0), ("s-unchanged", 100.0)] {
                 try db.execute(

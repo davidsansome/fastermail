@@ -560,6 +560,9 @@ public actor ComposeSubmissionManager {
                             toJson: savedDraft.toJson,
                             ccJson: savedDraft.ccJson,
                             bccJson: "[]",
+                            replyToJson: StorageJSON.encode(
+                                (emailCreate.replyTo ?? []).map { EmailAddressValue(name: $0.name, email: $0.email) }
+                            ),
                             preview: String(resolvedPlainText.prefix(200)),
                             size: createdEmail.size ?? 0,
                             hasAttachment: !(StorageJSON.decode([EmailAttachmentValue].self, from: savedDraft.attachmentsJson) ?? []).isEmpty,

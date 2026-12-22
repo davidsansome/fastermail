@@ -10,7 +10,7 @@ import GRDB
 public enum Migrations: Sendable {
     /// Current `PRAGMA user_version` expected by both the main app and the NSE.
     /// Increment this whenever a new migration is registered.
-    public static let currentSchemaVersion: Int = 9
+    public static let currentSchemaVersion: Int = 10
 
     public static var migrator: DatabaseMigrator {
         var migrator = DatabaseMigrator()
@@ -504,6 +504,12 @@ public enum Migrations: Sendable {
                 WHERE needsFtsIndex = 1
             """)
             try db.execute(sql: "PRAGMA user_version = 9")
+        }
+
+        // A draft made elsewhere keeps its own Reply-To through edits and sending.
+        migrator.registerMigration("v10_draft_reply_to") { db in
+            try db.execute(sql: "ALTER TABLE local_drafts ADD COLUMN replyToJson TEXT")
+            try db.execute(sql: "PRAGMA user_version = 10")
         }
 
         return migrator

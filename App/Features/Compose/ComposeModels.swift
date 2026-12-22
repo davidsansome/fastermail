@@ -417,6 +417,16 @@ enum ComposeHelpers {
         return nil
     }
 
+    /// The Reply-To a stored message keeps as its own: one that differs from its identity's, so was
+    /// chosen elsewhere. `nil` leaves it to whichever identity the draft ends up being sent from.
+    static func chosenReplyTo(_ replyToJson: String, identity: IdentityRecord?) -> String? {
+        func addresses(_ json: String) -> Set<String> {
+            Set(StorageJSON.parseAddresses(from: json).map { $0.email.lowercased() })
+        }
+        let own = addresses(replyToJson)
+        return own.isEmpty || own == addresses(identity?.replyToJson ?? "[]") ? nil : replyToJson
+    }
+
     static func localPart(of email: String) -> String {
         let trimmed = email.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let atIdx = trimmed.lastIndex(of: "@") else { return trimmed }

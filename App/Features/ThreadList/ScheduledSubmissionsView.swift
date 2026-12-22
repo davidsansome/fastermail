@@ -620,6 +620,12 @@ struct ScheduledSubmissionsView: View {
 
         guard let source else { return nil }
 
+        let identities = (try? await environment.database.reader.read { db in
+            try IdentityRecord.fetchAll(db, sql: "SELECT * FROM identities WHERE accountId = ?", arguments: [accountId])
+        }) ?? []
+        let identity = identities.first { $0.id == item.submission.identityId }
+            ?? ComposeHelpers.bestMatchingIdentity(in: identities, for: source.parsedFrom)?.identity
+
         let reconstructedBccJson = mergedBccJson(
             toJson: source.toJson,
             ccJson: source.ccJson,
@@ -641,7 +647,8 @@ struct ScheduledSubmissionsView: View {
             attachmentsJson: source.attachmentsJson,
             scheduledSendAt: scheduledSendAt?.timeIntervalSince1970,
             updatedAt: Date().timeIntervalSince1970,
-            fromEmail: resolvedFromEmail
+            fromEmail: resolvedFromEmail,
+            replyToJson: ComposeHelpers.chosenReplyTo(source.replyToJson, identity: identity)
         )
         return RebuiltScheduledDraft(
             draft: draft,

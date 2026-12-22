@@ -17,7 +17,7 @@ Fastermail is an alternative native iOS 26 (iPhone + iPad) email client for Fast
 | Document | Covers |
 | --- | --- |
 | [`architecture.md`](architecture.md) | Repo layout, Swift 6 packages & dependency graph, `project.yml` / XcodeGen (`syncedFolder` caveats), `NavigationSplitView` shell, `DesignSystem`, and JMAP protocol specifics |
-| [`storage-and-sync.md`](storage-and-sync.md) | App Group GRDB SQLite WAL schema v9 (17 tables), contentless FTS5, `thread_mailbox_summaries`, offline `MutationOutbox`, delta sync, SSE, hybrid search, and background fetch |
+| [`storage-and-sync.md`](storage-and-sync.md) | App Group GRDB SQLite WAL schema v10 (17 tables), contentless FTS5, `thread_mailbox_summaries`, offline `MutationOutbox`, delta sync, SSE, hybrid search, and background fetch |
 | [`rendering-and-security.md`](rendering-and-security.md) | `HTMLRendering` pipeline, `HTMLTokenizer`/`HTMLSanitizer`, `WebViewPool`, `TrackerStripper`, `DarkModeStyler`, DKIM unsubscribe, native attachments, `MIMEParser`, and `QuotedTextCollapser` |
 | [`push-and-worker.md`](push-and-worker.md) | Cloudflare Worker (`PushChannelDO`, `ApnsTokenDO`), Apple App Attest, stateless proxy HMACs, iOS Notification Service Extension (RFC 8291, `0xdead10cc` safety), and deployment |
 | [`decisions.md`](decisions.md) | Architecture & UX Decision Log — every major design choice, real-device polish round, and *why* it was made |
