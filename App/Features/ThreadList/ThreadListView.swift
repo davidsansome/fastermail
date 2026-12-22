@@ -12,6 +12,7 @@ public struct ThreadListView: View {
     @Environment(AppEnvironment.self) private var environment
     @Environment(AppRouter.self) private var router
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.colorScheme) private var colorScheme
 
     public let destination: SidebarDestination?
 
@@ -39,12 +40,7 @@ public struct ThreadListView: View {
     @State private var isRemoteSearchPending: Bool = false
     @State private var savedSearchTask: Task<Void, Never>?
     @State private var loadOlderMailTask: Task<Void, Never>?
-    @State private var prefetchDebounceTask: Task<Void, Never>?
-    @State private var activePrefetchTask: Task<Void, Never>?
-    @State private var pendingPrefetchThreadIds: [String] = []
-    @State private var inFlightPrefetchThreadIds: Set<String> = []
-    @State private var prefetchedThreadIds: Set<String> = []
-    @State private var prefetchedThreadIdOrder: [String] = []
+    @State private var visibleThreadPreloader = VisibleThreadPreloader()
     @State private var loadGeneration: Int = 0
     @State private var savedSearchGeneration: Int = 0
     @State private var lastRemoteSavedSearchId: String?
@@ -249,7 +245,7 @@ public struct ThreadListView: View {
             showSyncingNewMailBanner = false
             suppressSyncingBannerUntilIdle = false
             pendingOlderLoadAfterBootstrap = false
-            cancelAllViewportPrefetch()
+            visibleThreadPreloader.cancel()
         }
         .accessibilityIdentifier("threadList.root")
     }
@@ -353,11 +349,13 @@ public struct ThreadListView: View {
                             onReachBottom: {
                                 loadNextPageOrOlderMail()
                             },
-                            onPrefetchThreads: { threadIds in
-                                enqueueViewportPrefetch(threadIds: threadIds)
-                            },
-                            onCancelPrefetchThreads: { threadIds in
-                                cancelViewportPrefetch(threadIds: threadIds)
+                            onVisibleThreadsChanged: { threadIds in
+                                visibleThreadPreloader.update(
+                                    threadIds: threadIds,
+                                    environment: environment,
+                                    isDarkMode: colorScheme == .dark,
+                                    isCompactWidth: horizontalSizeClass == .compact
+                                )
                             }
                         )
                     )
@@ -818,7 +816,7 @@ public struct ThreadListView: View {
         savedSearchTask = nil
         loadOlderMailTask?.cancel()
         loadOlderMailTask = nil
-        cancelAllViewportPrefetch()
+        visibleThreadPreloader.cancel()
         loadGeneration &+= 1
         savedSearchGeneration &+= 1
         lastRemoteSavedSearchId = nil
@@ -923,12 +921,6 @@ public struct ThreadListView: View {
             if isMultiSelectMode {
                 let validIds = Set(rows.map(\.threadId))
                 selectedThreadIds = selectedThreadIds.intersection(validIds)
-            }
-
-            // Warm the initial visible viewport (up to 10 threads) when entering a destination
-            // so opening an email in All Mail, labels, or Smart Views feels instant.
-            if !isSameDestination && !page.rows.isEmpty {
-                enqueueViewportPrefetch(threadIds: Array(page.rows.prefix(10).map(\.threadId)))
             }
         } catch {
             guard !Task.isCancelled, loadGeneration == gen else { return }
@@ -1090,111 +1082,6 @@ public struct ThreadListView: View {
                 isRemoteSearchPending = false
             }
         }
-    }
-
-    // MARK: - Viewport Body Prefetching
-
-    private static let viewportPrefetchDebounceMs: Int = 150
-    private static let viewportPrefetchBatchLimit: Int = 12
-    private static let viewportPrefetchQueueCap: Int = 16
-    private static let viewportPrefetchCacheCap: Int = 300
-
-    private func enqueueViewportPrefetch(threadIds: [String]) {
-        guard !threadIds.isEmpty,
-              !environment.isOffline,
-              let engine = environment.syncEngine
-        else { return }
-
-        var changed = false
-        for id in threadIds where !prefetchedThreadIds.contains(id) && !inFlightPrefetchThreadIds.contains(id) {
-            if !pendingPrefetchThreadIds.contains(id) {
-                pendingPrefetchThreadIds.append(id)
-                changed = true
-            }
-        }
-
-        guard !pendingPrefetchThreadIds.isEmpty, (changed || prefetchDebounceTask == nil) else { return }
-
-        if pendingPrefetchThreadIds.count > Self.viewportPrefetchQueueCap {
-            pendingPrefetchThreadIds = Array(pendingPrefetchThreadIds.suffix(Self.viewportPrefetchQueueCap))
-        }
-
-        let targetDestinationKey = currentDestinationKey
-        prefetchDebounceTask?.cancel()
-        prefetchDebounceTask = Task { @MainActor in
-            do {
-                try await Task.sleep(for: .milliseconds(Self.viewportPrefetchDebounceMs))
-            } catch {
-                return
-            }
-            guard !Task.isCancelled,
-                  currentDestinationKey == targetDestinationKey,
-                  !environment.isOffline
-            else { return }
-
-            let visibleRowIds = Set(rows.map(\.threadId))
-            let batch = Array(
-                pendingPrefetchThreadIds
-                    .filter {
-                        visibleRowIds.contains($0)
-                            && !prefetchedThreadIds.contains($0)
-                            && !inFlightPrefetchThreadIds.contains($0)
-                    }
-                    .prefix(Self.viewportPrefetchBatchLimit)
-            )
-            pendingPrefetchThreadIds.removeAll()
-            prefetchDebounceTask = nil
-            guard !batch.isEmpty else { return }
-
-            let batchSet = Set(batch)
-            inFlightPrefetchThreadIds = batchSet
-            activePrefetchTask?.cancel()
-            activePrefetchTask = Task(priority: .utility) {
-                await engine.prefetchBodiesForThreads(threadIds: batch)
-                let wasCancelled = Task.isCancelled
-                await MainActor.run {
-                    if inFlightPrefetchThreadIds == batchSet {
-                        inFlightPrefetchThreadIds.removeAll()
-                    }
-                    if !wasCancelled && currentDestinationKey == targetDestinationKey {
-                        recordPrefetchedThreadIds(batch)
-                    }
-                }
-            }
-        }
-    }
-
-    private func recordPrefetchedThreadIds(_ ids: [String]) {
-        for id in ids where prefetchedThreadIds.insert(id).inserted {
-            prefetchedThreadIdOrder.append(id)
-        }
-        if prefetchedThreadIdOrder.count > Self.viewportPrefetchCacheCap {
-            let overflow = prefetchedThreadIdOrder.count - Self.viewportPrefetchCacheCap
-            let evicted = prefetchedThreadIdOrder.prefix(overflow)
-            prefetchedThreadIds.subtract(evicted)
-            prefetchedThreadIdOrder.removeFirst(overflow)
-        }
-    }
-
-    private func cancelViewportPrefetch(threadIds: [String]) {
-        guard !threadIds.isEmpty else { return }
-        let cancelled = Set(threadIds)
-        pendingPrefetchThreadIds.removeAll { cancelled.contains($0) }
-        if pendingPrefetchThreadIds.isEmpty {
-            prefetchDebounceTask?.cancel()
-            prefetchDebounceTask = nil
-        }
-    }
-
-    private func cancelAllViewportPrefetch() {
-        prefetchDebounceTask?.cancel()
-        prefetchDebounceTask = nil
-        activePrefetchTask?.cancel()
-        activePrefetchTask = nil
-        pendingPrefetchThreadIds.removeAll()
-        inFlightPrefetchThreadIds.removeAll()
-        prefetchedThreadIds.removeAll()
-        prefetchedThreadIdOrder.removeAll()
     }
 
     // MARK: - Selection & Swipe Mutations

@@ -546,7 +546,8 @@ public struct EmailRecord: Codable, Equatable, Sendable, FetchableRecord, Persis
                 bodyFetched, needsFtsIndex, ftsIndexedAt,
                 plainTextExtracted, textBody, htmlBody,
                 attachmentsJson, inlinePartsJson,
-                inReplyToJson, referencesJson
+                inReplyToJson, referencesJson,
+                bodyFetchedAt
             ) VALUES (
                 ?, ?, ?, ?, ?,
                 ?, ?, ?,
@@ -557,10 +558,12 @@ public struct EmailRecord: Codable, Equatable, Sendable, FetchableRecord, Persis
                 ?, 1, NULL,
                 ?, ?, ?,
                 ?, ?,
-                ?, ?
+                ?, ?,
+                CASE WHEN ? THEN CAST(strftime('%s', 'now') AS REAL) END
             )
             ON CONFLICT(accountId, id) DO UPDATE SET
                 threadId = excluded.threadId,
+                bodyFetchedAt = COALESCE(excluded.bodyFetchedAt, emails.bodyFetchedAt),
                 blobId = COALESCE(excluded.blobId, emails.blobId),
                 messageIdHeader = COALESCE(excluded.messageIdHeader, emails.messageIdHeader),
                 receivedAt = excluded.receivedAt,
@@ -608,6 +611,7 @@ public struct EmailRecord: Codable, Equatable, Sendable, FetchableRecord, Persis
             plainTextExtracted, textBody, htmlBody,
             attachmentsJson, inlinePartsJson,
             inReplyToJson, referencesJson,
+            bodyFetched,
         ]
 
         guard let returnedRowID = try Int64.fetchOne(db, sql: sql, arguments: arguments) else {

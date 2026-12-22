@@ -1,5 +1,6 @@
 import Foundation
 import HTMLRendering
+import Storage
 import Testing
 import UIKit
 @testable import Fastermail
@@ -124,5 +125,64 @@ struct ThreadDocumentRenderCacheTests {
         )
         // Distance 1: m4 (idx 4) before m2 (idx 2) via bottom-to-top tie-breaker; then m1 (dist 2), m0 (dist 3)
         #expect(ordered == ["m4", "m2", "m1", "m0"])
+    }
+
+    @Test("Preloading a visible thread stores the document that opening it looks up, unless a body is missing")
+    func preloadedDocumentMatchesOpeningKey() async throws {
+        let database = try AppGroupDatabase.openInMemory()
+        defer { try? database.close() }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("preload-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let keychain = InMemoryKeychain()
+        let environment = AppEnvironment(
+            database: database,
+            keychain: keychain,
+            attachmentCache: try AttachmentDiskCache(rootDirectory: directory),
+            settings: AppSettings(defaults: UserDefaults(suiteName: "preload-\(UUID().uuidString)")!),
+            router: AppRouter()
+        )
+        try keychain.setString("tok", forKey: AppEnvironment.CredentialKey.apiToken)
+        try keychain.setString("acc-preload", forKey: AppEnvironment.CredentialKey.accountId)
+        try keychain.setString("http://127.0.0.1:1/.well-known/jmap", forKey: AppEnvironment.CredentialKey.sessionURL)
+        environment.start()
+
+        try await database.writer.write { db in
+            for (id, isCached) in [("cached", true), ("missing", false)] {
+                try EmailRecord(
+                    accountId: "acc-preload",
+                    id: id,
+                    threadId: "t-\(id)",
+                    receivedAt: 1_750_000_000,
+                    subject: "Hello",
+                    bodyFetched: isCached,
+                    htmlBody: isCached ? "<p>Preloaded body</p>" : nil
+                ).upsert(in: db)
+            }
+        }
+
+        let preloader = VisibleThreadPreloader()
+        preloader.update(
+            threadIds: ["t-missing", "t-cached"],
+            environment: environment,
+            isDarkMode: false,
+            isCompactWidth: true
+        )
+        defer { preloader.cancel() }
+
+        let settings = ThreadRenderSettings(environment: environment, isDarkMode: false, isCompactWidth: true)
+        let cachedContent = try await database.reader.read {
+            try ThreadContent.fetch(accountId: "acc-preload", threadId: "t-cached", in: $0)
+        }
+        let state = try #require(ThreadRenderState.initial(threadId: "t-cached", content: cachedContent, settings: settings))
+        let key = AnyHashable(state.cacheKey)
+        for _ in 0..<100 where ThreadDocumentRenderCache.shared.document(for: key) == nil {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(ThreadDocumentRenderCache.shared.document(for: key)?.html.contains("Preloaded body") == true)
+
+        let missingContent = try await database.reader.read {
+            try ThreadContent.fetch(accountId: "acc-preload", threadId: "t-missing", in: $0)
+        }
+        #expect(ThreadRenderState.initial(threadId: "t-missing", content: missingContent, settings: settings) == nil)
     }
 }

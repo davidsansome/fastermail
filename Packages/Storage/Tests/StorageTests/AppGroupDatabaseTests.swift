@@ -539,13 +539,36 @@ struct AppGroupDatabaseTests {
         #expect(email?.parsedReferences == ["msg-0@example.com", "msg-1@example.com"])
     }
 
+    @Test("Migration v4 keeps cached bodies and dates them from the upgrade")
+    func migrationV4KeepsCachedBodies() throws {
+        let queue = try DatabaseQueue()
+        try Migrations.migrator.migrate(queue, upTo: "v3_mailbox_sidebar_visibility")
+        try queue.write { db in
+            for (id, fetched) in [("cached", 1), ("missing", 0)] {
+                try db.execute(
+                    sql: "INSERT INTO emails (accountId, id, threadId, receivedAt, bodyFetched, htmlBody) VALUES ('a', ?, 't', 1, ?, 'x')",
+                    arguments: [id, fetched]
+                )
+            }
+        }
+        try Migrations.migrator.migrate(queue)
+
+        let dates = try queue.read { db in
+            try Row.fetchAll(db, sql: "SELECT bodyFetchedAt, htmlBody FROM emails ORDER BY id")
+        }
+        let cachedAt: Double? = dates[0]["bodyFetchedAt"]
+        let missingAt: Double? = dates[1]["bodyFetchedAt"]
+        #expect(abs((cachedAt ?? 0) - Date().timeIntervalSince1970) < 60)
+        #expect(dates[0]["htmlBody"] == "x")
+        #expect(missingAt == nil)
+    }
+
     @Test("Migration v3 adds sidebarVisibility defaulting to alwaysShow and supports update helper")
     func migrationV3SidebarVisibilityRoundTrip() throws {
         let db = try AppGroupDatabase.openInMemory()
         defer { try? db.close() }
 
-        #expect(try db.schemaVersion() == 3)
-        #expect(Migrations.currentSchemaVersion == 3)
+        #expect(try db.schemaVersion() == Migrations.currentSchemaVersion)
 
         try db.writer.write { db in
             // Raw SQL insert without specifying sidebarVisibility verifies DEFAULT 'alwaysShow'.

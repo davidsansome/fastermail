@@ -10,7 +10,7 @@ import GRDB
 public enum Migrations: Sendable {
     /// Current `PRAGMA user_version` expected by both the main app and the NSE.
     /// Increment this whenever a new migration is registered.
-    public static let currentSchemaVersion: Int = 3
+    public static let currentSchemaVersion: Int = 4
 
     public static var migrator: DatabaseMigrator {
         var migrator = DatabaseMigrator()
@@ -370,6 +370,22 @@ public enum Migrations: Sendable {
                 sql: "ALTER TABLE mailboxes ADD COLUMN sidebarVisibility TEXT NOT NULL DEFAULT 'alwaysShow'"
             )
             try db.execute(sql: "PRAGMA user_version = 3")
+        }
+
+        // Body caching bookkeeping (see `BodyCacheQueries`). Both columns are deliberately absent from
+        // `EmailRecord`: they describe the local cache, not the email.
+        migrator.registerMigration("v4_body_cache_bookkeeping") { db in
+            try db.execute(sql: "ALTER TABLE emails ADD COLUMN bodyTruncatedAtBytes INTEGER")
+            try db.execute(sql: "ALTER TABLE emails ADD COLUMN bodyFetchedAt REAL")
+            try db.execute(
+                sql: "UPDATE emails SET bodyFetchedAt = CAST(strftime('%s', 'now') AS REAL) WHERE bodyFetched = 1"
+            )
+            try db.execute(sql: """
+                CREATE INDEX idx_emails_body_missing
+                ON emails (accountId, receivedAt DESC)
+                WHERE bodyFetched = 0
+            """)
+            try db.execute(sql: "PRAGMA user_version = 4")
         }
 
         return migrator

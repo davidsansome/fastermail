@@ -11,13 +11,13 @@ struct ThreadListCollectionCallbacks {
     let onSwipeAction: (SwipeAction, ThreadRowModel) -> Bool
     let onPullToRefresh: (@escaping @MainActor () -> Void) -> Void
     let onReachBottom: () -> Void
-    let onPrefetchThreads: ([String]) -> Void
-    let onCancelPrefetchThreads: ([String]) -> Void
+    /// The threads on screen, top to bottom, followed by the next few below them.
+    let onVisibleThreadsChanged: ([String]) -> Void
 }
 
 /// Pure UIKit 120Hz `UICollectionView` controller using `UICollectionLayoutListConfiguration`
 /// + `UICollectionViewDiffableDataSource` with sticky Pinned section headers and configurable swipes.
-final class ThreadListCollectionViewController: UIViewController, UICollectionViewDelegate, UICollectionViewDataSourcePrefetching {
+final class ThreadListCollectionViewController: UIViewController, UICollectionViewDelegate {
     private var collectionView: UICollectionView!
     private var dataSource: UICollectionViewDiffableDataSource<ThreadListSection, String>!
     private let refreshControl = UIRefreshControl()
@@ -40,6 +40,7 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
     private var wasLoadingOlderRemote: Bool = false
     private var lastDestinationKey: String = ""
     private var pendingScrollToTop: Bool = false
+    private var isVisibleThreadsReportScheduled = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -50,6 +51,7 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        scheduleVisibleThreadsReport()
         if pendingScrollToTop {
             resetScrollPositionToTop()
         }
@@ -119,8 +121,6 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
         collectionView.translatesAutoresizingMaskIntoConstraints = false
         collectionView.backgroundColor = ThemePalette.UIKit.backgroundPrimary
         collectionView.delegate = self
-        collectionView.prefetchDataSource = self
-        collectionView.isPrefetchingEnabled = true
         collectionView.alwaysBounceVertical = true
         collectionView.keyboardDismissMode = .onDrag
         collectionView.accessibilityIdentifier = "threadList.collectionView"
@@ -295,6 +295,10 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
             && UIView.areAnimationsEnabled
             && previousHadPinned == nextHadPinned
         dataSource.apply(newSnapshot, animatingDifferences: animate)
+        // Also covers rows that stay on screen but gained a message, which don't get `willDisplay`.
+        if destinationChanged || !itemsToReconfigure.isEmpty || newSnapshot.itemIdentifiers != oldSnapshot.itemIdentifiers {
+            scheduleVisibleThreadsReport()
+        }
 
         if destinationChanged {
             pendingScrollToTop = true
@@ -361,6 +365,8 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
         willDisplay cell: UICollectionViewCell,
         forItemAt indexPath: IndexPath
     ) {
+        scheduleVisibleThreadsReport()
+
         let total = pinnedIds.count + regularIds.count
         guard total > 0, hasNotifiedBottomForCurrentCount != total else { return }
 
@@ -374,35 +380,27 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
         }
     }
 
-    // MARK: - Viewport Prefetching (`UICollectionViewDataSourcePrefetching`)
+    // MARK: - Visible Threads
 
-    func collectionView(_ collectionView: UICollectionView, prefetchItemsAt indexPaths: [IndexPath]) {
-        guard dataSource != nil, !indexPaths.isEmpty else { return }
-        let visiblePaths = collectionView.indexPathsForVisibleItems.sorted()
-        let upcomingPaths = indexPaths.sorted()
-        let threadIds = deduplicatedThreadIds(for: visiblePaths + upcomingPaths, limit: 16)
-        guard !threadIds.isEmpty else { return }
-        callbacks?.onPrefetchThreads(threadIds)
-    }
-
-    func collectionView(_ collectionView: UICollectionView, cancelPrefetchingForItemsAt indexPaths: [IndexPath]) {
-        guard dataSource != nil, !indexPaths.isEmpty else { return }
-        let threadIds = deduplicatedThreadIds(for: indexPaths, limit: indexPaths.count)
-        guard !threadIds.isEmpty else { return }
-        callbacks?.onCancelPrefetchThreads(threadIds)
-    }
-
-    private func deduplicatedThreadIds(for indexPaths: [IndexPath], limit: Int) -> [String] {
-        var seen = Set<String>()
-        var result: [String] = []
-        result.reserveCapacity(min(indexPaths.count, limit))
-        for indexPath in indexPaths {
-            guard result.count < limit else { break }
-            if let threadId = dataSource.itemIdentifier(for: indexPath), seen.insert(threadId).inserted {
-                result.append(threadId)
-            }
+    /// Coalesces the many row changes of one layout pass into a single report.
+    private func scheduleVisibleThreadsReport() {
+        guard !isVisibleThreadsReportScheduled else { return }
+        isVisibleThreadsReportScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            isVisibleThreadsReportScheduled = false
+            reportVisibleThreads()
         }
-        return result
+    }
+
+    private func reportVisibleThreads() {
+        guard dataSource != nil else { return }
+        let visibleIds = collectionView.indexPathsForVisibleItems.sorted()
+            .compactMap { dataSource.itemIdentifier(for: $0) }
+        guard let lastVisibleId = visibleIds.last else { return }
+        let allIds = pinnedIds + regularIds
+        let upcomingIds = allIds.firstIndex(of: lastVisibleId).map { allIds[($0 + 1)...].prefix(4) } ?? []
+        callbacks?.onVisibleThreadsChanged(visibleIds + upcomingIds)
     }
 
     // MARK: - Configurable Swipe Actions

@@ -244,6 +244,16 @@ public enum SyncEmailProperties: Sendable {
         EmailProperty.attachments,
     ]
 
+    /// Body-only properties for prefetching emails whose metadata is already stored.
+    public static let bodyOnly: [String] = [
+        EmailProperty.id,
+        EmailProperty.bodyStructure,
+        EmailProperty.bodyValues,
+        EmailProperty.textBody,
+        EmailProperty.htmlBody,
+        EmailProperty.attachments,
+    ]
+
     /// Lightweight properties used by the Notification Service Extension.
     public static let nse: [String] = [
         EmailProperty.id,

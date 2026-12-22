@@ -38,7 +38,7 @@ public struct ThreadDetailView: View {
 
     @State private var webViewController = ThreadWebViewController()
     @State private var renderedDocument: RenderedThreadDocument?
-    @State private var renderedDocumentKey: DocumentBuildKey?
+    @State private var renderedDocumentKey: ThreadRenderState.BuildKey?
     @State private var renderedBodySignatures: [String: BodyContentSignature] = [:]
     @State private var hydratedBodyEmailIds: Set<String> = []
     @State private var inFlightRenderKey: AnyHashable?
@@ -97,11 +97,6 @@ public struct ThreadDetailView: View {
         Dictionary(uniqueKeysWithValues: mailboxes.map { ($0.id, $0) })
     }
 
-    private var threadSubject: String {
-        let raw = emails.first?.subject.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return raw.isEmpty ? "(No Subject)" : raw
-    }
-
     private var isThreadUnread: Bool {
         emails.contains(where: \.isUnread)
     }
@@ -124,32 +119,24 @@ public struct ThreadDetailView: View {
         isThreadInTrash || isThreadInJunk
     }
 
-    /// Label/folder pills displayed under the thread subject.
-    private var displayedThreadLabels: [DisplayMailboxItem] {
-        var appliedIds = Set<String>()
-        for email in emails {
-            appliedIds.formUnion(email.parsedMailboxIds)
-        }
-
-        let allItems = DisplayMailboxItem.buildHierarchy(from: mailboxes)
-        let matching = allItems.filter { item in
-            guard appliedIds.contains(item.mailbox.id) else { return false }
-            let role = item.mailbox.role?.lowercased()
-            // Always show custom labels, plus Inbox / Junk / Trash / Scheduled so location is clear.
-            return role == nil
-                || role == StorageConstants.MailboxRole.inbox
-                || role == StorageConstants.MailboxRole.junk
-                || role == StorageConstants.MailboxRole.trash
-                || role == StorageConstants.MailboxRole.scheduled
-        }
-
-        // Order custom labels before Inbox so semantic labels stand out.
-        return matching.sorted { lhs, rhs in
-            if lhs.isSystemMailbox != rhs.isSystemMailbox {
-                return !lhs.isSystemMailbox
-            }
-            return lhs.mailbox.sortOrder < rhs.mailbox.sortOrder
-        }
+    private var renderState: ThreadRenderState {
+        ThreadRenderState(
+            settings: ThreadRenderSettings(
+                environment: environment,
+                isDarkMode: colorScheme == .dark,
+                isCompactWidth: isFullWidthCompact
+            ),
+            threadId: threadId,
+            emails: emails,
+            mailboxes: mailboxes,
+            expandedIds: expandedEmailIds,
+            quotedOpenIds: quotedOpenEmailIds,
+            recipientsOpenIds: recipientsOpenEmailIds,
+            forceLightModeIds: forceLightModeEmailIds,
+            fetchingBodyIds: fetchingBodyIds,
+            loadRemoteImagesIds: loadRemoteImagesEmailIds,
+            reloadGeneration: webViewReloadGeneration
+        )
     }
 
     private struct BodyContentSignature: Equatable {
@@ -162,20 +149,11 @@ public struct ThreadDetailView: View {
         BodyContentSignature(
             bodyFetched: email.bodyFetched,
             bodyHash: ThreadContentHash.bodyHash(html: email.htmlBody, text: email.textBody),
-            attachmentKey: attachmentKey(for: email)
+            attachmentKey: ThreadRenderState.attachmentKey(
+                for: email,
+                attachmentCache: environment.attachmentCache
+            )
         )
-    }
-
-    private func attachmentKey(for email: EmailRecord) -> String {
-        let raw = email.attachmentsJson
-        guard !raw.isEmpty, raw != "[]" else { return "" }
-        let jsonHash = ThreadContentHash.fnv1a64(raw)
-        let visible = email.visibleAttachments
-        guard !visible.isEmpty else { return "\(jsonHash)" }
-        let cachedFlags = visible
-            .map { "\($0.blobId):\(environment.attachmentCache.contains(blobId: $0.blobId) ? 1 : 0)" }
-            .joined(separator: ",")
-        return "\(jsonHash)|\(cachedFlags)"
     }
 
     private func messageBodyCacheKey(
@@ -205,22 +183,6 @@ public struct ThreadDetailView: View {
         let blockedDomains: [String]
     }
 
-    private struct DocumentBuildKey: Hashable {
-        let threadId: String?
-        let emailIds: [String]
-        let subject: String
-        let labelSignature: String
-        let draftSignature: String
-        let isDarkMode: Bool
-        let isCompactWidth: Bool
-        let trackerBlockingEnabled: Bool
-        let loadRemoteImagesAutomatically: Bool
-        let needsRemoteProxyCSP: Bool
-        let workerBaseURL: String
-        let proxyKeyFingerprint: String
-        let reloadGeneration: Int
-    }
-
     private var activeUnsubscribeEmail: EmailRecord? {
         if let id = activeUnsubscribeEmailId, let match = emails.first(where: { $0.id == id }) {
             return match
@@ -244,25 +206,8 @@ public struct ThreadDetailView: View {
         return merged
     }
 
-    private var documentBuildKey: DocumentBuildKey {
-        let labelSig = displayedThreadLabels.map { "\($0.mailbox.id):\($0.mailbox.name):\($0.mailbox.localColor ?? "")" }.joined(separator: "|")
-        let draftSig = emails.map { "\($0.id):\($0.isDraft ? 1 : 0)" }.joined(separator: ",")
-        let needsRemoteProxy = environment.settings.loadRemoteImagesAutomatically || !loadRemoteImagesEmailIds.isEmpty
-        return DocumentBuildKey(
-            threadId: threadId,
-            emailIds: emails.map(\.id),
-            subject: threadSubject,
-            labelSignature: labelSig,
-            draftSignature: draftSig,
-            isDarkMode: colorScheme == .dark,
-            isCompactWidth: isFullWidthCompact,
-            trackerBlockingEnabled: environment.settings.trackerBlockingEnabled,
-            loadRemoteImagesAutomatically: environment.settings.loadRemoteImagesAutomatically,
-            needsRemoteProxyCSP: needsRemoteProxy,
-            workerBaseURL: environment.settings.workerBaseURLString,
-            proxyKeyFingerprint: ThreadProxyFactory.proxyKeyFingerprint(environment: environment),
-            reloadGeneration: webViewReloadGeneration
-        )
+    private var documentBuildKey: ThreadRenderState.BuildKey {
+        renderState.buildKey
     }
 
     private func evaluateUnsubscribeDecision(for email: EmailRecord) -> UnsubscribeDecision {
@@ -602,151 +547,32 @@ public struct ThreadDetailView: View {
 
     // MARK: - Single-WebView Document Building & In-Place DOM Updates
 
-    private func buildRenderItems() -> [ThreadMessageRenderItem] {
-        let isDark = colorScheme == .dark
-        return emails.map { email in
-            buildRenderItem(for: email, isDarkMode: isDark)
-        }
-    }
-
-    private func buildRenderItem(for email: EmailRecord, isDarkMode: Bool) -> ThreadMessageRenderItem {
-        let priorMessages = priorMessagesByEmailId[email.id] ?? []
-        let senderToken = ThemePalette.labelColor(for: email.senderDisplayName)
-        let avatarBg = isDarkMode ? senderToken.background.dark.hexString : senderToken.background.light.hexString
-        let avatarFg = isDarkMode ? senderToken.foreground.dark.hexString : senderToken.foreground.light.hexString
-
-        let toDisplay = email.parsedTo.isEmpty ? nil : ThreadFormatting.formattedAddressList(email.parsedTo)
-        let ccDisplay = email.parsedCc.isEmpty ? nil : ThreadFormatting.formattedAddressList(email.parsedCc)
-        let summary = ThreadFormatting.recipientSummary(
-            to: email.parsedTo,
-            cc: email.parsedCc,
-            myEmail: environment.accountEmail
-        )
-        let recipientSummary = !summary.isEmpty ? summary : email.primarySender.email
-
-        let attachments = email.visibleAttachments.map { att in
-            ThreadAttachmentItem(
-                blobId: att.blobId,
-                filename: att.name ?? "Attachment",
-                byteCount: att.size,
-                mimeType: att.type,
-                isDownloaded: environment.attachmentCache.contains(blobId: att.blobId)
-            )
-        }
-
-        return ThreadMessageRenderItem(
-            emailId: email.id,
-            senderName: email.senderDisplayName,
-            senderEmail: email.primarySender.email,
-            senderInitials: email.senderInitials,
-            avatarBackgroundHex: avatarBg,
-            avatarTextHex: avatarFg,
-            recipientSummary: recipientSummary,
-            toDisplay: toDisplay,
-            ccDisplay: ccDisplay,
-            fullDateDisplay: ThreadFormatting.fullTimestamp(for: email.receivedAt),
-            compactTimestamp: ThreadFormatting.compactTimestamp(for: email.receivedAt),
-            collapsedSnippet: email.collapsedSnippet,
-            isUnread: email.isUnread,
-            isPinned: email.isPinned,
-            isExpanded: expandedEmailIds.contains(email.id),
-            canCollapse: emails.count > 1,
-            isLoadingBody: fetchingBodyIds.contains(email.id) && !email.bodyFetched,
-            bodyFetched: email.bodyFetched,
-            forceLightMode: forceLightModeEmailIds.contains(email.id),
-            showQuotedText: quotedOpenEmailIds.contains(email.id),
-            loadRemoteImages: environment.settings.loadRemoteImagesAutomatically || loadRemoteImagesEmailIds.contains(email.id),
-            htmlBody: email.htmlBody,
-            textBody: email.textBody,
-            preview: email.preview,
-            subject: email.subject,
-            hasReplyHeader: !priorMessages.isEmpty,
-            attachments: attachments,
-            isRecipientsOpen: recipientsOpenEmailIds.contains(email.id),
-            isDraft: email.isDraft
-        )
-    }
-
     private func makeDocumentRenderInput() -> (
         input: ThreadDocumentRenderInput,
         signatures: [String: BodyContentSignature],
-        buildKey: DocumentBuildKey
+        buildKey: ThreadRenderState.BuildKey
     )? {
         guard threadId != nil, !emails.isEmpty else { return nil }
-        let isDark = colorScheme == .dark
-        let badges: [ThreadHTMLBadge] = displayedThreadLabels.map { item in
-            let token = item.pillColor
-            return ThreadHTMLBadge(
-                name: item.mailbox.name,
-                backgroundHex: isDark ? token.background.dark.hexString : token.background.light.hexString,
-                textHex: isDark ? token.foreground.dark.hexString : token.foreground.light.hexString
-            )
-        }
-        let items = buildRenderItems()
-        let rewriter = ThreadProxyFactory.makeRewriter(environment: environment)
-        let input = ThreadDocumentRenderInput(
-            subject: threadSubject,
-            labels: badges,
-            isDarkMode: isDark,
-            isCompactWidth: isFullWidthCompact,
-            trackerBlockingEnabled: environment.settings.trackerBlockingEnabled,
-            imageProxyRewriter: rewriter,
-            messages: items
+        let state = renderState
+        let input = state.renderInput(
+            imageProxyRewriter: ThreadProxyFactory.makeRewriter(environment: environment)
         )
         let signatures = Dictionary(
             uniqueKeysWithValues: emails.map { email in
                 (email.id, bodySignature(for: email))
             }
         )
-        return (input, signatures, documentBuildKey)
-    }
-
-    private struct RenderCacheKey: Hashable {
-        let build: DocumentBuildKey
-        let expanded: [String]
-        let quotedOpen: [String]
-        let recipientsOpen: [String]
-        let forceLight: [String]
-        let loadingBodies: [String]
-        let loadRemoteImages: [String]
-        let accountId: String?
-        let accountEmail: String?
-        let emailStates: [String]
+        return (input, signatures, state.buildKey)
     }
 
     private func currentRenderCacheKey() -> AnyHashable {
         let keyStart = ThreadPerfLogger.nowNs()
-        var attachmentCount = 0
-        var attachmentCheckNs: UInt64 = 0
-        let states = emails.map { email -> String in
-            let attStart = ThreadPerfLogger.nowNs()
-            let attKey = attachmentKey(for: email)
-            if !attKey.isEmpty { attachmentCount += 1 }
-            attachmentCheckNs += ThreadPerfLogger.nowNs() - attStart
-            let bodyHash = ThreadContentHash.bodyHash(html: email.htmlBody, text: email.textBody)
-            return "\(email.id):\(email.isUnread):\(email.isPinned):\(email.isDraft):\(email.bodyFetched):\(bodyHash):\(attKey)"
-        }
-        let key = AnyHashable(
-            RenderCacheKey(
-                build: documentBuildKey,
-                expanded: expandedEmailIds.sorted(),
-                quotedOpen: quotedOpenEmailIds.sorted(),
-                recipientsOpen: recipientsOpenEmailIds.sorted(),
-                forceLight: forceLightModeEmailIds.sorted(),
-                loadingBodies: fetchingBodyIds.sorted(),
-                loadRemoteImages: loadRemoteImagesEmailIds.sorted(),
-                accountId: environment.accountId,
-                accountEmail: environment.accountEmail,
-                emailStates: states
-            )
-        )
-        let keyMs = ThreadPerfLogger.elapsedMs(since: keyStart)
-        let attMs = Double(attachmentCheckNs) / 1_000_000.0
+        let key = AnyHashable(renderState.cacheKey)
         ThreadPerfLogger.log(
             threadId: threadId,
             stage: "cache_key_build",
-            durationMs: keyMs,
-            details: String(format: "emails=%d attachments=%d attCheckMs=%.2f", emails.count, attachmentCount, attMs)
+            durationMs: ThreadPerfLogger.elapsedMs(since: keyStart),
+            details: "emails=\(emails.count)"
         )
         return key
     }
@@ -1084,7 +910,7 @@ public struct ThreadDetailView: View {
         setExpandedOnComplete: Bool? = nil
     ) {
         let isDark = colorScheme == .dark
-        let item = buildRenderItem(for: email, isDarkMode: isDark)
+        let item = renderState.renderItem(for: email)
         let priors = priorMessagesByEmailId[email.id] ?? []
         let trackerBlocking = environment.settings.trackerBlockingEnabled
         let rewriter = ThreadProxyFactory.makeRewriter(environment: environment)
@@ -1203,7 +1029,7 @@ public struct ThreadDetailView: View {
                       email.bodyFetched else { continue }
 
                 let isDark = self.colorScheme == .dark
-                let item = self.buildRenderItem(for: email, isDarkMode: isDark)
+                let item = self.renderState.renderItem(for: email)
                 let priors = self.priorMessagesByEmailId[emailId] ?? []
                 let trackerBlocking = self.environment.settings.trackerBlockingEnabled
                 let rewriter = ThreadProxyFactory.makeRewriter(environment: self.environment)
@@ -1994,55 +1820,35 @@ public struct ThreadDetailView: View {
 
         // Immediate synchronous local SQLite read so the thread appears on frame 0 with zero flicker.
         let dbSyncStart = ThreadPerfLogger.nowNs()
-        if let initial = try? environment.database.reader.read({ db -> ([EmailRecord], [MailboxRecord]) in
-            let fetchedEmails = try EmailRecord.fetchAll(
-                db,
-                sql: "SELECT * FROM emails WHERE accountId = ? AND threadId = ? ORDER BY receivedAt ASC",
-                arguments: [accountId, threadId]
-            )
-            let fetchedMailboxes = try MailboxRecord.fetchAll(
-                db,
-                sql: "SELECT * FROM mailboxes WHERE accountId = ? ORDER BY sortOrder ASC, name ASC",
-                arguments: [accountId]
-            )
-            return (fetchedEmails, fetchedMailboxes)
+        if let initial = try? environment.database.reader.read({ db in
+            try ThreadContent.fetch(accountId: accountId, threadId: threadId, in: db)
         }) {
             let dbSyncMs = ThreadPerfLogger.elapsedMs(since: dbSyncStart)
             ThreadPerfLogger.log(
                 threadId: threadId,
                 stage: "db_sync_read",
                 durationMs: dbSyncMs,
-                details: "source=\(source) emails=\(initial.0.count) mailboxes=\(initial.1.count)"
+                details: "source=\(source) emails=\(initial.emails.count) mailboxes=\(initial.mailboxes.count)"
             )
-            applyLoadedSnapshot(emails: initial.0, mailboxes: initial.1, threadId: threadId, source: "sync_\(source)")
+            applyLoadedSnapshot(emails: initial.emails, mailboxes: initial.mailboxes, threadId: threadId, source: "sync_\(source)")
         }
 
-        let observation = ValueObservation.tracking { db -> ([EmailRecord], [MailboxRecord]) in
-            let fetchedEmails = try EmailRecord.fetchAll(
-                db,
-                sql: "SELECT * FROM emails WHERE accountId = ? AND threadId = ? ORDER BY receivedAt ASC",
-                arguments: [accountId, threadId]
-            )
-            let fetchedMailboxes = try MailboxRecord.fetchAll(
-                db,
-                sql: "SELECT * FROM mailboxes WHERE accountId = ? ORDER BY sortOrder ASC, name ASC",
-                arguments: [accountId]
-            )
-            return (fetchedEmails, fetchedMailboxes)
+        let observation = ValueObservation.tracking { db in
+            try ThreadContent.fetch(accountId: accountId, threadId: threadId, in: db)
         }
 
         observationCancellable = observation.start(
             in: environment.database.reader,
             scheduling: .async(onQueue: .main),
             onError: { _ in },
-            onChange: { [threadId] loadedEmails, loadedMailboxes in
+            onChange: { [threadId] content in
                 Task { @MainActor in
                     ThreadPerfLogger.log(
                         threadId: threadId,
                         stage: "db_observation_change",
-                        details: "emails=\(loadedEmails.count) mailboxes=\(loadedMailboxes.count)"
+                        details: "emails=\(content.emails.count) mailboxes=\(content.mailboxes.count)"
                     )
-                    applyLoadedSnapshot(emails: loadedEmails, mailboxes: loadedMailboxes, threadId: threadId, source: "grdb_obs")
+                    applyLoadedSnapshot(emails: content.emails, mailboxes: content.mailboxes, threadId: threadId, source: "grdb_obs")
                 }
             }
         )

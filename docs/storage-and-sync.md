@@ -9,11 +9,11 @@ Fastermail's core performance invariant is that **the UI reads exclusively from 
 - **Location:** App Group container `group.com.davidsansome.fastermail` → `fastermail.sqlite` (configured in `AppGroupDatabase.swift` + `StorageConstants.swift`).
 - **Concurrency Mode:** GRDB `DatabasePool` with SQLite **WAL mode** (`journal_mode = WAL`) so the main app and Notification Service Extension (NSE) can read concurrently and write safely without blocking UI reads.
 - **Multi-Account Scoping:** Every table is strictly partitioned by `accountId` in its primary/unique keys so multiple accounts never collide and sign-out cleanup is exact.
-- **Schema Versioning (`Migrations.currentSchemaVersion = 2`):**
-  - Both v1 (`v1_initial`) and v2 (`v2_schema_updates`) explicitly set `PRAGMA user_version`.
+- **Schema Versioning (`Migrations.currentSchemaVersion = 4`):**
+  - Every migration explicitly sets `PRAGMA user_version`.
   - **Why:** The NSE opens the shared database **without** running migrations (preventing migration lock contention and `0xdead10cc` watchdog crashes). Before writing, the NSE checks `PRAGMA user_version == Migrations.currentSchemaVersion`; on mismatch it skips DB writes and falls back to its DB-free notification fetch path.
 
-### Schema Tables (v2 — 14 Tables)
+### Schema Tables (v4 — 14 Tables)
 
 | # | Table | Purpose & Key Invariants |
 | --- | --- | --- |
@@ -54,7 +54,14 @@ Why maintain `thread_mailbox_summaries` instead of running `GROUP BY threadId` q
 ### Bootstrap & Delta Sync (`DeltaSyncCoordinator.swift`)
 1. **Bootstrap:** Fetches `Mailbox/get`, `Identity/get`, optional `ContactCard/get`, and the initial Inbox / rolling-window `Email/query` + `Thread/get` + `Email/get` (chunked strictly within server `maxObjectsInGet`).
 2. **Steady-State Delta Sync:** Uses `Mailbox/changes`, `Thread/changes`, `Email/changes`, and `EmailSubmission/changes` with stored `sync_states`. If the server returns `cannotCalculateChanges`, automatically falls back to a safe state reset & windowed resync.
-3. **Eager vs. On-Demand Body Hydration:** Recent threads in the rolling window have bodies eagerly hydrated in background batches; opening any thread whose bodies aren't yet cached triggers `fetchEmailBody(emailId:)` prioritizing expanded messages first.
+3. **Eager vs. On-Demand Body Hydration:** Bodies are downloaded ahead of time, most urgent first (`SyncEngine.swift`, `BodyCacheQueries.swift`):
+   - **Visible rows** (`prefetchBodiesForThreads`): requested as soon as they appear, whether from scrolling or switching label. This cancels lower-priority downloads that don't include a visible email. Runs in every network and power mode.
+   - **Backfill** (`backfillBodies`): after each sync and in background tasks, downloads every missing body in the rolling window in batches of 20. Inbox goes first, then everything else, newest first; Trash and Spam are skipped. It pauses while a more urgent download runs. Cellular is limited to the last 14 days of Inbox; Low Power and Low Data Mode stop it.
+   - **Size limit:** body text is capped at 512 KB (128 KB on cellular). `emails.size` is not used, because it includes attachments. Emails over the cap are remembered in `bodyTruncatedAtBytes` and downloaded only when opened.
+   - **Eviction** (`evictOldBodies`): background maintenance drops bodies of emails that have left the rolling window and were downloaded over 30 days ago, except pinned emails and drafts. Their text stays searchable.
+   - **Pre-rendering** (`VisibleThreadPreloader`): visible threads with all bodies cached are rendered off the main thread into `ThreadDocumentRenderCache`.
+
+   Opening any thread whose bodies aren't yet cached triggers `fetchEmailBody(emailId:)` prioritizing expanded messages first.
 4. **Realtime SSE:** `JMAPEventSource` listens for Fastmail `StateChange` events while foregrounded and triggers debounced delta syncs.
 
 ### Offline Mutation Outbox & Crash-Safe Send (`MutationOutbox.swift`, `ComposeSubmissionManager.swift`, `DraftSyncManager.swift`)

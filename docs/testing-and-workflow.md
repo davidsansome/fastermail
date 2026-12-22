@@ -117,17 +117,20 @@ DEVICE_ID="<IPHONE_UDID>" # discover via: xcrun devicectl list devices
 xcodebuild build \
   -project Fastermail.xcodeproj \
   -scheme Fastermail \
+  -configuration Release \
   -destination "platform=iOS,id=$DEVICE_ID" \
   -allowProvisioningUpdates
 
 xcrun devicectl device install app \
   --device "$DEVICE_ID" \
-  "<DERIVED_DATA>/Build/Products/Debug-iphoneos/Fastermail.app"
+  "<DERIVED_DATA>/Build/Products/Release-iphoneos/Fastermail.app"
 
 xcrun devicectl device process launch \
   --device "$DEVICE_ID" \
   com.davidsansome.fastermail
 ```
+
+Install **Release** for everyday use: Debug builds are unoptimised, so opening an email takes noticeably longer. To profile with the `[ThreadPerf]` logs, which Release omits, build with `-configuration Debug` and install from `Debug-iphoneos` instead.
 
 ---
 

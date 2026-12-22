@@ -29,7 +29,7 @@
 ### Install on Your iPhone or iPad
 
 1. Open `Fastermail.xcodeproj` in Xcode, select your Apple Developer Team under Signing & Capabilities, and connect your device.
-2. Build and run the **Fastermail** scheme onto your device.
+2. Build and run the **Fastermail** scheme onto your device. For full speed, first set **Product → Scheme → Edit Scheme → Run → Build Configuration** to **Release**.
 3. Paste your Fastmail API token on the sign-in screen to connect directly to Fastmail.
 
 ### Try It in the iOS Simulator (Offline Demo Server)

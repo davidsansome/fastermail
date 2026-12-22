@@ -158,10 +158,11 @@ extension EmailRecord {
 
 /// Small in-memory LRU of fully rendered thread documents so reopening a thread (including large
 /// label/Sent threads over the synchronous Frame-0 size cap) skips the sanitize/render pass and
-/// paints immediately. Keys must capture every input that affects the rendered HTML.
+/// paints immediately. `VisibleThreadPreloader` also fills it with the threads on screen in the list, so
+/// the capacity must comfortably exceed one screen of rows. Keys must capture every input that affects the rendered HTML.
 @MainActor
 final class ThreadDocumentRenderCache {
-    static let shared = ThreadDocumentRenderCache(capacity: 20)
+    static let shared = ThreadDocumentRenderCache(capacity: 40)
 
     private let capacity: Int
     private var order: [AnyHashable] = []

@@ -94,9 +94,18 @@ public actor SyncEngine {
     private let ftsIndexer = FTS5Indexer()
     private let dkimValidator = DKIMUnsubscribeValidator()
     private let networkMonitor = NetworkPathStateMonitor()
-    private struct InFlightBodyFetch: Hashable, Sendable {
+
+    /// Why a body is being downloaded, lowest priority first.
+    private enum BodyFetchPriority: Int, Comparable, Sendable {
+        case backfill, viewport, foreground
+
+        static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
+    }
+
+    private struct InFlightBodyFetch: Sendable {
         let token: UUID
         let isUncapped: Bool
+        let priority: BodyFetchPriority
         let task: Task<Set<String>, Error>
     }
 
@@ -113,8 +122,11 @@ public actor SyncEngine {
     private var statusContinuations: [UUID: AsyncStream<SyncStatus>.Continuation] = [:]
     private var inFlightBodyFetches: [String: InFlightBodyFetch] = [:]
     private var inFlightAttachmentDownloads: [String: InFlightAttachmentDownload] = [:]
-    private var activeInboxPrefetch: (token: UUID, task: Task<Void, Never>)?
-    private var scheduledInboxPrefetchTask: Task<Void, Never>?
+    private var activeBodyBackfill: (token: UUID, task: Task<Void, Never>)?
+    private var scheduledBodyBackfillTask: Task<Void, Never>?
+    /// Number of viewport and foreground body fetches running; backfill waits until it drops to zero.
+    private var higherPriorityBodyFetchCount = 0
+    private var isBodyBackfillPaused = false
     private var prefetchEnvironmentOverride: PrefetchEnvironmentSnapshot?
 
     public init(
@@ -173,8 +185,8 @@ public actor SyncEngine {
 
     deinit {
         sseTask?.cancel()
-        scheduledInboxPrefetchTask?.cancel()
-        activeInboxPrefetch?.task.cancel()
+        scheduledBodyBackfillTask?.cancel()
+        activeBodyBackfill?.task.cancel()
         for continuation in statusContinuations.values {
             continuation.finish()
         }
@@ -256,7 +268,7 @@ public actor SyncEngine {
                     activeBootstrapToken = nil
                 }
                 updateStatus(sseTask != nil ? .listening : .idle)
-                scheduleBackgroundInboxPrefetch()
+                scheduleBodyBackfill()
                 return result
             } catch {
                 if activeBootstrapToken == bootstrapToken {
@@ -343,9 +355,8 @@ public actor SyncEngine {
 
             activeSyncToken = nil
             updateStatus(sseTask != nil ? .listening : .idle)
-            if combinedResult.emailsCreatedOrUpdated > 0 {
-                scheduleBackgroundInboxPrefetch()
-            }
+            // Even when nothing changed, an earlier backfill may have been interrupted.
+            scheduleBodyBackfill()
             return combinedResult
         } catch {
             activeSyncToken = nil
@@ -368,7 +379,7 @@ public actor SyncEngine {
         types: [String] = ["Mailbox", "Thread", "Email", "EmailSubmission", "Identity"],
         pingInterval: Int = 60
     ) async throws {
-        stopListening()
+        stopEventStream()
         let eventSource = try await client.eventSource(
             types: types,
             closeAfter: .no,
@@ -389,14 +400,15 @@ public actor SyncEngine {
         }
     }
 
-    /// Stops the live SSE listener and any background Inbox prefetch tasks cleanly.
+    /// Stops the live SSE listener and any background body downloads cleanly.
     public func stopListening() {
+        stopBodyBackfill()
+        stopEventStream()
+    }
+
+    private func stopEventStream() {
         sseTask?.cancel()
         sseTask = nil
-        scheduledInboxPrefetchTask?.cancel()
-        scheduledInboxPrefetchTask = nil
-        activeInboxPrefetch?.task.cancel()
-        activeInboxPrefetch = nil
         if status == .listening {
             updateStatus(.idle)
         }
@@ -446,7 +458,11 @@ public actor SyncEngine {
     /// if the server reports `notFound`.
     @discardableResult
     public func fetchEmailBody(emailId: String) async throws -> EmailRecord {
-        let notFoundIds = try await fetchEmailBodiesInternal(emailIds: [emailId], maxBodyValueBytes: nil)
+        let notFoundIds = try await fetchEmailBodiesInternal(
+            emailIds: [emailId],
+            maxBodyValueBytes: nil,
+            priority: .foreground
+        )
         if notFoundIds.contains(emailId) {
             throw SyncEngineError.emailNotFound(emailId)
         }
@@ -465,18 +481,24 @@ public actor SyncEngine {
     /// Pass `maxBodyValueBytes: nil` (the default) for foreground loads so large emails are fetched
     /// completely. Background prefetches pass an explicit cap (e.g. `512_000` / `128_000`) — any
     /// email whose returned `bodyValues` report `isTruncated == true` is NOT marked `bodyFetched = true`
-    /// so opening it later always fetches the complete uncapped body.
+    /// so opening it later always fetches the complete uncapped body. Its size is remembered so
+    /// prefetches with the same cap skip it.
     public func fetchEmailBodies(
         emailIds: [String],
         maxBodyValueBytes: Int? = nil
     ) async throws {
-        _ = try await fetchEmailBodiesInternal(emailIds: emailIds, maxBodyValueBytes: maxBodyValueBytes)
+        _ = try await fetchEmailBodiesInternal(
+            emailIds: emailIds,
+            maxBodyValueBytes: maxBodyValueBytes,
+            priority: maxBodyValueBytes == nil ? .foreground : .viewport
+        )
     }
 
     @discardableResult
     private func fetchEmailBodiesInternal(
         emailIds: [String],
-        maxBodyValueBytes: Int?
+        maxBodyValueBytes: Int?,
+        priority: BodyFetchPriority
     ) async throws -> Set<String> {
         let tStart = SyncPerfLogger.now()
         // Deduplicate preserving order and dropping empty IDs.
@@ -515,6 +537,19 @@ public actor SyncEngine {
                 "[ThreadPerf] SyncEngine.fetchEmailBodies requested=\(immutableIds.count) uncached=0 cacheCheckMs=\(SyncPerfLogger.formatMs(cacheCheckMs)) totalMs=\(SyncPerfLogger.formatMs(SyncPerfLogger.elapsedMs(since: tStart)))"
             )
             return []
+        }
+
+        if priority > .backfill {
+            cancelLowerPriorityBodyFetches(than: priority, wanted: Set(uncachedIds))
+            higherPriorityBodyFetchCount += 1
+        }
+        defer {
+            if priority > .backfill {
+                higherPriorityBodyFetchCount -= 1
+                if higherPriorityBodyFetchCount == 0, isBodyBackfillPaused {
+                    scheduleBodyBackfill()
+                }
+            }
         }
 
         // Read `maxObjectsInGet` BEFORE inspecting/mutating `inFlightBodyFetches` so there is
@@ -566,7 +601,7 @@ public actor SyncEngine {
                         let response = try await client.getEmails(
                             accountId: accountId,
                             ids: chunk,
-                            properties: SyncEmailProperties.fullBody,
+                            properties: isUncappedRequest ? SyncEmailProperties.fullBody : SyncEmailProperties.bodyOnly,
                             fetchTextBodyValues: true,
                             fetchHTMLBodyValues: true,
                             maxBodyValueBytes: maxBodyValueBytes
@@ -627,6 +662,19 @@ public actor SyncEngine {
                             let writeBreakdown = try await database.writer.write { db -> (upsertMs: Double, rebaseMs: Double, projectorMs: Double) in
                                 var affectedThreads = Set<String>()
                                 let tUpsert = SyncPerfLogger.now()
+                                if let maxBodyValueBytes {
+                                    // Prefetch: metadata is already stored, so save just the bodies.
+                                    for record in immutableComplete {
+                                        try BodyCacheQueries.storeBody(of: record, in: db)
+                                    }
+                                    try BodyCacheQueries.markTruncated(
+                                        accountId: accountId,
+                                        ids: immutableTruncated.map(\.id),
+                                        maxBodyBytes: maxBodyValueBytes,
+                                        in: db
+                                    )
+                                    return (SyncPerfLogger.elapsedMs(since: tUpsert), 0, 0)
+                                }
                                 for record in immutableComplete {
                                     try record.upsert(
                                         in: db,
@@ -677,7 +725,12 @@ public actor SyncEngine {
                     }
                 }
 
-                let entry = InFlightBodyFetch(token: fetchToken, isUncapped: isUncappedRequest, task: chunkTask)
+                let entry = InFlightBodyFetch(
+                    token: fetchToken,
+                    isUncapped: isUncappedRequest,
+                    priority: priority,
+                    task: chunkTask
+                )
                 for id in chunk {
                     inFlightBodyFetches[id] = entry
                 }
@@ -715,143 +768,195 @@ public actor SyncEngine {
         }
     }
 
-    /// Prefetches bodies for uncached emails belonging to `threadIds` (e.g. from list viewport prefetching),
-    /// skipping emails larger than `maxEmailSizeBytes` (capped to 128 KB on cellular) and respecting
-    /// Low Power / Low Data Mode.
-    public func prefetchBodiesForThreads(
-        threadIds: [String],
-        maxEmailSizeBytes: Int = 512_000
-    ) async {
-        guard !Task.isCancelled else { return }
-        let env = currentPrefetchEnvironment()
-        guard !env.shouldSkipPrefetch else { return }
+    /// Cancels prefetch requests that would compete with a more urgent fetch for `wanted` emails.
+    ///
+    /// Backfill always pauses. A new viewport fetch also supersedes earlier viewport requests, since their
+    /// rows have scrolled away. Requests already carrying a wanted email are left to finish.
+    private func cancelLowerPriorityBodyFetches(than priority: BodyFetchPriority, wanted: Set<String>) {
+        pauseBodyBackfill()
 
-        let effectiveMaxBytes = env.isExpensive ? min(maxEmailSizeBytes, 128_000) : maxEmailSizeBytes
-
-        var seen = Set<String>()
-        var uniqueThreads: [String] = []
-        uniqueThreads.reserveCapacity(threadIds.count)
-        for tid in threadIds where !tid.isEmpty {
-            if seen.insert(tid).inserted {
-                uniqueThreads.append(tid)
-            }
+        let neededTokens = Set(wanted.compactMap { inFlightBodyFetches[$0]?.token })
+        let superseded = inFlightBodyFetches.filter { _, fetch in
+            !neededTokens.contains(fetch.token)
+                && (fetch.priority == .backfill || (fetch.priority == .viewport && priority == .viewport))
         }
-        guard !uniqueThreads.isEmpty else { return }
-        let immutableThreads = uniqueThreads
-
-        let candidateIds: [String] = (try? await database.reader.read { db in
-            let placeholders = Array(repeating: "?", count: immutableThreads.count).joined(separator: ",")
-            var arguments: [DatabaseValueConvertible] = [accountId, effectiveMaxBytes]
-            arguments.append(contentsOf: immutableThreads)
-            return try String.fetchAll(
-                db,
-                sql: """
-                    SELECT id FROM emails
-                    WHERE accountId = ?
-                      AND bodyFetched = 0
-                      AND (size = 0 OR size <= ?)
-                      AND threadId IN (\(placeholders))
-                    ORDER BY receivedAt DESC
-                """,
-                arguments: StatementArguments(arguments)
-            )
-        }) ?? []
-
-        guard !candidateIds.isEmpty, !Task.isCancelled else { return }
-        try? await fetchEmailBodies(emailIds: candidateIds, maxBodyValueBytes: effectiveMaxBytes)
+        cancelBodyFetches(superseded)
     }
 
-    /// Single-flight background prefetch of the newest `limit` uncached Inbox email bodies.
-    /// Respects Low Power Mode, Low Data Mode, and cellular caps (10 emails / 128 KB max on cellular),
-    /// batching in chunks of 20 at `.utility` priority.
-    public func prefetchInboxBodies(
-        limit: Int = 40,
-        maxEmailSizeBytes: Int = 512_000
-    ) async {
-        guard limit > 0 else { return }
-        let env = currentPrefetchEnvironment()
-        guard !env.shouldSkipPrefetch else { return }
+    /// Cancels `fetches` and forgets them at once, so later requests don't join a cancelled download.
+    private func cancelBodyFetches(_ fetches: [String: InFlightBodyFetch]) {
+        for (id, fetch) in fetches {
+            fetch.task.cancel()
+            inFlightBodyFetches.removeValue(forKey: id)
+        }
+    }
 
-        let effectiveLimit = env.isExpensive ? min(limit, 10) : limit
-        let effectiveMaxBytes = env.isExpensive ? min(maxEmailSizeBytes, 128_000) : maxEmailSizeBytes
+    private var prefetchMaxBodyBytes: Int {
+        currentPrefetchEnvironment().isExpensive ? 128_000 : 512_000
+    }
 
-        if let existing = activeInboxPrefetch {
-            await existing.task.value
+    /// Downloads missing bodies for `threadIds` (rows on screen in the thread list) immediately, cancelling
+    /// lower-priority downloads. Runs even in Low Power / Low Data Mode, since these are the emails the user is
+    /// most likely to open. Body text is capped at 512 KB, or 128 KB on cellular.
+    ///
+    /// - Returns: The threads whose bodies are now all cached. Others should be requested again.
+    @discardableResult
+    public func prefetchBodiesForThreads(threadIds: [String]) async -> Set<String> {
+        guard !threadIds.isEmpty, !Task.isCancelled else { return [] }
+        let maxBodyBytes = prefetchMaxBodyBytes
+
+        let missingIds = (try? await database.reader.read { db in
+            try BodyCacheQueries.missingBodies(
+                accountId: accountId,
+                threadIds: threadIds,
+                maxBodyBytes: maxBodyBytes,
+                in: db
+            )
+        }) ?? []
+        guard !Task.isCancelled else { return [] }
+
+        if !missingIds.isEmpty {
+            _ = try? await fetchEmailBodiesInternal(
+                emailIds: missingIds,
+                maxBodyValueBytes: maxBodyBytes,
+                priority: .viewport
+            )
+        }
+        return (try? await database.reader.read { db in
+            try BodyCacheQueries.fullyCachedThreads(accountId: accountId, among: threadIds, in: db)
+        }) ?? []
+    }
+
+    // MARK: - Body Backfill
+
+    /// Downloads every missing body in the rolling window: Inbox newest first, then everything else newest
+    /// first, skipping Trash and Spam. Cellular is limited to recent Inbox mail, and Low Power / Low Data Mode
+    /// stops it. Progress is saved after each batch of 20, so an interrupted run continues where it left off.
+    ///
+    /// Concurrent callers share one run. Returns early if a more urgent fetch pauses it; it then resumes by itself.
+    /// - Parameter maxDuration: Stops starting new batches after this long.
+    public func backfillBodies(maxDuration: Duration? = nil) async {
+        guard higherPriorityBodyFetchCount == 0 else {
+            isBodyBackfillPaused = true
             return
         }
+        isBodyBackfillPaused = false
 
-        let token = UUID()
-        let task = Task(priority: .utility) { [weak self] in
-            guard let self else { return }
-            await self.performInboxBodyPrefetch(limit: effectiveLimit, maxEmailSizeBytes: effectiveMaxBytes)
-        }
-        activeInboxPrefetch = (token: token, task: task)
-        defer {
-            if activeInboxPrefetch?.token == token {
-                activeInboxPrefetch = nil
+        let task: Task<Void, Never>
+        if let existing = activeBodyBackfill {
+            task = existing.task
+        } else {
+            let token = UUID()
+            let deadline = maxDuration.map { ContinuousClock.now + $0 }
+            task = Task(priority: .utility) { [weak self] in
+                await self?.runBodyBackfill(token: token, deadline: deadline)
             }
+            activeBodyBackfill = (token: token, task: task)
         }
-        await task.value
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            Task { await self.stopBodyBackfill() }
+        }
     }
 
-    private func scheduleBackgroundInboxPrefetch() {
-        guard !currentPrefetchEnvironment().shouldSkipPrefetch else { return }
-        scheduledInboxPrefetchTask?.cancel()
-        scheduledInboxPrefetchTask = Task(priority: .utility) { [weak self] in
+    private func scheduleBodyBackfill() {
+        scheduledBodyBackfillTask?.cancel()
+        scheduledBodyBackfillTask = Task(priority: .utility) { [weak self] in
             try? await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled, let self else { return }
-            await self.prefetchInboxBodies()
+            guard !Task.isCancelled else { return }
+            await self?.backfillBodies()
         }
     }
 
-    private func performInboxBodyPrefetch(
-        limit: Int,
-        maxEmailSizeBytes: Int
-    ) async {
-        guard !Task.isCancelled else { return }
-        guard !currentPrefetchEnvironment().shouldSkipPrefetch else { return }
+    private func pauseBodyBackfill() {
+        guard activeBodyBackfill != nil else { return }
+        activeBodyBackfill?.task.cancel()
+        activeBodyBackfill = nil
+        isBodyBackfillPaused = true
+    }
 
-        let inboxEmailIds: [String] = (try? await database.reader.read { db in
-            guard let inboxId = try String.fetchOne(
-                db,
-                sql: """
-                    SELECT id FROM mailboxes
-                    WHERE accountId = ? AND LOWER(role) = ?
-                    LIMIT 1
-                """,
-                arguments: [accountId, StorageConstants.MailboxRole.inbox]
-            ) else {
-                return []
+    private func stopBodyBackfill() {
+        scheduledBodyBackfillTask?.cancel()
+        scheduledBodyBackfillTask = nil
+        activeBodyBackfill?.task.cancel()
+        activeBodyBackfill = nil
+        isBodyBackfillPaused = false
+        cancelBodyFetches(inFlightBodyFetches.filter { $0.value.priority == .backfill })
+    }
+
+    /// What may be backfilled right now, or `nil` for nothing.
+    private func currentBackfillScope() -> BodyCacheQueries.BackfillScope? {
+        let environment = currentPrefetchEnvironment()
+        guard !environment.shouldSkipPrefetch else { return nil }
+        let window = environment.isExpensive
+            ? min(configuration.rollingWindowSeconds, Self.cellularBackfillWindowSeconds)
+            : configuration.rollingWindowSeconds
+        return BodyCacheQueries.BackfillScope(
+            receivedAfter: configuration.now().addingTimeInterval(-window).timeIntervalSince1970,
+            inboxOnly: environment.isExpensive,
+            maxBodyBytes: prefetchMaxBodyBytes
+        )
+    }
+
+    private static let cellularBackfillWindowSeconds: TimeInterval = 14 * 24 * 60 * 60
+
+    private func runBodyBackfill(token: UUID, deadline: ContinuousClock.Instant?) async {
+        defer {
+            if activeBodyBackfill?.token == token {
+                activeBodyBackfill = nil
             }
-            return try String.fetchAll(
-                db,
-                sql: """
-                    SELECT e.id
-                    FROM emails e
-                    INNER JOIN email_mailboxes em
-                        ON em.accountId = e.accountId AND em.emailId = e.id
-                    WHERE e.accountId = ?
-                      AND em.mailboxId = ?
-                      AND e.bodyFetched = 0
-                      AND (e.size = 0 OR e.size <= ?)
-                    ORDER BY e.receivedAt DESC
-                    LIMIT ?
-                """,
-                arguments: [accountId, inboxId, maxEmailSizeBytes, limit]
+        }
+        // Emails that didn't end up cached this run (deleted on the server, or failed). A later run retries them.
+        var skippedIds = Set<String>()
+        var consecutiveFailures = 0
+
+        while !Task.isCancelled, consecutiveFailures < 2 {
+            if let deadline, ContinuousClock.now >= deadline { return }
+            // Checked before every batch, so leaving Wi-Fi or entering Low Power Mode takes effect at once.
+            guard let scope = currentBackfillScope() else { return }
+            let excludedIds = skippedIds
+            let batch = (try? await database.reader.read { db in
+                try BodyCacheQueries.nextBackfillBatch(
+                    accountId: accountId,
+                    scope: scope,
+                    excluding: excludedIds,
+                    limit: 20,
+                    in: db
+                )
+            }) ?? []
+            guard !batch.isEmpty, !Task.isCancelled else { return }
+
+            do {
+                _ = try await fetchEmailBodiesInternal(
+                    emailIds: batch,
+                    maxBodyValueBytes: scope.maxBodyBytes,
+                    priority: .backfill
+                )
+                consecutiveFailures = 0
+            } catch {
+                consecutiveFailures += 1
+            }
+            let stillUncached = try? await database.reader.read { db in
+                try BodyCacheQueries.uncachedIds(accountId: accountId, among: batch, in: db)
+            }
+            skippedIds.formUnion(stillUncached ?? Set(batch))
+        }
+    }
+
+    /// Drops cached bodies of mail that left the rolling window and was downloaded over 30 days ago.
+    /// Such mail is downloaded again when it is next scrolled to or opened.
+    public func evictOldBodies() async {
+        let now = configuration.now()
+        let receivedBefore = now.addingTimeInterval(-configuration.rollingWindowSeconds).timeIntervalSince1970
+        let fetchedBefore = now.addingTimeInterval(-30 * 24 * 60 * 60).timeIntervalSince1970
+        _ = try? await database.writer.write { db in
+            try BodyCacheQueries.evictBodies(
+                accountId: accountId,
+                receivedBefore: receivedBefore,
+                fetchedBefore: fetchedBefore,
+                in: db
             )
-        }) ?? []
-
-        guard !inboxEmailIds.isEmpty else { return }
-
-        let chunkSize = 20
-        var offset = 0
-        while offset < inboxEmailIds.count {
-            guard !Task.isCancelled else { return }
-            guard !currentPrefetchEnvironment().shouldSkipPrefetch else { return }
-            let end = min(offset + chunkSize, inboxEmailIds.count)
-            let batch = Array(inboxEmailIds[offset..<end])
-            offset = end
-            try? await fetchEmailBodies(emailIds: batch, maxBodyValueBytes: maxEmailSizeBytes)
         }
     }
 

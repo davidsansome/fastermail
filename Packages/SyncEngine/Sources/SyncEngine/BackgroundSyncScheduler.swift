@@ -162,7 +162,8 @@ public final class BackgroundSyncScheduler: Sendable {
             do {
                 _ = try await engine.flushOutbox()
                 _ = try await engine.syncNow()
-                await engine.prefetchInboxBodies()
+                // App refresh gets about 30 seconds in total.
+                await engine.backfillBodies(maxDuration: .seconds(12))
                 completion.finish(success: true)
             } catch {
                 completion.finish(success: false)
@@ -187,8 +188,9 @@ public final class BackgroundSyncScheduler: Sendable {
             do {
                 _ = try await engine.flushOutbox()
                 _ = try await engine.syncNow()
-                await engine.prefetchInboxBodies()
+                await engine.backfillBodies(maxDuration: .seconds(120))
                 _ = try await engine.indexAllPendingSearchEntries()
+                await engine.evictOldBodies()
                 await engine.evictAttachmentCacheIfNeeded()
                 completion.finish(success: true)
             } catch {

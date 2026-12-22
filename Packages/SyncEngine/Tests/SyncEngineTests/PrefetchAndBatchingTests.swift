@@ -1,4 +1,5 @@
 import Foundation
+import GRDB
 import JMAPClient
 import Storage
 import Synchronization
@@ -141,57 +142,240 @@ struct PrefetchAndBatchingTests {
         #expect(getCalls.count == 1)
     }
 
-    @Test("prefetchInboxBodies respects limit, maxEmailSizeBytes, Inbox scope, and Low Power / Low Data Mode")
-    func prefetchInboxBodiesRespectsConstraints() async throws {
+    /// An engine whose emails have metadata only, as after a real bootstrap, with automatic backfill held off by
+    /// Low Power Mode.
+    private func makeEngineWithoutBodies(
+        backend: MockJMAPBackend,
+        database: AppGroupDatabase,
+        now: Date
+    ) async throws -> SyncEngine {
+        let client = await backend.makeClient()
+        let engine = SyncEngine(
+            accountId: "acc-test",
+            client: client,
+            database: database,
+            configuration: SyncEngineConfiguration(now: { now })
+        )
+        await engine.setPrefetchEnvironmentOverride(Self.lowPower)
+        _ = try await engine.bootstrap()
+        try await database.writer.write { db in
+            try db.execute(sql: """
+                UPDATE emails SET bodyFetched = 0, bodyFetchedAt = NULL, textBody = NULL, htmlBody = NULL
+                WHERE accountId = 'acc-test'
+            """)
+        }
+        // Let the backfill scheduled by bootstrap fire (and do nothing) before the test changes the environment.
+        try await Task.sleep(for: .milliseconds(400))
+        await backend.clearRecordedRequests()
+        return engine
+    }
+
+    private static let wifi = PrefetchEnvironmentSnapshot(isLowPowerMode: false, isConstrained: false, isExpensive: false)
+    private static let cellular = PrefetchEnvironmentSnapshot(isLowPowerMode: false, isConstrained: false, isExpensive: true)
+    private static let lowPower = PrefetchEnvironmentSnapshot(isLowPowerMode: true, isConstrained: false, isExpensive: false)
+    private static let lowData = PrefetchEnvironmentSnapshot(isLowPowerMode: false, isConstrained: true, isExpensive: false)
+
+    private func cachedIds(_ database: AppGroupDatabase) async throws -> [String] {
+        try await database.reader.read { db in
+            try String.fetchAll(db, sql: "SELECT id FROM emails WHERE bodyFetched = 1 ORDER BY id")
+        }
+    }
+
+    private func requestedBatches(_ backend: MockJMAPBackend) async -> [[String]] {
+        await backend.recordedRequests
+            .flatMap(\.methodCalls)
+            .filter { $0.name == "Email/get" }
+            .compactMap { $0.arguments["ids"]?.arrayValue?.compactMap(\.stringValue) }
+    }
+
+    @Test("Backfill downloads Inbox first then other mail, skips Trash and Spam, and ignores attachment size")
+    func backfillOrderAndScope() async throws {
         let now = Date(timeIntervalSince1970: 1_750_000_000)
         let backend = MockJMAPBackend()
         await backend.seedDefaultMailboxes()
-        await backend.putEmail(makeEmail(id: "em-in-small", threadId: "th-1", mailboxId: "mb-inbox", receivedAt: now, size: 10_000, bodyText: "Small inbox"))
-        await backend.putEmail(makeEmail(id: "em-in-huge", threadId: "th-2", mailboxId: "mb-inbox", receivedAt: now.addingTimeInterval(-10), size: 900_000, bodyText: "Huge inbox"))
-        await backend.putEmail(makeEmail(id: "em-arch-small", threadId: "th-3", mailboxId: "mb-archive", receivedAt: now.addingTimeInterval(-20), size: 5_000, bodyText: "Archive mail"))
+        await backend.putEmail(makeEmail(id: "archive-new", threadId: "t1", mailboxId: "mb-archive", receivedAt: now))
+        await backend.putEmail(makeEmail(id: "inbox-new", threadId: "t2", receivedAt: now.addingTimeInterval(-10), size: 9_000_000))
+        await backend.putEmail(makeEmail(id: "inbox-old", threadId: "t3", receivedAt: now.addingTimeInterval(-60 * 86_400)))
+        await backend.putEmail(makeEmail(id: "trash", threadId: "t4", mailboxId: "mb-trash", receivedAt: now))
+        await backend.putEmail(makeEmail(id: "spam", threadId: "t5", mailboxId: "mb-junk", receivedAt: now))
 
         let db = try AppGroupDatabase.openInMemory()
         defer { try? db.close() }
-        let client = await backend.makeClient()
         defer { Task { await backend.teardown() } }
-        let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: SyncEngineConfiguration(now: { now }))
+        let engine = try await makeEngineWithoutBodies(backend: backend, database: db, now: now)
 
-        // Start in Low Power Mode -> bootstrap & explicit prefetchInboxBodies must skip body fetching.
-        await engine.setPrefetchEnvironmentOverride(PrefetchEnvironmentSnapshot(isLowPowerMode: true, isConstrained: false, isExpensive: false))
-        _ = try await engine.bootstrap()
+        await engine.backfillBodies()
+        await engine.setPrefetchEnvironmentOverride(Self.lowData)
+        await engine.backfillBodies()
+        #expect(await requestedBatches(backend).isEmpty)
+
+        await engine.setPrefetchEnvironmentOverride(Self.wifi)
+        await engine.backfillBodies()
+        #expect(await requestedBatches(backend) == [["inbox-new", "inbox-old", "archive-new"]])
+        #expect(try await cachedIds(db) == ["archive-new", "inbox-new", "inbox-old"])
+    }
+
+    @Test("Backfill works through more than one batch")
+    func backfillAllBatches() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+        for idx in 0..<45 {
+            await backend.putEmail(makeEmail(id: "em-\(idx)", threadId: "t-\(idx)", receivedAt: now.addingTimeInterval(TimeInterval(-idx))))
+        }
+        let db = try AppGroupDatabase.openInMemory()
+        defer { try? db.close() }
+        defer { Task { await backend.teardown() } }
+        let engine = try await makeEngineWithoutBodies(backend: backend, database: db, now: now)
+
+        await engine.setPrefetchEnvironmentOverride(Self.wifi)
+        await engine.backfillBodies()
+        #expect(await requestedBatches(backend).map(\.count) == [20, 20, 5])
+        #expect(try await cachedIds(db).count == 45)
+    }
+
+    @Test("Cellular backfill covers only the last 14 days of Inbox")
+    func cellularBackfillScope() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+        await backend.putEmail(makeEmail(id: "inbox-recent", threadId: "t1", receivedAt: now.addingTimeInterval(-13 * 86_400)))
+        await backend.putEmail(makeEmail(id: "inbox-old", threadId: "t2", receivedAt: now.addingTimeInterval(-15 * 86_400)))
+        await backend.putEmail(makeEmail(id: "archive", threadId: "t3", mailboxId: "mb-archive", receivedAt: now))
+        let db = try AppGroupDatabase.openInMemory()
+        defer { try? db.close() }
+        defer { Task { await backend.teardown() } }
+        let engine = try await makeEngineWithoutBodies(backend: backend, database: db, now: now)
+
+        await engine.setPrefetchEnvironmentOverride(Self.cellular)
+        await engine.backfillBodies()
+        #expect(try await cachedIds(db) == ["inbox-recent"])
+    }
+
+    @Test("Visible threads are fetched even in Low Power Mode, and only fully cached ones are reported")
+    func visibleThreadsAlwaysFetched() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+        await backend.putEmail(makeEmail(id: "a", threadId: "t-a", mailboxId: "mb-work", receivedAt: now, size: 9_000_000))
+        await backend.putEmail(makeEmail(id: "b", threadId: "t-b", mailboxId: "mb-work", receivedAt: now))
+        let db = try AppGroupDatabase.openInMemory()
+        defer { try? db.close() }
+        defer { Task { await backend.teardown() } }
+        let engine = try await makeEngineWithoutBodies(backend: backend, database: db, now: now)
+
+        await backend.setCustomMethodHandler { call, _ in
+            if call.name == "Email/get" { throw URLError(.networkConnectionLost) }
+            return nil
+        }
+        #expect(await engine.prefetchBodiesForThreads(threadIds: ["t-a"]) == [])
+
+        await backend.setCustomMethodHandler(nil)
+        #expect(await engine.prefetchBodiesForThreads(threadIds: ["t-a", "t-unknown"]) == ["t-a"])
+        #expect(try await cachedIds(db) == ["a"])
+    }
+
+    @Test("A visible-row fetch cancels backfill, which later resumes by itself")
+    func visibleThreadsPreemptBackfill() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+        for idx in 0..<20 {
+            await backend.putEmail(makeEmail(id: "inbox-\(idx)", threadId: "t-\(idx)", receivedAt: now))
+        }
+        await backend.putEmail(makeEmail(id: "work", threadId: "t-work", mailboxId: "mb-work", receivedAt: now))
+        let db = try AppGroupDatabase.openInMemory()
+        defer { try? db.close() }
+        defer { Task { await backend.teardown() } }
+        let engine = try await makeEngineWithoutBodies(backend: backend, database: db, now: now)
+
+        // The first request, which is the backfill's, hangs until it is cancelled.
+        let hangFirstRequest = Mutex(true)
+        await backend.setCustomMethodHandler { call, _ in
+            guard call.name == "Email/get" else { return nil }
+            let shouldHang = hangFirstRequest.withLock { value in
+                defer { value = false }
+                return value
+            }
+            if shouldHang { try await Task.sleep(for: .seconds(20)) }
+            return nil
+        }
+        await engine.setPrefetchEnvironmentOverride(Self.wifi)
+        let start = ContinuousClock.now
+        let backfill = Task { await engine.backfillBodies() }
+        while hangFirstRequest.withLock({ $0 }) { try await Task.sleep(for: .milliseconds(5)) }
+
+        #expect(await engine.prefetchBodiesForThreads(threadIds: ["t-work"]) == ["t-work"])
+        await backfill.value
+        #expect(ContinuousClock.now - start < .seconds(10))
+
+        for _ in 0..<100 where try await cachedIds(db).count < 21 {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(try await cachedIds(db).count == 21)
+    }
+
+    @Test("Caching a body ahead of time keeps local metadata changes")
+    func prefetchKeepsLocalMetadata() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+        await backend.putEmail(makeEmail(id: "a", threadId: "t-a", receivedAt: now))
+        let db = try AppGroupDatabase.openInMemory()
+        defer { try? db.close() }
+        defer { Task { await backend.teardown() } }
+        let engine = try await makeEngineWithoutBodies(backend: backend, database: db, now: now)
         try await db.writer.write { db in
-            try db.execute(sql: "UPDATE emails SET bodyFetched = 0, textBody = NULL, htmlBody = NULL WHERE accountId = 'acc-test'")
+            try db.execute(sql: "UPDATE emails SET keywordsJson = '{\"$seen\":true}'")
         }
-        await engine.prefetchInboxBodies(limit: 40, maxEmailSizeBytes: 512_000)
 
-        let fetchedDuringLowPower = try await db.reader.read { db in
-            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM emails WHERE accountId = 'acc-test' AND bodyFetched = 1") ?? 0
+        await engine.prefetchBodiesForThreads(threadIds: ["t-a"])
+        let email = try await db.reader.read { try EmailRecord.fetchOne(accountId: "acc-test", id: "a", in: $0) }
+        #expect(email?.htmlBody == "<p>Full body text</p>")
+        #expect(email?.isUnread == false)
+        #expect(email?.subject == "Subject a")
+    }
+
+    @Test("Eviction drops only bodies that are both old mail and long since downloaded")
+    func evictsOldBodies() async throws {
+        let now = Date()
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+        let db = try AppGroupDatabase.openInMemory()
+        defer { try? db.close() }
+        defer { Task { await backend.teardown() } }
+        let engine = try await makeEngineWithoutBodies(backend: backend, database: db, now: now)
+        let day = 86_400.0
+        try await db.writer.write { db in
+            for (id, receivedDaysAgo, fetchedDaysAgo, keywords) in [
+                ("evicted", 200.0, 40.0, "{}"),
+                ("opened-recently", 200.0, 5.0, "{}"),
+                ("pinned", 200.0, 40.0, #"{"$flagged":true}"#),
+                ("in-window", 50.0, 40.0, "{}"),
+            ] {
+                let email = EmailRecord(
+                    accountId: "acc-test",
+                    id: id,
+                    threadId: "t-\(id)",
+                    receivedAt: now.timeIntervalSince1970 - receivedDaysAgo * day,
+                    keywordsJson: keywords,
+                    bodyFetched: true,
+                    plainTextExtracted: "text",
+                    htmlBody: "<p>text</p>"
+                )
+                try email.upsert(in: db)
+                try db.execute(
+                    sql: "UPDATE emails SET bodyFetchedAt = ?, needsFtsIndex = 0 WHERE id = ?",
+                    arguments: [now.timeIntervalSince1970 - fetchedDaysAgo * day, id]
+                )
+            }
         }
-        #expect(fetchedDuringLowPower == 0)
 
-        // Low Data Mode (isConstrained == true) also skips prefetch.
-        await engine.setPrefetchEnvironmentOverride(PrefetchEnvironmentSnapshot(isLowPowerMode: false, isConstrained: true, isExpensive: false))
-        await engine.prefetchInboxBodies(limit: 40, maxEmailSizeBytes: 512_000)
-        let fetchedDuringConstrained = try await db.reader.read { db in
-            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM emails WHERE accountId = 'acc-test' AND bodyFetched = 1") ?? 0
-        }
-        #expect(fetchedDuringConstrained == 0)
-
-        // Normal Wi-Fi -> prefetches ONLY `em-in-small` (skips oversized `em-in-huge` and non-Inbox `em-arch-small`).
-        await engine.setPrefetchEnvironmentOverride(PrefetchEnvironmentSnapshot(isLowPowerMode: false, isConstrained: false, isExpensive: false))
-        await engine.prefetchInboxBodies(limit: 40, maxEmailSizeBytes: 512_000)
-
-        let fetchedIds = try await db.reader.read { db in
-            try String.fetchAll(db, sql: "SELECT id FROM emails WHERE accountId = 'acc-test' AND bodyFetched = 1 ORDER BY id")
-        }
-        #expect(fetchedIds == ["em-in-small"])
-
-        // Viewport prefetch for `th-3` (Archive thread) fetches `em-arch-small` on demand.
-        await engine.prefetchBodiesForThreads(threadIds: ["th-3"], maxEmailSizeBytes: 512_000)
-        let afterThreadPrefetch = try await db.reader.read { db in
-            try String.fetchAll(db, sql: "SELECT id FROM emails WHERE accountId = 'acc-test' AND bodyFetched = 1 ORDER BY id")
-        }
-        #expect(afterThreadPrefetch == ["em-arch-small", "em-in-small"])
+        await engine.evictOldBodies()
+        #expect(try await cachedIds(db) == ["in-window", "opened-recently", "pinned"])
+        let evicted = try await db.reader.read { try EmailRecord.fetchOne(accountId: "acc-test", id: "evicted", in: $0) }
+        #expect(evicted?.htmlBody == nil)
+        #expect(evicted?.plainTextExtracted == "text")
     }
 
     @Test("downloadAttachment deduplicates concurrent blob fetches and prefetchAttachments respects size & network caps")
@@ -334,13 +518,19 @@ struct PrefetchAndBatchingTests {
 
         // 1. Capped prefetch gets truncated response -> MUST remain `bodyFetched == false` (never permanently truncated!).
         await engine.setPrefetchEnvironmentOverride(PrefetchEnvironmentSnapshot(isLowPowerMode: false, isConstrained: false, isExpensive: false))
-        await engine.prefetchInboxBodies(limit: 40, maxEmailSizeBytes: 512_000)
+        await engine.backfillBodies()
 
         let afterPrefetch = try await db.reader.read { db in
             try EmailRecord.fetchOne(accountId: "acc-test", id: "em-trunc-1", in: db)
         }
         #expect(afterPrefetch?.bodyFetched == false)
         #expect(afterPrefetch?.htmlBody == nil)
+
+        // Neither backfill nor a visible-row prefetch downloads the oversized body again.
+        await backend.clearRecordedRequests()
+        await engine.backfillBodies()
+        #expect(await engine.prefetchBodiesForThreads(threadIds: ["th-trunc-1"]) == [])
+        #expect(await requestedBatches(backend).isEmpty)
 
         // 2. Foreground `fetchEmailBody` sends uncapped `Email/get` (no `maxBodyValueBytes`) and persists complete body!
         await backend.clearRecordedRequests()
@@ -389,52 +579,5 @@ struct PrefetchAndBatchingTests {
         await #expect(throws: SyncEngineError.emailNotFound("em-vanished")) {
             _ = try await engine.fetchEmailBody(emailId: "em-vanished")
         }
-    }
-
-    @Test("Cellular network caps prefetchInboxBodies to 10 emails / 128 KB and prefetchBodiesForThreads to 128 KB")
-    func cellularPrefetchCaps() async throws {
-        let now = Date(timeIntervalSince1970: 1_750_000_000)
-        let backend = MockJMAPBackend()
-        await backend.seedDefaultMailboxes()
-
-        for idx in 0..<12 {
-            await backend.putEmail(makeEmail(
-                id: String(format: "em-cell-%02d", idx),
-                threadId: "th-cell-\(idx)",
-                mailboxId: "mb-inbox",
-                receivedAt: now.addingTimeInterval(TimeInterval(-idx * 60)),
-                size: 10_000,
-                bodyText: "Small cellular \(idx)"
-            ))
-        }
-        await backend.putEmail(makeEmail(
-            id: "em-cell-big",
-            threadId: "th-cell-big",
-            mailboxId: "mb-archive",
-            receivedAt: now,
-            size: 200_000, // > 128 KB cellular cap
-            bodyText: "Too big for cellular"
-        ))
-
-        let db = try AppGroupDatabase.openInMemory()
-        defer { try? db.close() }
-        let client = await backend.makeClient()
-        defer { Task { await backend.teardown() } }
-        let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: SyncEngineConfiguration(now: { now }))
-        await engine.setPrefetchEnvironmentOverride(PrefetchEnvironmentSnapshot(isLowPowerMode: true, isConstrained: false, isExpensive: true))
-        _ = try await engine.bootstrap()
-        try await db.writer.write { db in
-            try db.execute(sql: "UPDATE emails SET bodyFetched = 0, textBody = NULL, htmlBody = NULL WHERE accountId = 'acc-test'")
-        }
-
-        await engine.setPrefetchEnvironmentOverride(PrefetchEnvironmentSnapshot(isLowPowerMode: false, isConstrained: false, isExpensive: true))
-        await engine.prefetchInboxBodies(limit: 40, maxEmailSizeBytes: 512_000)
-        await engine.prefetchBodiesForThreads(threadIds: ["th-cell-big"], maxEmailSizeBytes: 512_000)
-
-        let fetchedIds = try await db.reader.read { db in
-            try String.fetchAll(db, sql: "SELECT id FROM emails WHERE accountId = 'acc-test' AND bodyFetched = 1 ORDER BY id")
-        }
-        #expect(fetchedIds.count == 10)
-        #expect(!fetchedIds.contains("em-cell-big"))
     }
 }

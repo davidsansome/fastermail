@@ -30,6 +30,11 @@ This document records **every major product, UX, protocol, and engineering decis
 - **Decision:** Persist all mutations in `pending_mutations` with states `queued → inFlight → needsReconcile → acked | failed` and a deterministic `messageIdHeader` on outgoing emails.
 - **Why:** Mobile networks routinely drop TCP connections *after* Fastmail commits an `EmailSubmission/set` or `Email/set` but *before* the HTTP response reaches the phone (explicitly tested via `FakeJMAPServer`'s `commitThenDrop` fault hook). Reconciling by `header:Message-ID` guarantees zero duplicate sends.
 
+### Prioritised Body Cache Instead of Fetching on Open
+- **Decision:** Download every body in the rolling window ahead of time, visible rows first, and pre-render the threads on screen.
+- **Why:** Opening an uncached email always waits for a network round trip, which dominated the delay; rendering is a small part of it. Filtering by `emails.size` left short emails with large attachments permanently uncached, so the cap applies to body text instead.
+- **Not done:** Showing the plain-text preview while a body loads, because the text jumps when the formatted body replaces it.
+
 ### Direct `/jmap/session` URL + `SameOriginAuthRedirectDelegate`
 - **Decision:** Default `JMAPClientConfiguration.defaultFastmailSessionURL` to `https://api.fastmail.com/jmap/session` (instead of `/.well-known/jmap`) and attach `SameOriginAuthRedirectDelegate`.
 - **Why:** During first real-iPhone login (`e805586`), `https://api.fastmail.com/.well-known/jmap` returned `302 → /jmap/session`, and `URLSession` strips the `Authorization` header on redirects, causing `JMAPError error 0`. Going direct avoids the extra round-trip on every session fetch, and `SameOriginAuthRedirectDelegate` protects custom/self-hosted JMAP servers that still redirect within the same HTTPS origin.
