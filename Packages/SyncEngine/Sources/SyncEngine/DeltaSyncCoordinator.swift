@@ -111,27 +111,7 @@ public actor DeltaSyncCoordinator {
         }
 
         // 2. Fetch Mailboxes.
-        let mailboxResponse = try await client.getMailboxes(accountId: accountId)
-        try await database.writer.write { db in
-            for mb in mailboxResponse.list {
-                let existing = try MailboxRecord.fetchOne(
-                    db,
-                    sql: "SELECT * FROM mailboxes WHERE accountId = ? AND id = ?",
-                    arguments: [accountId, mb.id]
-                )
-                let record = SyncRecordMapper.mailboxRecord(from: mb, accountId: accountId, existing: existing)
-                try record.save(db)
-            }
-            try Self.saveSyncState(
-                accountId: accountId,
-                dataType: .mailbox,
-                stateToken: mailboxResponse.state,
-                oldestEagerSyncDate: nil,
-                now: now,
-                in: db
-            )
-            _ = try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db)
-        }
+        let mailboxCount = try await reconcileAllMailboxes(syncStartedAt: now.timeIntervalSince1970)
 
         // 3. Fetch Identities.
         let identityResponse = try await client.getIdentities(accountId: accountId)
@@ -217,7 +197,7 @@ public actor DeltaSyncCoordinator {
         let idChunks = emailIds.isEmpty ? [] : JMAPRequestChunker.chunkIDs(emailIds, maxObjectsInGet: chunkSize)
 
         var earliestEmailState: String? = preQueryEmailState.isEmpty ? nil : preQueryEmailState
-        var fetchedEmailsCount = 0
+        var fetchedIds: [String] = []
 
         for chunk in idChunks {
             try Task.checkCancellation()
@@ -247,14 +227,19 @@ public actor DeltaSyncCoordinator {
                 }
             }
 
-            fetchedEmailsCount += records.count
-            await onProgress?(fetchedEmailsCount, totalEmails)
+            fetchedIds += records.map(\.id)
+            await onProgress?(fetchedIds.count, totalEmails)
         }
 
         // 8. Save pre-query Email & Thread sync states, mark lastFullSyncAt, and initialize
         //    `lastNotifiedReceivedAt` baseline from Inbox so NSE reliably detects post-bootstrap mail.
         let finalEmailState = earliestEmailState
+        let windowIds = fetchedIds
         try await database.writer.write { db in
+            // Nothing on a new install. An interrupted bootstrap leaves mail that may have changed since.
+            try StaleEmails.queueAll(
+                accountId: accountId, except: windowIds, recentSince: cutoffDate.timeIntervalSince1970, in: db
+            )
             if let finalEmailState, !finalEmailState.isEmpty {
                 try Self.saveSyncState(
                     accountId: accountId,
@@ -314,8 +299,8 @@ public actor DeltaSyncCoordinator {
         _ = try? await indexPendingFTSBatch()
 
         return SyncBootstrapResult(
-            mailboxCount: mailboxResponse.list.count,
-            emailCount: fetchedEmailsCount,
+            mailboxCount: mailboxCount,
+            emailCount: fetchedIds.count,
             identityCount: identityResponse.list.count,
             contactCount: contactCount,
             submissionCount: submissionResponse.list.count,
@@ -390,6 +375,58 @@ public actor DeltaSyncCoordinator {
             }
         }
         _ = try? await indexPendingFTSBatch()
+    }
+
+    // MARK: - Stale Mail
+
+    /// Brings mail that a resync didn't fetch up to date, in batches until none is queued: each email takes
+    /// the server's `mailboxIds` and `keywords`, or is deleted if the server no longer has it. Mail on show
+    /// comes first; the rest only while `mayCheckRest` allows.
+    public func refreshStaleEmails(mayCheckRest: @Sendable () async -> Bool = { true }) async throws {
+        while true {
+            try Task.checkCancellation()
+            let batch = try await database.reader.read { [accountId] db in
+                try StaleEmails.next(accountId: accountId, limit: 500, in: db)
+            }
+            guard !batch.ids.isEmpty else { return }
+            if !batch.onShow {
+                guard await mayCheckRest() else { return }
+            }
+            let session = try await client.discoverSession()
+            let chunk = Array(batch.ids.prefix(max(1, session.maxObjectsInGet)))
+
+            try await FetchGuard.retryingWhileOvertaken(accountId: accountId, database: database) { isCurrent in
+                let response = try await client.getEmails(
+                    accountId: accountId,
+                    ids: chunk,
+                    properties: SyncEmailProperties.mutable
+                )
+                return try await database.writer.write { [accountId, projector] db in
+                    guard try isCurrent(db, response.state) else { return false }
+                    var affectedThreads = try EmailRecord.deleteEmails(accountId: accountId, ids: response.notFound, in: db)
+                    let stored = try EmailFlags.fetch(accountId: accountId, ids: response.list.map(\.id), in: db)
+                    var storedById = Dictionary(uniqueKeysWithValues: stored.map { ($0.id, $0) })
+                    for email in response.list {
+                        // Unchanged rows are left alone, so that lists don't reload for nothing.
+                        guard var flags = storedById.removeValue(forKey: email.id),
+                              try flags.update(
+                                keywords: (email.keywords ?? [:]).filter(\.value),
+                                mailboxIds: Set((email.mailboxIds ?? [:]).filter(\.value).keys),
+                                accountId: accountId,
+                                in: db
+                              )
+                        else { continue }
+                        affectedThreads.insert(flags.threadId)
+                    }
+                    try StaleEmails.remove(accountId: accountId, ids: chunk, in: db)
+                    if !affectedThreads.isEmpty {
+                        affectedThreads.formUnion(try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db))
+                        try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
+                    }
+                    return true
+                }
+            }
+        }
     }
 
     // MARK: - Thread Completion
@@ -1228,7 +1265,6 @@ public actor DeltaSyncCoordinator {
         let windowIds = Set(serverIds)
         let older = try await queryOlderEmailIds(policy: try await eagerSyncPolicy(cutoff: dynamicWindowCutoff))
         serverIds += older.ids.filter { !windowIds.contains($0) }
-        let serverIdSet = Set(serverIds)
 
         let chunkSize = max(1, min(maxObjectsInGet, 100))
 
@@ -1262,17 +1298,15 @@ public actor DeltaSyncCoordinator {
                 affectedThreads.insert(record.threadId)
             }
 
-            // Delete local emails strictly inside the rolling 90-day window that no longer exist on the server.
-            let localWindowIds = try String.fetchAll(
-                db,
-                sql: "SELECT id FROM emails WHERE accountId = ? AND receivedAt >= ?",
-                arguments: [accountId, dynamicWindowCutoff]
+            // Other stored mail may have changed or gone, and `/changes` will never say. Not being listed
+            // above doesn't show which (it may have arrived since), so `refreshStaleEmails` asks about each.
+            // Queued in the same write as the new state, so it is still owed after a restart.
+            try StaleEmails.queueAll(
+                accountId: accountId,
+                except: immutableFetchedRecords.map(\.id),
+                recentSince: dynamicWindowCutoff,
+                in: db
             )
-            let missingIds = localWindowIds.filter { !serverIdSet.contains($0) }
-            if !missingIds.isEmpty {
-                let deletedThreads = try EmailRecord.deleteEmails(accountId: accountId, ids: missingIds, in: db)
-                affectedThreads.formUnion(deletedThreads)
-            }
 
             if let finalLatestState, !finalLatestState.isEmpty {
                 try Self.saveSyncState(

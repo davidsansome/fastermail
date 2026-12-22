@@ -252,6 +252,13 @@ public enum SyncEmailProperties: Sendable {
         EmailProperty.receivedAt,
     ]
 
+    /// What can change about a stored email.
+    public static let mutable: [String] = [
+        EmailProperty.id,
+        EmailProperty.mailboxIds,
+        EmailProperty.keywords,
+    ]
+
     /// Full message properties fetched on-demand when opening an email or thread.
     public static let fullBody: [String] = metadata + [
         EmailProperty.bodyStructure,

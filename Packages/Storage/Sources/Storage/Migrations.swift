@@ -10,7 +10,7 @@ import GRDB
 public enum Migrations: Sendable {
     /// Current `PRAGMA user_version` expected by both the main app and the NSE.
     /// Increment this whenever a new migration is registered.
-    public static let currentSchemaVersion: Int = 6
+    public static let currentSchemaVersion: Int = 7
 
     public static var migrator: DatabaseMigrator {
         var migrator = DatabaseMigrator()
@@ -421,6 +421,37 @@ public enum Migrations: Sendable {
             // The older-mail fetch runs once more, to record how far it reaches.
             try db.execute(sql: "DELETE FROM sync_states WHERE dataType = 'OlderEmail'")
             try db.execute(sql: "PRAGMA user_version = 6")
+        }
+
+        // Cached mail still to be checked against the server (see `StaleEmails`).
+        migrator.registerMigration("v7_stale_emails") { db in
+            try db.execute(sql: """
+                CREATE TABLE stale_emails (
+                    accountId TEXT NOT NULL,
+                    priority INTEGER NOT NULL,
+                    emailId TEXT NOT NULL,
+                    PRIMARY KEY (accountId, priority, emailId)
+                ) WITHOUT ROWID
+            """)
+            // An earlier resync may have left old mail wrong, so all of it is checked once, what is on show first.
+            try db.execute(sql: """
+                INSERT INTO stale_emails (accountId, priority, emailId)
+                SELECT e.accountId,
+                    CASE WHEN e.receivedAt >= s.oldestEagerSyncDate
+                        OR json_extract(e.keywordsJson, '$."$flagged"')
+                        OR json_extract(e.keywordsJson, '$."$pinned"')
+                        OR EXISTS (
+                            SELECT 1 FROM email_mailboxes AS em
+                            JOIN mailboxes AS m ON m.accountId = em.accountId AND m.id = em.mailboxId
+                            WHERE em.accountId = e.accountId AND em.emailId = e.id AND m.role = 'inbox'
+                        )
+                    THEN 0 ELSE 1 END,
+                    e.id
+                FROM emails AS e
+                JOIN sync_states AS s ON s.accountId = e.accountId AND s.dataType = 'Email'
+                WHERE e.id NOT GLOB 'c-*'
+            """)
+            try db.execute(sql: "PRAGMA user_version = 7")
         }
 
         return migrator

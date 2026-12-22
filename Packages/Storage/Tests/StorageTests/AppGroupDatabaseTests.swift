@@ -14,7 +14,7 @@ struct AppGroupDatabaseTests {
         return dir
     }
 
-    @Test("Migrations create all 16 tables and set PRAGMA user_version")
+    @Test("Migrations create all 17 tables and set PRAGMA user_version")
     func migrationsAndSchemaVersion() throws {
         let db = try AppGroupDatabase.openInMemory()
         defer { try? db.close() }
@@ -43,6 +43,7 @@ struct AppGroupDatabaseTests {
             "mailboxes",
             "pending_mutations",
             "saved_searches",
+            "stale_emails",
             "sync_states",
             "thread_completeness",
             "thread_mailbox_summaries",
@@ -50,6 +51,27 @@ struct AppGroupDatabaseTests {
         for expected in expectedTables {
             #expect(tables.contains(expected), "Missing table: \(expected)")
         }
+    }
+
+    @Test("Migration v7 queues the mail of a v6 database to be checked, pinned first, but not local mail")
+    func migrationFromV6() throws {
+        let queue = try DatabaseQueue()
+        try Migrations.migrator.migrate(queue, upTo: "v6_mailbox_history")
+        try queue.write { db in
+            try db.execute(sql: """
+                INSERT INTO sync_states (accountId, dataType, stateToken, oldestEagerSyncDate, updatedAt)
+                VALUES ('acc', 'Email', 'e1', 1000, 0);
+                INSERT INTO emails (accountId, id, threadId, receivedAt, keywordsJson)
+                VALUES ('acc', 'a', 't1', 1, '{}'), ('acc', 'b', 't2', 1, '{"$flagged":true}'), ('acc', 'c-x', 't3', 1, '{}'), ('acc', 'C-srv', 't4', 1, '{}');
+            """)
+        }
+
+        try Migrations.migrator.migrate(queue)
+
+        let queued = try queue.read {
+            try String.fetchAll($0, sql: "SELECT emailId FROM stale_emails ORDER BY priority, emailId")
+        }
+        #expect(queued == ["b", "C-srv", "a"])
     }
 
     @Test("Migration v6 adds mailbox_history to a v5 database, and owes the older-mail fetch again")
@@ -72,7 +94,7 @@ struct AppGroupDatabaseTests {
                 try MailboxHistory.reach(accountId: "acc", mailboxId: "mb", in: db)
             )
         }
-        #expect(version == 6)
+        #expect(version == Migrations.currentSchemaVersion)
         #expect(types == ["Email"])
         // A mailbox nothing was recorded for reaches back to the start of the window.
         #expect(backTo == .since(1000))

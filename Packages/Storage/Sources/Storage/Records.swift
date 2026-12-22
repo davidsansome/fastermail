@@ -627,12 +627,23 @@ public struct EmailRecord: Codable, Equatable, Sendable, FetchableRecord, Persis
 
     /// Synchronizes `email_mailboxes` rows for this email with `mailboxIdsJson`.
     public func syncEmailMailboxes(in db: Database) throws {
+        try Self.syncEmailMailboxes(
+            accountId: accountId, emailId: id, mailboxIds: parsedMailboxIds, receivedAt: receivedAt, in: db
+        )
+    }
+
+    static func syncEmailMailboxes(
+        accountId: String,
+        emailId: String,
+        mailboxIds: Set<String>,
+        receivedAt: Double,
+        in db: Database
+    ) throws {
         try db.execute(
             sql: "DELETE FROM email_mailboxes WHERE accountId = ? AND emailId = ?",
-            arguments: [accountId, id]
+            arguments: [accountId, emailId]
         )
-        let mailboxIDs = parsedMailboxIds
-        for mailboxID in mailboxIDs {
+        for mailboxID in mailboxIds {
             try db.execute(
                 sql: """
                     INSERT INTO email_mailboxes (accountId, emailId, mailboxId, receivedAt)
@@ -640,7 +651,7 @@ public struct EmailRecord: Codable, Equatable, Sendable, FetchableRecord, Persis
                     ON CONFLICT(accountId, emailId, mailboxId) DO UPDATE SET
                         receivedAt = excluded.receivedAt
                 """,
-                arguments: [accountId, id, mailboxID, receivedAt]
+                arguments: [accountId, emailId, mailboxID, receivedAt]
             )
         }
     }
