@@ -52,6 +52,13 @@ final class SearchHistoryStore {
         defaults.removeObject(forKey: Keys.recentQueries)
     }
 
+    /// Forgets the account's searches (sign-out).
+    func removeAll() {
+        clearRecent()
+        savedSearchIcons = [:]
+        defaults.removeObject(forKey: Keys.savedSearchIcons)
+    }
+
     func icon(for savedSearchId: String) -> String {
         savedSearchIcons[savedSearchId] ?? "magnifyingglass"
     }

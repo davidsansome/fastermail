@@ -69,6 +69,9 @@ public actor JMAPClient {
     public let urlSession: URLSession
 
     private var cachedSession: JMAPSession?
+    private var isShutDown = false
+    /// What ``shutDown()`` cancels.
+    private var inFlightRequests: [UUID: Task<(Data, URLResponse), any Error>] = [:]
     private var isSessionSeeded: Bool = false
     private var inFlightDiscovery: Task<JMAPSession, Error>?
     private var inFlightForcedRefresh: Task<JMAPSession, Error>?
@@ -167,6 +170,13 @@ public actor JMAPClient {
         inFlightBackgroundRefresh = nil
     }
 
+    /// Cancels the requests under way and refuses any more, for a client whose account has been signed out.
+    public func shutDown() {
+        isShutDown = true
+        inFlightRequests.values.forEach { $0.cancel() }
+        invalidateSession()
+    }
+
     /// Triggers a single-flight, non-blocking background `/jmap/session` refresh without clearing
     /// the currently cached/seeded session while the refresh is in flight.
     public func refreshSessionInBackground(
@@ -191,6 +201,7 @@ public actor JMAPClient {
     /// in-flight discovery request. A cancelled caller stops waiting at once.
     @discardableResult
     public func discoverSession(forceRefresh: Bool = false) async throws -> JMAPSession {
+        guard !isShutDown else { throw CancellationError() }
         if !forceRefresh, let cachedSession {
             return cachedSession
         }
@@ -513,14 +524,25 @@ public actor JMAPClient {
     }
 
     func performDataRequest(_ urlRequest: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        guard !isShutDown else { throw CancellationError() }
         let data: Data
         let response: URLResponse
         let redirectDelegate = SameOriginAuthRedirectDelegate(
             originURL: urlRequest.url,
             authorizationHeader: urlRequest.value(forHTTPHeaderField: "Authorization")
         )
+        let request = Task { [urlSession] in
+            try await urlSession.data(for: urlRequest, delegate: redirectDelegate)
+        }
+        let requestID = UUID()
+        inFlightRequests[requestID] = request
+        defer { inFlightRequests[requestID] = nil }
         do {
-            (data, response) = try await urlSession.data(for: urlRequest, delegate: redirectDelegate)
+            (data, response) = try await withTaskCancellationHandler {
+                try await request.value
+            } onCancel: {
+                request.cancel()
+            }
         } catch {
             throw JMAPError.transportError(error.localizedDescription)
         }

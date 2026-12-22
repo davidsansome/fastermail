@@ -261,6 +261,14 @@ public final class NotificationService: UNNotificationServiceExtension, @uncheck
             }
         }
 
+        // Signed out, or in to another account, during the fetch: say nothing about that account's mail.
+        // An unreadable Keychain says neither.
+        do {
+            if try Self.makeResilientKeychain().string(forKey: "fastmail.accountId") != accountId {
+                return NSEPayloadProcessor.downgrade(bestAttempt, neutralBody: "You may have new mail")
+            }
+        } catch {}
+
         // For unauthenticated pushes, require genuinely new AND unseen Inbox mail confirmed by DB.
         let candidateEmails = isAuthenticatedPush
             ? fetchedEmails

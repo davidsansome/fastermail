@@ -230,6 +230,7 @@ public actor PushSubscriptionManager {
         guard Self.isAllowedWorkerURL(workerBaseURL) else {
             throw PushRegistrationError.insecureWorkerURL
         }
+        try Task.checkCancellation()
 
         if let existing = inFlightRegistration {
             if !force && existing.token == token {
@@ -241,6 +242,10 @@ public actor PushSubscriptionManager {
             // Queue the latest forced / rotated-token request behind the active registration.
             pendingForceRegistration = (token, workerBaseURL, jmapClient, apnsEnvironment)
             _ = try? await existing.task.value
+            if Task.isCancelled {
+                pendingForceRegistration = nil
+                throw CancellationError()
+            }
 
             // After awaiting, if another caller already picked up our pending work, join it;
             // otherwise consume the pending request and execute serially.
@@ -282,7 +287,13 @@ public actor PushSubscriptionManager {
                 inFlightRegistration = nil
             }
         }
-        return try await task.value
+        // The registration is a task of its own, for others to join; cancelling who started it still
+        // ends it, and it rolls back.
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     private func performRegisterPush(
@@ -344,13 +355,18 @@ public actor PushSubscriptionManager {
         // Step 2: Register dual channel with Worker (`POST /push/register`).
         // Keep ALL new channel & subscription state in locals until `postWorkerActivate` succeeds!
         let preferredDeviceId = (try? keychain.string(forKey: PushKeychainKey.workerDeviceId)) ?? clientId
-        let registerResp = try await postWorkerRegister(
-            workerBaseURL: workerBaseURL,
-            preferredDeviceId: preferredDeviceId,
-            deviceTokenHex: token,
-            apnsEnvironment: apnsEnvironment,
-            fastmail: fastmail
-        )
+        try Task.checkCancellation()
+        // Not to be cut off: the Worker may already have the token, and only the reply names the channel
+        // to delete.
+        let registerResp = try await Task {
+            try await self.postWorkerRegister(
+                workerBaseURL: workerBaseURL,
+                preferredDeviceId: preferredDeviceId,
+                deviceTokenHex: token,
+                apnsEnvironment: apnsEnvironment,
+                fastmail: fastmail
+            )
+        }.value
 
         guard Self.isValidWorkerIdentifier(registerResp.channelId) else {
             throw PushRegistrationError.invalidWorkerIdentifier("channelId")
@@ -361,7 +377,7 @@ public actor PushSubscriptionManager {
         guard let alertUrl = registerResp.alertUrl, !alertUrl.isEmpty,
               let syncUrl = registerResp.syncUrl, !syncUrl.isEmpty
         else {
-            try? await deleteWorkerChannel(workerBaseURL: workerBaseURL, channelId: registerResp.channelId)
+            await Task { try? await self.deleteWorkerChannel(workerBaseURL: workerBaseURL, channelId: registerResp.channelId) }.value
             throw PushRegistrationError.missingChannelURLs
         }
 
@@ -395,10 +411,13 @@ public actor PushSubscriptionManager {
                 ),
             ]
 
-            let setResp = try await jmapClient.setPushSubscriptions(create: createPayloads)
+            try Task.checkCancellation()
+            // Likewise: the reply names the subscriptions to destroy.
+            let setResp = try await Task { try await jmapClient.setPushSubscriptions(create: createPayloads) }.value
             if let created = setResp.created {
                 createdSubIds = created.values.map(\.id)
             }
+            try Task.checkCancellation()
             if let notCreated = setResp.notCreated, !notCreated.isEmpty {
                 let reason = notCreated.map { "\($0.key): \($0.value.type)" }.sorted().joined(separator: ", ")
                 throw PushRegistrationError.jmapSubscriptionCreateFailed(reason)
@@ -447,13 +466,17 @@ public actor PushSubscriptionManager {
                 channelId: registerResp.channelId,
                 deviceId: registerResp.deviceId
             )
+            try Task.checkCancellation()
         } catch {
             // Roll back any newly created JMAP subscriptions and new Worker channel so nothing leaks
             // and the previous Keychain state remains intact for retry.
-            if !createdSubIds.isEmpty {
-                _ = try? await jmapClient.setPushSubscriptions(destroy: createdSubIds)
-            }
-            try? await deleteWorkerChannel(workerBaseURL: workerBaseURL, channelId: registerResp.channelId)
+            // In a task of its own, as this one may be cancelled.
+            await Task { [createdSubIds] in
+                if !createdSubIds.isEmpty {
+                    _ = try? await jmapClient.setPushSubscriptions(destroy: createdSubIds)
+                }
+                try? await self.deleteWorkerChannel(workerBaseURL: workerBaseURL, channelId: registerResp.channelId)
+            }.value
             throw error
         }
 
@@ -478,15 +501,18 @@ public actor PushSubscriptionManager {
         let obsoleteSubIds = [previousAlertSubId, previousSyncSubId]
             .compactMap { $0 }
             .filter { !$0.isEmpty && $0 != alertSubId && $0 != syncSubId }
-        if !obsoleteSubIds.isEmpty {
-            _ = try? await jmapClient.setPushSubscriptions(destroy: obsoleteSubIds)
-        }
-        if let previousChannelId,
-           Self.isValidWorkerIdentifier(previousChannelId),
-           previousChannelId != registerResp.channelId
-        {
-            try? await deleteWorkerChannel(workerBaseURL: workerBaseURL, channelId: previousChannelId)
-        }
+        // Even if cancelled by now: the Keychain no longer names these, so nothing else would remove them.
+        await Task {
+            if !obsoleteSubIds.isEmpty {
+                _ = try? await jmapClient.setPushSubscriptions(destroy: obsoleteSubIds)
+            }
+            if let previousChannelId,
+               Self.isValidWorkerIdentifier(previousChannelId),
+               previousChannelId != registerResp.channelId
+            {
+                try? await self.deleteWorkerChannel(workerBaseURL: workerBaseURL, channelId: previousChannelId)
+            }
+        }.value
 
         // Step 7: Fetch live push health from GET /push/status/:channelId.
         let health = await fetchPushHealth(
@@ -753,6 +779,7 @@ public actor PushSubscriptionManager {
 
     /// Tears down JMAP subscriptions and deletes the Worker channel (called on sign-out).
     public func unregister(workerBaseURL: URL?, jmapClient: JMAPClient?) async {
+        pendingForceRegistration = nil
         let subIds = [
             try? keychain.string(forKey: PushKeychainKey.jmapAlertSubscriptionId),
             try? keychain.string(forKey: PushKeychainKey.jmapSyncSubscriptionId),

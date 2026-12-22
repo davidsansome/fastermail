@@ -13,6 +13,9 @@ public struct SettingsView: View {
 
     @State private var storageStats: SettingsStorageStats = .empty
     @State private var isSignOutConfirmationPresented: Bool = false
+    @State private var isPreparingSignOut = false
+    /// `nil` if it couldn't be told.
+    @State private var unsentWork: UnsentWork?
     @State private var isClearCacheConfirmationPresented: Bool = false
     @State private var isSyncingNow: Bool = false
     @State private var cacheTrimTask: Task<Void, Never>?
@@ -57,15 +60,32 @@ public struct SettingsView: View {
             }
             .alert("Sign Out?", isPresented: $isSignOutConfirmationPresented) {
                 Button("Cancel", role: .cancel) {}
-                Button("Sign Out", role: .destructive) {
+                Button(unsentWork?.isEmpty == true ? "Sign Out" : "Delete and Sign Out", role: .destructive) {
                     Task {
                         await environment.signOut()
                         dismiss()
                     }
                 }
             } message: {
-                Text("You will need your Fastmail API token to sign back in. Local preferences will be preserved.")
+                if unsentWork == nil {
+                    Text("Couldn't check for unsent mail. Anything not yet sent or saved will be deleted for good.")
+                } else if let warning = unsentWork?.warning {
+                    Text("\(warning) Signing out deletes this from your device for good.")
+                } else {
+                    Text("All mail is removed from this device. You will need your Fastmail API token to sign back in. Preferences are kept.")
+                }
             }
+            .overlay {
+                if environment.isSigningOut {
+                    ProgressView("Signing Out…")
+                        .padding(DesignMetrics.spacingLG)
+                        .background(ThemePalette.backgroundElevated, in: RoundedRectangle(cornerRadius: 12))
+                        .accessibilityIdentifier("settings.signingOut")
+                }
+            }
+            // Nothing may race the send that comes before a sign-out.
+            .disabled(isPreparingSignOut || environment.isSigningOut)
+            .interactiveDismissDisabled(isPreparingSignOut || environment.isSigningOut)
             .alert("Clear Attachment Cache?", isPresented: $isClearCacheConfirmationPresented) {
                 Button("Cancel", role: .cancel) {}
                 Button("Clear Cache", role: .destructive) {
@@ -244,7 +264,12 @@ public struct SettingsView: View {
             }
 
             Button {
-                isSignOutConfirmationPresented = true
+                isPreparingSignOut = true
+                Task {
+                    unsentWork = await environment.sendBeforeSignOut()
+                    isPreparingSignOut = false
+                    isSignOutConfirmationPresented = true
+                }
             } label: {
                 HStack(spacing: DesignMetrics.spacingSM) {
                     Image(systemName: "rectangle.portrait.and.arrow.right")
@@ -252,12 +277,17 @@ public struct SettingsView: View {
                         .frame(width: 22)
                     Text("Sign Out")
                         .font(.subheadline.weight(.medium))
+                    if isPreparingSignOut {
+                        Spacer()
+                        ProgressView()
+                    }
                 }
                 .foregroundStyle(ThemePalette.destructive)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .disabled(isPreparingSignOut)
             .listRowBackground(ThemePalette.backgroundElevated)
             .accessibilityIdentifier("settings.signOutButton")
         } header: {

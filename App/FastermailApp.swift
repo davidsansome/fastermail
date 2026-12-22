@@ -71,6 +71,11 @@ struct FastermailApp: App {
                     )
                 } else if environment.isAuthenticated {
                     RootNavigationView()
+                } else if environment.isAwaitingKeychain {
+                    ProgressView()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(ThemePalette.backgroundPrimary)
+                        .accessibilityIdentifier("launch.waiting")
                 } else {
                     OnboardingView()
                 }

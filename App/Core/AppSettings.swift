@@ -249,6 +249,29 @@ public final class AppSettings {
         isApplyingDetectedMailboxMode = false
     }
 
+    /// Forgets the mailbox mode, detected from or chosen for the account that signed out.
+    public func resetAccountSettings() {
+        hasManualMailboxModeOverride = false
+        applyDetectedMailboxMode(.labels)
+        defaults.removeObject(forKey: Keys.mailboxMode)
+        defaults.removeObject(forKey: Keys.hasManualMailboxModeOverride)
+    }
+
+    private static let signOutPendingKey = "storage.signOutPending"
+    private static let cleanupPendingKey = "storage.accountCleanupPending"
+
+    /// Set from the moment a sign-out removes the credentials until nothing of the account is left.
+    public var isSignOutPending: Bool {
+        get { defaults.bool(forKey: Self.signOutPendingKey) }
+        set { defaults.set(newValue, forKey: Self.signOutPendingKey) }
+    }
+
+    /// Set while another account's mail is being removed, until its files are gone too.
+    public var isAccountCleanupPending: Bool {
+        get { defaults.bool(forKey: Self.cleanupPendingKey) }
+        set { defaults.set(newValue, forKey: Self.cleanupPendingKey) }
+    }
+
     public var workerBaseURL: URL? {
         let trimmed = workerBaseURLString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }

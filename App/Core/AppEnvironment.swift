@@ -8,6 +8,7 @@ import OSLog
 import Storage
 import SwiftUI
 import SyncEngine
+@preconcurrency import UserNotifications
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -17,6 +18,8 @@ public enum AppAuthError: LocalizedError, Sendable {
     case emptyToken
     case invalidSessionURL
     case missingMailAccount
+    /// Another account's unsent work is still stored; signing in would destroy it.
+    case unsentWorkOfAnotherAccount(String)
 
     public var errorDescription: String? {
         switch self {
@@ -26,6 +29,8 @@ public enum AppAuthError: LocalizedError, Sendable {
             return "The custom JMAP session URL is not valid."
         case .missingMailAccount:
             return "This Fastmail token does not grant access to a mail account."
+        case .unsentWorkOfAnotherAccount(let warning):
+            return "Mail of another account is still on this device. \(warning) Signing in deletes this for good."
         }
     }
 }
@@ -63,6 +68,7 @@ public final class AppEnvironment {
 
     public private(set) var isAuthenticated: Bool = false
     public private(set) var isConnecting: Bool = false
+    public private(set) var isSigningOut: Bool = false
     /// `true` only during a fresh sign-in (or uncached debug auto-login) while waiting for
     /// mailboxes and the first Inbox message(s) to land in SQLite. Stays `false` on cached
     /// relaunches so cold startup remains instant with zero loading blocker.
@@ -100,6 +106,17 @@ public final class AppEnvironment {
     private var statusStreamReadyTask: Task<Void, Never>?
     private var contentRuleTask: Task<Void, Never>?
     private var contentRuleGeneration: UInt64 = 0
+    /// The Keychain can't be read yet, e.g. before the first unlock: neither signed in nor signed out.
+    public private(set) var isAwaitingKeychain = false
+    /// Another account's mail is to be looked for once the device is unlocked.
+    private var isAccountCleanupDeferred = false
+    private let isProtectedDataAvailable: @MainActor () -> Bool
+    /// Removal of data left on the device, started at launch.
+    private(set) var launchCleanupTask: Task<Void, Never>?
+    /// Replaced by tests, which mustn't clear the app's own.
+    @ObservationIgnored var searchHistory = SearchHistoryStore.shared
+    /// The app's temporary directory, emptied at sign-out. `nil` in tests, which share it.
+    private let temporaryDirectory: URL?
     private var pathMonitor: NWPathMonitor?
     private var reachabilityTask: Task<Void, Never>?
     private let pathMonitorQueue = DispatchQueue(
@@ -117,8 +134,17 @@ public final class AppEnvironment {
         launchConfiguration: LaunchConfiguration = .fromProcessInfo(),
         pushCoordinator: PushAndBackgroundCoordinator? = nil,
         fatalStorageErrorMessage: String? = nil,
-        jmapURLSession: URLSession = .shared
+        jmapURLSession: URLSession = .shared,
+        temporaryDirectory: URL? = nil,
+        isProtectedDataAvailable: (@MainActor () -> Bool)? = nil
     ) {
+        self.isProtectedDataAvailable = isProtectedDataAvailable ?? {
+            #if canImport(UIKit)
+            UIApplication.shared.isProtectedDataAvailable
+            #else
+            true
+            #endif
+        }
         self.database = database
         self.keychain = keychain
         self.attachmentCache = attachmentCache
@@ -129,6 +155,7 @@ public final class AppEnvironment {
         self.pushCoordinator = pushCoordinator ?? PushAndBackgroundCoordinator()
         self.fatalStorageErrorMessage = fatalStorageErrorMessage
         self.jmapURLSession = jmapURLSession
+        self.temporaryDirectory = temporaryDirectory
     }
 
     /// Creates the default production/simulator environment backed by the App Group container.
@@ -155,7 +182,8 @@ public final class AppEnvironment {
             settings: settings,
             router: AppRouter(),
             launchConfiguration: launchConfiguration,
-            fatalStorageErrorMessage: storageError
+            fatalStorageErrorMessage: storageError,
+            temporaryDirectory: FileManager.default.temporaryDirectory
         )
         env.pushCoordinator.configure(environment: env)
         return env
@@ -171,6 +199,13 @@ public final class AppEnvironment {
 
         startDarwinObservation()
         startNetworkMonitor()
+        #if canImport(UIKit)
+        _ = NotificationCenter.default.addObserver(
+            forName: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.resumeLaunchWork() }
+        }
+        #endif
         pushCoordinator.registerBackgroundTasks()
 
         #if DEBUG
@@ -203,7 +238,13 @@ public final class AppEnvironment {
 
     /// Connects a new account from Onboarding: validates the token via JMAP session discovery,
     /// persists credentials & account metadata, transitions to authenticated state, and begins syncing.
-    public func connect(apiToken rawToken: String, customSessionURL: URL? = nil) async throws {
+    ///
+    /// - Parameter discardingUnsentWork: the user has agreed to lose another account's unsent work.
+    public func connect(
+        apiToken rawToken: String,
+        customSessionURL: URL? = nil,
+        discardingUnsentWork: Bool = false
+    ) async throws {
         let token = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !token.isEmpty else {
             authErrorMessage = AppAuthError.emptyToken.localizedDescription
@@ -215,7 +256,7 @@ public final class AppEnvironment {
         authErrorMessage = nil
         defer { isConnecting = false }
 
-        let client = JMAPClient(sessionURL: sessionURL, bearerToken: token)
+        let client = JMAPClient(sessionURL: sessionURL, bearerToken: token, urlSession: jmapURLSession)
         do {
             let session = try await client.discoverSession(forceRefresh: true)
             guard let mailAccountId = session.primaryMailAccountId else {
@@ -227,6 +268,27 @@ public final class AppEnvironment {
             let displayName = accountInfo?.name.isEmpty == false ? (accountInfo?.name ?? session.username) : session.username
             let email = session.username
 
+            // A new sign-in starts with nothing of a signed-out account, even if removing it failed. What
+            // was never signed out of is kept if it is this account's; only a sign-out, or signing in as
+            // somebody else, may lose what wasn't sent.
+            if !isAuthenticated {
+                await launchCleanupTask?.value
+                let keptAccountId = settings.isSignOutPending ? nil : mailAccountId
+                if let keptAccountId, !discardingUnsentWork {
+                    let unsent = try await UnsentWork.ofAccounts(otherThan: keptAccountId, in: database)
+                    if let warning = unsent.warning {
+                        throw AppAuthError.unsentWorkOfAnotherAccount(warning)
+                    }
+                }
+                let removesMail = try keptAccountId.map { try database.hasRows(otherThan: $0) } ?? true
+                try await database.eraseAccounts(keeping: keptAccountId)
+                if removesMail {
+                    attachmentCache.removeAll()
+                }
+                settings.isAccountCleanupPending = false
+                try await database.allowAccountRows()
+            }
+
             try persistAccountAndCredentials(
                 token: token,
                 sessionURL: sessionURL,
@@ -235,6 +297,8 @@ public final class AppEnvironment {
                 displayName: displayName,
                 session: session
             )
+            // Not before: until they are replaced, the old credentials may still be in the Keychain.
+            settings.isSignOutPending = false
 
             let hasCachedData = hasCachedInitialData(for: mailAccountId)
             if !hasCachedData {
@@ -251,23 +315,50 @@ public final class AppEnvironment {
                 sessionURL: sessionURL,
                 client: client
             )
+            isAwaitingKeychain = false
 
             startLiveSync()
         } catch {
-            authErrorMessage = error.localizedDescription
+            // Asked about, not an error to show.
+            if case AppAuthError.unsentWorkOfAnotherAccount = error {} else {
+                authErrorMessage = error.localizedDescription
+            }
             throw error
         }
     }
 
-    /// Signs out of the current account, unregisters Push subscriptions & Worker channel BEFORE
-    /// stopping live SSE and wiping Keychain credentials.
+    /// How long a sign-out waits for unsent changes to go out before asking about them.
+    static let signOutSendBudget: Duration = .seconds(8)
+
+    /// Sends what it can ahead of a sign-out, and returns what signing out would destroy, or `nil` if
+    /// that can't be told.
+    public func sendBeforeSignOut() async -> UnsentWork? {
+        guard let engine = syncEngine else { return UnsentWork() }
+        let work = lifecycle.beginWork("FastermailSignOutSend")
+        let liveSync = backgroundSyncTask
+        backgroundSyncTask = nil
+        liveSync?.cancel()
+        await liveSync?.value
+        // Also saves what Compose is still debouncing.
+        await engine.stopForBackground(within: Self.signOutSendBudget)
+        let unsent = try? await engine.unsentWork()
+        engine.resumeSending()
+        startLiveSync()
+        await lifecycle.endWork(work)
+        return unsent
+    }
+
+    /// Signs out of the current account: unregisters Push subscriptions & Worker channel, stops the
+    /// engine for good, wipes the Keychain, then removes the account's data from the device.
     public func signOut() async {
+        guard !isSigningOut else { return }
+        isSigningOut = true
+        defer { isSigningOut = false }
+        // Before the first wait: no push work may start or go on from here.
+        pushCoordinator.stopForSignOut()
         ThreadDocumentRenderCache.clearAllCaches()
         // Ends a wind-down, so nothing more is sent for this account, and keeps the database open.
         let teardown = await lifecycle.beginTeardown()
-
-        // No more key requests for this account. The next step waits for one already out.
-        pushCoordinator.stopFetchingProxyKey()
 
         // 1. Tear down JMAP PushSubscriptions and Worker channel BEFORE wiping Keychain / JMAP client.
         await pushCoordinator.unregisterPushOnSignOut()
@@ -288,13 +379,15 @@ public final class AppEnvironment {
         // Forgotten before the wait, so that nothing starts it again meanwhile.
         let engine = syncEngine
         syncEngine = nil
-        await engine?.stopListening()
-        // So that a session request still out can't store the account again.
-        await jmapClient?.invalidateSession()
+        await engine?.shutDown()
+        await jmapClient?.shutDown()
 
         // 3. Wipe Keychain credentials and clear cached proxy key.
-        try? keychain.deleteAll()
+        // Signed out from here, whatever happens next: a launch finishes the job.
+        settings.isSignOutPending = true
+        let areCredentialsRemoved = wipeCredentials()
         settings.deviceProxyKey = ""
+        await eraseLocalData()
 
         jmapClient = nil
         accountId = nil
@@ -308,7 +401,9 @@ public final class AppEnvironment {
         queuedOutboxCount = 0
         offeredFailureIds = []
         lastSuccessfulNSEWriteAt = nil
-        authErrorMessage = nil
+        authErrorMessage = areCredentialsRemoved
+            ? nil
+            : "Your API token couldn't be removed from the Keychain. Restart Fastermail to try again."
         router.selectedDestination = nil
         router.selectedThreadID = nil
         pendingNotificationThread = nil
@@ -321,6 +416,76 @@ public final class AppEnvironment {
         ThreadDocumentRenderCache.clearAllCaches()
         await reconfigureContentRuleList()
         await lifecycle.endWork(teardown)
+    }
+
+    private var hasNoStoredToken: Bool {
+        do {
+            return try keychain.string(forKey: CredentialKey.apiToken)?.isEmpty != false
+        } catch {
+            return false
+        }
+    }
+
+    /// Returns whether the API token is gone.
+    @discardableResult
+    private func wipeCredentials() -> Bool {
+        do {
+            try keychain.deleteAll()
+        } catch {
+            Self.logger.error("Failed to wipe the Keychain: \(error.localizedDescription, privacy: .public)")
+            for key in [
+                CredentialKey.apiToken, CredentialKey.accountId, CredentialKey.sessionURL,
+                CredentialKey.accountEmail, CredentialKey.accountDisplayName,
+                PushKeychainKey.rfc8291PrivateKey, PushKeychainKey.rfc8291AuthSecret,
+                PushKeychainKey.workerDeviceKey, PushKeychainKey.workerProxyKey, PushKeychainKey.workerChannelId,
+                PushKeychainKey.workerAlertURL, PushKeychainKey.workerSyncURL,
+                PushKeychainKey.workerFastmailCredentialsHash, PushKeychainKey.jmapAlertSubscriptionId,
+                PushKeychainKey.jmapSyncSubscriptionId, PushKeychainKey.lastRegisteredApnsToken,
+            ] {
+                try? keychain.delete(forKey: key)
+            }
+            // Failing that, an empty token signs nobody in.
+            if !hasNoStoredToken {
+                try? keychain.setString("", forKey: CredentialKey.apiToken)
+            }
+        }
+        return hasNoStoredToken
+    }
+
+    /// Removes everything of the signed-out account from the device. Repeating it does no harm, so every
+    /// launch without credentials does, in case it was cut short.
+    private func eraseLocalData() async {
+        var isDatabaseErased = false
+        do {
+            try await database.eraseAccounts(keeping: nil)
+            isDatabaseErased = true
+        } catch {
+            // Tried again at the next launch or sign-in.
+            Self.logger.error("Failed to erase the database: \(error.localizedDescription, privacy: .public)")
+        }
+        attachmentCache.removeAll()
+        searchHistory.removeAll()
+        settings.resetAccountSettings()
+        // Compose uploads, `.eml` attachments, downloads and shared files.
+        if let temporaryDirectory {
+            await Task.detached {
+                let fm = FileManager.default
+                for item in (try? fm.contentsOfDirectory(at: temporaryDirectory, includingPropertiesForKeys: nil)) ?? [] {
+                    try? fm.removeItem(at: item)
+                }
+            }.value
+        }
+        URLCache.shared.removeAllCachedResponses()
+        let notifications = UNUserNotificationCenter.current()
+        notifications.removeAllPendingNotificationRequests()
+        notifications.removeAllDeliveredNotifications()
+        try? await notifications.setBadgeCount(0)
+        if isDatabaseErased {
+            settings.isAccountCleanupPending = false
+            if hasNoStoredToken {
+                settings.isSignOutPending = false
+            }
+        }
     }
 
     /// Opens the thread of a tapped notification, waiting for the session if the tap launched the app.
@@ -359,6 +524,7 @@ public final class AppEnvironment {
         case .active:
             // Nothing is waited for: a change still being sent finishes behind the UI.
             lifecycle.sceneDidBecomeActive()
+            resumeLaunchWork()
             if isAuthenticated {
                 refreshLocalMetrics()
                 startLiveSync()
@@ -715,15 +881,54 @@ public final class AppEnvironment {
 
     // MARK: - Private Session Restoration & Background Sync
 
+    /// Does what launch had to put off while the device was locked.
+    func resumeLaunchWork() {
+        if isAwaitingKeychain {
+            let work = lifecycle.beginWork("FastermailRestore")
+            restoreStoredSessionIfPresent()
+            Task { await lifecycle.endWork(work) }
+        } else if isAccountCleanupDeferred {
+            removeOtherAccounts()
+        }
+    }
+
     private func restoreStoredSessionIfPresent() {
-        guard let token = try? keychain.string(forKey: CredentialKey.apiToken),
-              !token.isEmpty,
-              let storedAccountId = try? keychain.string(forKey: CredentialKey.accountId),
-              !storedAccountId.isEmpty
-        else {
+        // Signed out by the user, even if the Keychain would not give up the credentials.
+        let isSignOutPending = settings.isSignOutPending
+        var storedToken: String?
+        var storedId: String?
+        if !isSignOutPending {
+            do {
+                storedToken = try keychain.string(forKey: CredentialKey.apiToken)
+                storedId = try keychain.string(forKey: CredentialKey.accountId)
+            } catch {
+                // Unreadable says nothing about being signed out. Tried again once it may be readable.
+                isAwaitingKeychain = true
+                return
+            }
+        }
+        guard let token = storedToken, !token.isEmpty, let storedAccountId = storedId, !storedAccountId.isEmpty else {
+            // Erasing waits for the device to be unlocked: deleting by mistake is far worse than late.
+            guard isProtectedDataAvailable() else {
+                isAwaitingKeychain = true
+                return
+            }
+            isAwaitingKeychain = false
             isAuthenticated = false
+            // Signed out. Finishes a sign-out that was cut short, and cleans up after earlier versions,
+            // which left the mail behind.
+            launchCleanupTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                let work = await lifecycle.beginTeardown()
+                if isSignOutPending {
+                    wipeCredentials()
+                }
+                await eraseLocalData()
+                await lifecycle.endWork(work)
+            }
             return
         }
+        isAwaitingKeychain = false
 
         let storedURLString = try? keychain.string(forKey: CredentialKey.sessionURL)
         let sessionURL = storedURLString.flatMap(URL.init(string:)) ?? JMAPClientConfiguration.defaultFastmailSessionURL
@@ -777,6 +982,8 @@ public final class AppEnvironment {
             sessionURL: sessionURL,
             client: client
         )
+        // Before anything downloads.
+        removeOtherAccounts()
 
         if seededSession != nil {
             Task(priority: .utility) {
@@ -785,6 +992,33 @@ public final class AppEnvironment {
         }
 
         startLiveSync()
+    }
+
+    /// Removes what another account left, which an earlier version could on signing in again.
+    private func removeOtherAccounts() {
+        guard let accountId else { return }
+        guard isProtectedDataAvailable() else {
+            isAccountCleanupDeferred = true
+            return
+        }
+        isAccountCleanupDeferred = false
+        // Only reads, so that an ordinary launch takes no write lock. A removal cut short after the rows
+        // went has left none to find, so it is also remembered.
+        guard settings.isAccountCleanupPending || (try? database.hasRows(otherThan: accountId)) == true else { return }
+        settings.isAccountCleanupPending = true
+        attachmentCache.removeAll()
+        let work = lifecycle.beginWork("FastermailAccountCleanup")
+        launchCleanupTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await database.eraseAccounts(keeping: accountId)
+                settings.isAccountCleanupPending = false
+            } catch {
+                // Tried again at the next launch.
+                Self.logger.error("Failed to remove another account's mail: \(error.localizedDescription, privacy: .public)")
+            }
+            await lifecycle.endWork(work)
+        }
     }
 
     /// Reconstructs a cold-launch `JMAPSession` from a persisted `AccountRecord` so initial
@@ -985,6 +1219,7 @@ public final class AppEnvironment {
         self.accountEmail = email
         self.accountDisplayName = displayName
         self.jmapClient = client
+        pushCoordinator.allowPush()
 
         let rollingWindowSeconds: TimeInterval
         #if DEBUG

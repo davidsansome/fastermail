@@ -8,7 +8,7 @@ Fastermail's core performance invariant is that **the UI reads exclusively from 
 
 - **Location:** App Group container `group.com.davidsansome.fastermail` → `fastermail.sqlite` (configured in `AppGroupDatabase.swift` + `StorageConstants.swift`).
 - **Concurrency Mode:** GRDB `DatabasePool` with SQLite **WAL mode** (`journal_mode = WAL`) so the main app and Notification Service Extension (NSE) can read concurrently and write safely without blocking UI reads.
-- **Multi-Account Scoping:** Every table is strictly partitioned by `accountId` in its primary/unique keys so multiple accounts never collide and sign-out cleanup is exact.
+- **Multi-Account Scoping:** Every table is strictly partitioned by `accountId` in its primary/unique keys so multiple accounts never collide and sign-out cleanup is exact. A new table that holds mail needs an `accountId` column: erasure finds its tables by it, and a test fails for a table without one (see *Signing out*).
 - **Schema Versioning (`Migrations.currentSchemaVersion = 10`):**
   - Every migration explicitly sets `PRAGMA user_version`.
   - **Why:** The NSE opens the shared database **without** running migrations (preventing migration lock contention and `0xdead10cc` watchdog crashes). Before writing, the NSE checks `PRAGMA user_version == Migrations.currentSchemaVersion`; on mismatch it skips DB writes and falls back to its DB-free notification fetch path.
@@ -111,11 +111,36 @@ Key reliability guarantees hardened during Claude code review (`23fe001`, `3674d
 - Pushes, notification actions, `BGTask`s and sign-out are each a `Work`, begun with `beginWork` and ended once by `endWork` or `expire`. Each holds its own `beginBackgroundTask` assertion until it and any wind-down it waits for are over (except `BGTask`s, which iOS times and expires itself; an expired one is completed only by its expiration handler, after the database is closed); `expire` still acts during that final wind-down. Beginning one, or returning to the app (which a notification tap announces early), cancels a running wind-down; the end of the last one starts another. At most one runs, and later requests join it. The app going to the background while work is open waits for that work.
 - The wind-down holds a `beginBackgroundTask` assertion while `stopForBackground` cancels the live stream, sync reads and downloads at once, saves auto-saves still being debounced, makes owed draft uploads due, waits for direct sends, and lets the outbox send whatever falls due within the budget (22 s, or 5 s less than iOS allows). Flushes started by a sync or the retry timer run in tasks of their own, so cancelling those doesn't cut a request off. It returns as soon as nothing is left. Cancelling it, or starting another, ends its drain; requests already out finish. An owed draft upload is a row in the outbox (see Draft uploads), so one cut off here, or by iOS killing the app, goes out at the next flush. Only edits still in the 1.5 s auto-save debounce are held in memory.
 - **Time up:** the database is closed (in the expiration handler, at once), syncing, downloads and the retry timer are cancelled, and the outbox takes no more rows. Nothing starts again until the app returns or new work arrives. The halt holds against flushes already on their way, until `resumeSending` (returning, new work, `startListening`, the next wind-down); the rest of the cancelling is skipped if that comes first. Running out of the drain budget halts the same way, disarms the draft timers without dropping what they hold, and starts nothing new. A request still out can't store its result, so its row stays `inFlight` and is reconciled by the next flush, a send by Message-ID. A write refused by the closed database is not shown as a sync failure.
-- **Sign-out** ends the wind-down first, and `stopListening` also cancels whatever `stopForBackground` is still doing.
+- **Sign-out** ends the wind-down first; see *Signing out* below.
 - `syncNow` is cancelled when every caller waiting for it has been.
 - **Undo Send:** with `FUTURERELEASE` (Fastmail) the server holds the email (`HOLDFOR`, 5 to 20 s), so it only has to reach the server, and Undo still cancels it there. Without it the outbox holds the row, which fits the budget and goes out at its time, never early. A send queued offline is due as soon as there is a network.
 - **Returning:** cancels the wind-down and reopens the database at once; a request under way finishes behind the UI.
 - **What is left** (offline, server down, out of time) is sent by the next launch, push or background refresh. With unsent changes the refresh is requested for 60 s ahead rather than 15 minutes; iOS decides when, if at all, it runs, and never runs one for an app the user has force-quit.
+
+### Signing out (`AppEnvironment.signOut`, `AccountErasure.swift`)
+
+Sign-out leaves nothing of the account on the device; general preferences stay.
+
+- **Unsent work:** Settings first gives it 8 s to go (`sendBeforeSignOut`, using `stopForBackground`), with the sheet disabled, then counts what is left (`SyncEngine.unsentWork`). The confirmation names it, or says that it couldn't check, with Cancel as the safe choice. Offline sign-out is allowed.
+- **Order:**
+  1. No push work may start or go on (`stopForSignOut`, until the next account is active). A registration under way is cancelled and rolls back: it still reads the replies that name what to delete, and the deletions run in a task that isn't cancelled.
+  2. Push is unregistered.
+  3. The engine and its `JMAPClient` are shut down (`shutDown()`, permanent, unlike `stopListening`): requests are cancelled, flushes and sends started by others are waited for, and a late `BGTask` or notification action holding the old engine can't make it sync or download.
+  4. A sign-out-pending flag is set, the Keychain wiped (item by item, then by emptying the token, if `deleteAll` fails), and `eraseLocalData()` runs.
+- **Database:** `eraseAccounts(keeping: nil)` deletes every row of every table that has an `accountId`, read from the schema, clears the FTS index (`delete-all`), then runs `VACUUM` and a truncating WAL checkpoint so no deleted text stays in free pages or the WAL. 20,000 emails take under a second on a Mac.
+  - **Why not delete the file:** the NSE may have it open in another process, and unlinking an open SQLite database risks corruption.
+  - **Late writers:** until the next sign-in (`allowAccountRows`), temporary triggers on the app's writer connection ignore inserts into those tables, so compose auto-save, a view or an old engine can't write rows back. The NSE is another process: it shows a neutral notification when the Keychain no longer has its account (signed out or switched), and stores nothing if the inbox mailbox is gone by the time it writes.
+- **Elsewhere:** the attachment cache, the temporary directory, search history and saved-search icons, the mailbox mode, `URLCache`, delivered and pending notifications and the badge.
+- Only Sign Out in Settings does this; a rejected token (401) deletes nothing.
+
+### Launch and leftover data
+
+- **Unreadable Keychain** (e.g. before first unlock) is neither signed in nor signed out: the app shows a blank loading screen and tries again when protected data becomes available or the app becomes active.
+- **Nothing is erased at launch unless protected data is available**; otherwise it waits.
+- **Signed out** (the pending flag, or a readable Keychain with no account): the erasure runs again. This finishes a sign-out that was killed half way, and cleans up after versions that only wiped the Keychain.
+  - A device restored from a backup gets the database but not the `ThisDeviceOnly` Keychain items, so its first launch erases the restored mail, unsent drafts included.
+- **Signed in:** rows of any other account are removed (`hasRows(otherThan:)` first, read-only, so an ordinary launch takes no write lock), as lifecycle work, with the FTS index optimized so that their words go too. The attachment cache is cleared first. A persisted flag, cleared last, has a cut-short removal finished.
+- **Signing in** keeps what is stored for that account unless it was signed out. Unsent work of another account is named before it is destroyed.
 
 ### Background Pre-Fetching (`BackgroundSyncScheduler.swift`, `PushAndBackgroundCoordinator.swift`)
 - Schedules `BGAppRefreshTask` (short delta sync) and `BGProcessingTask` (longer body hydration + FTS5 indexing while charging) via `BGTaskScheduler`.

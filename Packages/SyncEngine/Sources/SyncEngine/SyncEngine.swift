@@ -165,6 +165,8 @@ public actor SyncEngine {
     private var searchIndexWaiters: [AsyncStream<Never>.Continuation] = []
     /// Set by `stopBackgroundFetches`, so a sync still finishing doesn't start more work.
     private var isStopped = false
+    /// Set for good by `shutDown`: unlike a stopped engine, nothing starts this one again.
+    private var isShutDown = false
     /// Number of viewport and foreground body fetches running; backfill waits until it drops to zero.
     private var higherPriorityBodyFetchCount = 0
     private var isBodyBackfillPaused = false
@@ -293,6 +295,7 @@ public actor SyncEngine {
         quietly: Bool,
         onProgress: (@Sendable (Int, Int) async -> Void)? = nil
     ) async throws -> SyncBootstrapResult? {
+        guard !isShutDown else { throw CancellationError() }
         isStopped = false
         startOutboxRetries()
         startSearchIndexing()
@@ -384,6 +387,7 @@ public actor SyncEngine {
         quietly: Bool,
         onProgress: (@Sendable (SyncProgress?) async -> Void)? = nil
     ) async throws -> DeltaSyncResult {
+        guard !isShutDown else { throw CancellationError() }
         isStopped = false
         startOutboxRetries()
         startSearchIndexing()
@@ -497,7 +501,8 @@ public actor SyncEngine {
     /// Flushes the mutation outbox immediately.
     @discardableResult
     public func flushOutbox() async throws -> OutboxFlushResult {
-        try await outbox.flush()
+        guard !isShutDown else { throw CancellationError() }
+        return try await outbox.flush()
     }
 
     /// Flushes in a task of its own, so that cancelling a sync or the retry timer to go to the background
@@ -636,6 +641,7 @@ public actor SyncEngine {
     /// `EventSource`, syncs on every (re)connection and advertised change, and retries what fails with
     /// backoff. Only a rejected token ends the retries. Call it again to retry a failure at once.
     public func startListening() {
+        guard !isShutDown else { return }
         resumeSending()
         isStopped = false
         // Here as well as on a sync, which there is none of while offline.
@@ -676,6 +682,26 @@ public actor SyncEngine {
         }
     }
 
+    /// Stops the engine for good, for sign-out: whatever still holds it can't make it sync, send or
+    /// download again. Returns once what it was doing has stopped.
+    public func shutDown() async {
+        isShutDown = true
+        outbox.haltFlush()
+        await client.shutDown()
+        // Downloads on demand are not among what `stopListening` waits for.
+        let bodies = inFlightBodyFetches.values.map(\.task)
+        let attachments = inFlightAttachmentDownloads.values.map(\.task)
+        bodies.forEach { $0.cancel() }
+        attachments.forEach { $0.cancel() }
+        await stopListening()
+        for task in bodies { _ = await task.result }
+        for task in attachments { _ = await task.result }
+        // A flush or a send started by someone else (a notification action, Compose) still has its
+        // result to store; with its request cancelled, that is soon.
+        await outbox.waitForFlush()
+        await submissionManager.waitForSends()
+    }
+
     /// Stops listening, syncing and downloading for the background, but first lets what the user did reach
     /// the server: sends and draft syncs under way finish, and the outbox sends whatever falls due within
     /// `budget`, a send held for undo included. Returns once none of that touches the database any more,
@@ -685,7 +711,7 @@ public actor SyncEngine {
     @discardableResult
     public func stopForBackground(within budget: Duration) async -> Bool {
         // Already back in the foreground.
-        guard !Task.isCancelled else { return false }
+        guard !Task.isCancelled, !isShutDown else { return false }
         resumeSending()
         let resumption = outbox.resumption
         // An earlier call's drain is superseded by this one.
@@ -1029,6 +1055,7 @@ public actor SyncEngine {
 
     /// Paginates older emails in `mailboxId` beyond the 90-day eager sync window.
     public func loadOlderMail(inMailbox mailboxId: String, limit: Int = 50) async throws -> PaginationResult {
+        guard !isShutDown else { throw CancellationError() }
         let result = try await deltaSync.loadOlderMail(inMailbox: mailboxId, limit: limit)
         // Completes the threads of what was just stored.
         if result.fetchedCount > 0 {
@@ -1086,6 +1113,7 @@ public actor SyncEngine {
         maxBodyValueBytes: Int?,
         priority: BodyFetchPriority
     ) async throws -> Set<String> {
+        guard !isShutDown else { throw CancellationError() }
         let tStart = SyncPerfLogger.now()
         // Deduplicate preserving order and dropping empty IDs.
         var seen = Set<String>()
@@ -1176,6 +1204,8 @@ public actor SyncEngine {
             "[ThreadPerf] SyncEngine.fetchEmailBodies.start requested=\(immutableIds.count) uncached=\(uncachedIds.count) joinedInFlight=\(joinedCount) toFetch=\(idsToFetchNow.count) chunks=\(plannedChunks) capped=\(!isUncappedRequest) cacheCheckMs=\(SyncPerfLogger.formatMs(cacheCheckMs))"
         )
 
+        // Shut down while the cache was read: nothing may start now.
+        guard !isShutDown else { throw CancellationError() }
         if !idsToFetchNow.isEmpty {
             for (chunkOffset, (chunk, bodyOnly)) in chunks.enumerated() {
                 let currentChunkIndex = chunkOffset + 1
@@ -1410,6 +1440,7 @@ public actor SyncEngine {
     /// Concurrent callers share one run. Returns early if a more urgent fetch pauses it; it then resumes by itself.
     /// - Parameter maxDuration: Stops starting new batches after this long.
     public func backfillBodies(maxDuration: Duration? = nil) async {
+        guard !isShutDown else { return }
         guard higherPriorityBodyFetchCount == 0 else {
             isBodyBackfillPaused = true
             return
@@ -1571,6 +1602,7 @@ public actor SyncEngine {
     /// Drops cached bodies of mail that left the rolling window and was downloaded over 30 days ago.
     /// Such mail is downloaded again when it is next scrolled to or opened.
     public func evictOldBodies() async {
+        guard !isShutDown else { return }
         let now = configuration.now()
         let receivedBefore = now.addingTimeInterval(-configuration.rollingWindowSeconds).timeIntervalSince1970
         let fetchedBefore = now.addingTimeInterval(-30 * 24 * 60 * 60).timeIntervalSince1970
@@ -1594,12 +1626,14 @@ public actor SyncEngine {
 
     /// Stores any of `threadId`'s emails the phone doesn't have yet. Makes no request if none can be missing.
     public func completeThread(threadId: String) async throws {
+        guard !isShutDown else { throw CancellationError() }
         try await deltaSync.completeThreads([threadId])
     }
 
     /// Fetches `threadId`'s emails from the server (`Thread/get` + `Email/get`) and caches whatever is
     /// missing, so remote-only search results open seamlessly in `ThreadDetailView`.
     public func fetchAndCacheThread(threadId: String) async throws {
+        guard !isShutDown else { throw CancellationError() }
         let tStart = SyncPerfLogger.now()
         _ = try await client.discoverSession()
 
@@ -1638,6 +1672,7 @@ public actor SyncEngine {
         filename: String,
         contentType: String = "application/octet-stream"
     ) async throws -> URL {
+        guard !isShutDown else { throw CancellationError() }
         let tStart = SyncPerfLogger.now()
         if let cache = attachmentCache, let cachedURL = cache.url(forBlobId: blobId) {
             return cachedURL
@@ -1715,7 +1750,7 @@ public actor SyncEngine {
         maxInlineBytes: Int = 2_000_000
     ) async {
         let tStart = SyncPerfLogger.now()
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, !isShutDown else { return }
         guard let cache = attachmentCache else { return }
         let env = currentPrefetchEnvironment()
         guard !env.shouldSkipPrefetch else { return }
@@ -1944,6 +1979,7 @@ public actor SyncEngine {
 
     /// Runs LRU eviction on the attachment disk cache if configured.
     public func evictAttachmentCacheIfNeeded() {
+        guard !isShutDown else { return }
         attachmentCache?.evictIfNeeded()
     }
 }

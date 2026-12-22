@@ -12,6 +12,8 @@ public struct OnboardingView: View {
     @State private var showCustomURL: Bool = false
     @State private var customURLText: String = ""
     @State private var localValidationError: String?
+    /// A sign-in held up until the user agrees to lose another account's unsent work.
+    @State private var pendingSignIn: (token: String, url: URL?, warning: String)?
     @FocusState private var focusedField: Field?
 
     private enum Field: Hashable {
@@ -49,6 +51,18 @@ public struct OnboardingView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("onboarding.root")
+        .alert(
+            "Delete Unsent Mail?",
+            isPresented: Binding(get: { pendingSignIn != nil }, set: { if !$0 { pendingSignIn = nil } }),
+            presenting: pendingSignIn
+        ) { pending in
+            Button("Cancel", role: .cancel) {}
+            Button("Delete and Sign In", role: .destructive) {
+                connect(token: pending.token, url: pending.url, discardingUnsentWork: true)
+            }
+        } message: { pending in
+            Text(pending.warning)
+        }
     }
 
     private var headerSection: some View {
@@ -260,8 +274,22 @@ public struct OnboardingView: View {
         #endif
 
         focusedField = nil
+        connect(token: trimmedToken, url: resolvedURL, discardingUnsentWork: false)
+    }
+
+    private func connect(token: String, url: URL?, discardingUnsentWork: Bool) {
         Task {
-            try? await environment.connect(apiToken: trimmedToken, customSessionURL: resolvedURL)
+            do {
+                try await environment.connect(
+                    apiToken: token, customSessionURL: url, discardingUnsentWork: discardingUnsentWork
+                )
+            } catch let error as AppAuthError {
+                if case .unsentWorkOfAnotherAccount = error {
+                    pendingSignIn = (token, url, error.localizedDescription)
+                }
+            } catch {
+                // Shown from `authErrorMessage`.
+            }
         }
     }
 }

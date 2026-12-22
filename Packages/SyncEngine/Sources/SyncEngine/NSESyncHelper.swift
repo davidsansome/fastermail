@@ -407,6 +407,11 @@ public final class NSESyncHelper: Sendable {
             try writer.write { db in
                 try checkNotExpiredOrCancelled(database: database)
 
+                // Signed out during the fetch: store nothing, and announce nothing.
+                guard try MutationOutbox.mailboxId(
+                    accountId: accountId, role: StorageConstants.MailboxRole.inbox, in: db
+                ) != nil else { return ([], false) }
+
                 let currentLastNotified = try Double.fetchOne(
                     db,
                     sql: "SELECT lastNotifiedReceivedAt FROM accounts WHERE accountId = ?",

@@ -50,7 +50,9 @@ public final class PushAndBackgroundCoordinator {
     private var proxyKeyRetryTask: Task<Void, Never>?
     private var proxyKeyNotBefore: Date?
     private var proxyKeyFailures = 0
-    private var isProxyKeyFetchStopped = false
+    /// From the start of a sign-out until the next account: no push registration, renewal or key request
+    /// may start or go on, as each would leave something of the account behind.
+    private var isStoppedForSignOut = false
     private var isUnregistering = false
     private var pendingForceRegistration = false
     private var devBypassSecretProvider: () -> String?
@@ -299,7 +301,7 @@ public final class PushAndBackgroundCoordinator {
         self.deviceTokenHex = normalized
         self.healthStatus.hasDeviceToken = true
 
-        if let env = environment {
+        if let env = environment, !isStoppedForSignOut {
             // Store latest iOS-delivered APNs token separately from `lastRegisteredApnsToken`
             // (which `PushSubscriptionManager` writes ONLY after registration succeeds).
             try? env.keychain.setString(normalized, forKey: PushKeychainKey.apnsDeviceToken)
@@ -399,8 +401,8 @@ public final class PushAndBackgroundCoordinator {
 
     /// Cleans up JMAP subscriptions and deletes the Worker channel when signing out or disabling push.
     public func unregisterPushOnSignOut() async {
-        // No key request may start while the channel is being deleted: the Worker rejects
-        // assertions that arrive out of order.
+        // Nothing may start while the channel is being deleted: it could register another, and the Worker
+        // rejects assertions that arrive out of order.
         isUnregistering = true
         defer { isUnregistering = false }
         pendingForceRegistration = false
@@ -460,7 +462,7 @@ public final class PushAndBackgroundCoordinator {
     public func fetchProxyKeyIfNeeded(_ trigger: ProxyKeyTrigger) async {
         switch trigger {
         case .accountActivated:
-            isProxyKeyFetchStopped = false
+            break
         case .settingChanged:
             proxyKeyRetryTask?.cancel()
             proxyKeyFailures = 0
@@ -476,7 +478,7 @@ public final class PushAndBackgroundCoordinator {
             await proxyKeyTask.value
             return
         }
-        guard !isProxyKeyFetchStopped, !isUnregistering, needsProxyKey, let env = environment else { return }
+        guard mayStartPushWork, needsProxyKey, let env = environment else { return }
         let now = Date()
         if let notBefore = proxyKeyNotBefore, now < notBefore { return }
         if let notBefore = env.settings.proxyKeyRetryAfter, now < notBefore { return }
@@ -494,14 +496,26 @@ public final class PushAndBackgroundCoordinator {
         await task.value
     }
 
-    /// Cancels any attempt and allows no more until the next account. ``unregisterPushOnSignOut()``
-    /// waits for it, so that nothing writes a key after sign-out wipes the Keychain.
-    public func stopFetchingProxyKey() {
-        isProxyKeyFetchStopped = true
+    /// The first step of a sign-out. Allows no push work until the next account and cancels what is under
+    /// way, which ``unregisterPushOnSignOut()`` waits for, so that nothing registers a channel or writes a
+    /// key after it.
+    public func stopForSignOut() {
+        isStoppedForSignOut = true
+        pendingForceRegistration = false
+        activeSyncOrRegisterTask?.cancel()
         proxyKeyRetryTask?.cancel()
         proxyKeyTask?.cancel()
         proxyKeyNotBefore = nil
         proxyKeyFailures = 0
+    }
+
+    /// An account is active again.
+    func allowPush() {
+        isStoppedForSignOut = false
+    }
+
+    private var mayStartPushWork: Bool {
+        !isStoppedForSignOut && !isUnregistering
     }
 
     private var needsProxyKey: Bool {
@@ -550,6 +564,7 @@ public final class PushAndBackgroundCoordinator {
         while let proxyKeyTask {
             await proxyKeyTask.value
         }
+        guard mayStartPushWork else { return }
         if let existingTask = activeSyncOrRegisterTask {
             if case .register(let force) = action, force {
                 pendingForceRegistration = true
@@ -578,7 +593,8 @@ public final class PushAndBackgroundCoordinator {
     }
 
     private func executePushAction(_ action: PushGateAction) async {
-        guard let env = environment,
+        guard mayStartPushWork,
+              let env = environment,
               env.isAuthenticated,
               env.settings.notificationsEnabled,
               let jmapClient = env.jmapClient,
@@ -607,6 +623,7 @@ public final class PushAndBackgroundCoordinator {
                     apnsEnvironment: APNsEnvironment.detectCurrent(),
                     force: force
                 )
+                guard mayStartPushWork else { return }
                 await env.proxyKeyDidChange(result.deviceKey)
                 healthStatus = result.healthStatus
                 Self.logger.info("Push registration succeeded (state: \(result.healthStatus.state.rawValue, privacy: .public), env: \(result.healthStatus.apnsEnvironment.rawValue, privacy: .public))")

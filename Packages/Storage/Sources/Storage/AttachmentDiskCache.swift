@@ -60,6 +60,11 @@ public final class AttachmentDiskCache: Sendable {
     }
 
     private let state: Mutex<State>
+    /// Held over taking a metadata snapshot and writing it, and over ``removeAll()``, so that filenames
+    /// snapshotted before a removal can't be written after it. Taken before `state`, never inside it.
+    private let persistence = Mutex(())
+    /// Lets a test act between a metadata snapshot and its write.
+    let beforeMetadataWrite = Mutex<(@Sendable () -> Void)?>(nil)
 
     public init(
         rootDirectory: URL,
@@ -76,12 +81,7 @@ public final class AttachmentDiskCache: Sendable {
         let fm = FileManager.default
         try fm.createDirectory(at: blobsDirectory, withIntermediateDirectories: true, attributes: nil)
         try fm.createDirectory(at: stagingDirectory, withIntermediateDirectories: true, attributes: nil)
-        #if os(iOS)
-        try? fm.setAttributes(
-            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
-            ofItemAtPath: blobsDirectory.path
-        )
-        #endif
+        createDirectories()
 
         loadAndReconcileMetadata()
     }
@@ -98,8 +98,8 @@ public final class AttachmentDiskCache: Sendable {
     /// Decrements the pin reference count for `blobId`. Cleans up any deferred superseded files
     /// and triggers LRU eviction once the last pin is released.
     public func unpin(blobId: String) {
-        let metadataSnapshot: [String: CachedAttachmentEntry]? = state.withLock { state in
-            guard let current = state.pinCounts[blobId] else { return nil }
+        let isReleased: Bool = state.withLock { state in
+            guard let current = state.pinCounts[blobId] else { return false }
             if current <= 1 {
                 state.pinCounts.removeValue(forKey: blobId)
                 if let obsoleteURLs = state.deferredDeletions.removeValue(forKey: blobId) {
@@ -109,14 +109,14 @@ public final class AttachmentDiskCache: Sendable {
                     }
                 }
                 evictLocked(&state, protectingBlobId: nil)
-                return state.entries
+                return true
             } else {
                 state.pinCounts[blobId] = current - 1
-                return nil
+                return false
             }
         }
-        if let metadataSnapshot {
-            persistMetadata(metadataSnapshot)
+        if isReleased {
+            persistMetadata()
         }
     }
 
@@ -209,7 +209,7 @@ public final class AttachmentDiskCache: Sendable {
         let attributes = try fm.attributesOfItem(atPath: sourceURL.path)
         let byteSize = (attributes[.size] as? NSNumber)?.int64Value ?? 0
 
-        let metadataSnapshot: [String: CachedAttachmentEntry] = try state.withLock { state in
+        let entryCount: Int = try state.withLock { state in
             let isCurrentlyPinned = (state.pinCounts[blobId] ?? 0) > 0
             try fm.createDirectory(at: blobDir, withIntermediateDirectories: true, attributes: nil)
 
@@ -248,18 +248,18 @@ public final class AttachmentDiskCache: Sendable {
             state.cachedBlobIds.insert(blobId)
 
             evictLocked(&state, protectingBlobId: blobId)
-            return state.entries
+            return state.entries.count
         }
 
         #if DEBUG
         let tPersist = StoragePerfLogger.now()
         #endif
-        persistMetadata(metadataSnapshot)
+        persistMetadata()
         #if DEBUG
         let persistMs = StoragePerfLogger.elapsedMs(since: tPersist)
         let totalMs = StoragePerfLogger.elapsedMs(since: t0)
         StoragePerfLogger.log(
-            "[ThreadPerf] Storage.attachmentCache.store bytes=\(byteSize) entries=\(metadataSnapshot.count) persistMs=\(StoragePerfLogger.formatMs(persistMs)) totalMs=\(StoragePerfLogger.formatMs(totalMs))"
+            "[ThreadPerf] Storage.attachmentCache.store bytes=\(byteSize) entries=\(entryCount) persistMs=\(StoragePerfLogger.formatMs(persistMs)) totalMs=\(StoragePerfLogger.formatMs(totalMs))"
         )
         #endif
         return destinationURL
@@ -309,49 +309,47 @@ public final class AttachmentDiskCache: Sendable {
         guard newMaxBytes >= 0 else {
             throw StorageError.invalidRecord("Attachment cache maxBytes must be non-negative (got \(newMaxBytes)).")
         }
-        let snapshot = state.withLock { state -> [String: CachedAttachmentEntry] in
+        state.withLock { state in
             state.maxBytes = newMaxBytes
             evictLocked(&state, protectingBlobId: nil)
-            return state.entries
         }
-        persistMetadata(snapshot)
+        persistMetadata()
     }
 
     /// Removes a specific cached blob. Strictly skips removal while the blob is pinned.
     @discardableResult
     public func remove(blobId: String, force: Bool = false) -> Bool {
-        let result: (removed: Bool, snapshot: [String: CachedAttachmentEntry]?) = state.withLock { state in
+        let removed: Bool = state.withLock { state in
             if (state.pinCounts[blobId] ?? 0) > 0 {
-                return (false, nil)
+                return false
             }
             guard state.entries.removeValue(forKey: blobId) != nil else {
-                return (false, nil)
+                return false
             }
             state.cachedBlobIds.remove(blobId)
             state.deferredDeletions.removeValue(forKey: blobId)
             let blobDir = blobsDirectory.appendingPathComponent(blobId, isDirectory: true)
             try? FileManager.default.removeItem(at: blobDir)
-            return (true, state.entries)
+            return true
         }
-        if let snapshot = result.snapshot {
-            persistMetadata(snapshot)
+        if removed {
+            persistMetadata()
         }
-        return result.removed
+        return removed
     }
 
     /// Evicts oldest unpinned entries until `totalCachedBytes <= maxBytes` (or no unpinned
     /// entries remain).
     public func evictIfNeeded() {
-        let snapshot = state.withLock { state -> [String: CachedAttachmentEntry] in
+        state.withLock { state in
             evictLocked(&state, protectingBlobId: nil)
-            return state.entries
         }
-        persistMetadata(snapshot)
+        persistMetadata()
     }
 
     /// Removes all unpinned cached blobs while preserving any pinned blobs.
     public func clearUnpinned() {
-        let snapshot = state.withLock { state -> [String: CachedAttachmentEntry] in
+        state.withLock { state in
             let unpinnedIds = state.entries.keys.filter { (state.pinCounts[$0] ?? 0) == 0 }
             let fm = FileManager.default
             for blobId in unpinnedIds {
@@ -361,9 +359,39 @@ public final class AttachmentDiskCache: Sendable {
                 let blobDir = blobsDirectory.appendingPathComponent(blobId, isDirectory: true)
                 try? fm.removeItem(at: blobDir)
             }
-            return state.entries
         }
-        persistMetadata(snapshot)
+        persistMetadata()
+    }
+
+    /// Removes everything, pinned blobs and filenames in the metadata included (sign-out).
+    public func removeAll() {
+        persistence.withLock { _ in
+            state.withLock { state in
+                let fm = FileManager.default
+                for directory in [blobsDirectory, stagingDirectory] {
+                    try? fm.removeItem(at: directory)
+                }
+                createDirectories()
+                try? fm.removeItem(at: metadataURL)
+                state.entries = [:]
+                state.cachedBlobIds = []
+                state.pinCounts = [:]
+                state.deferredDeletions = [:]
+            }
+        }
+    }
+
+    private func createDirectories() {
+        let fm = FileManager.default
+        for directory in [blobsDirectory, stagingDirectory] {
+            try? fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        #if os(iOS)
+        try? fm.setAttributes(
+            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+            ofItemAtPath: blobsDirectory.path
+        )
+        #endif
     }
 
     // MARK: - Filename & Blob ID Sanitization
@@ -490,7 +518,7 @@ public final class AttachmentDiskCache: Sendable {
             }
         }
 
-        let snapshot: [String: CachedAttachmentEntry] = state.withLock { state in
+        state.withLock { state in
             if let data = try? Data(contentsOf: metadataURL),
                let decoded = try? JSONDecoder().decode([String: CachedAttachmentEntry].self, from: data)
             {
@@ -513,18 +541,20 @@ public final class AttachmentDiskCache: Sendable {
                     }
                 }
             }
-
-            return state.entries
         }
 
-        persistMetadata(snapshot)
+        persistMetadata()
     }
 
-    private func persistMetadata(_ entries: [String: CachedAttachmentEntry]) {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        if let data = try? encoder.encode(entries) {
-            try? data.write(to: metadataURL, options: [.atomic])
+    private func persistMetadata() {
+        persistence.withLock { _ in
+            let entries = state.withLock { $0.entries }
+            beforeMetadataWrite.withLock { $0 }?()
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            if let data = try? encoder.encode(entries) {
+                try? data.write(to: metadataURL, options: [.atomic])
+            }
         }
     }
 }

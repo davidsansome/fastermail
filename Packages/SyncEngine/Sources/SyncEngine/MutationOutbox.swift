@@ -1281,6 +1281,8 @@ public actor MutationOutbox {
         return total
     }
 
+    var isFlushRunning: Bool { isFlushing }
+
     /// Returns once no flush is running.
     func waitForFlush() async {
         guard isFlushing else { return }
