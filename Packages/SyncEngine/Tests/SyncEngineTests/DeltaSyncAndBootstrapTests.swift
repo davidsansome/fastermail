@@ -527,7 +527,10 @@ struct DeltaSyncAndBootstrapTests {
         let delta = try await engine.syncNow()
         #expect(delta.emailsCreatedOrUpdated == 5)
 
-        let emailGetCalls = await backend.recordedRequests.flatMap(\.methodCalls).filter { $0.name == "Email/get" }
+        // Body backfill also uses Email/get and may already have started.
+        let emailGetCalls = await backend.recordedRequests.flatMap(\.methodCalls).filter {
+            $0.name == "Email/get" && $0.arguments["fetchHTMLBodyValues"] == nil
+        }
         #expect(emailGetCalls.count == 3, "5 IDs with maxObjectsInGet=2 must chunk into 3 Email/get calls (2, 2, 1)")
         for call in emailGetCalls {
             let count = call.arguments["ids"]?.arrayValue?.count ?? 0
