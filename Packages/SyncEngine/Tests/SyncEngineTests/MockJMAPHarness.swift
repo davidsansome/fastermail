@@ -590,11 +590,12 @@ actor MockJMAPBackend {
         case "EmailSubmission/get":
             let ids = call.arguments["ids"]?.arrayValue?.compactMap(\.stringValue)
             let list = ids.map { $0.compactMap { submissions[$0] } } ?? Array(submissions.values)
+            let notFound = (ids ?? []).filter { submissions[$0] == nil }
             return try makeResponse(call, payload: [
                 "accountId": .string(accountId),
                 "state": .string(submissionState),
                 "list": try JSONValue.from(list),
-                "notFound": .array([]),
+                "notFound": .array(notFound.map { .string($0) }),
             ])
 
         case "EmailSubmission/query":
@@ -672,6 +673,8 @@ actor MockJMAPBackend {
                 for (id, patchVal) in updateMap {
                     if cannotUnsendIds.contains(id) {
                         notUpdated[id] = .object(["type": .string("cannotUnsend")])
+                    } else if submissions[id] == nil {
+                        notUpdated[id] = .object(["type": .string("notFound")])
                     } else {
                         if let existing = submissions[id],
                            let statusStr = patchVal["undoStatus"]?.stringValue {

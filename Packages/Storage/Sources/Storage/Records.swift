@@ -916,6 +916,36 @@ public struct EmailSubmissionRecord: Codable, Equatable, Sendable, FetchableReco
     public var parsedUndoStatus: SubmissionUndoStatus {
         SubmissionUndoStatus(rawValue: undoStatus) ?? .final
     }
+
+    /// Longest `HOLDFOR` treated as an Undo Send hold rather than a scheduled send.
+    static let maxUndoSendHoldSeconds = 60
+
+    /// True for an ordinary send held briefly so it can be undone, as opposed to one the user scheduled.
+    public var isUndoSendHold: Bool {
+        struct HoldEnvelope: Decodable {
+            struct Sender: Decodable { var parameters: [String: String?]? }
+            var mailFrom: Sender
+        }
+        guard let data = envelopeJson?.data(using: .utf8),
+              let envelope = try? JSONDecoder().decode(HoldEnvelope.self, from: data),
+              let hold = envelope.mailFrom.parameters?.first(where: { $0.key.uppercased() == "HOLDFOR" })?.value,
+              let seconds = Int(hold)
+        else { return false }
+        return seconds <= Self.maxUndoSendHoldSeconds
+    }
+
+    /// Pending submissions the user scheduled, soonest first. Excludes sends in their Undo Send window.
+    public static func fetchScheduled(accountId: String, in db: Database) throws -> [EmailSubmissionRecord] {
+        try fetchAll(
+            db,
+            sql: """
+                SELECT * FROM email_submissions
+                WHERE accountId = ? AND undoStatus = ?
+                ORDER BY COALESCE(sendAt, updatedAt) ASC
+            """,
+            arguments: [accountId, SubmissionUndoStatus.pending.rawValue]
+        ).filter { !$0.isUndoSendHold }
+    }
 }
 
 // MARK: - 10. LocalDraftRecord

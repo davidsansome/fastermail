@@ -341,6 +341,98 @@ struct DeltaSyncAndBootstrapTests {
         #expect(serverEmail?.keywords?[EmailKeyword.draft] != true)
     }
 
+    @Test("Pending submissions the server no longer has are removed by sync", arguments: [
+        "omittedFromChanges", "updatedButNotFound", "fullRefetch",
+    ])
+    func staleSubmissionRemoved(scenario: String) async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+        await backend.setContactsSupported(false)
+        let db = try AppGroupDatabase.openInMemory()
+        let client = await backend.makeClient()
+        defer { Task { await backend.teardown() } }
+        let engine = SyncEngine(
+            accountId: "acc-test", client: client, database: db,
+            configuration: SyncEngineConfiguration(now: { now })
+        )
+        _ = try await engine.bootstrap()
+
+        // Overdue and gone from the server, overdue but still on the server, and not due yet.
+        func submission(_ id: String, sendAt: Date) -> EmailSubmission {
+            EmailSubmission(id: id, identityId: "id-1", emailId: "em-\(id)", threadId: "th", sendAt: sendAt, undoStatus: .pending)
+        }
+        let stale = submission("sub-stale", sendAt: now.addingTimeInterval(-86_400))
+        let late = submission("sub-late", sendAt: now.addingTimeInterval(-5))
+        let future = submission("sub-future", sendAt: now.addingTimeInterval(3600))
+        await backend.putSubmission(late)
+        await backend.putSubmission(future)
+        try await db.writer.write { db in
+            for sub in [stale, late, future] {
+                try SyncRecordMapper.submissionRecord(from: sub, accountId: "acc-test", now: now).save(db)
+            }
+            if scenario == "fullRefetch" {
+                try db.execute(sql: "DELETE FROM sync_states WHERE dataType = 'EmailSubmission'")
+            }
+        }
+        await backend.setSubmissionState("s2")
+        await backend.scriptChanges(
+            method: "EmailSubmission/changes",
+            sinceState: "s1",
+            response: ChangesResponse(
+                accountId: "acc-test", oldState: "s1", newState: "s2", hasMoreChanges: false,
+                created: [], updated: scenario == "updatedButNotFound" ? ["sub-stale"] : [], destroyed: []
+            )
+        )
+
+        _ = try await engine.syncNow()
+
+        let remaining = try await db.reader.read {
+            try String.fetchAll($0, sql: "SELECT id FROM email_submissions WHERE undoStatus = 'pending' ORDER BY id")
+        }
+        #expect(remaining == ["sub-future", "sub-late"])
+        let token = try await db.reader.read {
+            try String.fetchOne($0, sql: "SELECT stateToken FROM sync_states WHERE dataType = 'EmailSubmission'")
+        }
+        #expect(token == "s2")
+    }
+
+    @Test("Overdue submission found final leaves an email the user has since trashed in Trash")
+    func lateFinalSubmissionLeavesTrashedEmail() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+        await backend.setContactsSupported(false)
+        await backend.putEmail(Email(
+            id: "em-1", threadId: "th-1", mailboxIds: ["mb-trash": true], keywords: ["$seen": true],
+            receivedAt: now.addingTimeInterval(-300), subject: "Trashed"
+        ))
+        func submission(_ status: UndoStatus) -> EmailSubmission {
+            EmailSubmission(
+                id: "sub-1", identityId: "id-1", emailId: "em-1", threadId: "th-1",
+                sendAt: now.addingTimeInterval(-200), undoStatus: status
+            )
+        }
+        await backend.putSubmission(submission(.pending))
+        let db = try AppGroupDatabase.openInMemory()
+        let client = await backend.makeClient()
+        defer { Task { await backend.teardown() } }
+        let engine = SyncEngine(
+            accountId: "acc-test", client: client, database: db,
+            configuration: SyncEngineConfiguration(now: { now })
+        )
+        _ = try await engine.bootstrap()
+        await backend.putSubmission(submission(.final))
+
+        _ = try await engine.syncNow()
+
+        let status = try await db.reader.read {
+            try String.fetchOne($0, sql: "SELECT undoStatus FROM email_submissions WHERE id = 'sub-1'")
+        }
+        #expect(status == "final")
+        #expect(await backend.emails["em-1"]?.mailboxIds == ["mb-trash": true])
+    }
+
     @Test("On-demand attachment download caches blobs in AttachmentDiskCache")
     func attachmentDownloadCachesToDisk() async throws {
         let backend = MockJMAPBackend()

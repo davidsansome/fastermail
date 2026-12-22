@@ -204,14 +204,7 @@ enum SidebarDataLoader {
             )
             let countsByMailbox = Dictionary(uniqueKeysWithValues: summaryRows.map { ($0.mailboxId, $0) })
 
-            let pendingScheduledCount = try Int.fetchOne(
-                db,
-                sql: """
-                    SELECT COUNT(*) FROM email_submissions
-                    WHERE accountId = ? AND undoStatus = ?
-                """,
-                arguments: [accountId, SubmissionUndoStatus.pending.rawValue]
-            ) ?? 0
+            let pendingScheduledCount = try EmailSubmissionRecord.fetchScheduled(accountId: accountId, in: db).count
 
             let localOnlyDraftCount = try Int.fetchOne(
                 db,

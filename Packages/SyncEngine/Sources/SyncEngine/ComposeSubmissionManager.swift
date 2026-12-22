@@ -50,6 +50,9 @@ public enum CancelSubmissionResult: Sendable, Equatable {
     case canceledOffline
     /// Server returned `cannotUnsend`; message was already released and left untouched.
     case alreadySent
+    /// Server no longer has the submission, so there is nothing to cancel. It was most likely sent, but may have
+    /// been canceled elsewhere. The stale local row is removed and the email left untouched.
+    case noLongerScheduled
 }
 
 /// Coordinates Undo Send (`HOLDFOR`), Scheduled Send (`HOLDUNTIL`), full RFC 8621 `Envelope`
@@ -637,6 +640,7 @@ public actor ComposeSubmissionManager {
     /// 0. Resolves `emailId` and mailbox IDs BEFORE Step 1.
     /// 1. Sends `EmailSubmission/set update { [submissionId]: { undoStatus: "canceled" } }` **ALONE** first.
     ///    On `cannotUnsend`, immediately returns `.alreadySent` WITHOUT touching the email.
+    ///    If the server no longer has the submission, deletes the local row and returns `.noLongerScheduled`.
     ///    On retry, treats an already-canceled submission as Step 1 success and proceeds to Step 2.
     /// 2. Only if Step 1 succeeds: durably enqueues the restore patch (`drafts` + `$draft: true`) via `MutationOutbox`
     ///    and runs the batched submission destroy + email patch (falling back to durable outbox retry if Step 2 fails).
@@ -672,6 +676,13 @@ public actor ComposeSubmissionManager {
             if let setError = step1Response?.notUpdated?[submissionId] {
                 if setError.type == .cannotUnsend {
                     return .alreadySent
+                }
+                if setError.type == .notFound {
+                    let lookup = try await client.getEmailSubmissions(accountId: accountId, ids: [submissionId])
+                    if lookup.notFound.contains(submissionId) {
+                        try await deleteLocalSubmission(submissionId: submissionId)
+                        return .noLongerScheduled
+                    }
                 }
                 // On retry, the server may reject updating an already-canceled submission (e.g. invalidProperties/notFound).
                 if let serverStatus = try? await fetchServerSubmissionUndoStatus(submissionId: submissionId) {
@@ -892,6 +903,15 @@ public actor ComposeSubmissionManager {
             throw SyncEngineError.submissionNotFound(submissionId)
         }
         return (emailId, localResult.2, localResult.3, localResult.4, sub.undoStatus == .canceled)
+    }
+
+    private func deleteLocalSubmission(submissionId: String) async throws {
+        try await database.writer.write { [accountId] db in
+            try db.execute(
+                sql: "DELETE FROM email_submissions WHERE accountId = ? AND id = ?",
+                arguments: [accountId, submissionId]
+            )
+        }
     }
 
     private func fetchServerSubmissionUndoStatus(submissionId: String) async throws -> UndoStatus? {

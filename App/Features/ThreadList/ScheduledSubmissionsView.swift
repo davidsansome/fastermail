@@ -267,15 +267,7 @@ struct ScheduledSubmissionsView: View {
         }
 
         let loaded = try? await environment.database.reader.read { db -> [ScheduledSubmissionItem] in
-            let submissions = try EmailSubmissionRecord.fetchAll(
-                db,
-                sql: """
-                    SELECT * FROM email_submissions
-                    WHERE accountId = ? AND undoStatus = ?
-                    ORDER BY COALESCE(sendAt, updatedAt) ASC
-                """,
-                arguments: [accountId, SubmissionUndoStatus.pending.rawValue]
-            )
+            let submissions = try EmailSubmissionRecord.fetchScheduled(accountId: accountId, in: db)
             return try submissions.map { sub in
                 let email = try EmailRecord.fetchOne(accountId: accountId, id: sub.emailId, in: db)
                 return ScheduledSubmissionItem(submission: sub, email: email)
@@ -367,6 +359,11 @@ struct ScheduledSubmissionsView: View {
                 alertTitle = "Already Sent"
                 alertMessage = "This message was already released for delivery and could not be canceled."
                 Task { await environment.triggerSync() }
+            case .noLongerScheduled:
+                alertDraftContext = nil
+                alertTitle = "No Longer Scheduled"
+                alertMessage = "Fastmail no longer has this scheduled send. It was probably already sent, so check your Sent folder."
+                Task { await environment.triggerSync() }
             }
         } catch {
             alertDraftContext = nil
@@ -401,6 +398,14 @@ struct ScheduledSubmissionsView: View {
             alertDraftContext = nil
             alertTitle = "Already Sent"
             alertMessage = "This message was already sent and can no longer be rescheduled."
+            Task { await environment.triggerSync() }
+            return
+
+        case .noLongerScheduled:
+            localReloadToken &+= 1
+            alertDraftContext = nil
+            alertTitle = "No Longer Scheduled"
+            alertMessage = "Fastmail no longer has this scheduled send, so it wasn't rescheduled. It was probably already sent, so check your Sent folder."
             Task { await environment.triggerSync() }
             return
 

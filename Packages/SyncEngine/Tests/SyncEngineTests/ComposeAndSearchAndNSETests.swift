@@ -196,6 +196,32 @@ struct ComposeAndSearchAndNSETests {
         #expect(keptInDrafts.keywords?[EmailKeyword.draft] == true)
     }
 
+    @Test("Canceling a submission the server no longer has removes the local row without touching the email")
+    func cancelMissingSubmission() async throws {
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+        let db = try AppGroupDatabase.openInMemory()
+        let client = await backend.makeClient()
+        defer { Task { await backend.teardown() } }
+        let engine = SyncEngine(accountId: "acc-test", client: client, database: db)
+        _ = try await engine.bootstrap()
+        try await db.writer.write {
+            try EmailSubmissionRecord(
+                accountId: "acc-test", id: "sub-gone", identityId: "id-1", emailId: "em-gone",
+                undoStatus: SubmissionUndoStatus.pending.rawValue
+            ).save($0)
+        }
+        await backend.clearRecordedRequests()
+
+        let result = try await engine.submissionManager.cancelSubmission(submissionId: "sub-gone")
+
+        #expect(result == .noLongerScheduled)
+        let rows = try await db.reader.read { try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM email_submissions") }
+        #expect(rows == 0)
+        let calls = await backend.recordedRequests.flatMap { $0.methodCalls.map(\.name) }
+        #expect(calls == ["EmailSubmission/set", "EmailSubmission/get"])
+    }
+
     @Test("Two-step cancel sends undoStatus=canceled ALONE first, returns alreadySent on cannotUnsend without touching email")
     func twoStepCancelSuccessAndCannotUnsend() async throws {
         let now = Date(timeIntervalSince1970: 1_750_000_000)

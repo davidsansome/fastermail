@@ -651,6 +651,28 @@ struct AppGroupDatabaseTests {
         #expect(sentEmail.isDraft == false)
         #expect(clearedDraft.isDraft == false)
     }
+
+    @Test("Scheduled list excludes sends in their Undo Send window")
+    func fetchScheduledExcludesUndoSendHolds() throws {
+        let db = try AppGroupDatabase.openInMemory()
+        let ids = try db.writer.write { db -> [String] in
+            let envelopes: [(String, String?)] = [
+                ("undo", #"{"mailFrom":{"email":"a@example.com","parameters":{"HOLDFOR":"10"}},"rcptTo":[]}"#),
+                ("until", #"{"mailFrom":{"email":"a@example.com","parameters":{"HOLDUNTIL":"2026-12-25T00:00:00Z"}},"rcptTo":[]}"#),
+                ("long-hold", #"{"mailFrom":{"email":"a@example.com","parameters":{"HOLDFOR":"86400"}},"rcptTo":[]}"#),
+                ("no-params", #"{"mailFrom":{"email":"a@example.com","parameters":null},"rcptTo":[]}"#),
+                ("no-envelope", nil),
+            ]
+            for (index, item) in envelopes.enumerated() {
+                try EmailSubmissionRecord(
+                    accountId: "acc-1", id: item.0, identityId: "id-1", emailId: "e", envelopeJson: item.1,
+                    sendAt: Double(index), undoStatus: SubmissionUndoStatus.pending.rawValue
+                ).save(db)
+            }
+            return try EmailSubmissionRecord.fetchScheduled(accountId: "acc-1", in: db).map(\.id)
+        }
+        #expect(ids == ["until", "long-hold", "no-params", "no-envelope"])
+    }
 }
 
 private final class CounterBox: Sendable {

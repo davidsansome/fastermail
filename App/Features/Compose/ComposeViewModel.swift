@@ -2044,7 +2044,7 @@ final class ComposeViewModel {
             coordinator.markUndone()
 
             switch cancelResult {
-            case .alreadySent:
+            case .alreadySent, .noLongerScheduled:
                 router.showUndoBanner(
                     message: "Already sent",
                     systemImage: "checkmark.circle",
