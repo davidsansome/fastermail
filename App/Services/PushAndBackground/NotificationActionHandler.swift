@@ -135,12 +135,6 @@ public final class NotificationActionHandler {
             if startedInBackground {
                 environment.database.resume()
             }
-            defer {
-                // Only suspend if still in background so foregrounding mid-action never leaves DB suspended.
-                if UIApplication.shared.applicationState == .background {
-                    environment.database.suspend()
-                }
-            }
             #else
             environment.database.resume()
             #endif
@@ -176,6 +170,9 @@ public final class NotificationActionHandler {
             } catch {
                 // Local optimistic enqueue failed or background task expired; ignore cleanly.
             }
+            #if canImport(UIKit)
+            await environment.suspendDatabaseIfInBackground(stopping: engine)
+            #endif
         }
     }
 

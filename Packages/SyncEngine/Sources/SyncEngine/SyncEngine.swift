@@ -1,4 +1,5 @@
 import Foundation
+import GRDB
 import HTMLRendering
 import JMAPClient
 #if canImport(Network)
@@ -126,6 +127,14 @@ public actor SyncEngine {
     private var scheduledBodyBackfillTask: Task<Void, Never>?
     private var olderMailTask: (token: UUID, task: Task<Void, Never>)?
     private var isOlderMailFetchRequested = false
+    /// Waits for the outbox to have something to retry, and flushes it. A stopped one is kept, so that
+    /// every stop can await it.
+    private var outboxLoop: Task<Void, Never>?
+    private var isOutboxLoopActive = false
+    /// Finishing it makes the loop look at the outbox again.
+    private var outboxWake: AsyncStream<Never>.Continuation?
+    private(set) var hasScheduledOutboxRetry = false
+    private var isNetworkAvailable = true
     /// Set by `stopBackgroundFetches`, so a sync still finishing doesn't start more work.
     private var isStopped = false
     /// Number of viewport and foreground body fetches running; backfill waits until it drops to zero.
@@ -189,6 +198,7 @@ public actor SyncEngine {
 
     deinit {
         sseTask?.cancel()
+        outboxLoop?.cancel()
         scheduledBodyBackfillTask?.cancel()
         activeBodyBackfill?.task.cancel()
         olderMailTask?.task.cancel()
@@ -244,6 +254,7 @@ public actor SyncEngine {
         onProgress: (@Sendable (Int, Int) async -> Void)? = nil
     ) async throws -> SyncBootstrapResult? {
         isStopped = false
+        startOutboxRetries()
         _ = try await outbox.recoverFromCrash()
 
         let hasSyncedBefore = try await database.reader.read { db -> Bool in
@@ -299,6 +310,7 @@ public actor SyncEngine {
         onProgress: (@Sendable (SyncProgress?) async -> Void)? = nil
     ) async throws -> DeltaSyncResult {
         isStopped = false
+        startOutboxRetries()
         if let existingTask = activeSyncTask {
             pendingSyncRequested = true
             return try await existingTask.value
@@ -381,6 +393,103 @@ public actor SyncEngine {
         try await outbox.flush()
     }
 
+    // MARK: - Outbox Retries
+
+    /// The app's view of the network. Nothing is retried while there is none; reconnecting is followed
+    /// by a sync, which flushes.
+    public func setNetworkAvailable(_ isAvailable: Bool) async {
+        guard isAvailable != isNetworkAvailable else { return }
+        isNetworkAvailable = isAvailable
+        if isAvailable {
+            await outbox.resetRetryPacing()
+        } else {
+            hasScheduledOutboxRetry = false
+        }
+        outboxWake?.finish()
+    }
+
+    private func startOutboxRetries() {
+        guard !isOutboxLoopActive else { return }
+        isOutboxLoopActive = true
+        let previous = outboxLoop
+        outboxLoop = Task { [weak self, outbox, database, configuration] in
+            await previous?.value
+            guard !Task.isCancelled else { return }
+            await outbox.resetRetryPacing()
+            guard !Task.isCancelled else { return }
+
+            // Rows also change without a flush, e.g. a send whose response was lost. This reports
+            // writes without reading anything itself.
+            let failed = Mutex(false)
+            let observation = DatabaseRegionObservation(tracking: Table("pending_mutations")).start(
+                in: database.writer,
+                onError: { _ in failed.withLock { $0 = true } },
+                onChange: { [weak self] _ in Task { await self?.wakeOutboxLoop() } }
+            )
+            defer { observation.cancel() }
+            if failed.withLock({ $0 }) {
+                await self?.outboxLoopFailed()
+                return
+            }
+
+            // Never sooner than this after a change or a flush, so that nothing can make it spin, and
+            // so that whoever made a change gets to flush it first.
+            var minimum = configuration.outboxBaseRetryDelay
+            while !Task.isCancelled {
+                guard let (woken, wake, wait) = await self?.prepareOutboxWait(atLeast: minimum) else { return }
+                if let wait, wait <= 0 {
+                    _ = try? await outbox.flush()
+                    minimum = configuration.outboxBaseRetryDelay
+                    continue
+                }
+                let timer = wait.map { wait in
+                    Task {
+                        guard (try? await Task.sleep(for: .seconds(wait))) != nil else { return false }
+                        wake.finish()
+                        return true
+                    }
+                }
+                // Ends when the timer fires, something changes, or the loop is cancelled.
+                for await _ in woken {}
+                timer?.cancel()
+                // Asked again after a full sleep: a flush may have failed, or the clock moved.
+                minimum = await timer?.value == true ? 0 : configuration.outboxBaseRetryDelay
+            }
+        }
+    }
+
+    /// How long to wait before looking again (`nil`: until something changes), and the stream that ends
+    /// when something does. The stream is set up first, so that no change is missed while reading.
+    private func prepareOutboxWait(
+        atLeast minimum: TimeInterval
+    ) async -> (AsyncStream<Never>, AsyncStream<Never>.Continuation, TimeInterval?) {
+        let (woken, wake) = AsyncStream.makeStream(of: Never.self)
+        outboxWake = wake
+        var wait: TimeInterval?
+        if isNetworkAvailable, !Task.isCancelled {
+            wait = (try? await outbox.delayUntilNextAttempt()).map { max($0, minimum) }
+        }
+        // The network may have gone, or the loop been stopped, while the outbox was read.
+        if !isNetworkAvailable || Task.isCancelled {
+            wait = nil
+        }
+        if !Task.isCancelled {
+            hasScheduledOutboxRetry = wait != nil
+        }
+        return (woken, wake, wait)
+    }
+
+    private func wakeOutboxLoop() {
+        outboxWake?.finish()
+    }
+
+    /// Lets the next sync start it again.
+    private func outboxLoopFailed() {
+        if !Task.isCancelled {
+            isOutboxLoopActive = false
+        }
+    }
+
     /// Outbox failures to tell the user about, until `acknowledgeFailures` is called.
     public func unreportedFailures() async throws -> [OutboxFailure] {
         let failures = try await outbox.unreportedFailures()
@@ -430,12 +539,15 @@ public actor SyncEngine {
         await stopBackgroundFetches()
     }
 
-    /// Cancels the downloads that run on after a sync (older mail, thread completion, bodies) and returns
-    /// once they have finished with the database, so it can be suspended. What they hadn't got to stays
-    /// queued, and the next `syncNow` starts them again.
+    /// Cancels the work that runs on after a sync (older mail, thread completion, bodies, outbox retries)
+    /// and returns once it has finished with the database, so it can be suspended. What it hadn't got to
+    /// stays queued, and the next `syncNow` starts it again.
     public func stopBackgroundFetches() async {
         isStopped = true
-        let tasks = [olderMailTask?.task, scheduledBodyBackfillTask, activeBodyBackfill?.task]
+        let tasks = [olderMailTask?.task, scheduledBodyBackfillTask, activeBodyBackfill?.task, outboxLoop]
+        outboxLoop?.cancel()
+        isOutboxLoopActive = false
+        hasScheduledOutboxRetry = false
         olderMailTask?.task.cancel()
         olderMailTask = nil
         stopBodyBackfill()

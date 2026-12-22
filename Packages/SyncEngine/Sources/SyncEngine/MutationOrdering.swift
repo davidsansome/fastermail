@@ -118,6 +118,8 @@ struct OrderedMutation: Sendable {
     let type: MutationType?
     let state: PendingMutationState?
     let nextAttemptAt: Double?
+    /// Waiting on purpose for `nextAttemptAt` (a send held for undo), not backing off.
+    let isHeld: Bool
     /// An earlier row touches the same object, or has yet to create what this one depends on.
     /// A dependency that nothing will create does not block: the row runs, and fails.
     let isBlocked: Bool
@@ -134,7 +136,7 @@ struct OutboxOrder {
         let rows = try Row.fetchAll(
             db,
             sql: """
-                SELECT id, mutationType, state, nextAttemptAt, dependsOnClientId, updatedAt
+                SELECT id, mutationType, state, nextAttemptAt, lastError, dependsOnClientId, updatedAt
                 FROM pending_mutations
                 WHERE accountId = ? AND state IN (?, ?, ?)
                 ORDER BY rowid
@@ -218,11 +220,13 @@ struct OutboxOrder {
             let footprint = decoded.resolved(draftEmails: draftEmails, mappings: mappings)
             let dependency: String? = row["dependsOnClientId"]
             let awaitsDependency = dependency.map { !mappedClientIds.contains($0) && toBeCreated.contains($0) } ?? false
+            let state = PendingMutationState(rawValue: row["state"])
             let entry = OrderedMutation(
                 id: row["id"],
                 type: MutationType(rawValue: row["mutationType"]),
-                state: PendingMutationState(rawValue: row["state"]),
+                state: state,
                 nextAttemptAt: row["nextAttemptAt"],
+                isHeld: state == .queued && row["nextAttemptAt"] != nil && row["lastError"] == nil,
                 isBlocked: awaitsDependency || earlier.blocks(footprint)
             )
             earlier.add(footprint)

@@ -11,7 +11,7 @@ struct OutboxOfflineAndFailureTests {
     private final class Clock: Sendable {
         let value = Mutex(Date(timeIntervalSince1970: 1_750_000_000))
         func now() -> Date { value.withLock { $0 } }
-        func advance() { value.withLock { $0 = $0.addingTimeInterval(600) } }
+        func advance(_ seconds: TimeInterval = 600) { value.withLock { $0 = $0.addingTimeInterval(seconds) } }
     }
 
     private func makeEngine(clock: Clock) async throws -> (MockJMAPBackend, AppGroupDatabase, SyncEngine) {
@@ -346,6 +346,7 @@ struct OutboxOfflineAndFailureTests {
             call.name == "EmailSubmission/set" ? Self.refusal(call, type: "serverFail") : nil
         }
 
+        clock.advance(24 * 60 * 60)
         for _ in 0..<30 {
             _ = try await engine.flushOutbox()
             clock.advance()
@@ -353,9 +354,58 @@ struct OutboxOfflineAndFailureTests {
 
         #expect(try await submitRow(db)?.parsedState == .failed)
         let submits = await backend.recordedRequests.flatMap(\.methodCalls).filter { $0.name == "EmailSubmission/set" }
-        #expect(submits.count == 9) // the first try and 8 retries
+        #expect(submits.count == 19) // until the retries had backed off for an hour in all
         #expect(await backend.emails.count == 2) // one server draft, no duplicates
         #expect(try await engine.unreportedFailures().map(\.isLocalOnly) == [false])
+    }
+
+    @Test("A server outage does not revert a change until it has gone on for a day, and holds back no other email")
+    func serverOutageKeepsChange() async throws {
+        let clock = Clock()
+        let (backend, db, engine) = try await makeEngine(clock: clock)
+        defer { Task { await backend.teardown() } }
+        await backend.putEmail(Email(id: "em-2", threadId: "th-2", mailboxIds: ["mb-inbox": true], keywords: [:], receivedAt: clock.now()))
+        _ = try await engine.syncNow()
+        await engine.stopBackgroundFetches()
+        await backend.setCustomMethodHandler { call, _ in
+            call.name == "Email/set" && call.arguments["update"]?.objectValue?["em-1"] != nil
+                ? Self.refusal(call, type: "serverFail") : nil
+        }
+
+        _ = try await engine.outbox.archive(emailIds: ["em-1"])
+        for _ in 0..<60 { // ten hours
+            _ = try await engine.flushOutbox()
+            clock.advance()
+        }
+        _ = try await engine.outbox.markRead(emailIds: ["em-1"], isRead: true)
+        _ = try await engine.outbox.markRead(emailIds: ["em-2"], isRead: true)
+        _ = try await engine.flushOutbox()
+        // Only the later change to the same email waits.
+        #expect(try await states(db, type: .emailPatch) == ["queued", "queued", "acked"])
+        #expect(try await engine.unreportedFailures().isEmpty)
+
+        clock.advance(15 * 60 * 60)
+        _ = try await engine.flushOutbox()
+        #expect(try await states(db, type: .emailPatch).first == PendingMutationState.failed.rawValue)
+        #expect(try await engine.unreportedFailures().count == 1)
+    }
+
+    @Test("A change already old when the server fails gets as long a chance")
+    func oldChangeSurvivesShortOutage() async throws {
+        let clock = Clock()
+        let (backend, db, engine) = try await makeEngine(clock: clock)
+        defer { Task { await backend.teardown() } }
+        _ = try await engine.outbox.markRead(emailIds: ["em-1"], isRead: true)
+        clock.advance(48 * 60 * 60) // offline
+        await backend.setCustomMethodHandler { call, _ in
+            call.name == "Email/set" ? Self.refusal(call, type: "serverFail") : nil
+        }
+
+        for _ in 0..<12 {
+            _ = try await engine.flushOutbox()
+            clock.advance()
+        }
+        #expect(try await states(db, type: .emailPatch) == [PendingMutationState.queued.rawValue])
     }
 
     @Test("Only the concurrency limits are worth retrying")

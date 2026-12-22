@@ -329,14 +329,7 @@ public final class PushAndBackgroundCoordinator {
             result = .failed
         }
 
-        // Re-check applicationState each time: NEVER suspend the DB if the user foregrounded the app mid-sync!
-        if UIApplication.shared.applicationState == .background {
-            // The sync may have started downloads that would otherwise run into the suspension.
-            await engine.stopBackgroundFetches()
-            if UIApplication.shared.applicationState == .background {
-                env.database.suspend()
-            }
-        }
+        await env.suspendDatabaseIfInBackground(stopping: engine)
         return result
     }
     #endif
@@ -626,3 +619,18 @@ private final class NotificationCenterDelegateProxy: NSObject, UNUserNotificatio
         }
     }
 }
+
+#if canImport(UIKit)
+extension AppEnvironment {
+    /// Ends work done in the background. The sync engine may have started downloads or outbox retries
+    /// that would otherwise run into the suspension.
+    func suspendDatabaseIfInBackground(stopping engine: SyncEngine) async {
+        // Re-check applicationState each time: NEVER suspend the DB if the user foregrounded the app meanwhile!
+        guard UIApplication.shared.applicationState == .background else { return }
+        await engine.stopBackgroundFetches()
+        if UIApplication.shared.applicationState == .background {
+            database.suspend()
+        }
+    }
+}
+#endif

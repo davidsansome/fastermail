@@ -100,6 +100,12 @@ public actor MutationOutbox {
     private let projector = ThreadSummaryProjector()
     private var isFlushing = false
     private var isFlushRequested = false
+    /// Set when a flush stops short because trying again at once would be no use.
+    private var isHeldUp = false
+    private var didRestore = false
+    private var heldUpFlushes = 0
+    /// Earliest time for an unprompted retry after held up flushes.
+    private var notBefore: Date?
 
     public init(
         accountId: String,
@@ -1046,7 +1052,7 @@ public actor MutationOutbox {
                 try db.execute(
                     sql: """
                         UPDATE pending_mutations
-                        SET state = ?, inFlightSince = NULL, updatedAt = ?
+                        SET state = ?, inFlightSince = NULL, nextAttemptAt = NULL, updatedAt = ?
                         WHERE accountId = ? AND id = ?
                     """,
                     arguments: [
@@ -1079,8 +1085,13 @@ public actor MutationOutbox {
         defer { isFlushing = false }
 
         var total = OutboxFlushResult()
+        // As of the last pass that could tell.
+        var heldUp = false
+        var progressed = false
         repeat {
             isFlushRequested = false
+            isHeldUp = false
+            didRestore = false
             let pass = try await flushOnce()
             total = OutboxFlushResult(
                 processedCount: total.processedCount + pass.processedCount,
@@ -1089,8 +1100,68 @@ public actor MutationOutbox {
                 retriedCount: total.retriedCount + pass.retriedCount,
                 failedCount: total.failedCount + pass.failedCount
             )
+            let passProgressed = didRestore || pass.ackedCount + pass.reconciledCount + pass.failedCount > 0
+            progressed = progressed || passProgressed
+            if isHeldUp || passProgressed {
+                heldUp = isHeldUp
+            }
         } while isFlushRequested
+        if heldUp {
+            heldUpFlushes += 1
+            let delay = min(
+                Self.maxHeldUpDelay,
+                configuration.outboxBaseRetryDelay * pow(2.0, Double(min(heldUpFlushes, 16) - 1))
+            )
+            notBefore = configuration.now().addingTimeInterval(delay)
+        } else if progressed {
+            resetRetryPacing()
+        }
         return total
+    }
+
+    // MARK: - Retry Schedule
+
+    private static let maxHeldUpDelay: TimeInterval = 60
+
+    /// Forgets earlier held up flushes, e.g. once the network is back.
+    func resetRetryPacing() {
+        heldUpFlushes = 0
+        notBefore = nil
+    }
+
+    /// Seconds until a flush can next make progress, or `nil` when nothing is waiting for one.
+    func delayUntilNextAttempt() async throws -> TimeInterval? {
+        let (due, held) = try await database.reader.read { [accountId] db -> (Double?, Double?) in
+            var footprints: OutboxOrder.Cache = [:]
+            let rows = try OutboxOrder.unresolved(accountId: accountId, cache: &footprints, in: db)
+            var times = rows.filter { !$0.isHeld }
+                .compactMap { row -> Double? in
+                    // A blocked row waits for its blocker, which has a time of its own. Patches and
+                    // destroys are requeued by reconciliation even when blocked.
+                    let canProgress = switch row.state {
+                    case .queued: !row.isBlocked
+                    case .needsReconcile: !row.isBlocked || row.type?.isIdempotentPatchOrDestroy == true
+                    default: false
+                    }
+                    return canProgress ? row.nextAttemptAt ?? 0 : nil
+                }
+            // Restores still owed for failed rows.
+            if let restore = try Double.fetchOne(
+                db,
+                sql: "SELECT MIN(nextAttemptAt) FROM pending_mutations WHERE accountId = ? AND state = ?",
+                arguments: [accountId, PendingMutationState.failed.rawValue]
+            ) {
+                times.append(restore)
+            }
+            let held = rows.filter { $0.isHeld && $0.state == .queued && !$0.isBlocked }.compactMap(\.nextAttemptAt)
+            return (times.min(), held.min())
+        }
+        // Other rows' troubles don't postpone a send being held: it goes out at its time.
+        let paced = due.map { max($0, notBefore?.timeIntervalSince1970 ?? 0) }
+        guard let next = [paced, held].compactMap({ $0 }).min() else { return nil }
+        let delay = max(0, next - configuration.now().timeIntervalSince1970)
+        // The running flush may well take care of it.
+        return isFlushing ? max(delay, configuration.outboxBaseRetryDelay) : delay
     }
 
     private func flushOnce() async throws -> OutboxFlushResult {
@@ -1140,6 +1211,7 @@ public actor MutationOutbox {
                 // unreachable, or keeps erroring and is probably down.
                 serverErrorsInARow += 1
                 if !serverAnswered || serverErrorsInARow >= 3 {
+                    isHeldUp = true
                     break drain
                 }
             case .deferredLocally:
@@ -1242,7 +1314,10 @@ public actor MutationOutbox {
                     failedCount += 1
                     continue
                 }
-                if verdict == .unjudged { unreachable = true }
+                if verdict == .unjudged {
+                    unreachable = true
+                    isHeldUp = true
+                }
                 let didFail = await recordReconcileTransientFailure(
                     row: row,
                     message: String(describing: error),
@@ -1281,7 +1356,7 @@ public actor MutationOutbox {
         let nextRetryCount = row.retryCount + (countsTowardLimit ? 1 : 0)
 
         // A send is only given up once a lookup shows it never went out (see `resendOrGiveUp`).
-        if countsTowardLimit, nextRetryCount > configuration.outboxMaxRetryCount,
+        if countsTowardLimit, isOutOfRetries(retryCount: nextRetryCount, createdAt: row.createdAt),
            row.mutationType != MutationType.submitEmail.rawValue {
             await markFailedShielded(mutationId: row.id, error: "Reconcile exceeded max retries: \(message)")
             return true
@@ -1302,6 +1377,23 @@ public actor MutationOutbox {
             }
         }
         return false
+    }
+
+    private static let giveUpAge: TimeInterval = 24 * 60 * 60
+    private static let giveUpBackoff: TimeInterval = 60 * 60
+
+    /// Whether to stop retrying server trouble. A short outage must never revert the user's change, so
+    /// besides using up its retries it must be a day old and have sat out an hour of backoff. The latter
+    /// covers a change that was already old when the trouble began, after a day offline for instance.
+    private func isOutOfRetries(retryCount: Int, createdAt: Double) -> Bool {
+        guard retryCount > configuration.outboxMaxRetryCount,
+              configuration.now().timeIntervalSince1970 - createdAt >= Self.giveUpAge
+        else { return false }
+        var served: TimeInterval = 0
+        for attempt in 1...retryCount where served < Self.giveUpBackoff {
+            served += retryDelay(retryCount: attempt, retryAfter: nil, countsTowardLimit: true)
+        }
+        return served >= Self.giveUpBackoff
     }
 
     /// Exponential for server errors. An unreachable server gets a short fixed delay, so changes go out
@@ -1769,7 +1861,7 @@ public actor MutationOutbox {
     /// Call once a lookup has shown the email was not submitted: only then may a send that used up its
     /// retries be reported as not sent.
     private func giveUpIfOutOfRetries(_ row: PendingMutationRecord) async {
-        guard row.retryCount > configuration.outboxMaxRetryCount else { return }
+        guard isOutOfRetries(retryCount: row.retryCount, createdAt: row.createdAt) else { return }
         await markFailedShielded(mutationId: row.id, error: row.lastError ?? "Exceeded max retries")
     }
 
@@ -2686,7 +2778,7 @@ public actor MutationOutbox {
         // Enforce retry cap on ALL mutation types (idempotent AND non-idempotent) so no poison pill
         // can retry forever and block the outbox!
         // Except for `submitEmail`: the server may have taken it, so reconciliation decides.
-        if countsTowardLimit, nextRetryCount > configuration.outboxMaxRetryCount, type != .submitEmail {
+        if countsTowardLimit, isOutOfRetries(retryCount: nextRetryCount, createdAt: row.createdAt), type != .submitEmail {
             await markFailedShielded(mutationId: row.id, error: message)
             return .failed
         }
@@ -3133,17 +3225,35 @@ public actor MutationOutbox {
                 try await restoreServerState(for: row)
             } catch {
                 switch Self.verdict(on: error) {
-                case .unjudged: return
-                case .serverTrouble: continue
+                case .unjudged:
+                    isHeldUp = true
+                    return
+                case .serverTrouble:
+                    await postponeRestore(of: row)
+                    continue
                 case .refused: break // Asking again would get the same answer.
                 }
             }
+            didRestore = true
             try? await database.writer.write { [accountId] db in
                 try db.execute(
                     sql: "UPDATE pending_mutations SET nextAttemptAt = NULL WHERE accountId = ? AND id = ?",
                     arguments: [accountId, row.id]
                 )
             }
+        }
+    }
+
+    /// Only the retry timer reads the time: any flush tries the restore.
+    private func postponeRestore(of row: PendingMutationRecord) async {
+        let attempt = row.retryCount + 1
+        let next = configuration.now().timeIntervalSince1970
+            + retryDelay(retryCount: attempt, retryAfter: nil, countsTowardLimit: true)
+        try? await database.writer.write { [accountId] db in
+            try db.execute(
+                sql: "UPDATE pending_mutations SET retryCount = ?, nextAttemptAt = ? WHERE accountId = ? AND id = ?",
+                arguments: [attempt, next, accountId, row.id]
+            )
         }
     }
 

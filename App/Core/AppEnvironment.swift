@@ -100,6 +100,7 @@ public final class AppEnvironment {
     private var contentRuleTask: Task<Void, Never>?
     private var contentRuleGeneration: UInt64 = 0
     private var pathMonitor: NWPathMonitor?
+    private var reachabilityTask: Task<Void, Never>?
     private let pathMonitorQueue = DispatchQueue(
         label: "com.davidsansome.fastermail.network-monitor",
         qos: .utility
@@ -1009,6 +1010,7 @@ public final class AppEnvironment {
         )
         self.syncEngine = engine
         startStatusStreamObservation(for: engine)
+        updateEngineReachability()
 
         self.isAuthenticated = true
         refreshLocalMetrics()
@@ -1263,6 +1265,16 @@ public final class AppEnvironment {
         }
     }
 
+    private func updateEngineReachability() {
+        // One delivery at a time, each reading the latest value, so an older one can't land last.
+        let previous = reachabilityTask
+        reachabilityTask = Task { @MainActor [weak self] in
+            await previous?.value
+            guard let self, let engine = self.syncEngine else { return }
+            await engine.setNetworkAvailable(!self.isOffline)
+        }
+    }
+
     private func startNetworkMonitor() {
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
@@ -1271,9 +1283,10 @@ public final class AppEnvironment {
                 guard let self else { return }
                 let wasOffline = self.isOffline
                 self.isOffline = offline
+                self.updateEngineReachability()
                 if offline {
                     self.syncStatus = .offline
-                } else if wasOffline, self.isAuthenticated {
+                } else if wasOffline, self.isAuthenticated, !self.isInBackground {
                     self.kickOffBackgroundSync(runBootstrap: false)
                 }
             }
