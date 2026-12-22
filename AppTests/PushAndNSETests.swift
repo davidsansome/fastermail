@@ -1939,8 +1939,34 @@ struct PushAndNSETests {
             router: AppRouter(),
             jmapURLSession: PushTestURLProtocol.makeSession()
         )
+        // A notification tap that launches the app arrives before the session is restored.
+        let tap = NotificationActionHandler()
+        await tap.handle(
+            actionIdentifier: UNNotificationDefaultActionIdentifier,
+            userInfo: ["threadId": "th-tapped", "emailId": "em-tapped", "accountId": "acc-cold"],
+            environment: env
+        )
+        #expect(env.router.selectedThreadID == nil)
+
         env.start()
         #expect(env.isAuthenticated == true)
+        #expect(env.router.selectedThreadID == "th-tapped")
+
+        // A tap while running uncovers the thread; another account's notification is ignored.
+        env.router.isSettingsPresented = true
+        await tap.handle(
+            actionIdentifier: UNNotificationDefaultActionIdentifier,
+            userInfo: ["threadId": "th-second", "accountId": "acc-cold"],
+            environment: env
+        )
+        #expect(env.router.selectedThreadID == "th-second")
+        #expect(env.router.isSettingsPresented == false)
+        await tap.handle(
+            actionIdentifier: UNNotificationDefaultActionIdentifier,
+            userInfo: ["threadId": "th-foreign", "accountId": "acc-other"],
+            environment: env
+        )
+        #expect(env.router.selectedThreadID == "th-second")
         let restoredClient = try #require(env.jmapClient)
         let current = await restoredClient.currentSession()
         #expect(current?.apiUrl == "https://\(host)/jmap/api/")

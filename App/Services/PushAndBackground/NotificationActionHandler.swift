@@ -108,7 +108,12 @@ public final class NotificationActionHandler {
         switch action {
         case .dismissed, .unknown:
             return
-        case .openThread, .archive, .markRead, .delete:
+        case .openThread(let threadId):
+            if let payloadAccountId = userInfo["accountId"] as? String, !payloadAccountId.isEmpty {
+                environment.openThreadFromNotification(threadId: threadId, accountId: payloadAccountId)
+            }
+            return
+        case .archive, .markRead, .delete:
             break
         }
 
@@ -119,11 +124,6 @@ public final class NotificationActionHandler {
               !payloadAccountId.isEmpty,
               payloadAccountId == activeAccountId
         else {
-            return
-        }
-
-        if case .openThread(let threadId) = action {
-            environment.router.selectedThreadID = threadId
             return
         }
 

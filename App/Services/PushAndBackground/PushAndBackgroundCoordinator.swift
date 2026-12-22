@@ -573,6 +573,9 @@ public final class PushAndBackgroundCoordinator {
 
 // MARK: - UNUserNotificationCenterDelegate Bridge
 
+/// Uses the completion-handler delegate methods, not the `async` ones: Swift calls the completion
+/// handler of an `async` implementation on a background thread, and UIKit aborts the app when
+/// `didReceive` finishes off the main thread.
 private final class NotificationCenterDelegateProxy: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
     private weak var coordinator: PushAndBackgroundCoordinator?
 
@@ -583,15 +586,17 @@ private final class NotificationCenterDelegateProxy: NSObject, UNUserNotificatio
 
     func userNotificationCenter(
         _ center: UNUserNotificationCenter,
-        willPresent notification: UNNotification
-    ) async -> UNNotificationPresentationOptions {
-        [.banner, .list, .sound, .badge]
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .list, .sound, .badge])
     }
 
     func userNotificationCenter(
         _ center: UNUserNotificationCenter,
-        didReceive response: UNNotificationResponse
-    ) async {
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
         let actionIdentifier = response.actionIdentifier
         let rawUserInfo = response.notification.request.content.userInfo
         var sendableUserInfo: [String: String] = [:]
@@ -605,11 +610,15 @@ private final class NotificationCenterDelegateProxy: NSObject, UNUserNotificatio
             sendableUserInfo["accountId"] = accountId
         }
 
-        if let coordinator {
-            await coordinator.handleNotificationResponse(
+        let userInfo = sendableUserInfo
+        // Safe: called exactly once, on the main actor.
+        nonisolated(unsafe) let finish = completionHandler
+        Task { @MainActor [coordinator] in
+            await coordinator?.handleNotificationResponse(
                 actionIdentifier: actionIdentifier,
-                userInfo: sendableUserInfo
+                userInfo: userInfo
             )
+            finish()
         }
     }
 }

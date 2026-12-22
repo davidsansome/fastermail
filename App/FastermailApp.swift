@@ -9,6 +9,15 @@ import UIKit
 final class FastermailAppDelegate: NSObject, UIApplicationDelegate {
     func application(
         _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        // iOS drops the tap that launched the app unless the notification delegate is set by now.
+        PushAndBackgroundCoordinator.active?.registerNotificationCategoriesAndDelegate()
+        return true
+    }
+
+    func application(
+        _ application: UIApplication,
         didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
     ) {
         PushAndBackgroundCoordinator.active?.didRegisterForRemoteNotifications(deviceToken: deviceToken)

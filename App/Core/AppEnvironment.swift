@@ -85,6 +85,8 @@ public final class AppEnvironment {
     private static let logger = Logger(subsystem: "com.davidsansome.fastermail", category: "AppEnvironment")
 
     private var hasStarted = false
+    /// A notification tapped before the stored session was restored, opened once the account is active.
+    private var pendingNotificationThread: (threadId: String, accountId: String)?
     private let jmapURLSession: URLSession
     private var isInBackground = false
     private var darwinToken: DarwinNotificationToken?
@@ -296,6 +298,7 @@ public final class AppEnvironment {
         authErrorMessage = nil
         router.selectedDestination = nil
         router.selectedThreadID = nil
+        pendingNotificationThread = nil
         router.composeContext = nil
         router.pendingMailtoContext = nil
         router.presentedAttachment = nil
@@ -303,6 +306,24 @@ public final class AppEnvironment {
         // Clear again after all async teardown finishes so no in-flight render/warm-up
         // that completed during sign-out can leave stale entries behind.
         ThreadDocumentRenderCache.clearAllCaches()
+    }
+
+    /// Opens the thread of a tapped notification, waiting for the session if the tap launched the app.
+    /// Ignores notifications that belong to a different account.
+    public func openThreadFromNotification(threadId: String, accountId payloadAccountId: String) {
+        guard let accountId else {
+            pendingNotificationThread = (threadId, payloadAccountId)
+            return
+        }
+        guard payloadAccountId == accountId else { return }
+        // A tap can arrive before the scene becomes active; opening marks the thread read, which
+        // needs a writable database.
+        database.resume()
+        // Uncover the thread. An open compose sheet stays, so no draft is interrupted.
+        router.isSettingsPresented = false
+        router.isSearchPresented = false
+        router.presentedAttachment = nil
+        router.selectedThreadID = threadId
     }
 
     /// Handles incoming deep-link URLs (`mailto:`) while respecting authentication state.
@@ -875,6 +896,10 @@ public final class AppEnvironment {
         refreshLocalMetrics()
         startMetricsObservation(for: accountId)
         router.promotePendingMailtoIfPossible(isAuthenticated: true)
+        if let pending = pendingNotificationThread {
+            pendingNotificationThread = nil
+            openThreadFromNotification(threadId: pending.threadId, accountId: pending.accountId)
+        }
     }
 
     private func persistAccountAndCredentials(

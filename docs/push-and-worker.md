@@ -66,6 +66,12 @@ Control endpoints (`/push/register`, `/push/verification/:channelId`, `/push/act
 2. **Short Delta Sync + Rich Content:** Uses `NSESyncHelper` to fetch the new email's sender, subject, and preview directly from Fastmail JMAP, writes to SQLite WAL (only if `PRAGMA user_version == Migrations.currentSchemaVersion`), updates `accounts.lastNotifiedReceivedAt`, posts `com.davidsansome.fastermail.dbDidChange`, and populates the rich `UNMutableNotificationContent`.
 3. **DB-Free Fallback:** If SQLite schema version mismatches (e.g. during an app upgrade before main app launches) or DB open fails, `NSESyncHelper` still fetches the email over JMAP and delivers the rich notification without touching SQLite!
 4. **`0xdead10cc` Watchdog Protection:** When iOS calls `serviceExtensionTimeWillExpire()`, `NSESyncHelper.handleExpiration()` immediately cancels in-flight work and posts GRDB's `Database.suspendNotification` so SQLite releases all file locks before the OS suspends the extension (preventing `0xdead10cc` termination).
+5. **Body Preload:** The NSE also downloads the newest email's full body (each body value capped at 256 KB, attachments never downloaded), plus other new emails up to 256 KB within a 512 KB budget, so opening the notification needs no network. Truncated bodies are discarded. A body is stored even when the silent sync push made the main app write the metadata row first.
+
+### Opening a Notification
+- `NotificationCenterDelegateProxy` must use the completion-handler delegate methods. Swift finishes the `async` versions on a background thread, and UIKit aborts the app when `didReceive` finishes off the main thread.
+- The delegate is set in `application(_:didFinishLaunchingWithOptions:)`; any later and iOS drops the tap that launched the app.
+- `AppEnvironment.openThreadFromNotification` holds the thread until the stored session is restored, then opens it.
 
 ---
 
