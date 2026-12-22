@@ -371,6 +371,20 @@ public actor SyncEngine {
         try await outbox.flush()
     }
 
+    /// Outbox failures to tell the user about, until `acknowledgeFailures` is called.
+    public func unreportedFailures() async throws -> [OutboxFailure] {
+        let failures = try await outbox.unreportedFailures()
+        // Sending retired the draft; let auto-save work again if the user reopens it.
+        for draftId in failures.compactMap(\.draftId) {
+            await draftSync.unretireDraft(clientId: draftId)
+        }
+        return failures
+    }
+
+    public func acknowledgeFailures(ids: [String]) async throws {
+        try await outbox.acknowledgeFailures(ids: ids)
+    }
+
     // MARK: - Live SSE Listener
 
     /// Starts listening to JMAP `EventSource` (`StateChange`) events and triggers incremental delta sync

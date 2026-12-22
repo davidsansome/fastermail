@@ -111,6 +111,9 @@ public struct RootNavigationView: View {
                 isDetailToolbarActive = false
             }
         }
+        .onChange(of: [router.activeUndoBanner == nil, environment.isBannerCovered]) {
+            environment.reportOutboxFailures()
+        }
         .onChange(of: router.activeUndoBanner?.id) { _, newBannerID in
             if newBannerID == nil || newBannerID != detailPopClearanceBannerID {
                 if router.selectedThreadID == nil {

@@ -211,6 +211,12 @@ enum SidebarDataLoader {
                 sql: """
                     SELECT COUNT(*) FROM local_drafts
                     WHERE accountId = ? AND (serverEmailId IS NULL OR serverEmailId = '')
+                      AND NOT EXISTS (
+                          SELECT 1 FROM pending_mutations AS send
+                          WHERE send.accountId = local_drafts.accountId AND send.targetId = local_drafts.clientId
+                            AND send.mutationType = 'submitEmail'
+                            AND send.state IN ('queued', 'inFlight', 'needsReconcile')
+                      )
                 """,
                 arguments: [accountId]
             ) ?? 0

@@ -208,6 +208,29 @@ public struct SubmitEmailPayload: Codable, Sendable, Equatable {
     }
 }
 
+extension SubmitEmailPayload {
+    /// The same send, submitting an email the server already has instead of creating one.
+    func reusingServerEmail(_ serverEmailId: String) -> SubmitEmailPayload {
+        SubmitEmailPayload(
+            localDraftId: localDraftId,
+            emailCreationId: emailCreationId,
+            existingServerEmailId: serverEmailId,
+            previousDraftServerEmailId: nil,
+            emailCreate: nil,
+            identityId: identityId,
+            identityEmail: identityEmail,
+            rcptTo: rcptTo,
+            messageIdHeader: messageIdHeader,
+            sendMode: sendMode,
+            draftsMailboxId: draftsMailboxId,
+            sentMailboxId: sentMailboxId,
+            scheduledMailboxId: scheduledMailboxId,
+            serverSubmissionId: serverSubmissionId,
+            cancelRequested: cancelRequested
+        )
+    }
+}
+
 /// Snapshot of pre-request JMAP state tokens captured atomically when a mutation transitions to `inFlight`.
 struct PreRequestStateSnapshot: Codable, Sendable, Equatable {
     var states: [String: String]
@@ -232,6 +255,17 @@ struct PreRequestStateSnapshot: Codable, Sendable, Equatable {
         }
         return PreRequestStateSnapshot([fallbackType.rawValue: raw])
     }
+}
+
+/// A permanently failed change the user should hear about.
+public struct OutboxFailure: Sendable, Equatable {
+    /// Outbox rows to pass to `acknowledgeFailures` once told.
+    public let ids: [String]
+    public let isUnsentEmail: Bool
+    /// The `local_drafts.clientId` of a failed send or draft upload.
+    public let draftId: String?
+    /// The email exists only as that local draft, which no list shows.
+    public let isLocalOnly: Bool
 }
 
 /// Summary returned after flushing the mutation outbox.

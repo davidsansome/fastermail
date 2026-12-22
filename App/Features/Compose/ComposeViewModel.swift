@@ -1780,12 +1780,8 @@ final class ComposeViewModel {
         // Monitor send completion/failure coordinated with Undo so Compose never opens twice.
         Task { @MainActor in
             do {
+                // The local draft stays until the outbox has really sent it.
                 _ = try await sendTask.value
-                await Self.deleteLocalDraftRowIfPresent(
-                    accountId: accountId,
-                    clientId: draftSnapshot.clientId,
-                    database: environment.database
-                )
             } catch {
                 guard coordinator.markFailedIfActive() else { return }
                 await Self.handleSendFailure(
@@ -1816,6 +1812,7 @@ final class ComposeViewModel {
                     await Self.performUndoSend(
                         sendTask: sendTask,
                         originalDraft: draftSnapshot,
+                        database: environment.database,
                         engine: engine,
                         router: router,
                         coordinator: coordinator
@@ -1884,12 +1881,8 @@ final class ComposeViewModel {
 
         Task { @MainActor in
             do {
+                // The local draft stays until the outbox has really sent it.
                 _ = try await sendTask.value
-                await Self.deleteLocalDraftRowIfPresent(
-                    accountId: accountId,
-                    clientId: capturedDraft.clientId,
-                    database: environment.database
-                )
             } catch {
                 guard coordinator.markFailedIfActive() else { return }
                 await Self.handleSendFailure(
@@ -1919,6 +1912,7 @@ final class ComposeViewModel {
                     await Self.performUndoSend(
                         sendTask: sendTask,
                         originalDraft: capturedDraft,
+                        database: environment.database,
                         engine: engine,
                         router: router,
                         coordinator: coordinator
@@ -1926,19 +1920,6 @@ final class ComposeViewModel {
                 }
             }
         )
-    }
-
-    private static func deleteLocalDraftRowIfPresent(
-        accountId: String,
-        clientId: String,
-        database: AppGroupDatabase
-    ) async {
-        _ = try? await database.writer.write { db in
-            try db.execute(
-                sql: "DELETE FROM local_drafts WHERE accountId = ? AND clientId = ?",
-                arguments: [accountId, clientId]
-            )
-        }
     }
 
     private static func friendlySendErrorMessage(for error: Error) -> String {
@@ -1996,6 +1977,7 @@ final class ComposeViewModel {
     private static func performUndoSend(
         sendTask: Task<SendSubmissionResult, Error>,
         originalDraft: LocalDraftRecord,
+        database: AppGroupDatabase,
         engine: SyncEngine,
         router: AppRouter,
         coordinator: SendUndoCoordinator
@@ -2088,12 +2070,28 @@ final class ComposeViewModel {
                 }
 
             case .canceledOffline:
+                // The queued send left its local draft behind; it may know a newer server copy.
+                let queuedDraft = try? await database.reader.read { db in
+                    try LocalDraftRecord.fetchOne(
+                        db,
+                        sql: "SELECT * FROM local_drafts WHERE accountId = ? AND clientId = ?",
+                        arguments: [originalDraft.accountId, originalDraft.clientId]
+                    )
+                }
                 var restoredDraft = originalDraft
+                restoredDraft.serverEmailId = queuedDraft?.serverEmailId ?? originalDraft.serverEmailId
                 restoredDraft.clientId = UUID().uuidString
                 restoredDraft.scheduledSendAt = nil
                 restoredDraft.updatedAt = Date().timeIntervalSince1970
                 do {
                     let saved = try await engine.draftSync.saveLocalDraft(restoredDraft)
+                    // Replaced by the restored copy, so don't leave a second draft.
+                    _ = try? await database.writer.write { db in
+                        try db.execute(
+                            sql: "DELETE FROM local_drafts WHERE accountId = ? AND clientId = ?",
+                            arguments: [originalDraft.accountId, originalDraft.clientId]
+                        )
+                    }
                     if coordinator.claimComposePresentation() {
                         router.presentCompose(
                             .editDraft(

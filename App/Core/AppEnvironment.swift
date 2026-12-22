@@ -89,6 +89,8 @@ public final class AppEnvironment {
     private var pendingNotificationThread: (threadId: String, accountId: String)?
     private let jmapURLSession: URLSession
     private var isInBackground = false
+    private var isReportingFailures = false
+    private var offeredFailureIds: Set<String> = []
     private var darwinToken: DarwinNotificationToken?
     private var metricsObservationCancellable: AnyDatabaseCancellable?
     private var backgroundSyncTask: Task<Void, Never>?
@@ -294,6 +296,7 @@ public final class AppEnvironment {
         syncStatus = .idle
         unreadCount = 0
         queuedOutboxCount = 0
+        offeredFailureIds = []
         lastSuccessfulNSEWriteAt = nil
         authErrorMessage = nil
         router.selectedDestination = nil
@@ -353,6 +356,7 @@ public final class AppEnvironment {
         switch phase {
         case .background:
             isInBackground = true
+            offeredFailureIds = []
             let previousTask = lifecycleTask
 
             #if canImport(UIKit)
@@ -483,6 +487,7 @@ public final class AppEnvironment {
         let nseAt: Double?
         let inboxId: String?
         let hasInboxThread: Bool
+        let hasUnreportedFailure: Bool
     }
 
     /// Refreshes Inbox unread count, pending outbox count, NSE timestamp, default destination,
@@ -516,7 +521,8 @@ public final class AppEnvironment {
                 queued: queued,
                 nseAt: nseTimestamp,
                 inboxId: inbox?.id,
-                hasInboxThread: hasInboxThread
+                hasInboxThread: hasInboxThread,
+                hasUnreportedFailure: try Self.hasUnreportedFailure(accountId: accountId, in: db)
             )
         }
 
@@ -525,7 +531,84 @@ public final class AppEnvironment {
         }
     }
 
+    private nonisolated static func hasUnreportedFailure(accountId: String, in db: Database) throws -> Bool {
+        try Int.fetchOne(
+            db,
+            sql: "SELECT 1 FROM pending_mutations WHERE accountId = ? AND state = 'failed' AND attemptId = ?",
+            arguments: [accountId, MutationOutbox.unreportedFailureMarker]
+        ) != nil
+    }
+
+    /// A banner shown now would sit behind a sheet.
+    var isBannerCovered: Bool {
+        router.composeContext != nil || router.isSettingsPresented || router.isSearchPresented
+            || router.presentedAttachment != nil
+    }
+
+    /// Tells the user about outbox failures. A failure stays unreported until a banner can be seen;
+    /// this runs again on database changes, activation, and when a banner or sheet goes away.
+    func reportOutboxFailures() {
+        guard isActive, !isReportingFailures, let engine = syncEngine else { return }
+        isReportingFailures = true
+        Task { @MainActor [weak self] in
+            defer { self?.isReportingFailures = false }
+            guard let failures = try? await engine.unreportedFailures(),
+                  let self, self.syncEngine === engine, self.isActive, !self.isBannerCovered
+            else { return }
+            await self.showFailureBanner(for: failures, engine: engine)
+        }
+    }
+
+    private var isActive: Bool {
+        #if canImport(UIKit)
+        guard UIApplication.shared.applicationState == .active else { return false }
+        #endif
+        return !isInBackground
+    }
+
+    private func showFailureBanner(for failures: [OutboxFailure], engine: SyncEngine) async {
+        // Never replace a banner; this runs again once it has gone.
+        guard router.activeUndoBanner == nil else { return }
+
+        func wasOffered(_ failure: OutboxFailure) -> Bool {
+            offeredFailureIds.isSuperset(of: failure.ids)
+        }
+
+        if let failure = failures.first(where: { $0.isLocalOnly && !wasOffered($0) }), let draftId = failure.draftId {
+            // Left unacknowledged: it is offered again next session until the draft is saved, sent or discarded.
+            offeredFailureIds.formUnion(failure.ids)
+            router.showUndoBanner(
+                message: failure.isUnsentEmail ? "Email not sent." : "A draft could not be saved.",
+                systemImage: "exclamationmark.triangle",
+                undoTitle: "Edit Draft",
+                duration: 30
+            ) { [weak self] in
+                self?.router.presentCompose(.editDraft(localDraftId: draftId))
+            }
+            return
+        }
+
+        let saved = failures.filter { !$0.isLocalOnly }
+        let unmentioned = saved.filter { !wasOffered($0) }
+        if !unmentioned.isEmpty {
+            router.showUndoBanner(
+                message: unmentioned.contains { $0.isUnsentEmail }
+                    ? "Email not sent. It is still in your drafts."
+                    : "A change could not be saved.",
+                systemImage: "exclamationmark.triangle",
+                duration: 10
+            )
+        }
+        // Drafts offered above and saved since need no second mention.
+        if !saved.isEmpty {
+            try? await engine.acknowledgeFailures(ids: saved.flatMap(\.ids))
+        }
+    }
+
     private func applyLocalMetrics(_ snapshot: LocalMetricsSnapshot) {
+        if snapshot.hasUnreportedFailure {
+            reportOutboxFailures()
+        }
         unreadCount = snapshot.unread
         queuedOutboxCount = snapshot.queued
         lastSuccessfulNSEWriteAt = snapshot.nseAt.map { Date(timeIntervalSince1970: $0) }
@@ -1109,7 +1192,8 @@ public final class AppEnvironment {
                 queued: queued,
                 nseAt: nseAt,
                 inboxId: inbox?.id,
-                hasInboxThread: hasInboxThread
+                hasInboxThread: hasInboxThread,
+                hasUnreportedFailure: try Self.hasUnreportedFailure(accountId: accountId, in: db)
             )
             return (snapshot, summaryCount, latestThreadAt)
         }
