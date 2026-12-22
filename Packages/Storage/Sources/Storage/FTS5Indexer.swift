@@ -200,12 +200,42 @@ public struct FTS5Indexer: Sendable {
 
     // MARK: - Batch Indexing
 
-    /// Indexes up to `batchSize` pending emails (`needsFtsIndex = 1`) inside an active
-    /// write transaction.
+    /// Indexes up to `batchSize` pending emails (`needsFtsIndex = 1`), newest received first, inside an
+    /// active write transaction.
     ///
     /// For any row that was previously indexed (`ftsIndexedAt != nil`), deletes the existing
     /// FTS5 entry (`DELETE FROM emails_fts WHERE rowid = ?`) before inserting the updated
     /// terms so the contentless index remains 100% consistent and passes `integrity-check`.
+    ///
+    /// A row that can't be indexed is left pending and added to `unindexable`, which later batches
+    /// pass over. Errors that aren't about one row (the database closing, a full disk) are thrown.
+    ///
+    /// - Returns: The number of rows taken up, so zero means there was nothing left to try.
+    @discardableResult
+    public func indexPending(
+        accountId: String? = nil,
+        batchSize: Int = 100,
+        now: Date = Date(),
+        unindexable: inout Set<Int64>,
+        in db: Database
+    ) throws -> Int {
+        let rowids = try pendingRowids(accountId: accountId, limit: max(1, batchSize), skipping: unindexable, in: db)
+
+        for rowid in rowids {
+            do {
+                // Undoes a row that fails part way, so the rest of the batch stands.
+                try db.inSavepoint {
+                    try index(rowid: rowid, now: now, in: db)
+                    return .commit
+                }
+            } catch where Self.isAboutOneRow(error) {
+                unindexable.insert(rowid)
+            }
+        }
+        return rowids.count
+    }
+
+    /// One batch, without remembering what failed.
     @discardableResult
     public func indexPending(
         accountId: String? = nil,
@@ -213,103 +243,130 @@ public struct FTS5Indexer: Sendable {
         now: Date = Date(),
         in db: Database
     ) throws -> Int {
-        let clampedBatch = max(1, batchSize)
-        let pendingEmails: [EmailRecord]
-        if let accountId {
-            pendingEmails = try EmailRecord.fetchAll(
-                db,
-                sql: """
-                    SELECT *
-                    FROM emails
-                    WHERE accountId = ? AND needsFtsIndex = 1
-                    ORDER BY rowid ASC
-                    LIMIT ?
-                """,
-                arguments: [accountId, clampedBatch]
-            )
-        } else {
-            pendingEmails = try EmailRecord.fetchAll(
-                db,
-                sql: """
-                    SELECT *
-                    FROM emails
-                    WHERE needsFtsIndex = 1
-                    ORDER BY rowid ASC
-                    LIMIT ?
-                """,
-                arguments: [clampedBatch]
-            )
-        }
-
-        guard !pendingEmails.isEmpty else { return 0 }
-        let timestamp = now.timeIntervalSince1970
-
-        for email in pendingEmails {
-            guard let rowid = email.rowid else { continue }
-
-            // Critical for contentless_delete=1 FTS5: delete existing entry before re-inserting.
-            if email.ftsIndexedAt != nil {
-                try db.execute(
-                    sql: "DELETE FROM emails_fts WHERE rowid = ?",
-                    arguments: [rowid]
-                )
-            }
-
-            let fromText = Self.formatAddresses(email.parsedFrom)
-            let toText = Self.formatAddresses(email.parsedTo)
-            let ccText = Self.formatAddresses(email.parsedCc)
-            let bodyText = Self.extractSearchableBody(for: email)
-
-            try db.execute(
-                sql: """
-                    INSERT INTO emails_fts (rowid, subject, fromText, toText, ccText, bodyText, preview)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                arguments: [
-                    rowid,
-                    email.subject,
-                    fromText,
-                    toText,
-                    ccText,
-                    bodyText,
-                    email.preview,
-                ]
-            )
-
-            try db.execute(
-                sql: "UPDATE emails SET needsFtsIndex = 0, ftsIndexedAt = ? WHERE rowid = ?",
-                arguments: [timestamp, rowid]
-            )
-        }
-
-        return pendingEmails.count
+        var unindexable: Set<Int64> = []
+        return try indexPending(
+            accountId: accountId,
+            batchSize: batchSize,
+            now: now,
+            unindexable: &unindexable,
+            in: db
+        )
     }
 
-    /// Indexes all pending emails across batches, committing each batch in its own write
-    /// transaction so the UI remains responsive.
+    private func pendingRowids(
+        accountId: String?,
+        limit: Int,
+        skipping unindexable: Set<Int64>,
+        in db: Database
+    ) throws -> [Int64] {
+        var conditions = "needsFtsIndex = 1"
+        var arguments: StatementArguments = []
+        if let accountId {
+            conditions += " AND accountId = ?"
+            arguments += [accountId]
+        }
+        if !unindexable.isEmpty {
+            conditions += " AND rowid NOT IN (SELECT value FROM json_each(?))"
+            arguments += ["[\(unindexable.map(String.init).joined(separator: ","))]"]
+        }
+        arguments += [limit]
+        // Ties in the order of the index, so that nothing is sorted.
+        return try Int64.fetchAll(
+            db,
+            sql: "SELECT rowid FROM emails WHERE \(conditions) ORDER BY receivedAt DESC, rowid ASC LIMIT ?",
+            arguments: arguments
+        )
+    }
+
+    /// Only what is known to be one row's fault: its values not decoding, or SQLite refusing them. Anything
+    /// else would mark every row in turn.
+    private static func isAboutOneRow(_ error: Error) -> Bool {
+        if error is CancellationError { return false }
+        guard let code = (error as? DatabaseError)?.resultCode else { return true }
+        return [.SQLITE_CONSTRAINT, .SQLITE_TOOBIG, .SQLITE_MISMATCH, .SQLITE_RANGE].contains(code)
+    }
+
+    private func index(rowid: Int64, now: Date, in db: Database) throws {
+        guard let email = try EmailRecord.fetchOne(
+            db,
+            sql: "SELECT * FROM emails WHERE rowid = ?",
+            arguments: [rowid]
+        ) else { return }
+        // Critical for contentless_delete=1 FTS5: delete existing entry before re-inserting.
+        if email.ftsIndexedAt != nil {
+            try db.execute(
+                sql: "DELETE FROM emails_fts WHERE rowid = ?",
+                arguments: [rowid]
+            )
+        }
+
+        let fromText = Self.formatAddresses(email.parsedFrom)
+        let toText = Self.formatAddresses(email.parsedTo)
+        let ccText = Self.formatAddresses(email.parsedCc)
+        let bodyText = Self.extractSearchableBody(for: email)
+
+        try db.execute(
+            sql: """
+                INSERT INTO emails_fts (rowid, subject, fromText, toText, ccText, bodyText, preview)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            arguments: [
+                rowid,
+                email.subject,
+                fromText,
+                toText,
+                ccText,
+                bodyText,
+                email.preview,
+            ]
+        )
+
+        try db.execute(
+            sql: "UPDATE emails SET needsFtsIndex = 0, ftsIndexedAt = ? WHERE rowid = ?",
+            arguments: [now.timeIntervalSince1970, rowid]
+        )
+    }
+
+    /// Indexes everything pending, each batch in its own write transaction with a pause after it, so
+    /// that the app's own writes get in between. Stops between batches, or within one, when cancelled.
+    ///
+    /// - Returns: The number of rows taken up.
     @discardableResult
     public func indexAllPending(
         accountId: String? = nil,
         batchSize: Int = 100,
-        now: Date = Date(),
+        now: @Sendable () -> Date = { Date() },
+        unindexable: inout Set<Int64>,
         in writer: any DatabaseWriter
-    ) throws -> Int {
-        var totalIndexed = 0
+    ) async throws -> Int {
+        var total = 0
         while true {
-            let batchCount = try writer.write { db in
-                try indexPending(
+            try Task.checkCancellation()
+            let skipped = unindexable
+            // Most looks find nothing, and shouldn't take the writer to learn it.
+            let isPending = try await writer.read { db in
+                try !pendingRowids(accountId: accountId, limit: 1, skipping: skipped, in: db).isEmpty
+            }
+            guard isPending else { return total }
+            let timestamp = now()
+            let (count, failed) = try await writer.write { db in
+                var failed = skipped
+                let count = try indexPending(
                     accountId: accountId,
                     batchSize: batchSize,
-                    now: now,
+                    now: timestamp,
+                    unindexable: &failed,
                     in: db
                 )
+                return (count, failed)
             }
-            totalIndexed += batchCount
-            if batchCount < max(1, batchSize) {
-                break
+            unindexable = failed
+            total += count
+            if count < max(1, batchSize) {
+                return total
             }
+            try await Task.sleep(for: .milliseconds(10))
         }
-        return totalIndexed
     }
 
     /// Removes indexed entries for the given `emails.rowid` values from `emails_fts`.

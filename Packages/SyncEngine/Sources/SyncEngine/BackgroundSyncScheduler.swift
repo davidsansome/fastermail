@@ -217,7 +217,7 @@ public final class BackgroundSyncScheduler: Sendable {
             _ = try await engine.flushOutbox()
             _ = try await engine.syncNow()
             await engine.backfillBodies(maxDuration: .seconds(120))
-            _ = try await engine.indexAllPendingSearchEntries()
+            await engine.indexAllPendingSearchEntries()
             await engine.evictOldBodies()
             await engine.evictAttachmentCacheIfNeeded()
         }

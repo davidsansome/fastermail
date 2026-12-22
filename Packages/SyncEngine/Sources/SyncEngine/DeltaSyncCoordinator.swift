@@ -55,7 +55,7 @@ private struct EagerSyncPolicy: Sendable {
 
 /// Coordinates initial 90-day rolling bootstrap, incremental JMAP `/changes` delta loops,
 /// out-of-window policy enforcement, atomic optimistic mutation rebasing, `cannotCalculateChanges`
-/// reconciliation, scheduled submission finalization, and lazy FTS5 indexing.
+/// reconciliation, and scheduled submission finalization.
 public actor DeltaSyncCoordinator {
     public let accountId: String
     public let client: JMAPClient
@@ -64,7 +64,6 @@ public actor DeltaSyncCoordinator {
     public let configuration: SyncEngineConfiguration
 
     private let projector = ThreadSummaryProjector()
-    private let ftsIndexer = FTS5Indexer()
     private let dkimValidator = DKIMUnsubscribeValidator()
 
     public init(
@@ -295,9 +294,6 @@ public actor DeltaSyncCoordinator {
             )
         }
 
-        // 10. Kick off initial FTS5 indexing batch lazily.
-        _ = try? await indexPendingFTSBatch()
-
         return SyncBootstrapResult(
             mailboxCount: mailboxCount,
             emailCount: fetchedIds.count,
@@ -374,7 +370,6 @@ public actor DeltaSyncCoordinator {
                 return true
             }
         }
-        _ = try? await indexPendingFTSBatch()
     }
 
     // MARK: - Stale Mail
@@ -577,7 +572,6 @@ public actor DeltaSyncCoordinator {
                 return outcome.done
             }
         }
-        _ = try? await indexPendingFTSBatch()
         return markedAll
     }
 
@@ -735,11 +729,6 @@ public actor DeltaSyncCoordinator {
         contactsUpdated = contactRes.updated
         contactsSupported = contactRes.supported
         if contactRes.recalculated { recalculatedTypes.insert(.contactCard) }
-
-        // 7. Enqueue / run lazy FTS5 batch indexing for newly synced emails.
-        if emailsCreatedOrUpdated > 0 {
-            _ = try? await indexPendingFTSBatch()
-        }
 
         return DeltaSyncResult(
             mailboxesUpdated: mailboxesUpdated,
@@ -1833,7 +1822,7 @@ public actor DeltaSyncCoordinator {
         }
     }
 
-    // MARK: - On-Demand Older Mail Pagination & FTS5 Indexing
+    // MARK: - On-Demand Older Mail Pagination
 
     /// Fetches the next `limit` emails of `mailboxId` back from where `MailboxHistory` says it is complete.
     public func loadOlderMail(
@@ -1923,7 +1912,6 @@ public actor DeltaSyncCoordinator {
             return written
         }
 
-        _ = try? await indexPendingFTSBatch()
         return result
     }
 
@@ -1947,16 +1935,6 @@ public actor DeltaSyncCoordinator {
         return try await client.queryEmails(
             accountId: accountId, filter: filter, sort: sort, position: 0, limit: limit
         )
-    }
-
-    /// Runs a single FTS5 lazy indexing batch on pending emails (`needsFtsIndex = 1`).
-    @discardableResult
-    public func indexPendingFTSBatch(batchSize: Int? = nil) async throws -> Int {
-        let size = batchSize ?? configuration.ftsBatchSize
-        let now = configuration.now()
-        return try await database.writer.write { db in
-            try ftsIndexer.indexPending(accountId: accountId, batchSize: size, now: now, in: db)
-        }
     }
 
     // MARK: - Query & DB Helpers

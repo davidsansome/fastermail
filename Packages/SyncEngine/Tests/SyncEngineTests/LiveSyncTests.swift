@@ -207,6 +207,10 @@ struct LiveSyncTests {
         return false
     }
 
+    private func hasNoSyncRunning(_ engine: SyncEngine) async -> Bool {
+        await engine.activeSyncTask == nil
+    }
+
     private final class StatusBox: Sendable {
         let statuses = Mutex<[SyncStatus]>([])
     }
@@ -319,8 +323,8 @@ struct LiveSyncTests {
         try await queueChange(fixture)
         let gate = await hold("Email/set", on: fixture.backend)
         await fixture.engine.startListening()
-        #expect(try await waitUntil { gate.arrivals.withLock { $0 } == 1 && fixture.server.openStreams == 1 })
-        try await Task.sleep(for: .milliseconds(100))
+        #expect(try await waitUntil { gate.arrivals.withLock { $0 } == 1 })
+        #expect(try await waitUntil { await fixture.engine.isEventStreamConnected == true })
         gate.isOpen.withLock { $0 = true }
         #expect(try await waitUntil { await isListeningAndSynced(fixture) })
         try await Task.sleep(for: .milliseconds(200))
@@ -397,7 +401,8 @@ struct LiveSyncTests {
         fixture.server.failEvents(401)
         await fixture.engine.startListening()
         #expect(try await waitUntil { await isFailed(fixture.engine) })
-        try await Task.sleep(for: .milliseconds(100))
+        // A sync asked for before the failed one is over would join it.
+        #expect(try await waitUntil { await hasNoSyncRunning(fixture.engine) })
 
         fixture.server.failJMAP(nil)
         fixture.server.failEvents(200)
@@ -425,9 +430,16 @@ struct LiveSyncTests {
         // Long enough that only the sync can be what reopens it.
         let fixture = try await makeFixture(retry: .init(initialDelay: 60, maxDelay: 60))
         fixture.server.failEvents(403)
+        await fixture.backend.clearRecordedRequests()
         await fixture.engine.startListening()
-        #expect(try await waitUntil { fixture.server.streamRequests == 1 })
-        try await Task.sleep(for: .milliseconds(200))
+        // The first sync has to be over, or the one below only joins it, and the stream known to be down.
+        #expect(try await waitUntil {
+            let synced = await syncCount(fixture.backend) == 1
+            let idle = await hasNoSyncRunning(fixture.engine)
+            let isDown = await fixture.engine.isEventStreamConnected == false
+            return synced && idle && isDown
+        })
+        #expect(fixture.server.streamRequests == 1)
 
         fixture.server.failEvents(200)
         _ = try await fixture.engine.syncNow()
@@ -448,7 +460,8 @@ struct LiveSyncTests {
             } else {
                 await fixture.engine.stopListening()
             }
-            // A sync already on its way may still arrive.
+            #expect(try await waitUntil { await hasNoSyncRunning(fixture.engine) })
+            // A request already on its way may still arrive.
             try await Task.sleep(for: .milliseconds(100))
             let (jmap, streams) = (fixture.server.jmapRequests, fixture.server.streamRequests)
             try await Task.sleep(for: .milliseconds(500))
@@ -490,6 +503,7 @@ struct LiveSyncTests {
         fixture.server.failEvents(401)
         await fixture.engine.startListening()
         #expect(try await waitUntil { await isFailed(fixture.engine) })
+        #expect(try await waitUntil { await hasNoSyncRunning(fixture.engine) })
 
         try await Task.sleep(for: .milliseconds(300))
         let (jmap, streams) = (fixture.server.jmapRequests, fixture.server.streamRequests)

@@ -358,11 +358,11 @@ struct EmailProjectionAndSearchTests {
     // MARK: - FTS5 Update-After-Index, Integrity Check & Operators
 
     @Test("FTS5Indexer handles batch indexing, diacritics, update-after-index, deletion, and passes integrity-check")
-    func fts5UpdateAfterIndexAndIntegrityCheck() throws {
+    func fts5UpdateAfterIndexAndIntegrityCheck() async throws {
         let storage = try AppGroupDatabase.openInMemory()
         defer { try? storage.close() }
 
-        let rowid1 = try storage.writer.write { db -> Int64 in
+        let rowid1 = try await storage.writer.write { db -> Int64 in
             try seedStandardMailboxes(in: db)
 
             let r1 = try EmailRecord(
@@ -415,17 +415,20 @@ struct EmailProjectionAndSearchTests {
         }
 
         // Batch index with batchSize = 2 to verify multi-batch progression.
-        let totalIndexed = try indexer.indexAllPending(accountId: "acc-1", batchSize: 2, in: storage.writer)
+        var unindexable: Set<Int64> = []
+        let totalIndexed = try await indexer.indexAllPending(
+            accountId: "acc-1", batchSize: 2, unindexable: &unindexable, in: storage.writer
+        )
         #expect(totalIndexed == 3)
 
         // Diacritics removal check (`unicode61 remove_diacritics 2`).
-        try storage.reader.read { db in
+        try await storage.reader.read { db in
             let hits = try indexer.search(accountId: "acc-1", query: "cafe resume", in: db)
             #expect(hits.map(\.email.id) == ["e-1"])
         }
 
         // Update-after-index: upsert e-1 with completely new subject & body while preserving rowid.
-        let updatedRowID = try storage.writer.write { db -> Int64 in
+        let updatedRowID = try await storage.writer.write { db -> Int64 in
             let rowid = try EmailRecord(
                 accountId: "acc-1",
                 id: "e-1",
@@ -451,7 +454,7 @@ struct EmailProjectionAndSearchTests {
         }
         #expect(updatedRowID == rowid1)
 
-        try storage.reader.read { db in
+        try await storage.reader.read { db in
             // Old tokens must be gone; new tokens must match.
             let staleSubjectHits = try indexer.search(accountId: "acc-1", query: "Alpha", in: db)
             #expect(staleSubjectHits.isEmpty)
@@ -503,7 +506,7 @@ struct EmailProjectionAndSearchTests {
         }
 
         // Delete indexed email and re-verify FTS5 integrity-check.
-        try storage.writer.write { db in
+        try await storage.writer.write { db in
             let affectedThreads = try EmailRecord.deleteEmails(accountId: "acc-1", ids: ["e-1"], in: db)
             #expect(affectedThreads == ["t-1"])
             try indexer.verifyIntegrity(in: db)

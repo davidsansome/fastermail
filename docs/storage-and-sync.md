@@ -9,11 +9,11 @@ Fastermail's core performance invariant is that **the UI reads exclusively from 
 - **Location:** App Group container `group.com.davidsansome.fastermail` → `fastermail.sqlite` (configured in `AppGroupDatabase.swift` + `StorageConstants.swift`).
 - **Concurrency Mode:** GRDB `DatabasePool` with SQLite **WAL mode** (`journal_mode = WAL`) so the main app and Notification Service Extension (NSE) can read concurrently and write safely without blocking UI reads.
 - **Multi-Account Scoping:** Every table is strictly partitioned by `accountId` in its primary/unique keys so multiple accounts never collide and sign-out cleanup is exact.
-- **Schema Versioning (`Migrations.currentSchemaVersion = 8`):**
+- **Schema Versioning (`Migrations.currentSchemaVersion = 9`):**
   - Every migration explicitly sets `PRAGMA user_version`.
   - **Why:** The NSE opens the shared database **without** running migrations (preventing migration lock contention and `0xdead10cc` watchdog crashes). Before writing, the NSE checks `PRAGMA user_version == Migrations.currentSchemaVersion`; on mismatch it skips DB writes and falls back to its DB-free notification fetch path.
 
-### Schema Tables (v8 — 17 Tables)
+### Schema Tables (v9 — 17 Tables)
 
 | # | Table | Purpose & Key Invariants |
 | --- | --- | --- |
@@ -23,7 +23,7 @@ Fastermail's core performance invariant is that **the UI reads exclusively from 
 | 4 | `emails` | Full email metadata + bodies (`textBody`, `htmlBody`, `plainTextExtracted`), attachments/inline parts JSON, `inReplyToJson` & `referencesJson` (v2), `listUnsubscribeJson`, `listUnsubscribePost`, `dkimPass`, `bodyFetched`, `needsFtsIndex`. Uses **`rowid INTEGER PRIMARY KEY AUTOINCREMENT` + `UNIQUE(accountId, id)`** so `ON CONFLICT DO UPDATE` preserves `rowid` stability for FTS5! |
 | 5 | `email_mailboxes` | Many-to-many join `(accountId, emailId, mailboxId, receivedAt)` for fast mailbox membership queries |
 | 6 | `thread_mailbox_summaries` | **Pre-projected UI read model** keyed by `(accountId, mailboxId, threadId)` (including virtual `smart:unread`, `smart:pinned`, `smart:attachments` mailboxes!). Indexed on `(accountId, mailboxId, isPinned DESC, latestReceivedAt DESC, threadId DESC)` for O(1) keyset pagination and 120 Hz list rendering |
-| 7 | `emails_fts` | Contentless FTS5 virtual table (`content=''`, `contentless_delete=1`, `unicode61 remove_diacritics 2`) keyed by `emails.rowid`, with an `AFTER DELETE ON emails` trigger so deleted emails are always purged from the index |
+| 7 | `emails_fts` | Contentless FTS5 virtual table (`content=''`, `contentless_delete=1`, `unicode61 remove_diacritics 2`) keyed by `emails.rowid`, with an `AFTER DELETE ON emails` trigger so deleted emails are always purged from the index. Filled by the loop under *Search indexing*; since v9 the partial index on `needsFtsIndex = 1` is ordered by `receivedAt` |
 | 8 | `identities` | JMAP `Identity` records (including wildcard `*@domain` identities, `replyTo`, `bcc`, text/HTML signatures) |
 | 9 | `contacts_cache` | Locally harvested + JMAP Contacts (`ContactCard`) recipient cache ranked by `(frequency DESC, lastUsedAt DESC)` for instant offline compose autocomplete |
 | 10 | `email_submissions` | Tracks `EmailSubmission` records (`sendAt`, `undoStatus`: `pending` / `final` / `canceled`, `deliveryStatusJson`) powering the Scheduled view and Undo Send |
@@ -98,6 +98,12 @@ Key reliability guarantees hardened during Claude code review (`23fe001`, `3674d
 ### Hybrid Search (`HybridSearchCoordinator.swift`)
 - Parses user queries into structured `SearchOperator` tokens (`from:`, `to:`, `subject:`, `in:`, `has:attachment`, `is:unread`, `is:pinned`, free text).
 - Immediately returns local FTS5 results in milliseconds while firing a parallel JMAP `Email/query` + `SearchSnippet/get` request against Fastmail so older emails outside the local rolling window merge seamlessly into the result list and are cached locally.
+
+### Search indexing (`SyncEngine`, `FTS5Indexer`)
+- Whatever writes an email with searchable text sets `needsFtsIndex = 1`. One loop per engine indexes all of them, newest received first; a new search sees what has been indexed so far.
+- It starts with `startListening` (so also offline) and with every sync, and looks again after any write to `needsFtsIndex` (`DatabaseRegionObservation`). It runs apart from the actor at utility priority, 10 emails per write transaction with a 10 ms pause after each, so user actions and sync writes wait behind one batch at most. The NSE's writes are seen through the Darwin notification, or at the next launch or return.
+- A row that can't be indexed is rolled back by itself, stays pending and is passed over until the loop next starts. Other errors (database closed, disk full) wait for the next wake-up.
+- It stops with the other background work and resumes on return. The maintenance task waits for it with `indexAllPendingSearchEntries`, which does nothing on a stopped or signed-out engine: only a sync or `startListening` starts indexing again.
 
 ### Leaving the app (`BackgroundLifecycle`, `SyncEngine.stopForBackground`)
 - `BackgroundLifecycle` (no UIKit, tested in `AppTests`) alone decides when the database closes: while the app is away with no background work open and no wind-down running, or at once on expiry. The app is away when its `scenePhase` is `.background` (only once every window is) or it was launched in the background.

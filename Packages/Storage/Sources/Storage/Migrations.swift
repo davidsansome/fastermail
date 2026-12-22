@@ -10,7 +10,7 @@ import GRDB
 public enum Migrations: Sendable {
     /// Current `PRAGMA user_version` expected by both the main app and the NSE.
     /// Increment this whenever a new migration is registered.
-    public static let currentSchemaVersion: Int = 8
+    public static let currentSchemaVersion: Int = 9
 
     public static var migrator: DatabaseMigrator {
         var migrator = DatabaseMigrator()
@@ -493,6 +493,17 @@ public enum Migrations: Sendable {
                     )
             """)
             try db.execute(sql: "PRAGMA user_version = 8")
+        }
+
+        // Mail is indexed for search newest first, without sorting the whole backlog for every batch.
+        migrator.registerMigration("v9_search_index_order") { db in
+            try db.execute(sql: "DROP INDEX idx_emails_needs_fts")
+            try db.execute(sql: """
+                CREATE INDEX idx_emails_needs_fts
+                ON emails (accountId, receivedAt DESC)
+                WHERE needsFtsIndex = 1
+            """)
+            try db.execute(sql: "PRAGMA user_version = 9")
         }
 
         return migrator

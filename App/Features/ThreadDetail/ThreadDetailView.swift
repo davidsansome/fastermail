@@ -15,6 +15,7 @@ public struct ThreadDetailView: View {
     @Environment(AppRouter.self) private var router
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
 
     public let threadId: String?
 
@@ -421,6 +422,12 @@ public struct ThreadDetailView: View {
         .task(id: CompletionKey(accountId: environment.accountId, threadId: threadId, isOffline: environment.isOffline)) {
             if let threadId, !environment.isOffline {
                 try? await environment.syncEngine?.completeThread(threadId: threadId)
+            }
+        }
+        // A body that failed to load is asked for again on reconnecting and on returning to the app.
+        .onChange(of: !environment.isOffline && scenePhase == .active) { _, canRetry in
+            if canRetry {
+                triggerMissingBodyFetches(for: emails)
             }
         }
         .task(id: documentBuildKey) {
@@ -1804,9 +1811,10 @@ public struct ThreadDetailView: View {
             applyLoadedSnapshot(emails: initial.emails, mailboxes: initial.mailboxes, threadId: threadId, source: "sync_\(source)")
         }
 
+        // Any write to any email reports again, and search indexing makes many.
         let observation = ValueObservation.tracking { db in
             try ThreadContent.fetch(accountId: accountId, threadId: threadId, in: db)
-        }
+        }.removeDuplicates()
 
         observationCancellable = observation.start(
             in: environment.database.reader,

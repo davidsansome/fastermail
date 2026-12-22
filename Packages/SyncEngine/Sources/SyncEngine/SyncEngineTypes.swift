@@ -81,7 +81,8 @@ public struct SyncEngineConfiguration: Sendable {
     public var nseMaxBodyValueBytes: Int
     /// Maximum emails fetched per NSE wake.
     public var nseFetchLimit: Int
-    /// Default FTS5 lazy indexing batch size.
+    /// Emails indexed for search in one write transaction. Small, so that the app's own writes don't
+    /// wait long behind one.
     public var ftsBatchSize: Int
     /// Local draft auto-save debounce interval (default: 1.5s).
     public var draftAutoSaveDebounce: TimeInterval
@@ -108,7 +109,7 @@ public struct SyncEngineConfiguration: Sendable {
         bootstrapQueryPageSize: Int = 200,
         nseMaxBodyValueBytes: Int = 4096,
         nseFetchLimit: Int = 5,
-        ftsBatchSize: Int = 100,
+        ftsBatchSize: Int = 10,
         draftAutoSaveDebounce: TimeInterval = 1.5,
         draftRemoteSyncIdleDelay: TimeInterval = 10.0,
         defaultUndoSendDelaySeconds: Int = 10,

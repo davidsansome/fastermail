@@ -92,7 +92,6 @@ public actor SyncEngine {
 
     public private(set) var status: SyncStatus = .idle
 
-    private let ftsIndexer = FTS5Indexer()
     private let dkimValidator = DKIMUnsubscribeValidator()
     private let networkMonitor = NetworkPathStateMonitor()
 
@@ -129,9 +128,9 @@ public actor SyncEngine {
     /// The event stream in use, `nil` when there is none. A stopped one is ignored.
     private var eventStreamToken: UUID?
     /// `nil` until the first attempt to connect has succeeded or failed.
-    private var isEventStreamConnected: Bool?
+    private(set) var isEventStreamConnected: Bool?
     private var initialSync: Task<SyncBootstrapResult, Error>?
-    private var activeSyncTask: Task<DeltaSyncResult, Error>?
+    private(set) var activeSyncTask: Task<DeltaSyncResult, Error>?
     private var activeBootstrapToken: UUID?
     private var activeSyncToken: UUID?
     private var pendingSyncRequested = false
@@ -156,6 +155,14 @@ public actor SyncEngine {
     /// Callers of `activeSyncTask` still waiting for it.
     private var syncCallers: Set<UUID> = []
     private var isNetworkAvailable = true
+    /// Indexes mail for search as it arrives. A stopped one is kept, so that every stop can await it.
+    private var searchIndexingLoop: Task<Void, Never>?
+    /// The loop now indexing, `nil` when there is none. A stopped one is ignored.
+    private var searchIndexingToken: UUID?
+    /// Makes the loop look for more to index.
+    private var searchIndexingWake: AsyncStream<Void>.Continuation?
+    /// Finished once what was waiting when they were added has been indexed.
+    private var searchIndexWaiters: [AsyncStream<Never>.Continuation] = []
     /// Set by `stopBackgroundFetches`, so a sync still finishing doesn't start more work.
     private var isStopped = false
     /// Number of viewport and foreground body fetches running; backfill waits until it drops to zero.
@@ -224,6 +231,7 @@ public actor SyncEngine {
         scheduledBodyBackfillTask?.cancel()
         activeBodyBackfill?.task.cancel()
         olderMailTask?.task.cancel()
+        searchIndexingLoop?.cancel()
         for continuation in statusContinuations.values {
             continuation.finish()
         }
@@ -287,6 +295,7 @@ public actor SyncEngine {
     ) async throws -> SyncBootstrapResult? {
         isStopped = false
         startOutboxRetries()
+        startSearchIndexing()
         _ = try await outbox.recoverFromCrash()
 
         let hasSyncedBefore = try await database.reader.read { db -> Bool in
@@ -377,6 +386,7 @@ public actor SyncEngine {
     ) async throws -> DeltaSyncResult {
         isStopped = false
         startOutboxRetries()
+        startSearchIndexing()
         // A cancelled sync is only waited for.
         let previous = activeSyncTask
         if let previous, !previous.isCancelled {
@@ -627,6 +637,9 @@ public actor SyncEngine {
     /// backoff. Only a rejected token ends the retries. Call it again to retry a failure at once.
     public func startListening() {
         resumeSending()
+        isStopped = false
+        // Here as well as on a sync, which there is none of while offline.
+        startSearchIndexing()
         Task { [draftSync] in await draftSync.rearmTimers() }
         if isListening {
             if syncFailures > 0 {
@@ -788,8 +801,8 @@ public actor SyncEngine {
         return tasks
     }
 
-    /// Cancels the work that runs on after a sync (older mail, thread completion, bodies, outbox retries)
-    /// and returns once it has finished with the database, so it can be suspended. What it hadn't got to
+    /// Cancels the work that runs on after a sync (older mail, thread completion, bodies, search indexing,
+    /// outbox retries) and returns once it has finished with the database, so it can be suspended. What it hadn't got to
     /// stays queued, and the next `syncNow` starts it again. A change being sent is left to finish.
     public func stopBackgroundFetches() async {
         for task in cancelBackgroundFetches() {
@@ -799,13 +812,16 @@ public actor SyncEngine {
 
     private func cancelBackgroundFetches() -> [Task<Void, Never>] {
         isStopped = true
-        let tasks = [olderMailTask?.task, scheduledBodyBackfillTask, activeBodyBackfill?.task, outboxLoop]
+        let tasks = [
+            olderMailTask?.task, scheduledBodyBackfillTask, activeBodyBackfill?.task, outboxLoop, searchIndexingLoop,
+        ]
         outboxLoop?.cancel()
         isOutboxLoopActive = false
         hasScheduledOutboxRetry = false
         olderMailTask?.task.cancel()
         olderMailTask = nil
         stopBodyBackfill()
+        stopSearchIndexing()
         return tasks.compactMap { $0 }
     }
 
@@ -1842,26 +1858,89 @@ public actor SyncEngine {
         )
     }
 
-    // MARK: - Maintenance Helpers (FTS5 & Cache)
+    // MARK: - Search Indexing
 
-    /// Indexes a single batch of pending emails in FTS5.
-    @discardableResult
-    public func indexPendingSearchEntries(batchSize: Int? = nil) async throws -> Int {
-        try await deltaSync.indexPendingFTSBatch(batchSize: batchSize)
+    /// Starts the one loop that indexes mail for search, or has it look again. It looks after every write
+    /// that may have left something to index, whoever made it.
+    private func startSearchIndexing() {
+        searchIndexingWake?.yield()
+        guard searchIndexingToken == nil else { return }
+        let token = UUID()
+        searchIndexingToken = token
+        // Holds one wake-up, so that mail marked while a pass is finishing gets another.
+        let (woken, wake) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
+        searchIndexingWake = wake
+        let previous = searchIndexingLoop
+        searchIndexingLoop = Task.detached(priority: .utility) { [weak self, database, accountId, configuration] in
+            await previous?.value
+            guard !Task.isCancelled else { return }
+            // Reported before `start` returns, if it can't start.
+            let failed = Mutex(false)
+            let observation = DatabaseRegionObservation(
+                tracking: SQLRequest<Row>(sql: "SELECT needsFtsIndex FROM emails")
+            ).start(
+                in: database.writer,
+                onError: { _ in failed.withLock { $0 = true } },
+                onChange: { _ in wake.yield() }
+            )
+            defer { observation.cancel() }
+            if failed.withLock({ $0 }) {
+                // Lets the next sync start it again.
+                await self?.searchIndexingFailed(token)
+                return
+            }
+            wake.yield()
+            // Rows that failed, left until the next loop so that they are not retried without end.
+            var unindexable: Set<Int64> = []
+            for await _ in woken {
+                // A wake-up still buffered is delivered even after cancellation.
+                guard !Task.isCancelled else { return }
+                let waiters = await self?.takeSearchIndexWaiters(for: token) ?? []
+                // What isn't one row's fault (the database closing, a full disk) is retried at the next wake.
+                _ = try? await FTS5Indexer().indexAllPending(
+                    accountId: accountId,
+                    batchSize: configuration.ftsBatchSize,
+                    now: configuration.now,
+                    unindexable: &unindexable,
+                    in: database.writer
+                )
+                waiters.forEach { $0.finish() }
+            }
+        }
     }
 
-    /// Drains all pending FTS5 indexing batches (used during `BGProcessingTask` maintenance).
-    @discardableResult
-    public func indexAllPendingSearchEntries(batchSize: Int? = nil) async throws -> Int {
-        let size = batchSize ?? configuration.ftsBatchSize
-        let now = configuration.now()
-        return try ftsIndexer.indexAllPending(
-            accountId: accountId,
-            batchSize: size,
-            now: now,
-            in: database.writer
-        )
+    private func stopSearchIndexing() {
+        searchIndexingLoop?.cancel()
+        searchIndexingToken = nil
+        searchIndexingWake = nil
+        searchIndexWaiters.forEach { $0.finish() }
+        searchIndexWaiters = []
     }
+
+    private func searchIndexingFailed(_ token: UUID) {
+        guard searchIndexingToken == token else { return }
+        stopSearchIndexing()
+    }
+
+    /// Nothing for a loop that has been replaced, as the waiters are its successor's.
+    private func takeSearchIndexWaiters(for token: UUID) -> [AsyncStream<Never>.Continuation] {
+        guard searchIndexingToken == token else { return [] }
+        defer { searchIndexWaiters = [] }
+        return searchIndexWaiters
+    }
+
+    /// Returns once what is waiting to be indexed for search has been, or the caller is cancelled, or the
+    /// engine's background work is stopped (used during `BGProcessingTask` maintenance). Does nothing on a
+    /// stopped engine: a sync or `startListening` has to resume it first.
+    public func indexAllPendingSearchEntries() async {
+        guard !isStopped, !Task.isCancelled else { return }
+        let (indexed, finish) = AsyncStream.makeStream(of: Never.self)
+        searchIndexWaiters.append(finish)
+        startSearchIndexing()
+        for await _ in indexed {}
+    }
+
+    // MARK: - Cache Maintenance
 
     /// Runs LRU eviction on the attachment disk cache if configured.
     public func evictAttachmentCacheIfNeeded() {

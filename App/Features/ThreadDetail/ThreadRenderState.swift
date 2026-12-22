@@ -31,7 +31,7 @@ struct ThreadRenderSettings: Sendable {
 }
 
 /// A thread's stored emails, oldest first, and the account's mailboxes.
-struct ThreadContent: Sendable {
+struct ThreadContent: Equatable, Sendable {
     let emails: [EmailRecord]
     let mailboxes: [MailboxRecord]
 

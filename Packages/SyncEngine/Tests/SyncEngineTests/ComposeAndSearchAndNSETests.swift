@@ -406,7 +406,7 @@ struct ComposeAndSearchAndNSETests {
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
         _ = try await engine.bootstrap()
         await engine.waitForOlderMail()
-        _ = try await engine.indexAllPendingSearchEntries()
+        await engine.indexAllPendingSearchEntries()
 
         var snapshots: [HybridSearchSnapshot] = []
         for await snap in engine.searchCoordinator.searchStream(
@@ -764,7 +764,7 @@ struct ComposeAndSearchAndNSETests {
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: SyncEngineConfiguration(now: { now }))
         _ = try await engine.bootstrap()
         await engine.waitForOlderMail()
-        _ = try await engine.indexAllPendingSearchEntries()
+        await engine.indexAllPendingSearchEntries()
 
         // Mark `em-local-opt` read optimistically (NOT flushed to server yet).
         _ = try await engine.outbox.markRead(emailIds: ["em-local-opt"], isRead: true)

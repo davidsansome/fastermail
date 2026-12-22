@@ -176,7 +176,7 @@ struct FakeJMAPServerIntegrationTests {
         #expect(delta1.emailsCreatedOrUpdated >= 1)
 
         // 3. Hybrid search against live FakeJMAPServer returns local FTS + remote SearchSnippet highlights!
-        _ = try await engine.indexAllPendingSearchEntries()
+        await engine.indexAllPendingSearchEntries()
         let searchSnap = try await engine.searchCoordinator.searchHybrid(query: "Rocket")
         #expect(searchSnap.items.contains { $0.email.subject.contains("Rocket") })
         let rocketHit = try #require(searchSnap.items.first { $0.email.subject.contains("Rocket") })
