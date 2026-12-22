@@ -4,13 +4,16 @@ import JMAPClient
 import Storage
 
 /// Which emails the phone stores without being asked for them: those in the rolling window, plus those in
-/// places the user expects to be complete whatever their age (Inbox, Drafts, Scheduled and pinned).
+/// places the user expects to be complete whatever their age (Inbox, Drafts, Scheduled and pinned),
+/// or in the part of a mailbox's history that has been loaded.
 private struct EagerSyncPolicy: Sendable {
     let cutoff: Double
     let inboxIds: [String]
     let draftMailboxIds: [String]
     /// Pinned mail in Trash or Spam is in no list that should be complete.
     let trashAndJunkIds: [String]
+    /// `MailboxHistory.recorded`.
+    let histories: [String: MailboxHistory.Reach]
 
     init(accountId: String, cutoff: Double, in db: Database) throws {
         func ids(_ roles: [String]) throws -> [String] {
@@ -20,6 +23,7 @@ private struct EagerSyncPolicy: Sendable {
         inboxIds = try ids([StorageConstants.MailboxRole.inbox])
         draftMailboxIds = try ids([StorageConstants.MailboxRole.drafts, StorageConstants.MailboxRole.scheduled])
         trashAndJunkIds = try ids([StorageConstants.MailboxRole.trash, StorageConstants.MailboxRole.junk])
+        histories = try MailboxHistory.recorded(accountId: accountId, in: db)
     }
 
     /// Needs only the email's `receivedAt`, `mailboxIds` and `keywords`.
@@ -39,6 +43,13 @@ private struct EagerSyncPolicy: Sendable {
         receivedAt >= cutoff
             || !mailboxIds.isDisjoint(with: inboxIds + draftMailboxIds)
             || (isPinned && mailboxIds.isDisjoint(with: trashAndJunkIds))
+            || mailboxIds.contains { mailboxId in
+                switch histories[mailboxId] {
+                case .everything: true
+                case .since(let date): receivedAt >= date
+                case nil: false
+                }
+            }
     }
 }
 
@@ -255,6 +266,12 @@ public actor DeltaSyncCoordinator {
                 )
             }
             try Self.forgetCompleteThreads(accountId: accountId, in: db)
+            // The window starts afresh, and so does what reaches back from it.
+            try MailboxHistory.forgetAll(accountId: accountId, in: db)
+            try db.execute(
+                sql: "DELETE FROM sync_states WHERE accountId = ? AND dataType = ?",
+                arguments: [accountId, SyncDataType.olderEmail.rawValue]
+            )
             if !preQueryThreadState.isEmpty {
                 try Self.saveSyncState(
                     accountId: accountId,
@@ -312,57 +329,65 @@ public actor DeltaSyncCoordinator {
     /// bootstrap, or after upgrading from a version that didn't. Does nothing once it has finished, and
     /// starts again if it was interrupted. Delta sync can run meanwhile.
     public func fetchOlderEmailsIfNeeded() async throws {
-        guard let emailState = try await readSyncStateRecord(for: .email),
+        guard try await readSyncStateRecord(for: .email) != nil,
               try await readSyncStateRecord(for: .olderEmail) == nil
         else { return }
-        let cutoff = emailState.oldestEagerSyncDate
-            ?? configuration.now().addingTimeInterval(-configuration.rollingWindowSeconds).timeIntervalSince1970
-        let ids = try await queryOlderEmailIds(policy: try await eagerSyncPolicy(cutoff: cutoff))
         let session = try await client.discoverSession()
-
         let chunkSize = max(1, min(session.maxObjectsInGet, 100))
-        for chunk in JMAPRequestChunker.chunkIDs(ids, maxObjectsInGet: chunkSize) where !chunk.isEmpty {
-            try Task.checkCancellation()
-            try await FetchGuard.retryingWhileOvertaken(accountId: accountId, database: database) { isCurrent in
-                // Stored rows are delta sync's to keep up to date.
-                let cached = try await database.reader.read { db in
-                    Set(try Self.filterCachedEmailIds(accountId: accountId, ids: chunk, in: db))
-                }
-                let missing = chunk.filter { !cached.contains($0) }
-                guard !missing.isEmpty else { return true }
-                let response = try await client.getEmails(
-                    accountId: accountId,
-                    ids: missing,
-                    properties: SyncEmailProperties.metadata
-                )
-                let records = response.list.map {
-                    SyncRecordMapper.emailRecord(from: $0, accountId: accountId, bodyFetched: false, validator: dkimValidator)
-                }
-                return try await database.writer.write { [accountId, projector] db in
-                    guard try isCurrent(db, response.state) else { return false }
-                    var affectedThreads = Set<String>()
-                    for record in records where try EmailRecord.fetchOne(accountId: accountId, id: record.id, in: db) == nil {
-                        try record.upsert(in: db, preserveFetchedBody: true, syncMailboxIndex: true)
-                        affectedThreads.insert(record.threadId)
+
+        // A sync meanwhile may have left mail out, or moved the window: what was found then says nothing
+        // about how far the mailboxes reach, so it is asked for again.
+        try await FetchGuard.retryingWhileOvertaken(accountId: accountId, database: database) { isCurrent in
+            let cutoff = try await readSyncStateRecord(for: .email)?.oldestEagerSyncDate
+                ?? configuration.now().addingTimeInterval(-configuration.rollingWindowSeconds).timeIntervalSince1970
+            let older = try await queryOlderEmailIds(policy: try await eagerSyncPolicy(cutoff: cutoff))
+            let ids = older.ids
+            for chunk in JMAPRequestChunker.chunkIDs(ids, maxObjectsInGet: chunkSize) where !chunk.isEmpty {
+                try Task.checkCancellation()
+                try await FetchGuard.retryingWhileOvertaken(accountId: accountId, database: database) { isCurrent in
+                    // Stored rows are delta sync's to keep up to date.
+                    let cached = try await database.reader.read { db in
+                        Set(try Self.filterCachedEmailIds(accountId: accountId, ids: chunk, in: db))
                     }
-                    try Self.queueNewThreads(affectedThreads, as: .sweep, accountId: accountId, in: db)
-                    affectedThreads.formUnion(try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db))
-                    try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
-                    return true
+                    let missing = chunk.filter { !cached.contains($0) }
+                    guard !missing.isEmpty else { return true }
+                    let response = try await client.getEmails(
+                        accountId: accountId,
+                        ids: missing,
+                        properties: SyncEmailProperties.metadata
+                    )
+                    let records = response.list.map {
+                        SyncRecordMapper.emailRecord(from: $0, accountId: accountId, bodyFetched: false, validator: dkimValidator)
+                    }
+                    return try await database.writer.write { [accountId, projector] db in
+                        guard try isCurrent(db, response.state) else { return false }
+                        var affectedThreads = Set<String>()
+                        for record in records where try EmailRecord.fetchOne(accountId: accountId, id: record.id, in: db) == nil {
+                            try record.upsert(in: db, preserveFetchedBody: true, syncMailboxIndex: true)
+                            affectedThreads.insert(record.threadId)
+                        }
+                        try Self.queueNewThreads(affectedThreads, as: .sweep, accountId: accountId, in: db)
+                        affectedThreads.formUnion(try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db))
+                        try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
+                        return true
+                    }
                 }
             }
-        }
 
-        let now = configuration.now()
-        try await database.writer.write { db in
-            try Self.saveSyncState(
-                accountId: accountId,
-                dataType: .olderEmail,
-                stateToken: "done",
-                oldestEagerSyncDate: nil,
-                now: now,
-                in: db
-            )
+            let now = configuration.now()
+            return try await database.writer.write { [accountId] db in
+                guard try isCurrent(db, nil) else { return false }
+                try Self.recordHistory(older, accountId: accountId, in: db)
+                try Self.saveSyncState(
+                    accountId: accountId,
+                    dataType: .olderEmail,
+                    stateToken: "done",
+                    oldestEagerSyncDate: nil,
+                    now: now,
+                    in: db
+                )
+                return true
+            }
         }
         _ = try? await indexPendingFTSBatch()
     }
@@ -979,6 +1004,8 @@ public actor DeltaSyncCoordinator {
             // those from a few small properties before asking for the rest.
             var wantedIds = createdSet.union(cachedUpdatedSet)
             var olderLeft = olderBudget
+            // Wanted, but over the budget.
+            var skipped: [(mailboxIds: Set<String>, receivedAt: Double)] = []
             if !uncachedUpdatedIds.isEmpty {
                 // Many pages of these can take a while, with nothing to fetch in full.
                 if changes.hasMoreChanges {
@@ -994,8 +1021,12 @@ public actor DeltaSyncCoordinator {
                 let newestFirst = response.list.filter(policy.includes)
                     .sorted { ($0.receivedAt ?? .distantPast) > ($1.receivedAt ?? .distantPast) }
                 for email in newestFirst {
-                    if (email.receivedAt?.timeIntervalSince1970 ?? 0) < windowCutoff {
-                        guard olderLeft > 0 else { continue }
+                    let receivedAt = email.receivedAt?.timeIntervalSince1970 ?? 0
+                    if receivedAt < windowCutoff {
+                        guard olderLeft > 0 else {
+                            skipped.append((Set((email.mailboxIds ?? [:]).filter(\.value).keys), receivedAt))
+                            continue
+                        }
                         olderLeft -= 1
                     }
                     wantedIds.insert(email.id)
@@ -1061,6 +1092,7 @@ public actor DeltaSyncCoordinator {
             createdOld.sort { $0.receivedAt > $1.receivedAt }
             recordsToUpsert += createdOld.prefix(olderLeft)
             outOfWindow += createdOld.dropFirst(olderLeft)
+            skipped += createdOld.dropFirst(olderLeft).map { ($0.parsedMailboxIds, $0.receivedAt) }
             olderLeft = max(0, olderLeft - createdOld.count)
 
             let previousState = sinceState
@@ -1069,6 +1101,7 @@ public actor DeltaSyncCoordinator {
             pendingExtraThreads = []
             let immutableRecordsToUpsert = recordsToUpsert
             let immutableOutOfWindow = outOfWindow
+            let immutableSkipped = skipped
             let upsertIds = Set(recordsToUpsert.map(\.id))
             let ignoredUpdatedIds = uncachedUpdatedIds.filter { !upsertIds.contains($0) }
             let isFinalPage = !changes.hasMoreChanges || changes.newState == sinceState
@@ -1080,6 +1113,13 @@ public actor DeltaSyncCoordinator {
                 // A fetch may have cached an ignored email meanwhile, with data from before this change.
                 guard try Self.filterCachedEmailIds(accountId: accountId, ids: ignoredUpdatedIds, in: db).isEmpty else {
                     return nil
+                }
+                // Likewise a mailbox's history may have been loaded further, taking in an email left out here.
+                if !ignoredUpdatedIds.isEmpty || !immutableOutOfWindow.isEmpty {
+                    guard try MailboxHistory.recorded(accountId: accountId, in: db) == policy.histories else { return nil }
+                }
+                for email in immutableSkipped {
+                    try MailboxHistory.rewind(accountId: accountId, mailboxIds: email.mailboxIds, to: email.receivedAt, in: db)
                 }
                 var affectedThreads = extraThreads
                 var newToThread = Set<String>()
@@ -1186,8 +1226,8 @@ public actor DeltaSyncCoordinator {
 
         var serverIds = try await queryEmailIds(filter: .condition(EmailFilterCondition(after: cutoffDate)), maxCount: .max)
         let windowIds = Set(serverIds)
-        let olderIds = try await queryOlderEmailIds(policy: try await eagerSyncPolicy(cutoff: dynamicWindowCutoff))
-        serverIds += olderIds.filter { !windowIds.contains($0) }
+        let older = try await queryOlderEmailIds(policy: try await eagerSyncPolicy(cutoff: dynamicWindowCutoff))
+        serverIds += older.ids.filter { !windowIds.contains($0) }
         let serverIdSet = Set(serverIds)
 
         let chunkSize = max(1, min(maxObjectsInGet, 100))
@@ -1245,6 +1285,9 @@ public actor DeltaSyncCoordinator {
                 )
             }
             try Self.forgetCompleteThreads(accountId: accountId, in: db)
+            // Changes to loaded history may have been missed too, so it is paged through again.
+            try MailboxHistory.forgetAll(accountId: accountId, in: db)
+            try Self.recordHistory(older, accountId: accountId, in: db)
             if !preQueryThreadState.isEmpty {
                 try Self.saveSyncState(
                     accountId: accountId,
@@ -1733,87 +1776,117 @@ public actor DeltaSyncCoordinator {
 
     // MARK: - On-Demand Older Mail Pagination & FTS5 Indexing
 
-    /// Fetches older emails in `mailboxId` prior to the oldest locally cached email in that mailbox.
+    /// Fetches the next `limit` emails of `mailboxId` back from where `MailboxHistory` says it is complete.
     public func loadOlderMail(
         inMailbox mailboxId: String,
         limit: Int = 50
     ) async throws -> PaginationResult {
+        // The server can list emails it no longer has. Such a page is stepped over, but not many in a row.
+        for _ in 0..<5 {
+            let result = try await loadOlderPage(inMailbox: mailboxId, limit: limit)
+            if result.fetchedCount > 0 || !result.hasMore { return result }
+        }
+        throw SyncEngineError.invalidOperation("The server listed mail it couldn't return. Try again.")
+    }
+
+    private func loadOlderPage(inMailbox mailboxId: String, limit: Int) async throws -> PaginationResult {
         let clampedLimit = max(1, limit)
-        let oldestLocal = try await database.reader.read { db -> Double? in
-            try Double.fetchOne(
-                db,
-                sql: """
-                    SELECT MIN(receivedAt)
-                    FROM email_mailboxes
-                    WHERE accountId = ? AND mailboxId = ?
-                """,
-                arguments: [accountId, mailboxId]
-            )
-        }
-
-        let beforeDate = oldestLocal.map { Date(timeIntervalSince1970: $0) }
-        let filter = EmailFilter.condition(
-            EmailFilterCondition(inMailbox: mailboxId, before: beforeDate)
-        )
-        let queryResp = try await client.queryEmails(
-            accountId: accountId,
-            filter: filter,
-            sort: [Comparator(property: "receivedAt", isAscending: false)],
-            position: 0,
-            limit: clampedLimit + 1
-        )
-
-        let hasMore = queryResp.ids.count > clampedLimit
-        let pageIds = hasMore ? Array(queryResp.ids.prefix(clampedLimit)) : queryResp.ids
-        guard !pageIds.isEmpty else {
-            return PaginationResult(fetchedCount: 0, hasMore: false, oldestReceivedAt: beforeDate)
-        }
-
         let session = try? await client.discoverSession()
         let maxObjectsInGet = max(1, session?.maxObjectsInGet ?? 100)
-        var records: [EmailRecord] = []
+        var result = PaginationResult(fetchedCount: 0, hasMore: false, oldestReceivedAt: nil)
+
         try await FetchGuard.retryingWhileOvertaken(accountId: accountId, database: database) { isCurrent in
+            let (reach, lastId) = try await database.reader.read { [accountId] db in
+                (
+                    try MailboxHistory.reach(accountId: accountId, mailboxId: mailboxId, in: db),
+                    try MailboxHistory.lastEmailId(accountId: accountId, mailboxId: mailboxId, in: db)
+                )
+            }
+            guard reach != .everything else { return true }
+            let backTo: Double? = if case .since(let date) = reach { date } else { nil }
+
+            let response = try await queryMailboxPage(mailboxId, backTo: backTo, after: lastId, limit: clampedLimit + 1)
+            // A server that allows fewer than were asked for says so, and a full page then isn't the end.
+            let hasMore = response.ids.count > clampedLimit
+                || response.limit.map { !response.ids.isEmpty && response.ids.count >= $0 } ?? false
+            let pageIds = Array(response.ids.prefix(clampedLimit))
+
             var fetchedEmails: [Email] = []
-            var oldestState: String?
             for chunk in JMAPRequestChunker.chunkIDs(pageIds, maxObjectsInGet: maxObjectsInGet) where !chunk.isEmpty {
-                let getResp = try await client.getEmails(
+                let response = try await client.getEmails(
                     accountId: accountId,
                     ids: chunk,
                     properties: SyncEmailProperties.metadata
                 )
-                fetchedEmails.append(contentsOf: getResp.list)
-                oldestState = oldestState ?? getResp.state
+                fetchedEmails.append(contentsOf: response.list)
             }
-            let responseState = oldestState
-            let fetched = fetchedEmails.map {
+            let records = fetchedEmails.map {
                 SyncRecordMapper.emailRecord(from: $0, accountId: accountId, bodyFetched: false, validator: dkimValidator)
             }
-            records = fetched
+            let oldest = records.map(\.receivedAt).min()
+            let fetchedIds = Set(records.map(\.id))
+            // With none returned, continue after the last one listed.
+            let newLastId = pageIds.last(where: fetchedIds.contains) ?? pageIds.last
 
-            return try await database.writer.write { [accountId, projector] db in
-                guard try isCurrent(db, responseState) else { return false }
+            let written = try await database.writer.write { [accountId, projector] db in
+                // No sync may have run since before the query: one could have passed over an email that
+                // moved here after it, as older than the history then reached.
+                guard try isCurrent(db, nil) else { return false }
                 var affectedThreads = Set<String>()
-                for record in fetched {
+                for record in records {
                     try record.upsert(in: db, preserveFetchedBody: true, syncMailboxIndex: true)
                     affectedThreads.insert(record.threadId)
                 }
                 try Self.queueNewThreads(affectedThreads, as: .sweep, accountId: accountId, in: db)
-                let rebasedThreads = try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db)
-                affectedThreads.formUnion(rebasedThreads)
+                // Never later than where this page began: with many emails within a second of it, the last
+                // one would otherwise not be recorded, and the same page asked for again.
+                let reached: MailboxHistory.Reach? = hasMore
+                    ? oldest.map { .since(min($0, backTo ?? $0)) } ?? backTo.map { .since($0) }
+                    : .everything
+                if let reached {
+                    try MailboxHistory.extend(
+                        accountId: accountId, mailboxId: mailboxId, to: reached, lastEmailId: newLastId, in: db
+                    )
+                }
+                affectedThreads.formUnion(try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db))
                 if !affectedThreads.isEmpty {
                     try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
                 }
                 return true
             }
+            if written {
+                result = PaginationResult(
+                    fetchedCount: records.count,
+                    hasMore: hasMore,
+                    oldestReceivedAt: oldest.map { Date(timeIntervalSince1970: $0) }
+                )
+            }
+            return written
         }
 
         _ = try? await indexPendingFTSBatch()
+        return result
+    }
 
-        let minReceived = records.map(\.receivedAt).min().map { Date(timeIntervalSince1970: $0) } ?? beforeDate
-        return PaginationResult(
-            fetchedCount: records.count,
-            hasMore: hasMore,
-            oldestReceivedAt: minReceived
+    /// The IDs that follow `lastId`, newest first, among the mailbox's emails received up to `backTo`.
+    private func queryMailboxPage(_ mailboxId: String, backTo: Double?, after lastId: String?, limit: Int) async throws -> QueryResponse {
+        // `before` excludes its own second, which may hold emails that weren't on the last page.
+        let filter = EmailFilter.condition(
+            EmailFilterCondition(inMailbox: mailboxId, before: backTo.map { Date(timeIntervalSince1970: $0 + 1) })
+        )
+        let sort = [Comparator(property: "receivedAt", isAscending: false)]
+        // Continuing from an email, not a position, copes with mail arriving or going between pages.
+        if let lastId {
+            do {
+                return try await client.queryEmails(
+                    accountId: accountId, filter: filter, sort: sort, anchor: lastId, anchorOffset: 1, limit: limit
+                )
+            } catch JMAPError.methodError(let error) where error.type == .anchorNotFound {
+                // It has left the mailbox. Start again at the top of its second.
+            }
+        }
+        return try await client.queryEmails(
+            accountId: accountId, filter: filter, sort: sort, position: 0, limit: limit
         )
     }
 
@@ -1835,9 +1908,36 @@ public actor DeltaSyncCoordinator {
         }
     }
 
+    private struct OlderEmails: Sendable {
+        var ids: [String] = []
+        /// What was asked for of whole mailboxes, and whether that was all there is.
+        var mailboxes: [(mailboxId: String, ids: [String], isAll: Bool)] = []
+    }
+
+    private static func recordHistory(_ older: OlderEmails, accountId: String, in db: Database) throws {
+        for mailbox in older.mailboxes {
+            var reached: MailboxHistory.Reach? = .everything
+            if !mailbox.isAll {
+                reached = try Double.fetchOne(
+                    db,
+                    sql: """
+                        SELECT MIN(receivedAt) FROM emails
+                        WHERE accountId = ? AND id IN (SELECT value FROM json_each(?))
+                    """,
+                    arguments: [accountId, String(decoding: JSONEncoder().encode(mailbox.ids), as: UTF8.self)]
+                ).map(MailboxHistory.Reach.since)
+            }
+            if let reached {
+                try MailboxHistory.extend(
+                    accountId: accountId, mailboxId: mailbox.mailboxId, to: reached, lastEmailId: nil, in: db
+                )
+            }
+        }
+    }
+
     /// The server's emails from outside the window that `policy` wants, plus all drafts and scheduled mail.
     /// Older Inbox and pinned mail is capped, as there can be any amount.
-    private func queryOlderEmailIds(policy: EagerSyncPolicy) async throws -> [String] {
+    private func queryOlderEmailIds(policy: EagerSyncPolicy) async throws -> OlderEmails {
         let cutoffDate = Date(timeIntervalSince1970: policy.cutoff)
         let cap = configuration.maxOlderEagerEmails
         var queries: [(EmailFilterCondition, Int)] = policy.draftMailboxIds.map { (EmailFilterCondition(inMailbox: $0), .max) }
@@ -1849,14 +1949,16 @@ public actor DeltaSyncCoordinator {
         )
         queries.append((pinned, cap))
 
-        var ids: [String] = []
+        var older = OlderEmails()
         var seen = Set<String>()
         for (condition, maxCount) in queries {
-            for id in try await queryEmailIds(filter: .condition(condition), maxCount: maxCount) where seen.insert(id).inserted {
-                ids.append(id)
+            let ids = try await queryEmailIds(filter: .condition(condition), maxCount: maxCount)
+            older.ids += ids.filter { seen.insert($0).inserted }
+            if let mailboxId = condition.inMailbox {
+                older.mailboxes.append((mailboxId, ids, ids.count < maxCount))
             }
         }
-        return ids
+        return older
     }
 
     private func queryEmailIds(filter: EmailFilter, maxCount: Int) async throws -> [String] {

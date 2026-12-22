@@ -30,18 +30,15 @@ public struct ThreadListView: View {
     @State private var nextLocalCursor: ThreadPageCursor?
     @State private var hasMoreLocalPages: Bool = false
     @State private var loadedPageLimit: Int = 50
-    @State private var isLoadingOlderRemote: Bool = false
+    @State private var olderMail = OlderMailLoader()
     @State private var activePullToRefreshCount: Int = 0
     @State private var suppressSyncingBannerUntilIdle: Bool = false
     @State private var showSyncingNewMailBanner: Bool = false
-    @State private var pendingOlderLoadAfterBootstrap: Bool = false
-    @State private var remoteOlderExhausted: Bool = false
     @State private var isLoadingLocalPage: Bool = false
     @State private var isRemoteSearchPending: Bool = false
     @State private var savedSearchTask: Task<Void, Never>?
-    @State private var loadOlderMailTask: Task<Void, Never>?
     @State private var visibleThreadPreloader = VisibleThreadPreloader()
-    @State private var loadGeneration: Int = 0
+    @State private var reloads = ReloadOrder()
     @State private var savedSearchGeneration: Int = 0
     @State private var lastRemoteSavedSearchId: String?
     @State private var destinationKey: String = ""
@@ -66,6 +63,17 @@ public struct ThreadListView: View {
 
     private var regularRows: [ThreadRowModel] {
         rows.filter { !$0.isPinned }
+    }
+
+    private var stopsAtFetchedHistory: Bool {
+        resolvedInfo.stopsAtFetchedHistory
+            && !environment.isOffline
+            && olderMail.state != .failed
+            && environment.syncEngine != nil
+    }
+
+    private var isLoadingOlderRemote: Bool {
+        olderMail.state == .loading
     }
 
     private var currentDestinationKey: String {
@@ -194,7 +202,7 @@ public struct ThreadListView: View {
         .task(id: DestinationResetKey(accountId: environment.accountId, destination: destination)) {
             await handleDestinationChange()
         }
-        .task(id: ReloadKey(accountId: environment.accountId, destination: destination, dbRev: environment.dbChangeRevision, localRev: localReloadToken)) {
+        .task(id: ReloadKey(accountId: environment.accountId, destination: destination, dbRev: environment.dbChangeRevision, localRev: localReloadToken, isOffline: environment.isOffline, olderLoadFailed: olderMail.state == .failed)) {
             await reloadCurrentDestination()
         }
         .task(id: environment.syncStatus.isSyncing) {
@@ -223,28 +231,40 @@ public struct ThreadListView: View {
                 suppressSyncingBannerUntilIdle = false
             }
 
+            // A sync that got through shows the server can be reached again.
+            if oldStatus.isSyncing {
+                switch newStatus {
+                case .idle, .listening:
+                    olderMail.retryAfterFailure()
+                case .bootstrapping, .syncing, .offline, .failed:
+                    break
+                }
+            }
+
             if case .bootstrapping = oldStatus {
                 switch newStatus {
                 case .bootstrapping:
                     break
                 case .idle, .listening, .syncing:
-                    if pendingOlderLoadAfterBootstrap {
-                        pendingOlderLoadAfterBootstrap = false
+                    if olderMail.bootstrapEnded(succeeded: true) {
                         loadNextPageOrOlderMail()
                     }
                 case .offline, .failed:
-                    pendingOlderLoadAfterBootstrap = false
+                    _ = olderMail.bootstrapEnded(succeeded: false)
                 }
+            }
+        }
+        .onChange(of: environment.isOffline) { _, isOffline in
+            if !isOffline {
+                olderMail.retryAfterFailure()
             }
         }
         .onDisappear {
             savedSearchTask?.cancel()
             savedSearchTask = nil
-            loadOlderMailTask?.cancel()
-            loadOlderMailTask = nil
+            olderMail.leave()
             showSyncingNewMailBanner = false
             suppressSyncingBannerUntilIdle = false
-            pendingOlderLoadAfterBootstrap = false
             visibleThreadPreloader.cancel()
         }
         .accessibilityIdentifier("threadList.root")
@@ -260,6 +280,8 @@ public struct ThreadListView: View {
         let destination: SidebarDestination?
         let dbRev: Int
         let localRev: Int
+        let isOffline: Bool
+        let olderLoadFailed: Bool
     }
 
     // MARK: - Main Content
@@ -280,7 +302,7 @@ public struct ThreadListView: View {
             }
 
             ZStack(alignment: .bottom) {
-                if rows.isEmpty && !isRemoteSearchPending && destinationKey == currentDestinationKey {
+                if rows.isEmpty && !isRemoteSearchPending && !isLoadingOlderRemote && destinationKey == currentDestinationKey {
                     emptyStateView
                 } else {
                     ThreadListCollectionViewRepresentable(
@@ -290,6 +312,7 @@ public struct ThreadListView: View {
                         isMultiSelectMode: isMultiSelectMode,
                         selectedThreadIds: selectedThreadIds,
                         isLoadingOlderRemote: isLoadingOlderRemote,
+                        canLoadOlder: olderMail.state == .idle && !environment.isOffline,
                         destinationKey: destinationKey,
                         swipeConfig: swipeConfig,
                         callbacks: ThreadListCollectionCallbacks(
@@ -309,6 +332,7 @@ public struct ThreadListView: View {
                             onPullToRefresh: { finish in
                                 Task { @MainActor in
                                     activePullToRefreshCount += 1
+                                    olderMail.retryAfterFailure()
                                     suppressSyncingBannerUntilIdle = true
                                     defer {
                                         activePullToRefreshCount = max(0, activePullToRefreshCount - 1)
@@ -814,10 +838,9 @@ public struct ThreadListView: View {
     private func handleDestinationChange() async {
         savedSearchTask?.cancel()
         savedSearchTask = nil
-        loadOlderMailTask?.cancel()
-        loadOlderMailTask = nil
+        olderMail.open(currentDestinationKey)
         visibleThreadPreloader.cancel()
-        loadGeneration &+= 1
+        reloads.invalidate()
         savedSearchGeneration &+= 1
         lastRemoteSavedSearchId = nil
         isMultiSelectMode = false
@@ -826,16 +849,12 @@ public struct ThreadListView: View {
         nextLocalCursor = nil
         hasMoreLocalPages = false
         isLoadingLocalPage = false
-        remoteOlderExhausted = false
-        isLoadingOlderRemote = false
-        pendingOlderLoadAfterBootstrap = false
         isRemoteSearchPending = false
         await reloadCurrentDestination()
     }
 
     private func reloadCurrentDestination() async {
-        loadGeneration &+= 1
-        let gen = loadGeneration
+        let reload = reloads.begin()
         let targetKey = Self.makeDestinationKey(accountId: environment.accountId, destination: destination)
 
         guard let accountId = environment.accountId else {
@@ -856,7 +875,7 @@ public struct ThreadListView: View {
                 from: environment.database.reader
             )
         } catch {
-            guard !Task.isCancelled, loadGeneration == gen else { return }
+            guard !Task.isCancelled, !reloads.isSuperseded(reload) else { return }
             let fallback = ThreadListDataLoader.fallbackDestinationInfo(for: destination)
             resolvedInfo = fallback
             resolvedInfoKey = targetKey
@@ -867,7 +886,7 @@ public struct ThreadListView: View {
             destinationKey = targetKey
             return
         }
-        guard !Task.isCancelled, loadGeneration == gen else { return }
+        guard !Task.isCancelled, !reloads.isSuperseded(reload) else { return }
         resolvedInfo = info
         resolvedInfoKey = targetKey
         destinationInfoCache.update(key: targetKey, info: info)
@@ -910,9 +929,11 @@ public struct ThreadListView: View {
                 mailboxId: mailboxId,
                 after: nil,
                 limit: effectiveLimit,
+                stoppingAtHistory: stopsAtFetchedHistory,
                 from: environment.database.reader
             )
-            guard !Task.isCancelled, loadGeneration == gen, resolvedInfo.mailboxId == mailboxId else { return }
+            guard !Task.isCancelled, !reloads.isSuperseded(reload), resolvedInfo.mailboxId == mailboxId else { return }
+            reloads.show(reload)
             rows = page.rows
             destinationKey = targetKey
             nextLocalCursor = page.nextCursor
@@ -922,8 +943,13 @@ public struct ThreadListView: View {
                 let validIds = Set(rows.map(\.threadId))
                 selectedThreadIds = selectedThreadIds.intersection(validIds)
             }
+            olderMail.historyIs(page.reach)
+            // With no row to scroll to, nothing else would ask for the older mail.
+            if rows.isEmpty, stopsAtFetchedHistory, case .since = page.reach {
+                loadNextPageOrOlderMail()
+            }
         } catch {
-            guard !Task.isCancelled, loadGeneration == gen else { return }
+            guard !Task.isCancelled, !reloads.isSuperseded(reload) else { return }
             if !isSameDestination {
                 rows = []
             }
@@ -939,7 +965,7 @@ public struct ThreadListView: View {
         else { return }
 
         let targetMailboxId = mailboxId
-        let gen = loadGeneration
+        let gen = reloads.latest
 
         // 1. If more local SQLite pages exist, fetch the next keyset page off the main actor.
         if hasMoreLocalPages, let cursor = nextLocalCursor, !isLoadingLocalPage {
@@ -952,10 +978,11 @@ public struct ThreadListView: View {
                         mailboxId: targetMailboxId,
                         after: cursor,
                         limit: Self.pageSize,
+                        stoppingAtHistory: stopsAtFetchedHistory,
                         from: environment.database.reader
                     )
                     guard !Task.isCancelled,
-                          loadGeneration == gen,
+                          reloads.latest == gen,
                           resolvedInfo.mailboxId == targetMailboxId
                     else { return }
 
@@ -976,44 +1003,34 @@ public struct ThreadListView: View {
         // If an initial bootstrap sync is still populating the 90-day window, defer until
         // bootstrap finishes so pagination resumes automatically without requiring another scroll.
         if case .bootstrapping = environment.syncStatus {
-            if resolvedInfo.isRealMailbox && !remoteOlderExhausted && !environment.isOffline {
-                pendingOlderLoadAfterBootstrap = true
+            if resolvedInfo.isRealMailbox && !environment.isOffline {
+                olderMail.waitForBootstrap()
             }
             return
         }
         guard resolvedInfo.isRealMailbox,
-              !isLoadingOlderRemote,
-              !remoteOlderExhausted,
               !environment.isOffline,
               let engine = environment.syncEngine
         else { return }
 
-        isLoadingOlderRemote = true
-        loadOlderMailTask?.cancel()
-        loadOlderMailTask = Task { @MainActor in
-            defer {
-                if loadGeneration == gen && resolvedInfo.mailboxId == targetMailboxId {
-                    isLoadingOlderRemote = false
-                }
-            }
-            do {
+        let shownIds = Set(rows.map(\.threadId))
+        olderMail.load(
+            page: {
                 let result = try await engine.loadOlderMail(inMailbox: targetMailboxId, limit: Self.pageSize)
-                guard !Task.isCancelled,
-                      loadGeneration == gen,
-                      resolvedInfo.mailboxId == targetMailboxId
-                else { return }
-
-                if !result.hasMore || result.fetchedCount == 0 {
-                    remoteOlderExhausted = true
-                }
-                if result.fetchedCount > 0 {
-                    loadedPageLimit += result.fetchedCount
-                    localReloadToken &+= 1
-                }
-            } catch {
-                // Keep cached list usable if offline or server unreachable
-            }
-        }
+                loadedPageLimit += result.fetchedCount
+                return result
+            },
+            addedRow: {
+                try await ThreadListDataLoader.hasThread(
+                    outside: shownIds,
+                    accountId: accountId,
+                    mailboxId: targetMailboxId,
+                    stoppingAtHistory: stopsAtFetchedHistory,
+                    from: environment.database.reader
+                )
+            },
+            show: { await reloadCurrentDestination() }
+        )
     }
 
     private func startSavedSearchStream(runRemote: Bool, targetDestinationKey: String) {

@@ -38,6 +38,7 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
     )
     private var hasNotifiedBottomForCurrentCount: Int = -1
     private var wasLoadingOlderRemote: Bool = false
+    private var wasAbleToLoadOlder: Bool = false
     private var lastDestinationKey: String = ""
     private var pendingScrollToTop: Bool = false
     private var isVisibleThreadsReportScheduled = false
@@ -190,6 +191,7 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
         isMultiSelectMode: Bool,
         selectedThreadIds: Set<String>,
         isLoadingOlderRemote: Bool,
+        canLoadOlder: Bool,
         destinationKey: String,
         swipeConfig: ThreadListSwipeConfig,
         callbacks: ThreadListCollectionCallbacks
@@ -226,7 +228,10 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
         let totalChanged = (nextPinnedIds.count + nextRegularIds.count) != (self.pinnedIds.count + self.regularIds.count)
         let loadingFinished = wasLoadingOlderRemote && !isLoadingOlderRemote
         let destinationChanged = !lastDestinationKey.isEmpty && lastDestinationKey != destinationKey
-        if totalChanged || loadingFinished || destinationChanged {
+        // After a failure, or an end taken back, the bottom may ask again.
+        let loadingAllowedAgain = canLoadOlder && !wasAbleToLoadOlder
+        wasAbleToLoadOlder = canLoadOlder
+        if totalChanged || loadingFinished || destinationChanged || loadingAllowedAgain {
             hasNotifiedBottomForCurrentCount = -1
         }
         wasLoadingOlderRemote = isLoadingOlderRemote
@@ -294,7 +299,15 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
             && !oldSet.isEmpty
             && UIView.areAnimationsEnabled
             && previousHadPinned == nextHadPinned
-        dataSource.apply(newSnapshot, animatingDifferences: animate)
+        dataSource.apply(newSnapshot, animatingDifferences: animate) { [weak self] in
+            // A list shorter than the screen, or already at its end, gets no further `willDisplay`.
+            Task { @MainActor in
+                guard let self, canLoadOlder else { return }
+                for indexPath in self.collectionView.indexPathsForVisibleItems {
+                    self.notifyIfNearBottom(indexPath)
+                }
+            }
+        }
         // Also covers rows that stay on screen but gained a message, which don't get `willDisplay`.
         if destinationChanged || !itemsToReconfigure.isEmpty || newSnapshot.itemIdentifiers != oldSnapshot.itemIdentifiers {
             scheduleVisibleThreadsReport()
@@ -366,7 +379,10 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
         forItemAt indexPath: IndexPath
     ) {
         scheduleVisibleThreadsReport()
+        notifyIfNearBottom(indexPath)
+    }
 
+    private func notifyIfNearBottom(_ indexPath: IndexPath) {
         let total = pinnedIds.count + regularIds.count
         guard total > 0, hasNotifiedBottomForCurrentCount != total else { return }
 
@@ -518,6 +534,7 @@ struct ThreadListCollectionViewRepresentable: UIViewControllerRepresentable {
     let isMultiSelectMode: Bool
     let selectedThreadIds: Set<String>
     let isLoadingOlderRemote: Bool
+    let canLoadOlder: Bool
     let destinationKey: String
     let swipeConfig: ThreadListSwipeConfig
     let callbacks: ThreadListCollectionCallbacks
@@ -534,6 +551,7 @@ struct ThreadListCollectionViewRepresentable: UIViewControllerRepresentable {
             isMultiSelectMode: isMultiSelectMode,
             selectedThreadIds: selectedThreadIds,
             isLoadingOlderRemote: isLoadingOlderRemote,
+            canLoadOlder: canLoadOlder,
             destinationKey: destinationKey,
             swipeConfig: swipeConfig,
             callbacks: callbacks

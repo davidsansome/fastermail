@@ -250,6 +250,18 @@ struct ResolvedDestinationInfo: Equatable, Sendable {
         isTrash || isJunk
     }
 
+    /// Whether the list may stop where the mailbox's mail has been fetched without gaps. Drafts and
+    /// Scheduled are stored whole, and smart views and searches show whatever is stored.
+    var stopsAtFetchedHistory: Bool {
+        guard isRealMailbox else { return false }
+        switch mailboxRole?.lowercased() {
+        case StorageConstants.MailboxRole.drafts, StorageConstants.MailboxRole.scheduled:
+            return false
+        default:
+            return true
+        }
+    }
+
     /// Archive only applies when viewing a concrete mailbox that is neither Trash/Spam nor Archive/Drafts/Sent.
     var canArchive: Bool {
         guard isRealMailbox, mailboxId != nil, !isTrashOrJunk else { return false }
@@ -495,19 +507,26 @@ enum ThreadListDataLoader {
     }
 
     /// Fetches a keyset-paginated page of thread summaries off the main actor (< 15ms).
+    ///
+    /// With `stoppingAtHistory`, the page ends where the mailbox's mail stops being complete, so that an
+    /// older stored email doesn't follow on as if nothing were missing between. `reach` is that point,
+    /// whether or not the page stops there.
     @MainActor
     static func fetchPage(
         accountId: String,
         mailboxId: String,
         after cursor: ThreadPageCursor?,
         limit: Int = 50,
+        stoppingAtHistory: Bool = false,
         from reader: any DatabaseReader
-    ) async throws -> (rows: [ThreadRowModel], nextCursor: ThreadPageCursor?, hasMore: Bool) {
-        let (page, userMailboxMap) = try await reader.read { db -> (ThreadPage, [String: MailboxRecord]) in
+    ) async throws -> (rows: [ThreadRowModel], nextCursor: ThreadPageCursor?, hasMore: Bool, reach: MailboxHistory.Reach?) {
+        let (page, userMailboxMap, reach) = try await reader.read { db -> (ThreadPage, [String: MailboxRecord], MailboxHistory.Reach?) in
+            let reach = try MailboxHistory.reach(accountId: accountId, mailboxId: mailboxId, in: db)
             let page = try projector.fetchThreadPage(
                 accountId: accountId,
                 mailboxId: mailboxId,
                 after: cursor,
+                notOlderThan: stoppingAtHistory ? floor(of: reach) : nil,
                 limit: limit,
                 in: db
             )
@@ -517,7 +536,7 @@ enum ThreadListDataLoader {
                 arguments: [accountId]
             )
             let lookup = Dictionary(uniqueKeysWithValues: userMailboxes.map { ($0.id, $0) })
-            return (page, lookup)
+            return (page, lookup, reach)
         }
 
         let now = Date()
@@ -529,7 +548,32 @@ enum ThreadListDataLoader {
                 referenceDate: now
             )
         }
-        return (rows, page.nextCursor, page.hasMore)
+        return (rows, page.nextCursor, page.hasMore, reach)
+    }
+
+    private static func floor(of reach: MailboxHistory.Reach?) -> Double? {
+        if case .since(let date) = reach { date } else { nil }
+    }
+
+    /// Whether the list now has a thread that isn't among `shownIds`. Unlike `fetchPage`, builds no rows.
+    static func hasThread(
+        outside shownIds: Set<String>,
+        accountId: String,
+        mailboxId: String,
+        stoppingAtHistory: Bool,
+        from reader: any DatabaseReader
+    ) async throws -> Bool {
+        try await reader.read { db in
+            let reach = try MailboxHistory.reach(accountId: accountId, mailboxId: mailboxId, in: db)
+            let page = try projector.fetchThreadPage(
+                accountId: accountId,
+                mailboxId: mailboxId,
+                notOlderThan: stoppingAtHistory ? floor(of: reach) : nil,
+                limit: shownIds.count + 1,
+                in: db
+            )
+            return page.items.contains { !shownIds.contains($0.threadId) }
+        }
     }
 
     /// Converts `HybridSearchItem` results (from Saved Search) into `ThreadRowModel` rows off the main actor.

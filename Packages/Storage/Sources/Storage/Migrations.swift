@@ -10,7 +10,7 @@ import GRDB
 public enum Migrations: Sendable {
     /// Current `PRAGMA user_version` expected by both the main app and the NSE.
     /// Increment this whenever a new migration is registered.
-    public static let currentSchemaVersion: Int = 5
+    public static let currentSchemaVersion: Int = 6
 
     public static var migrator: DatabaseMigrator {
         var migrator = DatabaseMigrator()
@@ -405,6 +405,22 @@ public enum Migrations: Sendable {
                 WHERE pending > 0
             """)
             try db.execute(sql: "PRAGMA user_version = 5")
+        }
+
+        // How far back each mailbox's mail has been fetched without gaps (see `MailboxHistory`).
+        migrator.registerMigration("v6_mailbox_history") { db in
+            try db.execute(sql: """
+                CREATE TABLE mailbox_history (
+                    accountId TEXT NOT NULL,
+                    mailboxId TEXT NOT NULL,
+                    fetchedBackTo REAL,
+                    lastEmailId TEXT,
+                    PRIMARY KEY (accountId, mailboxId)
+                ) WITHOUT ROWID
+            """)
+            // The older-mail fetch runs once more, to record how far it reaches.
+            try db.execute(sql: "DELETE FROM sync_states WHERE dataType = 'OlderEmail'")
+            try db.execute(sql: "PRAGMA user_version = 6")
         }
 
         return migrator

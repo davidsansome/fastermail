@@ -102,6 +102,9 @@ actor MockJMAPBackend {
     /// Scripted `/changes` pages: `methodName -> [sinceState: ChangesResponse]`
     var scriptedChanges: [String: [String: ChangesResponse]] = [:]
 
+    /// The most `Email/query` returns, however many are asked for.
+    var maxQueryLimit: Int?
+
     private var nextIdCounter = 100
 
     init(accountId: String = "acc-test") {
@@ -145,6 +148,7 @@ actor MockJMAPBackend {
 
     func setContactsSupported(_ value: Bool) { contactsSupported = value }
     func setMaxDelayedSend(_ value: Int) { maxDelayedSend = value }
+    func setMaxQueryLimit(_ value: Int) { maxQueryLimit = value }
     func setMaxObjectsInGet(_ value: Int) { maxObjectsInGet = value }
     func setCommitThenDropNext(_ value: Bool) { commitThenDropNextRequest = value }
     func setDropNextBeforeCommit(_ value: Bool) { dropNextRequestBeforeCommit = value }
@@ -157,6 +161,7 @@ actor MockJMAPBackend {
         scriptedChanges[method, default: [:]][sinceState] = response
     }
     func putEmail(_ email: Email) { emails[email.id] = email }
+    func emails(_ ids: Set<String>) -> [Email] { ids.compactMap { emails[$0] } }
     func destroyEmail(_ id: String) { emails.removeValue(forKey: id) }
     func putMailbox(_ mb: Mailbox) { mailboxes[mb.id] = mb }
     func removeMailbox(_ id: String) { mailboxes.removeValue(forKey: id) }
@@ -478,19 +483,36 @@ actor MockJMAPBackend {
         case "Email/query":
             let filter = try call.arguments["filter"].map { try $0.decode(EmailFilter.self) }
             let position = call.arguments["position"]?.intValue ?? 0
-            let limit = call.arguments["limit"]?.intValue ?? 500
+            let asked = call.arguments["limit"]?.intValue ?? 500
+            let limit = min(asked, maxQueryLimit ?? asked)
             let matched = emails.values
                 .filter { emailMatchesFilter($0, filter: filter) }
-                .sorted { ($0.receivedAt ?? .distantPast) > ($1.receivedAt ?? .distantPast) }
-            let sliced = Array(matched.dropFirst(position).prefix(limit))
-            return try makeResponse(call, payload: [
+                .sorted {
+                    let (a, b) = ($0.receivedAt ?? .distantPast, $1.receivedAt ?? .distantPast)
+                    return a != b ? a > b : $0.id < $1.id
+                }
+            var start = position
+            if let anchor = call.arguments["anchor"]?.stringValue {
+                guard let index = matched.firstIndex(where: { $0.id == anchor }) else {
+                    return InvocationResponse(
+                        name: "error",
+                        arguments: ["type": .string("anchorNotFound")],
+                        callId: call.callId
+                    )
+                }
+                start = max(0, index + (call.arguments["anchorOffset"]?.intValue ?? 0))
+            }
+            let sliced = Array(matched.dropFirst(start).prefix(limit))
+            var payload: [String: JSONValue] = [
                 "accountId": .string(accountId),
                 "queryState": .string("q-\(emailState)"),
                 "canCalculateChanges": .bool(true),
-                "position": .int(Int64(position)),
+                "position": .int(Int64(start)),
                 "ids": .array(sliced.map { .string($0.id) }),
                 "total": .int(Int64(matched.count)),
-            ])
+            ]
+            if limit < asked { payload["limit"] = .int(Int64(limit)) }
+            return try makeResponse(call, payload: payload)
 
         case "Email/get":
             let ids = call.arguments["ids"]?.arrayValue?.compactMap(\.stringValue) ?? []

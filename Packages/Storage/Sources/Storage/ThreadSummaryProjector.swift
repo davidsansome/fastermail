@@ -133,51 +133,62 @@ public struct ThreadSummaryProjector: Sendable {
 
     /// Fetches a keyset-paginated slice of `thread_mailbox_summaries` using the covering index
     /// `(accountId, mailboxId, isPinned DESC, latestReceivedAt DESC, threadId DESC)`.
+    /// `notOlderThan` leaves out unpinned threads with nothing that new.
     public func fetchThreadPage(
         accountId: String,
         mailboxId: String,
         after cursor: ThreadPageCursor? = nil,
+        notOlderThan floor: Double? = nil,
         limit: Int = 50,
         in db: Database
     ) throws -> ThreadPage {
         let clampedLimit = max(1, limit)
         let fetchLimit = clampedLimit + 1
 
-        let rows: [ThreadMailboxSummaryRecord]
-        if let cursor {
-            rows = try ThreadMailboxSummaryRecord.fetchAll(
+        func fetch(_ extra: String, _ extraArguments: StatementArguments, limit: Int) throws -> [ThreadMailboxSummaryRecord] {
+            try ThreadMailboxSummaryRecord.fetchAll(
                 db,
                 sql: """
                     SELECT *
                     FROM thread_mailbox_summaries
-                    WHERE accountId = ?
-                      AND mailboxId = ?
-                      AND (isPinned, latestReceivedAt, threadId) < (?, ?, ?)
+                    WHERE accountId = ? AND mailboxId = ?\(extra)
                     ORDER BY isPinned DESC, latestReceivedAt DESC, threadId DESC
                     LIMIT ?
                 """,
-                arguments: [
-                    accountId,
-                    mailboxId,
-                    cursor.isPinned,
-                    cursor.latestReceivedAt,
-                    cursor.threadId,
-                    fetchLimit,
-                ]
+                arguments: [accountId, mailboxId] + extraArguments + [limit]
+            )
+        }
+
+        var rows: [ThreadMailboxSummaryRecord] = []
+        if let floor {
+            // Pinned and other threads separately, so that the index stops at the floor instead of
+            // reading every older row to see whether it is pinned.
+            if cursor?.isPinned ?? true {
+                var extra = " AND isPinned = 1"
+                var arguments = StatementArguments()
+                if let cursor {
+                    extra += " AND (latestReceivedAt, threadId) < (?, ?)"
+                    arguments += [cursor.latestReceivedAt, cursor.threadId]
+                }
+                rows = try fetch(extra, arguments, limit: fetchLimit)
+            }
+            if rows.count < fetchLimit {
+                var extra = " AND isPinned = 0 AND latestReceivedAt >= ?"
+                var arguments: StatementArguments = [floor]
+                if let cursor, !cursor.isPinned {
+                    extra += " AND (latestReceivedAt, threadId) < (?, ?)"
+                    arguments += [cursor.latestReceivedAt, cursor.threadId]
+                }
+                rows += try fetch(extra, arguments, limit: fetchLimit - rows.count)
+            }
+        } else if let cursor {
+            rows = try fetch(
+                " AND (isPinned, latestReceivedAt, threadId) < (?, ?, ?)",
+                [cursor.isPinned, cursor.latestReceivedAt, cursor.threadId],
+                limit: fetchLimit
             )
         } else {
-            rows = try ThreadMailboxSummaryRecord.fetchAll(
-                db,
-                sql: """
-                    SELECT *
-                    FROM thread_mailbox_summaries
-                    WHERE accountId = ?
-                      AND mailboxId = ?
-                    ORDER BY isPinned DESC, latestReceivedAt DESC, threadId DESC
-                    LIMIT ?
-                """,
-                arguments: [accountId, mailboxId, fetchLimit]
-            )
+            rows = try fetch("", StatementArguments(), limit: fetchLimit)
         }
 
         let hasMore = rows.count > clampedLimit

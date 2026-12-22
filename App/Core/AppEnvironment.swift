@@ -1222,6 +1222,12 @@ public final class AppEnvironment {
                 sql: "SELECT MAX(latestReceivedAt) FROM thread_mailbox_summaries WHERE accountId = ?",
                 arguments: [accountId]
             )
+            // Thread lists stop where this says, and it can change with no summary changing.
+            _ = try Double.fetchOne(
+                db,
+                sql: "SELECT TOTAL(fetchedBackTo) FROM mailbox_history WHERE accountId = ?",
+                arguments: [accountId]
+            )
             let snapshot = LocalMetricsSnapshot(
                 unread: inbox?.unreadThreads ?? 0,
                 queued: queued,

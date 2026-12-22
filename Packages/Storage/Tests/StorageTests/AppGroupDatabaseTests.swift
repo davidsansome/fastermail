@@ -14,7 +14,7 @@ struct AppGroupDatabaseTests {
         return dir
     }
 
-    @Test("Migrations create all 15 tables and set PRAGMA user_version")
+    @Test("Migrations create all 16 tables and set PRAGMA user_version")
     func migrationsAndSchemaVersion() throws {
         let db = try AppGroupDatabase.openInMemory()
         defer { try? db.close() }
@@ -39,6 +39,7 @@ struct AppGroupDatabaseTests {
             "id_mappings",
             "identities",
             "local_drafts",
+            "mailbox_history",
             "mailboxes",
             "pending_mutations",
             "saved_searches",
@@ -48,6 +49,69 @@ struct AppGroupDatabaseTests {
         ]
         for expected in expectedTables {
             #expect(tables.contains(expected), "Missing table: \(expected)")
+        }
+    }
+
+    @Test("Migration v6 adds mailbox_history to a v5 database, and owes the older-mail fetch again")
+    func migrationFromV5() throws {
+        let queue = try DatabaseQueue()
+        try Migrations.migrator.migrate(queue, upTo: "v5_thread_completeness")
+        try queue.write { db in
+            try db.execute(sql: """
+                INSERT INTO sync_states (accountId, dataType, stateToken, oldestEagerSyncDate, updatedAt)
+                VALUES ('acc', 'Email', 'e1', 1000, 0), ('acc', 'OlderEmail', 'done', NULL, 0)
+            """)
+        }
+
+        try Migrations.migrator.migrate(queue)
+
+        let (version, types, backTo) = try queue.read { db in
+            (
+                try Int.fetchOne(db, sql: "PRAGMA user_version"),
+                try String.fetchAll(db, sql: "SELECT dataType FROM sync_states"),
+                try MailboxHistory.reach(accountId: "acc", mailboxId: "mb", in: db)
+            )
+        }
+        #expect(version == 6)
+        #expect(types == ["Email"])
+        // A mailbox nothing was recorded for reaches back to the start of the window.
+        #expect(backTo == .since(1000))
+    }
+
+    @Test("A whole mailbox is told apart from one stored back to 1970 or before")
+    func wholeMailboxIsExplicit() throws {
+        let db = try AppGroupDatabase.openInMemory()
+        try db.writer.write { db in
+            func reach() throws -> MailboxHistory.Reach? {
+                try MailboxHistory.reach(accountId: "acc", mailboxId: "mb", in: db)
+            }
+            func extend(_ to: MailboxHistory.Reach, last: String?) throws {
+                try MailboxHistory.extend(accountId: "acc", mailboxId: "mb", to: to, lastEmailId: last, in: db)
+            }
+
+            try extend(.since(0), last: "a")
+            #expect(try reach() == .since(0))
+            try extend(.since(-5), last: "b")
+            #expect(try reach() == .since(-5))
+            try extend(.everything, last: nil)
+            try extend(.since(10), last: "c")
+            #expect(try reach() == .everything)
+
+            try MailboxHistory.rewind(accountId: "acc", mailboxIds: ["mb"], to: 0, in: db)
+            #expect(try reach() == .since(0))
+        }
+    }
+
+    @Test("Leaving out an email at the frontier's own second starts that second again")
+    func rewindAtTheFrontier() throws {
+        let db = try AppGroupDatabase.openInMemory()
+        try db.writer.write { db in
+            try MailboxHistory.extend(accountId: "acc", mailboxId: "mb", to: .since(100), lastEmailId: "em-5", in: db)
+
+            try MailboxHistory.rewind(accountId: "acc", mailboxIds: ["mb"], to: 100, in: db)
+
+            #expect(try MailboxHistory.reach(accountId: "acc", mailboxId: "mb", in: db) == .since(100))
+            #expect(try MailboxHistory.lastEmailId(accountId: "acc", mailboxId: "mb", in: db) == nil)
         }
     }
 
@@ -70,7 +134,7 @@ struct AppGroupDatabaseTests {
                 try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM thread_completeness")
             )
         }
-        #expect(version == 5)
+        #expect(version == Migrations.currentSchemaVersion)
         #expect(token == "t1")
         #expect(rows == 0)
     }
