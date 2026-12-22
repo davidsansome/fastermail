@@ -242,6 +242,71 @@ function cborBytes(b: Uint8Array): Uint8Array {
   return concatBytes(encodeCborHeader(2, b.length), b);
 }
 
+/** DER-encodes a raw `r || s` ECDSA signature of any curve size. */
+function rawToDerEcdsa(raw: Uint8Array): Uint8Array {
+  const integer = (part: Uint8Array): Uint8Array => {
+    let start = 0;
+    while (start < part.length - 1 && part[start] === 0) start++;
+    const trimmed = part.subarray(start);
+    return derTlv(
+      0x02,
+      trimmed[0]! & 0x80 ? concatBytes(new Uint8Array([0]), trimmed) : trimmed,
+    );
+  };
+  const half = raw.length / 2;
+  return derSeq(integer(raw.subarray(0, half)), integer(raw.subarray(half)));
+}
+
+export async function generateTestP384KeyPair(): Promise<{
+  privateKey: CryptoKey;
+  spkiBytes: Uint8Array;
+  spkiBase64: string;
+}> {
+  const keyPair = (await crypto.subtle.generateKey(
+    { name: "ECDSA", namedCurve: "P-384" },
+    true,
+    ["sign", "verify"],
+  )) as CryptoKeyPair;
+  const spkiBytes = new Uint8Array(
+    (await crypto.subtle.exportKey("spki", keyPair.publicKey)) as ArrayBuffer,
+  );
+  return { privateKey: keyPair.privateKey, spkiBytes, spkiBase64: base64Encode(spkiBytes) };
+}
+
+/** Builds a CA certificate signed with ecdsa-with-SHA384, like "Apple App Attestation CA 1". */
+async function buildSignedIntermediateCert(
+  spkiBytes: Uint8Array,
+  issuerPrivateKey: CryptoKey,
+): Promise<Uint8Array> {
+  const sigAlgSeq = derSeq(
+    derTlv(0x06, new Uint8Array([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03])),
+  );
+  const tbsCertificate = derSeq(
+    derTlv(0xa0, derTlv(0x02, new Uint8Array([0x02]))),
+    derTlv(0x02, new Uint8Array([0x02])),
+    sigAlgSeq,
+    derSeq(),
+    derSeq(
+      derTlv(0x17, utf8Encode("250101000000Z")),
+      derTlv(0x17, utf8Encode("350101000000Z")),
+    ),
+    derSeq(),
+    spkiBytes,
+  );
+  const rawSig = new Uint8Array(
+    await crypto.subtle.sign(
+      { name: "ECDSA", hash: "SHA-384" },
+      issuerPrivateKey,
+      tbsCertificate,
+    ),
+  );
+  return derSeq(
+    tbsCertificate,
+    sigAlgSeq,
+    derTlv(0x03, concatBytes(new Uint8Array([0x00]), rawToDerEcdsa(rawSig))),
+  );
+}
+
 /**
  * Builds a minimal valid DER X.509v3 certificate containing the leaf SPKI and
  * Apple App Attest nonce extension (OID 1.2.840.113635.100.8.2), signed by `issuerPrivateKey`.
@@ -295,7 +360,7 @@ async function buildSignedAppAttestLeafCert(params: {
       tbsCertificate,
     ),
   );
-  const derSig = rawToDerEcdsaP256(rawSig);
+  const derSig = rawToDerEcdsa(rawSig);
   const sigBitString = derTlv(0x03, concatBytes(new Uint8Array([0x00]), derSig));
 
   return derSeq(tbsCertificate, sigAlgSeq, sigBitString);
@@ -308,6 +373,8 @@ async function buildSignedAppAttestLeafCert(params: {
 export async function createAppAttestAttestationBase64(params: {
   leafKeyPair: Awaited<ReturnType<typeof generateTestP256KeyPair>>;
   rootCaPrivateKey: CryptoKey;
+  /** When set, the leaf is issued by this CA and x5c is [leaf, intermediate], as Apple sends. */
+  intermediate?: { privateKey: CryptoKey; spkiBytes: Uint8Array };
   appId: string;
   challenge: string;
   environment?: "production" | "development";
@@ -329,16 +396,26 @@ export async function createAppAttestAttestationBase64(params: {
 
   const leafCert = await buildSignedAppAttestLeafCert({
     leafSpkiBytes: params.leafKeyPair.spkiBytes,
-    issuerPrivateKey: params.rootCaPrivateKey,
+    issuerPrivateKey: params.intermediate?.privateKey ?? params.rootCaPrivateKey,
     appleNonce,
   });
 
-  // CBOR map: { fmt: "apple-appattest", attStmt: { x5c: [leafCert] }, authData }
+  const x5c = [leafCert];
+  if (params.intermediate) {
+    x5c.push(
+      await buildSignedIntermediateCert(
+        params.intermediate.spkiBytes,
+        params.rootCaPrivateKey,
+      ),
+    );
+  }
+
+  // CBOR map: { fmt: "apple-appattest", attStmt: { x5c }, authData }
   const attStmtCbor = concatBytes(
     encodeCborHeader(5, 1),
     cborText("x5c"),
-    encodeCborHeader(4, 1),
-    cborBytes(leafCert),
+    encodeCborHeader(4, x5c.length),
+    ...x5c.map(cborBytes),
   );
 
   const attestationCbor = concatBytes(

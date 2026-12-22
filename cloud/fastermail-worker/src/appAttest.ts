@@ -321,18 +321,34 @@ function parseX509Cert(derBytes: Uint8Array): ParsedX509Cert {
   };
 }
 
-function getEcdsaVerifyParams(
-  sigAlgOid: Uint8Array,
-): { namedCurve: "P-256" | "P-384"; hash: "SHA-256" | "SHA-384"; rawPartLen: number } | null {
+/** Hash used by a certificate signature, from its signatureAlgorithm OID. */
+function getEcdsaSignatureHash(sigAlgOid: Uint8Array): "SHA-256" | "SHA-384" | null {
   // ecdsa-with-SHA256: 1.2.840.10045.4.3.2 -> 2A 86 48 CE 3D 04 03 02
   const sha256Oid = new Uint8Array([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]);
   // ecdsa-with-SHA384: 1.2.840.10045.4.3.3 -> 2A 86 48 CE 3D 04 03 03
   const sha384Oid = new Uint8Array([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03]);
-  if (timingSafeEqual(sigAlgOid, sha256Oid)) {
-    return { namedCurve: "P-256", hash: "SHA-256", rawPartLen: 32 };
+  if (timingSafeEqual(sigAlgOid, sha256Oid)) return "SHA-256";
+  if (timingSafeEqual(sigAlgOid, sha384Oid)) return "SHA-384";
+  return null;
+}
+
+/** Curve of an EC public key, from the namedCurve OID in its SubjectPublicKeyInfo. */
+function getSpkiCurve(
+  spkiBytes: Uint8Array,
+): { namedCurve: "P-256" | "P-384"; rawPartLen: number } | null {
+  // SubjectPublicKeyInfo ::= SEQUENCE { SEQUENCE { id-ecPublicKey, namedCurve }, BIT STRING }
+  const algorithm = readDerNode(readDerNode(spkiBytes, 0).value, 0);
+  const algorithmOid = readDerNode(algorithm.value, 0);
+  const curveOid = readDerNode(algorithm.value, algorithmOid.end);
+  // prime256v1: 1.2.840.10045.3.1.7
+  const p256Oid = new Uint8Array([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]);
+  // secp384r1: 1.3.132.0.34
+  const p384Oid = new Uint8Array([0x2b, 0x81, 0x04, 0x00, 0x22]);
+  if (timingSafeEqual(curveOid.value, p256Oid)) {
+    return { namedCurve: "P-256", rawPartLen: 32 };
   }
-  if (timingSafeEqual(sigAlgOid, sha384Oid)) {
-    return { namedCurve: "P-384", hash: "SHA-384", rawPartLen: 48 };
+  if (timingSafeEqual(curveOid.value, p384Oid)) {
+    return { namedCurve: "P-384", rawPartLen: 48 };
   }
   return null;
 }
@@ -367,19 +383,23 @@ async function verifyCertSignedBy(
   childCert: ParsedX509Cert,
   issuerSpkiBytes: Uint8Array,
 ): Promise<boolean> {
-  const params = getEcdsaVerifyParams(childCert.signatureAlgorithmOid);
-  if (!params) return false;
+  // The hash comes from the child's signature, but the curve belongs to the issuer's key.
+  // They are independent: Apple signs App Attest leaves with SHA-256 using a P-384 CA key.
+  const hash = getEcdsaSignatureHash(childCert.signatureAlgorithmOid);
+  if (!hash) return false;
   try {
+    const curve = getSpkiCurve(issuerSpkiBytes);
+    if (!curve) return false;
     const issuerKey = await crypto.subtle.importKey(
       "spki",
       issuerSpkiBytes,
-      { name: "ECDSA", namedCurve: params.namedCurve },
+      { name: "ECDSA", namedCurve: curve.namedCurve },
       false,
       ["verify"],
     );
-    const rawSig = derToRawEcdsa(childCert.signatureBytes, params.rawPartLen);
-    return crypto.subtle.verify(
-      { name: "ECDSA", hash: params.hash },
+    const rawSig = derToRawEcdsa(childCert.signatureBytes, curve.rawPartLen);
+    return await crypto.subtle.verify(
+      { name: "ECDSA", hash },
       issuerKey,
       rawSig,
       childCert.tbsCertificateBytes,

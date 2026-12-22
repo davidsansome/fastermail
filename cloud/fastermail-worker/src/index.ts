@@ -760,9 +760,42 @@ export async function handleRequest(
   return jsonResponse({ error: "Not found" }, 404);
 }
 
+/**
+ * Logs one line per `/push/*` request so failures are visible in `wrangler tail`.
+ * Channel IDs are bearer secrets, so they are stripped from the logged route, and only
+ * an allowlist of non-sensitive response fields is included.
+ */
+async function logPushOutcome(request: Request, response: Response): Promise<void> {
+  const route = new URL(request.url).pathname.replace(
+    /^(\/push\/(?:verification|status|channel|alert|sync))\/.*$/,
+    "$1/:channelId",
+  );
+  const body = (await response
+    .clone()
+    .json()
+    .catch(() => null)) as Record<string, unknown> | null;
+  const entry: Record<string, unknown> = {
+    push: `${request.method} ${route}`,
+    status: response.status,
+  };
+  for (const key of ["error", "apnsStatus", "reason", "buffered", "delivered", "coalesced"]) {
+    if (body?.[key] !== undefined) entry[key] = body[key];
+  }
+  const line = JSON.stringify(entry);
+  if (response.ok) {
+    console.log(line);
+  } else {
+    console.warn(line);
+  }
+}
+
 const worker: ExportedHandler<Env> = {
   async fetch(request, env, ctx): Promise<Response> {
-    return handleRequest(request, env, ctx);
+    const response = await handleRequest(request, env, ctx);
+    if (new URL(request.url).pathname.startsWith("/push/")) {
+      await logPushOutcome(request, response);
+    }
+    return response;
   },
 };
 

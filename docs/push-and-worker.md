@@ -33,7 +33,13 @@ Control endpoints (`/push/register`, `/push/verification/:channelId`, `/push/act
 2. App generates/attests a hardware-backed key and submits the CBOR attestation object to `POST /push/attest`.
 3. Worker verifies the x5c certificate chain against the official **Apple App Attestation Root CA SPKI** (`APP_ATTEST_ROOT_CA_SPKI_BASE64` in `wrangler.toml`), Apple nonce OID, AAGUID, `APP_ATTEST_APP_ID` (`7B2GP77Y4A.com.davidsansome.fastermail`), and `keyId == SHA256(pubKey)`, binding a server-derived `deviceId`.
 4. Subsequent control requests sign assertions with that attested key. On app reinstall (Keychain persisted vs. fresh App Attest state), `PushSubscriptionManager` handles clean re-attestation automatically (`dd88f17`).
-5. **Dev bypass:** Only active when `DEV_MODE = "true"` (never in production, where `DEV_MODE = "false"` fails closed).
+5. **Dev bypass:** Only active when `DEV_MODE = "true"` **and** `FASTERMAIL_DEV_ATTEST_BYPASS_SECRET` is set. The deployed Worker has no such secret, so the bypass is off.
+
+### Diagnosing Push Failures
+- **On the phone:** Settings → Notifications shows the registration status and the last error.
+- **On the Worker:** `npx wrangler tail` prints one line per `/push/*` request with its status and error (channel IDs are redacted).
+- **JMAP `alreadyExists`:** Fastmail allows one live `PushSubscription` per `deviceClientId`, so the alert and sync subscriptions each use their own ID, unique to each registration attempt.
+- **App Attest chain:** Apple signs the P-256 leaf with SHA-256 using a **P-384** intermediate key, so a certificate's signature hash never implies the issuer's curve. `test/appAttest.test.ts` covers this chain shape.
 
 ### Safe Image Proxy & Unsubscribe Proxy (`src/imageProxy.ts`, `src/unsubProxy.ts`, `src/ssrf.ts`)
 - **`GET /img?did=&u=&exp=&sig=`**:
@@ -74,7 +80,7 @@ Control endpoints (`/push/register`, `/push/verification/:channelId`, `/push/act
 - `APP_ATTEST_APP_ID = "7B2GP77Y4A.com.davidsansome.fastermail"`
 - `APP_ATTEST_ROOT_CA_SPKI_BASE64` — Official Apple App Attestation Root CA SPKI
 - `WORKER_HOSTNAMES = "fastermail-worker.davidsansome.workers.dev"`
-- `DEV_MODE = "false"`
+- `DEV_MODE = "true"` — accepts App Attest keys from development-signed builds (AAGUID `appattestdevelop`). Set to `"false"` only once builds are distributed through TestFlight or the App Store.
 
 ### Secrets (Prefixed with `FASTERMAIL_*`!)
 All Wrangler secrets are prefixed with `FASTERMAIL_` (`FASTERMAIL_MASTER_SECRET`, `FASTERMAIL_APNS_PRIVATE_KEY_P8`, plus optional `FASTERMAIL_DEV_ATTEST_BYPASS_SECRET`, `FASTERMAIL_APNS_FORWARDER_URL`, `FASTERMAIL_APNS_FORWARDER_AUTH`, `FASTERMAIL_DENIED_DEVICE_IDS`) for clarity in the Cloudflare dashboard.
