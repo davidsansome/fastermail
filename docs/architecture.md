@@ -52,7 +52,7 @@ The Xcode project is defined declaratively in [`project.yml`](../project.yml) (g
 ## App Shell & Navigation (`App/`)
 
 ### Core Infrastructure (`App/Core/`)
-- **`AppEnvironment.swift`** (`@MainActor @Observable`): Dependency container owning `AppGroupDatabase`, `SharedKeychain`, `AttachmentDiskCache`, `WebViewPool`, `SyncEngine`, `PushAndBackgroundCoordinator`, `AppSettings`, and `LaunchConfiguration`. Restores credentials from Keychain on cold start and immediately hydrates local data before network sync finishes.
+- **`AppEnvironment.swift`** (`@MainActor @Observable`): Dependency container owning `AppGroupDatabase`, `SharedKeychain`, `AttachmentDiskCache`, `WebViewPool`, `SyncEngine`, `PushAndBackgroundCoordinator`, `AppSettings`, and `LaunchConfiguration`. Restores credentials from Keychain on cold start and immediately hydrates local data before network sync finishes. It only starts and stops `SyncEngine.startListening`, which owns syncing, live updates and their retries.
 - **`AppRouter.swift`** (`@MainActor @Observable`): Central navigation and sheet coordinator (selected mailbox/smart view/saved search, selected `threadId`, active compose sheet, attachment viewer sheet, settings sheet, `mailto:` URL handling with header-injection sanitization).
 - **`AppSettings.swift`**: Persisted user preferences (`trackerBlockingEnabled`, `imageProxyEnabled`, `loadRemoteImagesAutomatically`, `workerBaseURLString` defaulting to `https://fastermail-worker.davidsansome.workers.dev`, `rollingWindowDays`, push toggle, etc.).
 - **`LaunchConfiguration.swift`**: Debug-only CLI argument parser (`-jmapSessionURL`, `-apiToken`, `-imageProxyBaseURL`, `-deviceProxyKey`, `-rollingWindowDays`, `-resetLocalCache`, `-disableAnimations`) used by simulator automation and integration tests.
@@ -103,4 +103,4 @@ Implements RFC 8620 (JMAP Core), RFC 8621 (JMAP Mail & Submission), and RFC 9610
   - *Snoozing* is not part of JMAP (Fastmail web implements it outside standard JMAP) → intentionally omitted.
   - *Saved Searches in Fastmail web* (like web's "All email" saved search) are not exposed over JMAP → Fastermail manages its own local `saved_searches` table.
   - *Hidden Spam mailbox* — Fastmail exposes `isSubscribed` on mailboxes (which hides unsubscribed user labels in our sidebar); standard system roles remain accessible.
-- **Realtime & Transfers:** `JMAPEventSource` consumes JMAP SSE `StateChange` streams with jittered exponential backoff; `JMAPBlobTransfer` handles streaming uploads (`/upload`) and downloads (`/download`) with HTTP `Range` support.
+- **Realtime & Transfers:** `JMAPEventSource` consumes JMAP SSE `StateChange` streams with jittered exponential backoff and reports connection changes; `JMAPBlobTransfer` handles streaming uploads (`/upload`) and downloads (`/download`) with HTTP `Range` support.

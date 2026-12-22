@@ -338,6 +338,32 @@ struct SessionAndRequestTests {
         #expect(chunks[0].methodCalls.map(\.callId).contains("c5"))
     }
 
+    @Test("A cancelled discoverSession caller stops waiting at once, without cancelling the others' request")
+    func cancelledDiscoveryWaiter() async throws {
+        let response = try MockHTTPResponse.json(TestFixtures.makeSession())
+        let release = DispatchSemaphore(value: 0)
+        let transport = MockTransport(handler: { _ in
+            _ = release.wait(timeout: .now() + 5)
+            return .response(response)
+        })
+        let client = await TestFixtures.makeClient(transport: transport)
+
+        let cancelled = Task { try await client.discoverSession() }
+        let other = Task { try await client.discoverSession() }
+        try await Task.sleep(for: .milliseconds(100))
+
+        let took = await ContinuousClock().measure {
+            cancelled.cancel()
+            await #expect(throws: CancellationError.self) { try await cancelled.value }
+        }
+        #expect(took < .seconds(1))
+
+        release.signal()
+        #expect(try await other.value.state == "s1")
+        #expect(await client.currentSession() != nil)
+        #expect(transport.requests.count == 1)
+    }
+
     @Test("Concurrent discoverSession calls share a single in-flight HTTP request")
     func concurrentDiscoverSessionDeduplicates() async throws {
         let sessionData = try JMAPCoding.makeEncoder().encode(TestFixtures.makeSession())

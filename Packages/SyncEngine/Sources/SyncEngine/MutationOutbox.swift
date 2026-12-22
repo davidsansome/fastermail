@@ -1192,7 +1192,8 @@ public actor MutationOutbox {
         // this: if the server really is unreachable, the first send here says so.
         let tDrain = SyncPerfLogger.now()
         var serverErrorsInARow = 0
-        drain: while let inFlight = try await dequeueNextToInFlight(footprints: &footprints) {
+        // A cancelled flush takes no more rows: nothing would get through.
+        drain: while !Task.isCancelled, let inFlight = try await dequeueNextToInFlight(footprints: &footprints) {
             let attemptId = inFlight.attemptId
             defer {
                 if let attemptId {

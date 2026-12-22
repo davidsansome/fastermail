@@ -34,7 +34,7 @@ public enum AppAuthError: LocalizedError, Sendable {
 ///
 /// Designed for instant cold startup: when credentials exist in Keychain (or `#if DEBUG`
 /// launch arguments), opens SQLite immediately and displays cached mail with zero blocking
-/// network awaits while launching bootstrap/delta sync and SSE in the background.
+/// network awaits while `SyncEngine` syncs and listens in the background.
 @Observable
 @MainActor
 public final class AppEnvironment {
@@ -251,7 +251,7 @@ public final class AppEnvironment {
                 client: client
             )
 
-            kickOffBackgroundSync(runBootstrap: true)
+            startLiveSync()
         } catch {
             authErrorMessage = error.localizedDescription
             throw error
@@ -278,16 +278,18 @@ public final class AppEnvironment {
         statusStreamReadyTask?.cancel()
         statusStreamReadyTask = nil
 
-        if let engine = syncEngine {
-            await engine.stopListening()
-        }
+        // Forgotten before the wait, so that nothing starts it again meanwhile.
+        let engine = syncEngine
+        syncEngine = nil
+        await engine?.stopListening()
+        // So that a session request still out can't store the account again.
+        await jmapClient?.invalidateSession()
 
         // 3. Wipe Keychain credentials and clear cached proxy key.
         try? keychain.deleteAll()
         settings.deviceProxyKey = ""
 
         jmapClient = nil
-        syncEngine = nil
         accountId = nil
         accountEmail = nil
         accountDisplayName = nil
@@ -380,7 +382,7 @@ public final class AppEnvironment {
                 await previousTask?.value
                 guard let self else { return }
 
-                // Cancel and await in-flight sync + SSE before suspending SQLite.
+                // Stop syncing and listening, and wait for both, before suspending SQLite.
                 let syncTask = self.backgroundSyncTask
                 self.backgroundSyncTask = nil
                 syncTask?.cancel()
@@ -405,7 +407,7 @@ public final class AppEnvironment {
                 self.database.resume()
                 if self.isAuthenticated {
                     self.refreshLocalMetrics()
-                    self.kickOffBackgroundSync(runBootstrap: self.isAwaitingInitialInboxLoad)
+                    self.startLiveSync()
                 }
             }
 
@@ -431,11 +433,12 @@ public final class AppEnvironment {
                 _ = try await engine.bootstrap()
                 refreshLocalMetrics()
                 isAwaitingInitialInboxLoad = false
-                try await engine.startListening()
             } else {
                 _ = try await engine.syncNow()
                 refreshLocalMetrics()
             }
+        } catch is CancellationError {
+            // Stopped, e.g. by going to the background.
         } catch {
             syncStatus = isOffline ? .offline : .failed(error.localizedDescription)
             isAwaitingInitialInboxLoad = false
@@ -779,7 +782,7 @@ public final class AppEnvironment {
             }
         }
 
-        kickOffBackgroundSync(runBootstrap: true)
+        startLiveSync()
     }
 
     /// Reconstructs a cold-launch `JMAPSession` from a persisted `AccountRecord` so initial
@@ -958,10 +961,10 @@ public final class AppEnvironment {
                 guard !Task.isCancelled else { return }
                 self.syncStatus = self.isOffline ? .offline : .failed(error.localizedDescription)
                 self.isAwaitingInitialInboxLoad = false
-                return
+                // Sync and listen all the same; the engine retries.
             }
 
-            await self.runBootstrapAndStartSSE()
+            self.startLiveSync()
         }
     }
     #endif
@@ -1066,17 +1069,17 @@ public final class AppEnvironment {
         }
     }
 
-    private func kickOffBackgroundSync(runBootstrap: Bool) {
+    /// Has the engine keep synced and listening; it retries by itself until stopped.
+    func startLiveSync() {
         backgroundSyncTask?.cancel()
+        #if canImport(UIKit)
+        // A launch in the background syncs through the handler that caused it.
+        guard UIApplication.shared.applicationState != .background else { return }
+        #endif
         backgroundSyncTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            await self.statusStreamReadyTask?.value
+            await self?.statusStreamReadyTask?.value
             guard !Task.isCancelled else { return }
-            if runBootstrap {
-                await self.runBootstrapAndStartSSE()
-            } else {
-                await self.runDeltaSyncAndStartSSE()
-            }
+            await self?.syncEngine?.startListening()
         }
     }
 
@@ -1111,6 +1114,23 @@ public final class AppEnvironment {
     }
 
     private func applyEngineStatus(_ newStatus: SyncStatus) {
+        // The end of a sync, or a failure, ends the initial loading screen (even for a genuinely empty Inbox).
+        if !isInBackground {
+            switch newStatus {
+            case .failed:
+                isAwaitingInitialInboxLoad = false
+            case .idle, .listening:
+                switch syncStatus {
+                case .bootstrapping, .syncing:
+                    isAwaitingInitialInboxLoad = false
+                    refreshLocalMetrics()
+                case .idle, .listening, .offline, .failed:
+                    break
+                }
+            case .bootstrapping, .syncing, .offline:
+                break
+            }
+        }
         if isOffline {
             switch newStatus {
             case .idle, .listening, .failed:
@@ -1130,27 +1150,6 @@ public final class AppEnvironment {
         }
     }
 
-    private func runBootstrapAndStartSSE() async {
-        guard let engine = syncEngine else {
-            isAwaitingInitialInboxLoad = false
-            return
-        }
-        syncStatus = .bootstrapping(completed: 0, total: 0)
-        do {
-            _ = try await engine.bootstrap()
-            refreshLocalMetrics()
-            // Dismiss the initial loading screen once bootstrap completes (even for a genuinely empty Inbox).
-            isAwaitingInitialInboxLoad = false
-            try await engine.startListening()
-        } catch is CancellationError {
-            return
-        } catch {
-            guard !Task.isCancelled else { return }
-            syncStatus = isOffline ? .offline : .failed(error.localizedDescription)
-            isAwaitingInitialInboxLoad = false
-        }
-    }
-
     private func handleBootstrapProgress(completed: Int, total: Int) {
         syncStatus = .bootstrapping(completed: completed, total: total)
         if total > 0 {
@@ -1165,26 +1164,6 @@ public final class AppEnvironment {
         }
         if isAwaitingInitialInboxLoad, completed > 0 {
             refreshLocalMetrics()
-        }
-    }
-
-    private func runDeltaSyncAndStartSSE() async {
-        guard let engine = syncEngine else {
-            isAwaitingInitialInboxLoad = false
-            return
-        }
-        syncStatus = .syncing(nil)
-        do {
-            _ = try await engine.syncNow()
-            refreshLocalMetrics()
-            isAwaitingInitialInboxLoad = false
-            try await engine.startListening()
-        } catch is CancellationError {
-            return
-        } catch {
-            guard !Task.isCancelled else { return }
-            syncStatus = isOffline ? .offline : .failed(error.localizedDescription)
-            isAwaitingInitialInboxLoad = false
         }
     }
 
@@ -1281,13 +1260,12 @@ public final class AppEnvironment {
             let offline = path.status != .satisfied
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                let wasOffline = self.isOffline
                 self.isOffline = offline
+                // The engine syncs and reconnects by itself when the network returns.
                 self.updateEngineReachability()
                 if offline {
                     self.syncStatus = .offline
-                } else if wasOffline, self.isAuthenticated, !self.isInBackground {
-                    self.kickOffBackgroundSync(runBootstrap: false)
+                    self.isAwaitingInitialInboxLoad = false
                 }
             }
         }

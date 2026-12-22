@@ -73,6 +73,8 @@ public actor JMAPClient {
     private var inFlightDiscovery: Task<JMAPSession, Error>?
     private var inFlightForcedRefresh: Task<JMAPSession, Error>?
     private var inFlightBackgroundRefresh: Task<Void, Never>?
+    /// How many callers are waiting for each discovery request.
+    private var discoveryWaiters: [Task<JMAPSession, Error>: Int] = [:]
     private var onSessionRefreshed: (@Sendable (JMAPSession) -> Void)?
 
     public init(
@@ -186,53 +188,63 @@ public actor JMAPClient {
 
     /// Discovers the JMAP session via `GET /.well-known/jmap` (or configured custom session URL).
     /// Concurrent callers (including concurrent `forceRefresh: true` callers) share a single
-    /// in-flight discovery request.
+    /// in-flight discovery request. A cancelled caller stops waiting at once.
     @discardableResult
     public func discoverSession(forceRefresh: Bool = false) async throws -> JMAPSession {
         if !forceRefresh, let cachedSession {
             return cachedSession
         }
 
-        if forceRefresh {
-            if let existingForced = inFlightForcedRefresh {
-                return try await existingForced.value
-            }
-            let task = Task<JMAPSession, Error> {
-                try await self.fetchSessionFromNetwork()
-            }
-            inFlightForcedRefresh = task
-            defer {
-                if inFlightForcedRefresh == task {
-                    inFlightForcedRefresh = nil
-                }
-            }
+        let existing = forceRefresh ? inFlightForcedRefresh : inFlightForcedRefresh ?? inFlightDiscovery
+        if let existing {
+            return try await waitForDiscovery(existing)
+        }
+        try Task.checkCancellation()
 
-            let session = try await task.value
+        let task = Task<JMAPSession, Error> {
+            let session = try await self.fetchSessionFromNetwork()
+            // Nobody waiting any more, or the session was replaced: the result is not wanted.
+            try Task.checkCancellation()
             self.cachedSession = session
             self.isSessionSeeded = false
             self.onSessionRefreshed?(session)
             return session
         }
-
-        if let existing = inFlightForcedRefresh ?? inFlightDiscovery {
-            return try await existing.value
+        if forceRefresh {
+            inFlightForcedRefresh = task
+        } else {
+            inFlightDiscovery = task
         }
+        return try await waitForDiscovery(task)
+    }
 
-        let task = Task<JMAPSession, Error> {
-            try await self.fetchSessionFromNetwork()
-        }
-        inFlightDiscovery = task
+    /// Waits for a shared request. The last caller to stop waiting cancels it, if it is still running.
+    private func waitForDiscovery(_ task: Task<JMAPSession, Error>) async throws -> JMAPSession {
+        discoveryWaiters[task, default: 0] += 1
         defer {
-            if inFlightDiscovery == task {
-                inFlightDiscovery = nil
+            discoveryWaiters[task, default: 1] -= 1
+            if discoveryWaiters[task] == 0 {
+                discoveryWaiters[task] = nil
+                task.cancel()
+                if inFlightDiscovery == task {
+                    inFlightDiscovery = nil
+                }
+                if inFlightForcedRefresh == task {
+                    inFlightForcedRefresh = nil
+                }
             }
         }
 
-        let session = try await task.value
-        self.cachedSession = session
-        self.isSessionSeeded = false
-        self.onSessionRefreshed?(session)
-        return session
+        // Unlike `task.value`, iterating a stream ends when the caller is cancelled.
+        let (results, continuation) = AsyncStream.makeStream(of: Result<JMAPSession, Error>.self)
+        Task {
+            continuation.yield(await task.result)
+            continuation.finish()
+        }
+        for await result in results {
+            return try result.get()
+        }
+        throw CancellationError()
     }
 
     private func fetchSessionFromNetwork() async throws -> JMAPSession {

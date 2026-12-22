@@ -198,19 +198,24 @@ public struct JMAPEventSource: Sendable {
         public let jitterFraction: Double
         /// Maximum consecutive connection failures before failing the stream (`nil` = retry forever).
         public let maxConsecutiveFailures: Int?
+        /// A connection has to last this long to end the backoff, so that a server which accepts and
+        /// closes at once is still backed off from.
+        public let stableConnectionSeconds: TimeInterval
 
         public init(
             initialDelay: TimeInterval = 1.0,
             maxDelay: TimeInterval = 60.0,
             multiplier: Double = 2.0,
             jitterFraction: Double = 0.2,
-            maxConsecutiveFailures: Int? = nil
+            maxConsecutiveFailures: Int? = nil,
+            stableConnectionSeconds: TimeInterval = 10
         ) {
             self.initialDelay = max(0, initialDelay)
             self.maxDelay = max(initialDelay, maxDelay)
             self.multiplier = max(1.0, multiplier)
             self.jitterFraction = min(max(0, jitterFraction), 1.0)
             self.maxConsecutiveFailures = maxConsecutiveFailures
+            self.stableConnectionSeconds = stableConnectionSeconds
         }
 
         public static let `default` = ReconnectPolicy()
@@ -271,10 +276,14 @@ public struct JMAPEventSource: Sendable {
     }
 
     /// Opens a reconnecting SSE stream yielding decoded `StateChange` events.
-    public func stateChanges() -> AsyncThrowingStream<StateChange, Error> {
+    /// - Parameter onConnectionChange: Told `true` on every (re)connection, before its events, and
+    ///   `false` when a connection is lost or can't be made.
+    public func stateChanges(
+        onConnectionChange: @escaping @Sendable (Bool) async -> Void = { _ in }
+    ) -> AsyncThrowingStream<StateChange, Error> {
         AsyncThrowingStream { continuation in
             let runner = Task {
-                await self.runLoop(continuation: continuation)
+                await self.runLoop(continuation: continuation, onConnectionChange: onConnectionChange)
             }
             continuation.onTermination = { _ in
                 runner.cancel()
@@ -282,11 +291,15 @@ public struct JMAPEventSource: Sendable {
         }
     }
 
-    private func runLoop(continuation: AsyncThrowingStream<StateChange, Error>.Continuation) async {
+    private func runLoop(
+        continuation: AsyncThrowingStream<StateChange, Error>.Continuation,
+        onConnectionChange: @Sendable (Bool) async -> Void
+    ) async {
         let url: URL
         do {
             url = try resolvedURL()
         } catch {
+            await onConnectionChange(false)
             continuation.finish(throwing: error)
             return
         }
@@ -294,6 +307,14 @@ public struct JMAPEventSource: Sendable {
         var consecutiveFailures = 0
         var lastEventId: String?
         var serverRetryDelay: TimeInterval?
+
+        var connectedAt: ContinuousClock.Instant?
+        func endBackoffIfStable() {
+            if let connectedAt, .now - connectedAt >= .seconds(reconnectPolicy.stableConnectionSeconds) {
+                consecutiveFailures = 0
+            }
+            connectedAt = nil
+        }
 
         while !Task.isCancelled {
             do {
@@ -314,6 +335,7 @@ public struct JMAPEventSource: Sendable {
                 }
 
                 if http.statusCode == 401 {
+                    await onConnectionChange(false)
                     continuation.finish(throwing: JMAPError.unauthorized(message: "EventSource returned HTTP 401"))
                     return
                 }
@@ -326,14 +348,15 @@ public struct JMAPEventSource: Sendable {
                 guard (200..<300).contains(http.statusCode) else {
                     // Non-retryable 4xx (except 408 Request Timeout and 429 handled above) terminate immediately.
                     if (400..<500).contains(http.statusCode), http.statusCode != 408 {
+                        await onConnectionChange(false)
                         continuation.finish(throwing: JMAPError.httpStatus(code: http.statusCode, body: nil))
                         return
                     }
                     throw JMAPError.httpStatus(code: http.statusCode, body: nil)
                 }
 
-                // Connection succeeded; reset failure counter.
-                consecutiveFailures = 0
+                connectedAt = .now
+                await onConnectionChange(true)
 
                 var parser = SSEParser()
                 var chunk: [UInt8] = []
@@ -383,6 +406,8 @@ public struct JMAPEventSource: Sendable {
                 }
 
                 // Stream closed cleanly (e.g. closeafter=state or server idle timeout).
+                await onConnectionChange(false)
+                endBackoffIfStable()
                 if closeAfter == .state {
                     continuation.finish()
                     return
@@ -395,17 +420,20 @@ public struct JMAPEventSource: Sendable {
                     return
                 }
 
-                let waitSeconds = serverRetryDelay ?? reconnectPolicy.delay(forAttempt: consecutiveFailures)
+                let waitSeconds = max(serverRetryDelay ?? 0, reconnectPolicy.delay(forAttempt: consecutiveFailures))
                 try await sleep(seconds: waitSeconds)
             } catch is CancellationError {
                 continuation.finish()
                 return
             } catch let error as JMAPError {
                 if case .unauthorized = error {
+                    await onConnectionChange(false)
                     continuation.finish(throwing: error)
                     return
                 }
 
+                await onConnectionChange(false)
+                endBackoffIfStable()
                 consecutiveFailures += 1
                 if let maxFailures = reconnectPolicy.maxConsecutiveFailures,
                    consecutiveFailures >= maxFailures {
@@ -428,6 +456,8 @@ public struct JMAPEventSource: Sendable {
                     return
                 }
             } catch {
+                await onConnectionChange(false)
+                endBackoffIfStable()
                 consecutiveFailures += 1
                 if let maxFailures = reconnectPolicy.maxConsecutiveFailures,
                    consecutiveFailures >= maxFailures {

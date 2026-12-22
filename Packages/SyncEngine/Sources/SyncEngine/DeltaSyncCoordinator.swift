@@ -1501,6 +1501,30 @@ public actor DeltaSyncCoordinator {
         isFullReconcile: Bool,
         isFinalPage: Bool
     ) async throws -> Int {
+        // The state token and the moves it calls for are separate writes; cancelling between them
+        // would lose the moves.
+        try await MutationOutbox.runUninterruptible {
+            try await self.storeSubmissions(
+                submissions,
+                destroyedIds: destroyedIds,
+                previousState: previousState,
+                newState: newState,
+                syncStartedAt: syncStartedAt,
+                isFullReconcile: isFullReconcile,
+                isFinalPage: isFinalPage
+            )
+        }
+    }
+
+    private func storeSubmissions(
+        _ submissions: [EmailSubmission],
+        destroyedIds: [String],
+        previousState: String?,
+        newState: String?,
+        syncStartedAt: Double,
+        isFullReconcile: Bool,
+        isFinalPage: Bool
+    ) async throws -> Int {
         let now = configuration.now()
 
         let emailsNeedingFinalizedMove: [(emailId: String, scheduledId: String?, draftsId: String?, sentId: String)] =

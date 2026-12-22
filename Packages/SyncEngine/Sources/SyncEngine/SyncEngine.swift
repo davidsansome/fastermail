@@ -71,7 +71,7 @@ private final class NetworkPathStateMonitor: Sendable {
 /// Orchestrates:
 /// - Session bootstrap & 90-day rolling eager sync (`DeltaSyncCoordinator`)
 /// - Incremental JMAP `/changes` delta sync with atomic optimistic rebasing
-/// - Live JMAP EventSource (SSE) `StateChange` listening
+/// - Keeping synced and listening to JMAP EventSource (SSE) `StateChange` events, retrying what fails
 /// - On-demand older mail pagination beyond the 90-day window
 /// - On-demand full email body fetching & attachment downloads (`AttachmentDiskCache`)
 /// - Serialized idempotent outbox flushing & crash recovery (`MutationOutbox`)
@@ -115,7 +115,22 @@ public actor SyncEngine {
         let task: Task<URL, Error>
     }
 
+    /// Between `startListening` and `stopListening`.
+    private var isListening = false
+    /// Syncs whenever one is owed. A stopped one is kept, so that every stop can await it.
+    private var liveSyncLoop: Task<Void, Never>?
+    /// Finishing it makes the loop look again.
+    private var liveSyncWake: AsyncStream<Never>.Continuation?
+    /// Set by a reason to sync, and cleared as a sync starts reading.
+    private var isSyncOwed = false
+    private var syncFailures = 0
+    private var nextSyncAt: ContinuousClock.Instant?
     private var sseTask: Task<Void, Never>?
+    /// The event stream in use, `nil` when there is none. A stopped one is ignored.
+    private var eventStreamToken: UUID?
+    /// `nil` until the first attempt to connect has succeeded or failed.
+    private var isEventStreamConnected: Bool?
+    private var initialSync: Task<SyncBootstrapResult, Error>?
     private var activeSyncTask: Task<DeltaSyncResult, Error>?
     private var activeBootstrapToken: UUID?
     private var activeSyncToken: UUID?
@@ -197,6 +212,7 @@ public actor SyncEngine {
     }
 
     deinit {
+        liveSyncLoop?.cancel()
         sseTask?.cancel()
         outboxLoop?.cancel()
         scheduledBodyBackfillTask?.cancel()
@@ -234,7 +250,9 @@ public actor SyncEngine {
     }
 
     private func updateBootstrapProgress(completed: Int, total: Int, token: UUID) {
-        guard activeBootstrapToken == token, case .bootstrapping = status else { return }
+        guard activeBootstrapToken == token else { return }
+        // A quiet retry shows as one only once it gets somewhere.
+        if case .bootstrapping = status {} else if completed == 0 { return }
         updateStatus(.bootstrapping(completed: completed, total: total))
     }
 
@@ -253,6 +271,14 @@ public actor SyncEngine {
     public func bootstrap(
         onProgress: (@Sendable (Int, Int) async -> Void)? = nil
     ) async throws -> SyncBootstrapResult? {
+        try await bootstrap(quietly: false, onProgress: onProgress)
+    }
+
+    /// - Parameter quietly: Leaves a failure showing until the sync succeeds, for automatic retries.
+    private func bootstrap(
+        quietly: Bool,
+        onProgress: (@Sendable (Int, Int) async -> Void)? = nil
+    ) async throws -> SyncBootstrapResult? {
         isStopped = false
         startOutboxRetries()
         _ = try await outbox.recoverFromCrash()
@@ -265,39 +291,65 @@ public actor SyncEngine {
             )
             return token != nil && !token!.isEmpty
         }
+        // Stopped while reading: don't start anything that the stop would not wait for.
+        try Task.checkCancellation()
 
-        if !hasSyncedBefore {
-            let bootstrapToken = UUID()
-            activeBootstrapToken = bootstrapToken
-            defer {
-                if activeBootstrapToken == bootstrapToken {
-                    activeBootstrapToken = nil
-                }
-            }
-            updateStatus(.bootstrapping(completed: 0, total: 0))
-            do {
-                let result = try await deltaSync.performInitialSync { [weak self] completed, total in
-                    await self?.updateBootstrapProgress(completed: completed, total: total, token: bootstrapToken)
-                    await onProgress?(completed, total)
-                }
-                _ = try await outbox.flush()
-                if activeBootstrapToken == bootstrapToken {
-                    activeBootstrapToken = nil
-                }
-                updateStatus(sseTask != nil ? .listening : .idle)
-                scheduleBodyBackfill()
-                scheduleOlderMailFetch()
-                return result
-            } catch {
-                if activeBootstrapToken == bootstrapToken {
-                    activeBootstrapToken = nil
-                }
-                updateStatus(.failed(error.localizedDescription))
-                throw error
-            }
-        } else {
-            _ = try await syncNow()
+        if hasSyncedBefore {
+            _ = try await syncNow(quietly: quietly)
             return nil
+        }
+        // Callers share one initial sync. A cancelled one is only waited for.
+        let previous = initialSync
+        if let previous, !previous.isCancelled {
+            return try await previous.value
+        }
+        let task = Task {
+            _ = await previous?.result
+            try Task.checkCancellation()
+            return try await self.runInitialSync(quietly: quietly, onProgress: onProgress)
+        }
+        initialSync = task
+        defer {
+            if initialSync == task {
+                initialSync = nil
+            }
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private func runInitialSync(
+        quietly: Bool,
+        onProgress: (@Sendable (Int, Int) async -> Void)?
+    ) async throws -> SyncBootstrapResult {
+        let bootstrapToken = UUID()
+        activeBootstrapToken = bootstrapToken
+        defer {
+            activeBootstrapToken = nil
+        }
+        isSyncOwed = false
+        if !(quietly && isShowingFailure) {
+            updateStatus(.bootstrapping(completed: 0, total: 0))
+        }
+        do {
+            let result = try await deltaSync.performInitialSync { [weak self] completed, total in
+                await self?.updateBootstrapProgress(completed: completed, total: total, token: bootstrapToken)
+                await onProgress?(completed, total)
+            }
+            _ = try await outbox.flush()
+            activeBootstrapToken = nil
+            updateStatus(restingStatus)
+            syncDidSucceed(quietly: quietly)
+            scheduleBodyBackfill()
+            scheduleOlderMailFetch()
+            return result
+        } catch {
+            activeBootstrapToken = nil
+            syncDidFail(error)
+            throw Task.isCancelled ? CancellationError() : error
         }
     }
 
@@ -309,27 +361,42 @@ public actor SyncEngine {
     public func syncNow(
         onProgress: (@Sendable (SyncProgress?) async -> Void)? = nil
     ) async throws -> DeltaSyncResult {
+        try await syncNow(quietly: false, onProgress: onProgress)
+    }
+
+    private func syncNow(
+        quietly: Bool,
+        onProgress: (@Sendable (SyncProgress?) async -> Void)? = nil
+    ) async throws -> DeltaSyncResult {
         isStopped = false
         startOutboxRetries()
-        if let existingTask = activeSyncTask {
+        // A cancelled sync is only waited for.
+        let previous = activeSyncTask
+        if let previous, !previous.isCancelled {
             pendingSyncRequested = true
-            return try await existingTask.value
+            return try await previous.value
         }
 
         let task = Task<DeltaSyncResult, Error> {
-            try await self.runSerializedSyncLoop(onProgress: onProgress)
+            _ = await previous?.result
+            return try await self.runSerializedSyncLoop(quietly: quietly, onProgress: onProgress)
         }
         activeSyncTask = task
         defer {
-            activeSyncTask = nil
+            if activeSyncTask == task {
+                activeSyncTask = nil
+            }
         }
         return try await task.value
     }
 
     private func runSerializedSyncLoop(
+        quietly: Bool,
         onProgress: (@Sendable (SyncProgress?) async -> Void)? = nil
     ) async throws -> DeltaSyncResult {
-        updateStatus(.syncing(nil))
+        if !(quietly && isShowingFailure) {
+            updateStatus(.syncing(nil))
+        }
         var combinedResult = DeltaSyncResult()
         var hasRun = false
         defer {
@@ -342,6 +409,9 @@ public actor SyncEngine {
                 activeSyncToken = passToken
                 // Never let an outbox flush error block incremental delta sync.
                 _ = try? await outbox.flush()
+                try Task.checkCancellation()
+                // Whatever asked for a sync before this is covered by it.
+                isSyncOwed = false
                 let passResult = try await deltaSync.performDeltaSync { [weak self] progress in
                     await self?.updateSyncProgress(progress, token: passToken)
                     await onProgress?(progress)
@@ -371,10 +441,11 @@ public actor SyncEngine {
                 if passResult.scheduledSubmissionsFinalized > 0 {
                     _ = try? await outbox.flush()
                 }
-            } while pendingSyncRequested
+            } while pendingSyncRequested && !Task.isCancelled
 
             activeSyncToken = nil
-            updateStatus(sseTask != nil ? .listening : .idle)
+            updateStatus(restingStatus)
+            syncDidSucceed(quietly: quietly)
             // Even when nothing changed, an earlier backfill may have been interrupted.
             scheduleBodyBackfill()
             // Covers upgrades, and a fetch that was interrupted.
@@ -382,8 +453,9 @@ public actor SyncEngine {
             return combinedResult
         } catch {
             activeSyncToken = nil
-            updateStatus(.failed(error.localizedDescription))
-            throw error
+            syncDidFail(error)
+            // However the request reports it, a stopped sync was cancelled, not refused.
+            throw Task.isCancelled ? CancellationError() : error
         }
     }
 
@@ -395,15 +467,23 @@ public actor SyncEngine {
 
     // MARK: - Outbox Retries
 
-    /// The app's view of the network. Nothing is retried while there is none; reconnecting is followed
-    /// by a sync, which flushes.
+    /// The app's view of the network. Nothing is retried while there is none; on reconnecting, a
+    /// listening engine reconnects and syncs at once.
     public func setNetworkAvailable(_ isAvailable: Bool) async {
         guard isAvailable != isNetworkAvailable else { return }
         isNetworkAvailable = isAvailable
         if isAvailable {
             await outbox.resetRetryPacing()
+            if isListening, isNetworkAvailable {
+                // The app has been showing "offline": say where things stand now. A failure from before
+                // the network returned says nothing about it.
+                updateStatus(isShowingFailure ? restingStatus : status)
+                catchUpAndListen()
+            }
         } else {
             hasScheduledOutboxRetry = false
+            stopEventStream()
+            liveSyncWake?.finish()
         }
         outboxWake?.finish()
     }
@@ -504,39 +584,49 @@ public actor SyncEngine {
         try await outbox.acknowledgeFailures(ids: ids)
     }
 
-    // MARK: - Live SSE Listener
+    // MARK: - Keeping Synced & Listening
 
-    /// Starts listening to JMAP `EventSource` (`StateChange`) events and triggers incremental delta sync
-    /// whenever the server advertises a newer state token for this account.
-    public func startListening(
-        types: [String] = ["Mailbox", "Thread", "Email", "EmailSubmission", "Identity"],
-        pingInterval: Int = 60
-    ) async throws {
-        stopEventStream()
-        let eventSource = try await client.eventSource(
-            types: types,
-            closeAfter: .no,
-            pingInterval: pingInterval
-        )
-
-        updateStatus(.listening)
-        sseTask = Task { [weak self] in
-            let stream = eventSource.stateChanges()
-            do {
-                for try await stateChange in stream {
-                    guard !Task.isCancelled, let self else { break }
-                    await self.handleStateChange(stateChange)
-                }
-            } catch {
-                await self?.handleSSEFailure(error)
+    /// Keeps the mail synced and listens for changes until `stopListening`: syncs now, opens the JMAP
+    /// `EventSource`, syncs on every (re)connection and advertised change, and retries what fails with
+    /// backoff. Only a rejected token ends the retries. Call it again to retry a failure at once.
+    public func startListening() {
+        if isListening {
+            if syncFailures > 0 {
+                catchUpAndListen()
+            }
+            return
+        }
+        isListening = true
+        catchUpAndListen()
+        let previous = liveSyncLoop
+        liveSyncLoop = Task { [weak self] in
+            await previous?.value
+            while !Task.isCancelled {
+                guard let (woken, timer) = await self?.syncWhileDue() else { return }
+                // Ends when the timer fires, something changes, or the loop is cancelled.
+                for await _ in woken {}
+                timer?.cancel()
             }
         }
     }
 
-    /// Stops the live SSE listener and any background downloads cleanly.
+    /// Stops listening, syncing and any background downloads, and returns once all of them have finished
+    /// with the database. A running sync is cancelled; each page of it is stored whole or not at all.
     public func stopListening() async {
+        isListening = false
+        let tasks = [liveSyncLoop, sseTask]
+        let initial = initialSync
+        let sync = activeSyncTask
+        liveSyncLoop?.cancel()
+        initial?.cancel()
+        sync?.cancel()
         stopEventStream()
         await stopBackgroundFetches()
+        for task in tasks {
+            await task?.value
+        }
+        _ = await initial?.result
+        _ = await sync?.result
     }
 
     /// Cancels the work that runs on after a sync (older mail, thread completion, bodies, outbox retries)
@@ -556,11 +646,164 @@ public actor SyncEngine {
         }
     }
 
+    /// Syncs at once, and replaces the event stream so that nothing waits out an old backoff.
+    private func catchUpAndListen() {
+        syncFailures = 0
+        nextSyncAt = nil
+        isSyncOwed = true
+        stopEventStream()
+        startEventStream()
+        liveSyncWake?.finish()
+    }
+
+    /// Syncs while one is owed, then says what to wait for before looking again.
+    private func syncWhileDue() async -> (AsyncStream<Never>, Task<Void, Never>?)? {
+        var isOwed: Bool { isNetworkAvailable && isSyncOwed }
+        while !Task.isCancelled, isOwed, nextSyncAt.map({ $0 <= .now }) ?? true {
+            let failuresBefore = syncFailures
+            do {
+                _ = try await bootstrap(quietly: true)
+                // Lets a sync that was joined as it ended clear itself away.
+                await Task.yield()
+            } catch is CancellationError {
+                // Someone else's cancellation; the sync is still owed.
+                await Task.yield()
+            } catch {
+                // Not every error gets as far as a sync that records it.
+                if syncFailures == failuresBefore, !Task.isCancelled {
+                    syncDidFail(error)
+                }
+            }
+        }
+        guard !Task.isCancelled else { return nil }
+        let (woken, wake) = AsyncStream.makeStream(of: Never.self)
+        liveSyncWake = wake
+        let timer = (isOwed ? nextSyncAt : nil).map { due in
+            Task {
+                try? await Task.sleep(until: due)
+                wake.finish()
+            }
+        }
+        return (woken, timer)
+    }
+
+    private var restingStatus: SyncStatus {
+        isEventStreamConnected == true ? .listening : .idle
+    }
+
+    private var isShowingFailure: Bool {
+        if case .failed = status { return true }
+        return false
+    }
+
+    private func syncDidSucceed(quietly: Bool) {
+        // A stream that is backing off is tried again after a recovery, or a sync someone asked for.
+        // Not after the syncs its own connections ask for, which would undo its backoff.
+        let isWorthReconnecting = isEventStreamConnected == false && (!quietly || syncFailures > 0)
+        syncFailures = 0
+        nextSyncAt = nil
+        if isListening, eventStreamToken == nil || isWorthReconnecting {
+            stopEventStream()
+            startEventStream()
+        }
+        liveSyncWake?.finish()
+    }
+
+    private func syncDidFail(_ error: Error) {
+        // Stopping is not a failure.
+        guard !Task.isCancelled else {
+            isSyncOwed = true
+            if case .failed = status {} else { updateStatus(restingStatus) }
+            return
+        }
+        syncFailures += 1
+        var delay = configuration.liveRetryPolicy.delay(forAttempt: syncFailures)
+        if case JMAPError.rateLimited(let retryAfter?) = error {
+            delay = max(delay, retryAfter)
+        }
+        nextSyncAt = .now + .seconds(delay)
+        isSyncOwed = true
+        if Self.isUnauthorized(error) {
+            // A rejected token is not tried again until the next start, reconnect or successful sync.
+            isSyncOwed = false
+            stopEventStream()
+        }
+        updateStatus(.failed(error.localizedDescription))
+        liveSyncWake?.finish()
+    }
+
+    private static func isUnauthorized(_ error: Error) -> Bool {
+        switch error {
+        case JMAPError.unauthorized, SyncEngineError.jmapError(.unauthorized):
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func startEventStream() {
+        guard isListening, isNetworkAvailable else { return }
+        let token = UUID()
+        eventStreamToken = token
+        let previous = sseTask
+        let policy = configuration.liveRetryPolicy
+        sseTask = Task { [weak self, client] in
+            await previous?.value
+            var failures = 0
+            // `stateChanges` reconnects by itself; this opens a new one if it gives up.
+            while !Task.isCancelled {
+                do {
+                    let eventSource = try await client.eventSource(
+                        types: ["Mailbox", "Thread", "Email", "EmailSubmission", "Identity"],
+                        reconnectPolicy: policy
+                    )
+                    let changes = eventSource.stateChanges { [weak self] isConnected in
+                        await self?.eventStreamConnectionChanged(isConnected, token: token)
+                    }
+                    for try await stateChange in changes {
+                        guard !Task.isCancelled else { return }
+                        await self?.handleStateChange(stateChange)
+                    }
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    await self?.eventStreamFailed(error, token: token)
+                }
+                failures += 1
+                guard (try? await Task.sleep(for: .seconds(policy.delay(forAttempt: failures)))) != nil else { return }
+            }
+        }
+    }
+
     private func stopEventStream() {
         sseTask?.cancel()
-        sseTask = nil
+        eventStreamToken = nil
+        isEventStreamConnected = nil
         if status == .listening {
             updateStatus(.idle)
+        }
+    }
+
+    private func eventStreamConnectionChanged(_ isConnected: Bool, token: UUID) {
+        guard eventStreamToken == token else { return }
+        isEventStreamConnected = isConnected
+        if isConnected {
+            // Changes made before now were not announced. A sync yet to start reading covers them.
+            isSyncOwed = true
+            liveSyncWake?.finish()
+        }
+        // A sync or a failure on show stays until a sync says otherwise.
+        if status == .idle || status == .listening {
+            updateStatus(restingStatus)
+        }
+    }
+
+    private func eventStreamFailed(_ error: Error, token: UUID) {
+        guard eventStreamToken == token else { return }
+        eventStreamConnectionChanged(false, token: token)
+        // A sync settles whether the token is rejected, which ends the retries.
+        if Self.isUnauthorized(error) {
+            isSyncOwed = true
+            liveSyncWake?.finish()
         }
     }
 
@@ -583,15 +826,9 @@ public actor SyncEngine {
             return false
         }) ?? true
 
-        // A listener cancelled meanwhile must not restart the background downloads.
-        if needsSync, !Task.isCancelled {
-            _ = try? await syncNow()
-        }
-    }
-
-    private func handleSSEFailure(_ error: Error) {
-        if !(error is CancellationError) {
-            updateStatus(.failed(error.localizedDescription))
+        if needsSync {
+            isSyncOwed = true
+            liveSyncWake?.finish()
         }
     }
 

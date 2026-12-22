@@ -32,6 +32,7 @@ final class MockURLProtocol: URLProtocol, @unchecked Sendable {
             client?.urlProtocol(self, didFailWithError: URLError(.badURL))
             return
         }
+        if MockServerControl.intercept(self, host: host, path: url.path) { return }
         guard let handler = Self.handlers.withLock({ $0[host] }) else {
             client?.urlProtocol(self, didFailWithError: URLError(.cannotFindHost))
             return
@@ -64,7 +65,9 @@ final class MockURLProtocol: URLProtocol, @unchecked Sendable {
         }
     }
 
-    override func stopLoading() {}
+    override func stopLoading() {
+        MockServerControl.stopped(self)
+    }
 }
 
 /// Configurable mock JMAP server actor for deterministic unit tests.

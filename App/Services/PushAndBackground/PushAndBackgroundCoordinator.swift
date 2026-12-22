@@ -622,14 +622,16 @@ private final class NotificationCenterDelegateProxy: NSObject, UNUserNotificatio
 
 #if canImport(UIKit)
 extension AppEnvironment {
-    /// Ends work done in the background. The sync engine may have started downloads or outbox retries
-    /// that would otherwise run into the suspension.
+    /// Ends work done in the background. The sync engine may be listening, or have started downloads or
+    /// outbox retries, that would otherwise run into the suspension.
     func suspendDatabaseIfInBackground(stopping engine: SyncEngine) async {
         // Re-check applicationState each time: NEVER suspend the DB if the user foregrounded the app meanwhile!
         guard UIApplication.shared.applicationState == .background else { return }
-        await engine.stopBackgroundFetches()
+        await engine.stopListening()
         if UIApplication.shared.applicationState == .background {
             database.suspend()
+        } else if syncEngine === engine {
+            startLiveSync()
         }
     }
 }

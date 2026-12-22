@@ -97,6 +97,8 @@ public struct SyncEngineConfiguration: Sendable {
     public var outboxMaxRetryDelay: TimeInterval
     /// Maximum retries for a single mutation before marking it `.failed`.
     public var outboxMaxRetryCount: Int
+    /// Backoff for retrying a failed sync and reconnecting the live event stream.
+    public var liveRetryPolicy: JMAPEventSource.ReconnectPolicy
     /// Clock provider for deterministic testing.
     public var now: @Sendable () -> Date
 
@@ -114,6 +116,7 @@ public struct SyncEngineConfiguration: Sendable {
         outboxBaseRetryDelay: TimeInterval = 2.0,
         outboxMaxRetryDelay: TimeInterval = 300.0,
         outboxMaxRetryCount: Int = 8,
+        liveRetryPolicy: JMAPEventSource.ReconnectPolicy = .init(initialDelay: 2, maxDelay: 60),
         now: @escaping @Sendable () -> Date = Date.init
     ) {
         self.rollingWindowSeconds = max(60, rollingWindowSeconds)
@@ -129,6 +132,7 @@ public struct SyncEngineConfiguration: Sendable {
         self.outboxBaseRetryDelay = max(0.05, outboxBaseRetryDelay)
         self.outboxMaxRetryDelay = max(outboxBaseRetryDelay, outboxMaxRetryDelay)
         self.outboxMaxRetryCount = max(1, outboxMaxRetryCount)
+        self.liveRetryPolicy = liveRetryPolicy
         self.now = now
     }
 
