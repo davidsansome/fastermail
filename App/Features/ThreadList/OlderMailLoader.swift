@@ -134,6 +134,12 @@ final class OlderMailLoader {
 struct ReloadOrder {
     private(set) var latest = 0
     private var shown = 0
+    /// How many rows each reload fetches. Asking for a page raises it, so whichever reload shows has the page.
+    var pageLimit = 50
+
+    mutating func askForPage(after shownCount: Int, size: Int) {
+        pageLimit = max(pageLimit, shownCount + size)
+    }
 
     mutating func begin() -> Int {
         latest += 1

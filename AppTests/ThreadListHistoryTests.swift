@@ -28,7 +28,7 @@ struct ThreadListHistoryTests {
         let db = try Self.database()
         func page(stopping: Bool) async throws -> (ids: [String], hasOlderRemote: Bool) {
             let page = try await ThreadListDataLoader.fetchPage(
-                accountId: "acc", mailboxId: "mb", after: nil, stoppingAtHistory: stopping, from: db.reader
+                accountId: "acc", mailboxId: "mb", stoppingAtHistory: stopping, from: db.reader
             )
             return (page.rows.map(\.threadId), page.reach != .everything && stopping)
         }

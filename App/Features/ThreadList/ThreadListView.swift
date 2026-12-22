@@ -27,14 +27,11 @@ public struct ThreadListView: View {
     @State private var resolvedInfoKey: String = ""
     @State private var destinationInfoCache = DestinationInfoCache()
     @State private var rows: [ThreadRowModel] = []
-    @State private var nextLocalCursor: ThreadPageCursor?
     @State private var hasMoreLocalPages: Bool = false
-    @State private var loadedPageLimit: Int = 50
     @State private var olderMail = OlderMailLoader()
     @State private var activePullToRefreshCount: Int = 0
     @State private var suppressSyncingBannerUntilIdle: Bool = false
     @State private var showSyncingNewMailBanner: Bool = false
-    @State private var isLoadingLocalPage: Bool = false
     @State private var isRemoteSearchPending: Bool = false
     @State private var savedSearchTask: Task<Void, Never>?
     @State private var visibleThreadPreloader = VisibleThreadPreloader()
@@ -78,6 +75,11 @@ public struct ThreadListView: View {
 
     private var currentDestinationKey: String {
         Self.makeDestinationKey(accountId: environment.accountId, destination: destination)
+    }
+
+    /// False while switching lists, when the rows and metadata held are still the previous one's.
+    private var isShowingCurrentDestination: Bool {
+        destinationKey == currentDestinationKey && resolvedInfoKey == currentDestinationKey
     }
 
     /// Always returns up-to-date metadata for `destination` on the very first render frame,
@@ -312,7 +314,9 @@ public struct ThreadListView: View {
                         isMultiSelectMode: isMultiSelectMode,
                         selectedThreadIds: selectedThreadIds,
                         isLoadingOlderRemote: isLoadingOlderRemote,
-                        canLoadOlder: olderMail.state == .idle && !environment.isOffline,
+                        hasMoreLocalPages: hasMoreLocalPages,
+                        canLoadOlder: isShowingCurrentDestination && olderMail.state == .idle && !environment.isOffline
+                            && environment.syncEngine != nil,
                         destinationKey: destinationKey,
                         swipeConfig: swipeConfig,
                         callbacks: ThreadListCollectionCallbacks(
@@ -841,14 +845,12 @@ public struct ThreadListView: View {
         olderMail.open(currentDestinationKey)
         visibleThreadPreloader.cancel()
         reloads.invalidate()
+        reloads.pageLimit = Self.pageSize
         savedSearchGeneration &+= 1
         lastRemoteSavedSearchId = nil
         isMultiSelectMode = false
         selectedThreadIds.removeAll()
-        loadedPageLimit = Self.pageSize
-        nextLocalCursor = nil
         hasMoreLocalPages = false
-        isLoadingLocalPage = false
         isRemoteSearchPending = false
         await reloadCurrentDestination()
     }
@@ -919,15 +921,14 @@ public struct ThreadListView: View {
         }
 
         let isSameDestination = (destinationKey == targetKey)
-        let effectiveLimit = isSameDestination ? max(loadedPageLimit, rows.count) : Self.pageSize
-        loadedPageLimit = effectiveLimit
+        let effectiveLimit = isSameDestination ? max(reloads.pageLimit, rows.count) : Self.pageSize
+        reloads.pageLimit = effectiveLimit
 
         // Keyset pagination off the main actor (< 15ms, never blocks UI or network).
         do {
             let page = try await ThreadListDataLoader.fetchPage(
                 accountId: accountId,
                 mailboxId: mailboxId,
-                after: nil,
                 limit: effectiveLimit,
                 stoppingAtHistory: stopsAtFetchedHistory,
                 from: environment.database.reader
@@ -936,7 +937,6 @@ public struct ThreadListView: View {
             reloads.show(reload)
             rows = page.rows
             destinationKey = targetKey
-            nextLocalCursor = page.nextCursor
             hasMoreLocalPages = page.hasMore
 
             if isMultiSelectMode {
@@ -958,43 +958,24 @@ public struct ThreadListView: View {
     }
 
     private func loadNextPageOrOlderMail() {
-        guard let accountId = environment.accountId,
+        guard isShowingCurrentDestination,
+              let accountId = environment.accountId,
               let mailboxId = resolvedInfo.mailboxId,
               !resolvedInfo.isScheduled,
               resolvedInfo.savedSearch == nil
         else { return }
 
         let targetMailboxId = mailboxId
-        let gen = reloads.latest
 
-        // 1. If more local SQLite pages exist, fetch the next keyset page off the main actor.
-        if hasMoreLocalPages, let cursor = nextLocalCursor, !isLoadingLocalPage {
-            isLoadingLocalPage = true
+        // 1. More local SQLite pages: reload with more rows. Appending a page fetched on its own could lose
+        // it to a reload running at the same time.
+        if hasMoreLocalPages {
+            reloads.askForPage(after: rows.count, size: Self.pageSize)
+            let asked = reloads.latest
             Task { @MainActor in
-                defer { isLoadingLocalPage = false }
-                do {
-                    let nextPage = try await ThreadListDataLoader.fetchPage(
-                        accountId: accountId,
-                        mailboxId: targetMailboxId,
-                        after: cursor,
-                        limit: Self.pageSize,
-                        stoppingAtHistory: stopsAtFetchedHistory,
-                        from: environment.database.reader
-                    )
-                    guard !Task.isCancelled,
-                          reloads.latest == gen,
-                          resolvedInfo.mailboxId == targetMailboxId
-                    else { return }
-
-                    let existingIds = Set(rows.map(\.threadId))
-                    let appended = nextPage.rows.filter { !existingIds.contains($0.threadId) }
-                    rows.append(contentsOf: appended)
-                    loadedPageLimit = max(loadedPageLimit, rows.count)
-                    nextLocalCursor = nextPage.nextCursor
-                    hasMoreLocalPages = nextPage.hasMore
-                } catch {
-                    // Keep currently displayed pages intact
-                }
+                // A reload begun since, and already shown, has the page.
+                guard !reloads.isSuperseded(asked) else { return }
+                await reloadCurrentDestination()
             }
             return
         }
@@ -1017,7 +998,10 @@ public struct ThreadListView: View {
         olderMail.load(
             page: {
                 let result = try await engine.loadOlderMail(inMailbox: targetMailboxId, limit: Self.pageSize)
-                loadedPageLimit += result.fetchedCount
+                // Switching lists cancels the load, and the limit is then the new list's.
+                if !Task.isCancelled {
+                    reloads.pageLimit += result.fetchedCount
+                }
                 return result
             },
             addedRow: {

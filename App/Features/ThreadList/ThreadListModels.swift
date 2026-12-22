@@ -305,7 +305,6 @@ enum ThreadDateFormatter {
         return f
     }()
 
-    @MainActor
     static func format(timestamp: Double, referenceDate: Date = Date()) -> String {
         let date = Date(timeIntervalSince1970: timestamp)
         let calendar = Calendar.current
@@ -506,26 +505,23 @@ enum ThreadListDataLoader {
         }
     }
 
-    /// Fetches a keyset-paginated page of thread summaries off the main actor (< 15ms).
+    /// Fetches the first `limit` thread summaries and builds their rows, all off the main actor.
     ///
     /// With `stoppingAtHistory`, the page ends where the mailbox's mail stops being complete, so that an
     /// older stored email doesn't follow on as if nothing were missing between. `reach` is that point,
     /// whether or not the page stops there.
-    @MainActor
     static func fetchPage(
         accountId: String,
         mailboxId: String,
-        after cursor: ThreadPageCursor?,
         limit: Int = 50,
         stoppingAtHistory: Bool = false,
         from reader: any DatabaseReader
-    ) async throws -> (rows: [ThreadRowModel], nextCursor: ThreadPageCursor?, hasMore: Bool, reach: MailboxHistory.Reach?) {
+    ) async throws -> (rows: [ThreadRowModel], hasMore: Bool, reach: MailboxHistory.Reach?) {
         let (page, userMailboxMap, reach) = try await reader.read { db -> (ThreadPage, [String: MailboxRecord], MailboxHistory.Reach?) in
             let reach = try MailboxHistory.reach(accountId: accountId, mailboxId: mailboxId, in: db)
             let page = try projector.fetchThreadPage(
                 accountId: accountId,
                 mailboxId: mailboxId,
-                after: cursor,
                 notOlderThan: stoppingAtHistory ? floor(of: reach) : nil,
                 limit: limit,
                 in: db
@@ -548,7 +544,7 @@ enum ThreadListDataLoader {
                 referenceDate: now
             )
         }
-        return (rows, page.nextCursor, page.hasMore, reach)
+        return (rows, page.hasMore, reach)
     }
 
     private static func floor(of reach: MailboxHistory.Reach?) -> Double? {
@@ -771,7 +767,6 @@ enum ThreadListDataLoader {
         }
     }
 
-    @MainActor
     private static func makeRowModel(
         from summary: ThreadMailboxSummaryRecord,
         currentMailboxId: String?,

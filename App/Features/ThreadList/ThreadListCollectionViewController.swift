@@ -39,6 +39,7 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
     private var hasNotifiedBottomForCurrentCount: Int = -1
     private var wasLoadingOlderRemote: Bool = false
     private var wasAbleToLoadOlder: Bool = false
+    private var hadMoreLocalPages: Bool = false
     private var lastDestinationKey: String = ""
     private var pendingScrollToTop: Bool = false
     private var isVisibleThreadsReportScheduled = false
@@ -191,6 +192,7 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
         isMultiSelectMode: Bool,
         selectedThreadIds: Set<String>,
         isLoadingOlderRemote: Bool,
+        hasMoreLocalPages: Bool,
         canLoadOlder: Bool,
         destinationKey: String,
         swipeConfig: ThreadListSwipeConfig,
@@ -231,7 +233,10 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
         // After a failure, or an end taken back, the bottom may ask again.
         let loadingAllowedAgain = canLoadOlder && !wasAbleToLoadOlder
         wasAbleToLoadOlder = canLoadOlder
-        if totalChanged || loadingFinished || destinationChanged || loadingAllowedAgain {
+        // A next page can turn out empty, leaving the count as it was and only the server to ask.
+        let localPagesChanged = hasMoreLocalPages != hadMoreLocalPages
+        hadMoreLocalPages = hasMoreLocalPages
+        if totalChanged || loadingFinished || destinationChanged || loadingAllowedAgain || localPagesChanged {
             hasNotifiedBottomForCurrentCount = -1
         }
         wasLoadingOlderRemote = isLoadingOlderRemote
@@ -300,12 +305,8 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
             && UIView.areAnimationsEnabled
             && previousHadPinned == nextHadPinned
         dataSource.apply(newSnapshot, animatingDifferences: animate) { [weak self] in
-            // A list shorter than the screen, or already at its end, gets no further `willDisplay`.
             Task { @MainActor in
-                guard let self, canLoadOlder else { return }
-                for indexPath in self.collectionView.indexPathsForVisibleItems {
-                    self.notifyIfNearBottom(indexPath)
-                }
+                self?.notifyIfBottomVisible()
             }
         }
         // Also covers rows that stay on screen but gained a message, which don't get `willDisplay`.
@@ -351,6 +352,10 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         pendingScrollToTop = false
+        // A load asked for may have failed, leaving nothing to re-arm the bottom. Only the user's own
+        // scrolling asks again, so a lasting failure can't loop.
+        hasNotifiedBottomForCurrentCount = -1
+        notifyIfBottomVisible()
     }
 
     @objc private func handlePullToRefresh() {
@@ -380,6 +385,14 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
     ) {
         scheduleVisibleThreadsReport()
         notifyIfNearBottom(indexPath)
+    }
+
+    /// A list shorter than the screen, or already at its end, gets no further `willDisplay`.
+    private func notifyIfBottomVisible() {
+        guard wasAbleToLoadOlder || hadMoreLocalPages else { return }
+        for indexPath in collectionView.indexPathsForVisibleItems {
+            notifyIfNearBottom(indexPath)
+        }
     }
 
     private func notifyIfNearBottom(_ indexPath: IndexPath) {
@@ -534,6 +547,7 @@ struct ThreadListCollectionViewRepresentable: UIViewControllerRepresentable {
     let isMultiSelectMode: Bool
     let selectedThreadIds: Set<String>
     let isLoadingOlderRemote: Bool
+    let hasMoreLocalPages: Bool
     let canLoadOlder: Bool
     let destinationKey: String
     let swipeConfig: ThreadListSwipeConfig
@@ -551,6 +565,7 @@ struct ThreadListCollectionViewRepresentable: UIViewControllerRepresentable {
             isMultiSelectMode: isMultiSelectMode,
             selectedThreadIds: selectedThreadIds,
             isLoadingOlderRemote: isLoadingOlderRemote,
+            hasMoreLocalPages: hasMoreLocalPages,
             canLoadOlder: canLoadOlder,
             destinationKey: destinationKey,
             swipeConfig: swipeConfig,
