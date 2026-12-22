@@ -481,9 +481,12 @@ struct ComposeAndSearchAndNSETests {
         #expect(counts.resumes >= 1)
         #expect(counts.suspends >= 1)
 
-        // Verify single batched JMAP request with limit=5, #ids back-reference, and maxBodyValueBytes=2048!
+        // Verify batched metadata request with limit=5, #ids back-reference, and maxBodyValueBytes=2048,
+        // followed by the full body of the newest email even though its size is unknown.
         let reqs = await backend.recordedRequests
-        #expect(reqs.count == 1)
+        try #require(reqs.count == 2)
+        #expect(reqs[1].methodCalls.map(\.name) == ["Email/get"])
+        #expect(reqs[1].methodCalls[0].arguments["ids"]?.arrayValue?.compactMap(\.stringValue) == ["em-push-1"])
         #expect(reqs[0].methodCalls.count == 2)
         #expect(reqs[0].methodCalls[0].name == "Email/query")
         #expect(reqs[0].methodCalls[0].arguments["limit"]?.intValue == 5)
@@ -500,6 +503,7 @@ struct ComposeAndSearchAndNSETests {
         }
         #expect(afterSyncState?.stateToken == "e1")
         #expect(pushedEmail?.needsFtsIndex == true)
+        #expect(pushedEmail?.bodyFetched == true)
         #expect(account?.lastSuccessfulNSEWriteAt == now.timeIntervalSince1970)
     }
 
@@ -835,6 +839,75 @@ struct ComposeAndSearchAndNSETests {
             _ = try await expiringHelper.syncNewInboxMessages(using: nseDB)
         }
         #expect(nseDB.isTerminallyExpired)
+    }
+
+    @Test("NSESyncHelper caches the newest email's body despite a large attachment and when the main app stored the metadata first")
+    func nseCachesNewestBodyWithAttachmentAfterSyncRace() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+        await backend.putEmail(Email(
+            id: "em-base",
+            threadId: "th-base",
+            mailboxIds: ["mb-inbox": true],
+            keywords: ["$seen": true],
+            receivedAt: now.addingTimeInterval(-3600),
+            subject: "Base"
+        ))
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("nse-body-\(UUID().uuidString)")
+        let dbURL = tempDir.appendingPathComponent("fastermail.sqlite")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let mainDB = try AppGroupDatabase.openMainApp(at: dbURL, observesDarwinChanges: false)
+        let client = await backend.makeClient()
+        defer {
+            mainDB.resume()
+            try? mainDB.close()
+            Task { await backend.teardown() }
+        }
+        let config = SyncEngineConfiguration(now: { now })
+        _ = try await SyncEngine(accountId: "acc-test", client: client, database: mainDB, configuration: config).bootstrap()
+
+        // Nearly all of the 5 MB is the attachment; the body itself is tiny.
+        await backend.putEmail(Email(
+            id: "em-photo",
+            threadId: "th-photo",
+            mailboxIds: ["mb-inbox": true],
+            keywords: [:],
+            size: 5_000_000,
+            receivedAt: now.addingTimeInterval(-5),
+            subject: "Photo",
+            hasAttachment: true,
+            bodyValues: ["t1": EmailBodyValue(value: "See attached", isTruncated: false)],
+            textBody: [EmailBodyPart(partId: "t1", type: "text/plain")],
+            attachments: [EmailBodyPart(partId: "a1", blobId: "b-photo", size: 4_900_000, name: "photo.jpg", type: "image/jpeg")]
+        ))
+        // The silent push made the main app store the metadata before the extension ran.
+        let metadataOnly = Email(
+            id: "em-photo",
+            threadId: "th-photo",
+            mailboxIds: ["mb-inbox": true],
+            keywords: [:],
+            size: 5_000_000,
+            receivedAt: now.addingTimeInterval(-5),
+            subject: "Photo",
+            hasAttachment: true
+        )
+        try await mainDB.writer.write { db in
+            _ = try SyncRecordMapper.emailRecord(from: metadataOnly, accountId: "acc-test")
+                .upsert(in: db, preserveFetchedBody: true, syncMailboxIndex: true)
+        }
+
+        let helper = NSESyncHelper(accountId: "acc-test", client: client, configuration: config)
+        let result = try await helper.syncNewInboxMessages(databaseURL: dbURL)
+        #expect(result.fetchedEmails.map(\.id) == ["em-photo"])
+        #expect(result.wroteToDatabase)
+
+        let stored = try await mainDB.reader.read { db in
+            try EmailRecord.fetchOne(accountId: "acc-test", id: "em-photo", in: db)
+        }
+        #expect(stored?.bodyFetched == true)
+        #expect(stored?.textBody == "See attached")
     }
 
     @Test("Sending a lazily-synced draft destroys remote server draft, local email, local_drafts, and Drafts thread summary even if caller snapshot has nil serverEmailId or already retired draft")

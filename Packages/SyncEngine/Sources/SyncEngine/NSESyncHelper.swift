@@ -31,9 +31,11 @@ public struct NSESyncResult: Sendable, Equatable {
 /// - Executes a memory-bounded two-phase JMAP fetch:
 ///   1) `Email/query { inMailbox: inboxId, after: maxLocalReceivedAt, limit: 5 }` back-referenced
 ///      into `Email/get` (`SyncEmailProperties.nse`, capped at `min(configuration.nseMaxBodyValueBytes, 256 KB)`).
-///   2) Optional second `Email/get` (`SyncEmailProperties.fullBody`, capped at `256 KB`) ONLY for
-///      emails with `0 < size <= 256 KB` within a strict `512 KB` combined per-wake byte budget,
-///      marking `bodyFetched = true` only when untruncated and complete (never persisting truncated bodies).
+///   2) Optional second `Email/get` (`SyncEmailProperties.fullBody`, each body value capped at `256 KB`)
+///      for the newest email whatever its size, since attachments count towards `size` but are not
+///      downloaded, plus emails with `0 < size <= 256 KB` within a `512 KB` combined per-wake budget.
+///      Marks `bodyFetched = true` only when untruncated and complete (never persisting truncated bodies).
+///      Bodies are also stored on rows that the main app's sync wrote first without one.
 /// - Writes fetched rows with `needsFtsIndex = true` **WITHOUT advancing `sync_states`**.
 /// - Records `accounts.lastSuccessfulNSEWriteAt` and posts `DarwinNotifier.postDatabaseDidChange()`.
 public final class NSESyncHelper: Sendable {
@@ -181,19 +183,11 @@ public final class NSESyncHelper: Sendable {
         }
     }
 
-    /// Evaluates whether an email fetched during an NSE wake is small and untruncated enough
-    /// to persist with `bodyFetched = true` (so tapping the notification opens immediately without
-    /// a follow-up `Email/get`). Returns `false` for emails with unknown size or exceeding
-    /// `maxSizeBytes`, emails with `hasAttachment == true` lacking `attachments`, emails with
-    /// any truncated HTML/text body value (`isTruncated == true`), or missing body values.
-    public static func shouldMarkBodyFetched(
-        for email: Email,
-        maxSizeBytes: Int = NSESyncHelper.maxSmallBodyBytes
-    ) -> Bool {
-        guard let size = email.size, size > 0, size <= Int64(maxSizeBytes) else {
-            return false
-        }
-
+    /// Evaluates whether an email fetched during an NSE wake is complete enough to persist with
+    /// `bodyFetched = true` (so tapping the notification opens immediately without a follow-up
+    /// `Email/get`). Returns `false` for emails with `hasAttachment == true` lacking `attachments`,
+    /// emails with any truncated HTML/text body value (`isTruncated == true`), or missing body values.
+    public static func shouldMarkBodyFetched(for email: Email) -> Bool {
         if email.hasAttachment == true && email.attachments == nil {
             return false
         }
@@ -223,14 +217,22 @@ public final class NSESyncHelper: Sendable {
         min(configuration.nseMaxBodyValueBytes, Self.maxSmallBodyBytes)
     }
 
-    private static func selectSmallBodyCandidateIds(
+    /// Emails to download in full: the newest one, which is the one the notification shows, then
+    /// small ones that fit the remaining budget.
+    private static func selectBodyCandidateIds(
         from emails: [Email],
         maxEmailBytes: Int = NSESyncHelper.maxSmallBodyBytes,
         maxCombinedBudgetBytes: Int64 = NSESyncHelper.maxTotalSmallBodyBudgetBytes
     ) -> [String] {
+        let newest = emails.max { ($0.receivedAt ?? .distantPast) < ($1.receivedAt ?? .distantPast) }
         var selected: [String] = []
-        var usedBudget: Int64 = 0
+        // Body values are capped, so a large email costs far less than its `size`.
+        var usedBudget = min(newest?.size ?? 0, Int64(maxEmailBytes))
         for email in emails {
+            if email.id == newest?.id {
+                selected.append(email.id)
+                continue
+            }
             guard let size = email.size,
                   size > 0,
                   size <= Int64(maxEmailBytes)
@@ -328,10 +330,10 @@ public final class NSESyncHelper: Sendable {
 
         try checkNotExpiredOrCancelled(database: database)
 
-        // 2b. Optional second Email/get (`fullBody`, capped at 256 KB) ONLY for emails whose known
-        //     `size <= 256 KB` within a strict 512 KB combined per-wake budget so NSE stays well
-        //     inside iOS's 24 MB memory limit. Falls back cleanly to phase-1 metadata on failure.
-        let smallCandidateIds = Self.selectSmallBodyCandidateIds(from: getResp.list)
+        // 2b. Optional second Email/get (`fullBody`, body values capped at 256 KB) for the newest email
+        //     and any small ones within a 512 KB combined per-wake budget, so NSE stays well inside
+        //     iOS's 24 MB memory limit. Falls back cleanly to phase-1 metadata on failure.
+        let smallCandidateIds = Self.selectBodyCandidateIds(from: getResp.list)
         var fullSmallEmailsById: [String: Email] = [:]
         if !smallCandidateIds.isEmpty {
             var bodyBuilder = JMAPRequestBuilder(using: [JMAPCapability.core, JMAPCapability.mail])
@@ -362,7 +364,7 @@ public final class NSESyncHelper: Sendable {
 
         let mappedRecords: [EmailRecord] = getResp.list.map { metadataEmail in
             if let fullEmail = fullSmallEmailsById[metadataEmail.id],
-               Self.shouldMarkBodyFetched(for: fullEmail, maxSizeBytes: Self.maxSmallBodyBytes)
+               Self.shouldMarkBodyFetched(for: fullEmail)
             {
                 var record = SyncRecordMapper.emailRecord(
                     from: fullEmail,
@@ -397,7 +399,7 @@ public final class NSESyncHelper: Sendable {
         //    Determine newness for alert display via `lastNotifiedReceivedAt` (not merely "absent from DB")
         //    so a concurrent silent push or live SSE write never suppresses a real new-mail notification!
         let now = configuration.now().timeIntervalSince1970
-        let (notifiableEmails, wroteNewRows): ([EmailRecord], Bool) = try withGuardedExtensionAccess(
+        let (notifiableEmails, didWrite): ([EmailRecord], Bool) = try withGuardedExtensionAccess(
             database: database,
             postDarwinNotificationOnSuccess: false
         ) { writer in
@@ -413,13 +415,21 @@ public final class NSESyncHelper: Sendable {
                 var written: [EmailRecord] = []
                 var notifiable: [EmailRecord] = []
                 var affectedThreads = Set<String>()
+                var storedMissingBody = false
 
                 for record in mappedRecords {
-                    let alreadyCached = try Int.fetchOne(
+                    let cachedBodyFetched = try Bool.fetchOne(
                         db,
-                        sql: "SELECT 1 FROM emails WHERE accountId = ? AND id = ?",
+                        sql: "SELECT bodyFetched FROM emails WHERE accountId = ? AND id = ?",
                         arguments: [accountId, record.id]
-                    ) != nil
+                    )
+                    let alreadyCached = cachedBodyFetched != nil
+
+                    if cachedBodyFetched == false, record.bodyFetched {
+                        // The main app's sync, woken by the simultaneous silent push, saved the metadata first.
+                        try BodyCacheQueries.storeBody(of: record, in: db)
+                        storedMissingBody = true
+                    }
 
                     if !alreadyCached {
                         try record.upsert(in: db, preserveFetchedBody: true, syncMailboxIndex: true)
@@ -486,18 +496,18 @@ public final class NSESyncHelper: Sendable {
                     )
                 }
 
-                return (notifiable, !written.isEmpty)
+                return (notifiable, !written.isEmpty || storedMissingBody)
             }
         }
 
-        if wroteNewRows {
+        if didWrite {
             darwinNotifier.postDatabaseDidChange()
         }
 
         return NSESyncResult(
             fetchedEmails: notifiableEmails,
-            wroteToDatabase: wroteNewRows,
-            postedDarwinNotification: wroteNewRows
+            wroteToDatabase: didWrite,
+            postedDarwinNotification: didWrite
         )
     }
 }
