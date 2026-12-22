@@ -366,6 +366,18 @@ public final class PushAndBackgroundCoordinator {
         return status
     }
 
+    /// Refreshes health when a registration exists. Skipped otherwise, because a refresh without a
+    /// channel reports `.unregistered` and would erase the error from a failed registration.
+    public func refreshPushHealthIfRegistered() async {
+        guard !isRegistering else { return }
+        switch healthStatus.state {
+        case .active, .degraded, .revoked:
+            await refreshPushHealth()
+        case .unregistered, .registering, .pendingVerification, .failed:
+            break
+        }
+    }
+
     /// Cleans up JMAP subscriptions and deletes the Worker channel when signing out or disabling push.
     public func unregisterPushOnSignOut() async {
         pendingForceRegistration = false

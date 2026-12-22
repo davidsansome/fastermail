@@ -442,6 +442,7 @@ struct PushAndNSETests {
 
                     if name == "PushSubscription/set" {
                         var created: [String: Any] = [:]
+                        var notCreated: [String: Any] = [:]
                         var updated: [String: Any] = [:]
                         var destroyed: [String] = []
 
@@ -450,6 +451,14 @@ struct PushAndNSETests {
                                 let subId = "ps-\(cid)-\(UUID().uuidString.prefix(6))"
                                 let subURL = spec["url"] as! String
                                 let deviceClientId = spec["deviceClientId"] as! String
+                                // Fastmail allows only one live subscription per deviceClientId.
+                                let isDuplicate = server.withLock { st in
+                                    st.subscriptions.values.contains { $0.deviceClientId == deviceClientId }
+                                }
+                                if isDuplicate {
+                                    notCreated[cid] = ["type": "alreadyExists"]
+                                    continue
+                                }
                                 let types = spec["types"] as? [String]
                                 let expiresISO = (spec["expires"] as? String) ?? defaultExpiresISO
                                 let code = "verify-\(cid)-\(UUID().uuidString.prefix(8))"
@@ -525,6 +534,7 @@ struct PushAndNSETests {
 
                         let setResult: [String: Any] = [
                             "created": created.isEmpty ? (NSNull() as Any) : created,
+                            "notCreated": notCreated.isEmpty ? (NSNull() as Any) : notCreated,
                             "updated": updated.isEmpty ? (NSNull() as Any) : updated,
                             "destroyed": destroyed.isEmpty ? (NSNull() as Any) : destroyed,
                         ]

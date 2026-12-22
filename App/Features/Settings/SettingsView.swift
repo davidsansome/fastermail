@@ -107,6 +107,7 @@ public struct SettingsView: View {
             .task {
                 lastAppliedPushState = settings.notificationsEnabled
                 await refreshStorageStats()
+                await environment.pushCoordinator.refreshPushHealthIfRegistered()
             }
             .onDisappear {
                 let pendingTrim = hasPendingCacheTrim
@@ -287,9 +288,35 @@ public struct SettingsView: View {
             }
             .listRowBackground(ThemePalette.backgroundElevated)
             .accessibilityIdentifier("settings.notificationsToggle")
+
+            if settings.notificationsEnabled {
+                pushStatusRow
+            }
         } header: {
             sectionHeader("Notifications")
         }
+    }
+
+    private var pushStatusRow: some View {
+        let health = environment.pushCoordinator.healthStatus
+
+        return VStack(alignment: .leading, spacing: 4) {
+            LabeledContent("Status") {
+                Text(health.statusLabel)
+                    .foregroundStyle(health.isHealthy ? ThemePalette.textSecondary : Color.orange)
+            }
+            .font(.subheadline)
+            .foregroundStyle(ThemePalette.textPrimary)
+
+            if let detail = health.problemDetail {
+                Text(detail)
+                    .font(.footnote)
+                    .foregroundStyle(ThemePalette.textSecondary)
+                    .textSelection(.enabled)
+            }
+        }
+        .listRowBackground(ThemePalette.backgroundElevated)
+        .accessibilityIdentifier("settings.pushStatus")
     }
 
     // MARK: - 3. Mailbox Mode

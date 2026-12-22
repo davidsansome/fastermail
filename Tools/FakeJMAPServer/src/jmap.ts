@@ -2844,6 +2844,11 @@ function dispatchMethod(
         };
         continue;
       }
+      // Fastmail allows only one live subscription per deviceClientId.
+      if ([...store.pushSubscriptions.values()].some((s) => s.deviceClientId === deviceClientId)) {
+        notCreated[cid] = { type: "alreadyExists" };
+        continue;
+      }
 
       let keys: PushSubscription["keys"] = null;
       if (spec.keys !== null && spec.keys !== undefined) {

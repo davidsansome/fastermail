@@ -336,16 +336,20 @@ public actor PushSubscriptionManager {
         do {
             // Step 3: Create both JMAP PushSubscriptions (alert = EmailDelivery, sync = Email + Mailbox).
             let requestedExpires = configuration.now().addingTimeInterval(configuration.subscriptionLifetimeSeconds)
+            // Fastmail rejects a second live subscription with the same `deviceClientId`
+            // (`alreadyExists`). The kind keeps alert and sync apart; the per-attempt suffix lets a
+            // re-registration create its replacements before the old subscriptions are destroyed.
+            let attemptId = UUID().uuidString.prefix(8).lowercased()
             let createPayloads: [String: PushSubscriptionCreate] = [
                 "alert": PushSubscriptionCreate(
-                    deviceClientId: clientId,
+                    deviceClientId: "\(clientId)-alert-\(attemptId)",
                     url: alertUrl,
                     keys: keyPair.pushKeys,
                     expires: requestedExpires,
                     types: ["EmailDelivery"]
                 ),
                 "sync": PushSubscriptionCreate(
-                    deviceClientId: clientId,
+                    deviceClientId: "\(clientId)-sync-\(attemptId)",
                     url: syncUrl,
                     keys: keyPair.pushKeys,
                     expires: requestedExpires,

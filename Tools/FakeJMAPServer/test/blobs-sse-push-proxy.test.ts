@@ -215,6 +215,11 @@ describe("Blobs (Range), SSE StateChange, RFC 8291 PushSubscription, and /img + 
                     url: webhookUrl,
                     keys: { p256dh: "not-a-valid-p256-key", auth: "short" },
                   },
+                  duplicate: {
+                    deviceClientId: "ios-device-1",
+                    url: webhookUrl,
+                    keys: { p256dh: uaPublicB64, auth: authB64 },
+                  },
                 },
               },
               "badk",
@@ -230,6 +235,10 @@ describe("Blobs (Range), SSE StateChange, RFC 8291 PushSubscription, and /img + 
       assert.equal("keys" in returnedSub, false);
       assert.equal(getSubJson.methodResponses[1][0], "error");
       assert.equal(getSubJson.methodResponses[1][1].type, "forbidden");
+      assert.equal(
+        (getSubJson.methodResponses[2][1].notCreated as Record<string, { type: string }>).duplicate.type,
+        "alreadyExists",
+      );
       assert.equal(
         (getSubJson.methodResponses[2][1].notCreated as Record<string, { type: string }>).badKey.type,
         "invalidProperties",

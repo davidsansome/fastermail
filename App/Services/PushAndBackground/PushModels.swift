@@ -139,6 +139,29 @@ public struct PushHealthStatus: Codable, Equatable, Sendable {
         return true
     }
 
+    /// Short state name for Settings; `problemDetail` carries the explanation.
+    public var statusLabel: String {
+        switch state {
+        case .degraded:
+            return "Problem Detected"
+        case .failed:
+            return "Registration Failed"
+        default:
+            return summaryText
+        }
+    }
+
+    /// The registration error, or the reason Apple gave for rejecting the last delivery.
+    public var problemDetail: String? {
+        if let lastError, !lastError.isEmpty {
+            return lastError
+        }
+        if let lastApnsStatus, lastApnsStatus != 200 {
+            return "Apple rejected the last push (HTTP \(lastApnsStatus)\(lastApnsReason.map { ": \($0)" } ?? ""))."
+        }
+        return nil
+    }
+
     public var summaryText: String {
         switch state {
         case .unregistered:
