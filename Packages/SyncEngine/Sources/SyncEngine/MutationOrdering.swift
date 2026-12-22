@@ -58,9 +58,7 @@ struct MutationFootprint: Sendable {
             followsAllEmailChanges = true
         case .draftSync:
             guard let payload = decode(DraftSyncPayload.self) else { return }
-            creates = payload.creationId
-            changes = [.draft(payload.localDraftId), .email(payload.creationId)]
-            changes += payload.previousServerEmailId.map { [.email($0)] } ?? []
+            changes = [.draft(payload.localDraftId)]
         case .submitEmail:
             guard let payload = decode(SubmitEmailPayload.self) else { return }
             creates = payload.emailCreationId
@@ -226,7 +224,9 @@ struct OutboxOrder {
                 type: MutationType(rawValue: row["mutationType"]),
                 state: state,
                 nextAttemptAt: row["nextAttemptAt"],
-                isHeld: state == .queued && row["nextAttemptAt"] != nil && row["lastError"] == nil,
+                // A draft's idle delay is not: it can be paced like any retry.
+                isHeld: state == .queued && row["nextAttemptAt"] != nil && row["lastError"] == nil
+                    && row["mutationType"] != MutationType.draftSync.rawValue,
                 isBlocked: awaitsDependency || earlier.blocks(footprint)
             )
             earlier.add(footprint)

@@ -6,6 +6,18 @@ import Storage
 /// Pure conversion helpers between `JMAPClient` network models and `Storage` SQLite records.
 public enum SyncRecordMapper: Sendable {
     /// Converts a discovered `JMAPSession` into an `AccountRecord` for the given `accountId`.
+    /// The limits kept with the account, for a launch that hasn't fetched the session yet.
+    public static func limitsJson(from session: JMAPSession, accountId: String) -> String {
+        StorageJSON.encode([
+            "maxSizeUpload": session.maxSizeUpload,
+            "maxSizeRequest": session.maxSizeRequest,
+            "maxCallsInRequest": Int64(session.maxCallsInRequest),
+            "maxObjectsInGet": Int64(session.maxObjectsInGet),
+            "maxObjectsInSet": Int64(session.maxObjectsInSet),
+            "maxDelayedSend": Int64(session.maxDelayedSend(for: accountId)),
+        ])
+    }
+
     public static func accountRecord(
         from session: JMAPSession,
         accountId: String,
@@ -22,15 +34,6 @@ public enum SyncRecordMapper: Sendable {
             JMAPCapability.mail: session.supportsCapability(JMAPCapability.mail, accountId: accountId),
             JMAPCapability.submission: session.supportsCapability(JMAPCapability.submission, accountId: accountId),
             JMAPCapability.contacts: session.supportsContacts(accountId: accountId),
-        ]
-
-        let limitsDict: [String: Int64] = [
-            "maxSizeUpload": session.maxSizeUpload,
-            "maxSizeRequest": session.maxSizeRequest,
-            "maxCallsInRequest": Int64(session.maxCallsInRequest),
-            "maxObjectsInGet": Int64(session.maxObjectsInGet),
-            "maxObjectsInSet": Int64(session.maxObjectsInSet),
-            "maxDelayedSend": Int64(session.maxDelayedSend(for: accountId)),
         ]
 
         // Detect folders vs labels mode from maxMailboxesPerEmail (1 == folders, nil or >1 == labels).
@@ -53,7 +56,7 @@ public enum SyncRecordMapper: Sendable {
             uploadUrl: session.uploadUrl,
             eventSourceUrl: session.eventSourceUrl,
             capabilitiesJson: StorageJSON.encode(capabilitiesDict),
-            limitsJson: StorageJSON.encode(limitsDict),
+            limitsJson: limitsJson(from: session, accountId: accountId),
             mailboxMode: detectedMode.rawValue,
             lastFullSyncAt: existing?.lastFullSyncAt,
             lastSuccessfulNSEWriteAt: existing?.lastSuccessfulNSEWriteAt,

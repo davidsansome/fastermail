@@ -118,35 +118,49 @@ public struct MailboxDestroyPayload: Codable, Sendable, Equatable {
 
 /// Draft sync payload bundling create-new + destroy-old in a single `Email/set`.
 public struct DraftSyncPayload: Codable, Sendable, Equatable {
-    public let localDraftId: String
-    public let creationId: String
-    public let previousServerEmailId: String?
-    public let emailCreate: EmailCreate
-    public let messageIdHeader: String
+    public var localDraftId: String
+    /// Counts the saves since the row was made, so that an upload knows whether it sent the latest.
+    public var revision: Int?
+    public var threading: ComposeThreadingContext?
+    // The attempt under way, or in doubt.
+    public var sentRevision: Int?
+    public var creationId: String?
+    public var messageIdHeader: String?
 
     public init(
         localDraftId: String,
-        creationId: String,
-        previousServerEmailId: String? = nil,
-        emailCreate: EmailCreate,
-        messageIdHeader: String
+        threading: ComposeThreadingContext? = nil,
+        creationId: String? = nil,
+        messageIdHeader: String? = nil
     ) {
         self.localDraftId = localDraftId
+        self.threading = threading
         self.creationId = creationId
-        self.previousServerEmailId = previousServerEmailId
-        self.emailCreate = emailCreate
         self.messageIdHeader = messageIdHeader
     }
+
+    /// Whether the draft was saved after the attempt read it.
+    var isOutdated: Bool { (revision ?? 0) != (sentRevision ?? 0) }
 }
 
 /// Send mode metadata for `SubmitEmailPayload`.
 public enum SubmitSendMode: Codable, Sendable, Equatable {
     /// Send immediately without `FUTURERELEASE`.
     case immediate
-    /// Undo send held until `undoDeadline` (when flushed online, computes remaining `HOLDFOR` seconds; sends immediately if elapsed).
+    /// Undo send. `undoDeadline` is when the Undo offer ends; see `releaseAt` for when the mail goes.
     case undoSend(undoDeadline: Date, holdForBufferSeconds: Int)
     /// Scheduled send at `sendAt` UTC timestamp (`HOLDUNTIL`, clamped to `maxDelayedSend`).
     case scheduled(sendAt: Date)
+
+    /// When a held send is released. For an undo send that is later than the Undo offer ends, leaving time
+    /// to cancel a late tap.
+    var releaseAt: Date? {
+        switch self {
+        case .immediate: nil
+        case .undoSend(let undoDeadline, let buffer): undoDeadline.addingTimeInterval(TimeInterval(buffer))
+        case .scheduled(let sendAt): sendAt
+        }
+    }
 }
 
 /// Outbox payload for creating (if needed) and submitting an email via `EmailSubmission/set`.
@@ -160,7 +174,7 @@ public struct SubmitEmailPayload: Codable, Sendable, Equatable {
     public let identityEmail: String
     public let rcptTo: [String]
     public let messageIdHeader: String
-    public let sendMode: SubmitSendMode
+    public var sendMode: SubmitSendMode
     public let draftsMailboxId: String
     public let sentMailboxId: String
     public let scheduledMailboxId: String?
@@ -168,6 +182,10 @@ public struct SubmitEmailPayload: Codable, Sendable, Equatable {
     public var serverSubmissionId: String?
     /// Persisted cancel intent for `inFlight`/`needsReconcile` submissions so reconciliation cancels instead of resending.
     public var cancelRequested: Bool?
+    /// Set in the write made just before the request. Until then, an undo can simply delete the row.
+    var requestStarted: Bool?
+    /// The draft as it was sent, to give back if the send is undone.
+    var draft: LocalDraftRecord?
 
     public var isCancelRequested: Bool {
         cancelRequested == true
@@ -211,12 +229,13 @@ public struct SubmitEmailPayload: Codable, Sendable, Equatable {
 extension SubmitEmailPayload {
     /// The same send, submitting an email the server already has instead of creating one.
     func reusingServerEmail(_ serverEmailId: String) -> SubmitEmailPayload {
-        SubmitEmailPayload(
+        var payload = SubmitEmailPayload(
             localDraftId: localDraftId,
             emailCreationId: emailCreationId,
             existingServerEmailId: serverEmailId,
             previousDraftServerEmailId: nil,
-            emailCreate: nil,
+            // Not used to create it again, but to rebuild the draft if need be.
+            emailCreate: emailCreate,
             identityId: identityId,
             identityEmail: identityEmail,
             rcptTo: rcptTo,
@@ -228,6 +247,9 @@ extension SubmitEmailPayload {
             serverSubmissionId: serverSubmissionId,
             cancelRequested: cancelRequested
         )
+        payload.requestStarted = requestStarted
+        payload.draft = draft
+        return payload
     }
 }
 

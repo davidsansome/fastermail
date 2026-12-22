@@ -98,6 +98,8 @@ actor MockJMAPBackend {
     var recordedRequests: [JMAPRequest] = []
     var customMethodHandler: (@Sendable (MethodInvocation, MockJMAPBackend) async throws -> InvocationResponse?)?
     var commitThenDropNextRequest: Bool = false
+    /// Runs once a request has been applied, before it is answered.
+    var responseGate: (@Sendable (JMAPRequest) async throws -> Void)?
     var dropNextRequestBeforeCommit: Bool = false
     var cannotCalculateChangesFor: Set<String> = []
     var cannotUnsendIds: Set<String> = []
@@ -154,6 +156,7 @@ actor MockJMAPBackend {
     func setMaxQueryLimit(_ value: Int) { maxQueryLimit = value }
     func setMaxObjectsInGet(_ value: Int) { maxObjectsInGet = value }
     func setCommitThenDropNext(_ value: Bool) { commitThenDropNextRequest = value }
+    func setResponseGate(_ gate: (@Sendable (JMAPRequest) async throws -> Void)?) { responseGate = gate }
     func setDropNextBeforeCommit(_ value: Bool) { dropNextRequestBeforeCommit = value }
     func setCannotCalculateChanges(_ methods: Set<String>) { cannotCalculateChangesFor = methods }
     func setCannotUnsend(_ ids: Set<String>) { cannotUnsendIds = ids }
@@ -277,6 +280,7 @@ actor MockJMAPBackend {
             recordedRequests.append(jmapReq)
 
             let jmapResp = try await executeJMAP(jmapReq)
+            try await responseGate?(jmapReq)
 
             if commitThenDropNextRequest {
                 commitThenDropNextRequest = false

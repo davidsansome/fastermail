@@ -1590,6 +1590,7 @@ public actor DeltaSyncCoordinator {
                     deltaRequestStartedAt: syncStartedAt,
                     isFullReconcile: isFullReconcile,
                     isFinalPage: isFinalPage,
+                    now: now,
                     in: db
                 )
 

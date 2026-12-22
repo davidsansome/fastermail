@@ -178,7 +178,7 @@ struct OutboxRetryTimerTests {
         }
         #expect(try #require(try await engine.outbox.delayUntilNextAttempt()) > 5)
 
-        _ = try await engine.submissionManager.send(draft: draft, mode: .undoSend(holdForSeconds: 3))
+        _ = try await engine.submissionManager.send(draft: draft, mode: .undoSend(holdForSeconds: 1))
         #expect(try #require(try await engine.outbox.delayUntilNextAttempt()) <= 1)
     }
 
@@ -203,7 +203,8 @@ struct OutboxRetryTimerTests {
         let nextAttemptAt = try await db.reader.read { db in
             try Double.fetchOne(db, sql: "SELECT nextAttemptAt FROM pending_mutations")
         }
-        #expect(nextAttemptAt == deadline.timeIntervalSince1970)
+        // Released the 2s buffer after the Undo offer ends.
+        #expect(nextAttemptAt == deadline.timeIntervalSince1970 + 2)
     }
 
     @Test("No retries while stopped or without a network")

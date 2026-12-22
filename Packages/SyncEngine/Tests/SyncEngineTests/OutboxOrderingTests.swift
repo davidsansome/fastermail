@@ -94,7 +94,6 @@ struct OutboxOrderingTests {
             DraftSyncPayload(
                 localDraftId: draft,
                 creationId: "c-\(draft)-\(version)",
-                emailCreate: EmailCreate(mailboxIds: ["mb-drafts": true], subject: draft),
                 messageIdHeader: "\(draft)-\(version)@example.com"
             )
         }
@@ -143,7 +142,6 @@ struct OutboxOrderingTests {
             payload: DraftSyncPayload(
                 localDraftId: "draft-1",
                 creationId: "c-1",
-                emailCreate: EmailCreate(mailboxIds: ["mb-drafts": true]),
                 messageIdHeader: "stuck@example.com"
             ),
             preRequestState: nil,
@@ -223,7 +221,6 @@ struct OutboxOrderingTests {
                 payload: DraftSyncPayload(
                     localDraftId: "draft-1",
                     creationId: "c-\(version)",
-                    emailCreate: EmailCreate(mailboxIds: ["mb-drafts": true]),
                     messageIdHeader: "v\(version)@example.com"
                 ),
                 preRequestState: nil,

@@ -1051,7 +1051,7 @@ public final class AppEnvironment {
             uploadUrl: session.uploadUrl,
             eventSourceUrl: session.eventSourceUrl,
             capabilitiesJson: StorageJSON.encode(session.capabilities),
-            limitsJson: StorageJSON.encode(session.coreCapability),
+            limitsJson: SyncRecordMapper.limitsJson(from: session, accountId: accountId),
             mailboxMode: effectiveMode.rawValue,
             createdAt: now,
             updatedAt: now

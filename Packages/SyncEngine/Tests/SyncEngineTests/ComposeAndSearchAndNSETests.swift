@@ -332,7 +332,7 @@ struct ComposeAndSearchAndNSETests {
         let canceled = try await engine.submissionManager.cancelOfflineSubmission(mutationId: mutId1)
         #expect(canceled == .canceledOffline)
 
-        // 2. Offline send with 8s undo window; come back online after 3s -> remaining HOLDFOR == 5s!
+        // 2. Offline send with 8s undo window, released 2s after it; online after 3s -> HOLDFOR == 7s.
         let draftRemaining = LocalDraftRecord(
             accountId: "acc-test",
             clientId: "offline-2",
@@ -346,9 +346,9 @@ struct ComposeAndSearchAndNSETests {
         _ = try await engine.flushOutbox()
 
         let partialSub = try #require(await backend.submissions.values.first)
-        #expect(partialSub.envelope?.mailFrom.parameters?["HOLDFOR"] == "5")
+        #expect(partialSub.envelope?.mailFrom.parameters?["HOLDFOR"] == "7")
 
-        // 3. Offline send whose undo window elapsed while offline -> sends immediately with NO HOLDFOR!
+        // 3. Offline send whose release time passed while offline -> sends immediately with NO HOLDFOR!
         let draftElapsed = LocalDraftRecord(
             accountId: "acc-test",
             clientId: "offline-3",

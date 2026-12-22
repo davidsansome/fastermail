@@ -638,7 +638,6 @@ struct MutationOutboxAndRebaseTests {
             let p = DraftSyncPayload(
                 localDraftId: "d-coalesce",
                 creationId: "c-draft-\(i)",
-                emailCreate: EmailCreate(mailboxIds: ["mb-drafts": true], keywords: ["$draft": true], subject: "V\(i)"),
                 messageIdHeader: "m-\(i)@example.com"
             )
             _ = try await engine.outbox.enqueueDraftSync(payload: p)

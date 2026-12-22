@@ -298,7 +298,8 @@ struct ScheduledSubmissionsView: View {
                 )
                 var openedLocalDraftId: String? = restored?.draft.clientId
                 if let draftToSave = restored?.draft {
-                    if let saved = try? await engine.draftSync.saveLocalDraft(draftToSave) {
+                    // The server already has it, and more completely than a copy rebuilt from cache may.
+                    if let saved = try? await engine.draftSync.saveLocalDraft(draftToSave, owesUpload: false) {
                         openedLocalDraftId = saved.clientId
                     }
                 }
@@ -502,7 +503,8 @@ struct ScheduledSubmissionsView: View {
             fallbackDraft.serverEmailId = restoredServerEmailId ?? fallbackDraft.serverEmailId
             fallbackDraft.scheduledSendAt = nil
             fallbackDraft.updatedAt = Date().timeIntervalSince1970
-            let savedDraft = (try? await engine.draftSync.saveLocalDraft(fallbackDraft)) ?? fallbackDraft
+            let savedDraft = (try? await engine.draftSync.saveLocalDraft(fallbackDraft, replacing: rebuilt.draft.clientId))
+                ?? fallbackDraft
 
             localReloadToken &+= 1
             alertDraftContext = .editDraft(

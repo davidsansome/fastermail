@@ -261,7 +261,8 @@ struct DeltaSyncAndBootstrapTests {
             return (drafts, pending, e1, e2)
         }
         #expect(draftCount == 1)
-        #expect(pendingCount == 1)
+        // The mark-read and the draft's upload.
+        #expect(pendingCount == 2)
         // Rebase kept em-1 marked read even though server returned it unread!
         #expect(em1?.isUnread == false)
         #expect(em2 != nil)

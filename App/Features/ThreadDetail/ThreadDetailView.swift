@@ -1258,69 +1258,29 @@ public struct ThreadDetailView: View {
 
         Task {
             do {
-                var emailIdsToDelete: Set<String> = [emailId]
-
                 if let accountId {
-                    let matchingClientIds = try await environment.database.reader.read { db in
-                        try String.fetchAll(
-                            db,
-                            sql: "SELECT clientId FROM local_drafts WHERE accountId = ? AND serverEmailId = ?",
-                            arguments: [accountId, emailId]
-                        )
-                    }
-
                     if let engine {
-                        for clientId in matchingClientIds {
-                            await engine.draftSync.retireDraftAndAwaitInFlightSync(clientId: clientId)
-                        }
-                    }
-
-                    let updatedServerIds: Set<String> = try await environment.database.reader.read { db in
-                        var extraIds = Set<String>()
-                        for clientId in matchingClientIds {
-                            if let updatedServerId = try String.fetchOne(
+                        let matchingClientIds = try await environment.database.reader.read { db in
+                            try String.fetchAll(
                                 db,
-                                sql: "SELECT serverEmailId FROM local_drafts WHERE accountId = ? AND clientId = ?",
-                                arguments: [accountId, clientId]
-                            ), !updatedServerId.isEmpty {
-                                extraIds.insert(updatedServerId)
-                            }
+                                sql: "SELECT clientId FROM local_drafts WHERE accountId = ? AND serverEmailId = ?",
+                                arguments: [accountId, emailId]
+                            )
                         }
-                        return extraIds
-                    }
-                    emailIdsToDelete.formUnion(updatedServerIds)
-
-                    // Enqueue permanent deletion BEFORE removing local draft rows so a failed
-                    // enqueue never leaves an orphaned live draft hidden from the user.
-                    let finalEmailIds = Array(emailIdsToDelete)
-                    if let engine {
-                        _ = try await engine.outbox.deletePermanently(emailIds: finalEmailIds)
+                        // Each queues the removal of its server copy along with its own.
+                        for clientId in matchingClientIds {
+                            try await engine.draftSync.discardDraft(clientId: clientId)
+                        }
+                        // Enqueue permanent deletion BEFORE removing any other local draft row so a failed
+                        // enqueue never leaves an orphaned live draft hidden from the user.
+                        _ = try await engine.outbox.deletePermanently(emailIds: [emailId])
                     } else {
                         try await environment.database.writer.write { db in
-                            _ = try EmailRecord.deleteEmails(accountId: accountId, ids: finalEmailIds, in: db)
+                            _ = try EmailRecord.deleteEmails(accountId: accountId, ids: [emailId], in: db)
                         }
                     }
 
                     try await environment.database.writer.write { db in
-                        for clientId in matchingClientIds {
-                            try db.execute(
-                                sql: """
-                                    DELETE FROM pending_mutations
-                                    WHERE accountId = ? AND mutationType = ? AND targetId = ? AND state IN (?, ?)
-                                """,
-                                arguments: [
-                                    accountId,
-                                    MutationType.draftSync.rawValue,
-                                    clientId,
-                                    PendingMutationState.queued.rawValue,
-                                    PendingMutationState.needsReconcile.rawValue,
-                                ]
-                            )
-                            try db.execute(
-                                sql: "DELETE FROM local_drafts WHERE accountId = ? AND clientId = ?",
-                                arguments: [accountId, clientId]
-                            )
-                        }
                         try db.execute(
                             sql: "DELETE FROM local_drafts WHERE accountId = ? AND serverEmailId = ?",
                             arguments: [accountId, emailId]
@@ -1331,7 +1291,7 @@ public struct ThreadDetailView: View {
                         _ = try? await engine.flushOutbox()
                     }
                 } else if let engine {
-                    _ = try await engine.outbox.deletePermanently(emailIds: Array(emailIdsToDelete))
+                    _ = try await engine.outbox.deletePermanently(emailIds: [emailId])
                     _ = try? await engine.flushOutbox()
                 }
 

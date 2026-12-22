@@ -10,7 +10,7 @@ import GRDB
 public enum Migrations: Sendable {
     /// Current `PRAGMA user_version` expected by both the main app and the NSE.
     /// Increment this whenever a new migration is registered.
-    public static let currentSchemaVersion: Int = 7
+    public static let currentSchemaVersion: Int = 8
 
     public static var migrator: DatabaseMigrator {
         var migrator = DatabaseMigrator()
@@ -452,6 +452,47 @@ public enum Migrations: Sendable {
                 WHERE e.id NOT GLOB 'c-*'
             """)
             try db.execute(sql: "PRAGMA user_version = 7")
+        }
+
+        // A pending `draftSync` row now means that a draft is owed an upload. Drafts saved before this may
+        // have been left without one. The server has a draft unchanged if it has a copy that was not
+        // uploaded before the last save.
+        migrator.registerMigration("v8_owed_draft_uploads") { db in
+            // Saved again since an upload that is still in doubt.
+            try db.execute(sql: """
+                UPDATE pending_mutations SET payloadJson = json_set(payloadJson, '$.revision', 1)
+                WHERE mutationType = 'draftSync' AND state IN ('inFlight', 'needsReconcile')
+                    AND json_valid(payloadJson)
+                    AND EXISTS (
+                        SELECT 1 FROM local_drafts AS d
+                        WHERE d.accountId = pending_mutations.accountId AND d.clientId = pending_mutations.targetId
+                            AND d.updatedAt > pending_mutations.createdAt
+                    )
+            """)
+            try db.execute(sql: """
+                INSERT INTO pending_mutations
+                    (accountId, id, mutationType, targetId, payloadJson, state, retryCount, createdAt, updatedAt)
+                SELECT d.accountId, lower(hex(randomblob(16))), 'draftSync', d.clientId,
+                    json_object('localDraftId', d.clientId), 'queued', 0, d.updatedAt, d.updatedAt
+                FROM local_drafts AS d
+                WHERE (
+                        IFNULL(d.serverEmailId, '') = ''
+                        OR EXISTS (
+                            SELECT 1 FROM id_mappings AS m
+                            WHERE m.accountId = d.accountId AND m.entityType = 'Email'
+                                AND m.serverId = d.serverEmailId AND m.createdAt < d.updatedAt
+                        )
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM pending_mutations AS p
+                        WHERE p.accountId = d.accountId AND p.targetId = d.clientId
+                            AND p.mutationType IN ('draftSync', 'submitEmail')
+                            AND (p.state IN ('queued', 'inFlight', 'needsReconcile')
+                                -- Refused as it is.
+                                OR (p.state = 'failed' AND p.updatedAt >= d.updatedAt))
+                    )
+            """)
+            try db.execute(sql: "PRAGMA user_version = 8")
         }
 
         return migrator

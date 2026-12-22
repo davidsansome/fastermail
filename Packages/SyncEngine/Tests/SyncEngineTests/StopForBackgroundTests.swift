@@ -169,7 +169,8 @@ struct StopForBackgroundTests {
         gate.open()
         await stop.value
 
-        #expect(try await states(fixture.database) == [acked])
+        // The send, then the other draft's upload.
+        #expect(try await states(fixture.database) == [acked, acked])
         #expect(await fixture.backend.emails.values.contains { $0.subject == "Unfinished" })
         _ = try await send.value
     }
@@ -248,7 +249,7 @@ struct StopForBackgroundTests {
         // The gap between retries is longer than the whole budget.
         let fixture = try await makeFixture(maxDelayedSend: 0, retryDelay: 5)
         defer { Task { await fixture.backend.teardown() } }
-        _ = try await fixture.engine.submissionManager.send(draft: draft, mode: .undoSend(holdForSeconds: 3))
+        _ = try await fixture.engine.submissionManager.send(draft: draft, mode: .undoSend(holdForSeconds: 1))
 
         #expect(await fixture.engine.stopForBackground(within: .seconds(3)) == false)
         #expect(await fixture.backend.submissions.count == 1)
@@ -446,11 +447,15 @@ struct StopForBackgroundTests {
             }
         }
         await fixture.backend.clearRecordedRequests()
+        // The mock keeps no change log, so the lookup goes by Message-ID query.
+        await fixture.backend.setCannotCalculateChanges(["Email/changes"])
 
         await fixture.engine.stopForBackground(within: .seconds(10))
 
-        #expect(await requests("Email/set", fixture.backend) == 1)
+        // The server took it the first time, so it is looked up rather than uploaded again.
+        #expect(await requests("Email/set", fixture.backend) == 0)
         let serverId = try await fixture.engine.draftSync.fetchLocalDraft(clientId: draft.clientId)?.serverEmailId
-        #expect(serverId != nil)
+        let copies = await fixture.backend.emails.values.filter { $0.subject == "Going out" }.map(\.id)
+        #expect(copies == [serverId])
     }
 }

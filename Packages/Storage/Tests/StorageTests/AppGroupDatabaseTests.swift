@@ -161,6 +161,52 @@ struct AppGroupDatabaseTests {
         #expect(rows == 0)
     }
 
+    @Test("Migration v8 owes an upload to each draft the server lacks, once")
+    func migrationFromV7OwesDraftUploads() throws {
+        let queue = try DatabaseQueue()
+        try Migrations.migrator.migrate(queue, upTo: "v7_stale_emails")
+        try queue.write { db in
+            // Each was last saved at 100.
+            for (id, serverId) in [
+                ("never", nil), ("edited", "s-edited"), ("unchanged", "s-unchanged"), ("elsewhere", "s-elsewhere"),
+                ("queued", nil), ("sending", nil), ("refused", nil), ("in-doubt", nil),
+            ] as [(String, String?)] {
+                try LocalDraftRecord(accountId: "acc", clientId: id, serverEmailId: serverId, updatedAt: 100).insert(db)
+            }
+            for (serverId, uploadedAt) in [("s-edited", 50.0), ("s-unchanged", 100.0)] {
+                try db.execute(
+                    sql: "INSERT INTO id_mappings (accountId, entityType, clientId, serverId, createdAt) VALUES ('acc', 'Email', ?, ?, ?)",
+                    arguments: ["c-\(serverId)", serverId, uploadedAt]
+                )
+            }
+            for (target, type, state, at) in [
+                ("queued", "draftSync", "queued", 90.0), ("sending", "submitEmail", "queued", 90),
+                ("refused", "draftSync", "failed", 110), ("in-doubt", "draftSync", "needsReconcile", 90),
+            ] {
+                try PendingMutationRecord(
+                    accountId: "acc", id: target, mutationType: type, targetId: target,
+                    payloadJson: "{\"localDraftId\":\"\(target)\"}",
+                    state: PendingMutationState(rawValue: state)!, createdAt: at, updatedAt: at
+                ).insert(db)
+            }
+        }
+
+        try Migrations.migrator.migrate(queue)
+
+        let (added, inDoubtRevision) = try queue.read { db in
+            (
+                try String.fetchAll(db, sql: """
+                    SELECT targetId FROM pending_mutations
+                    WHERE id <> targetId AND mutationType = 'draftSync' AND state = 'queued' ORDER BY targetId
+                """),
+                try Int.fetchOne(db, sql: "SELECT json_extract(payloadJson, '$.revision') FROM pending_mutations WHERE id = 'in-doubt'")
+            )
+        }
+        #expect(added == ["edited", "never"])
+        // Saved since that attempt was made, so it goes again once the attempt is looked up.
+        #expect(inDoubtRevision == 1)
+    }
+
     @Test("NSE openForExtension rejects missing database without creating a file")
     func nseRejectsMissingDatabase() throws {
         let dir = try makeTempDirectory()

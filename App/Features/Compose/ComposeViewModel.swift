@@ -1599,8 +1599,7 @@ final class ComposeViewModel {
             _ = try await engine.draftSync.saveLocalDraft(record)
             let syncedId = try await engine.draftSync.syncDraftNow(
                 clientId: record.clientId,
-                threading: threading.inReplyTo.isEmpty ? nil : threading,
-                queueIfOffline: true
+                threading: threading.inReplyTo.isEmpty ? nil : threading
             )
             if let syncedId {
                 serverEmailId = syncedId
@@ -1761,6 +1760,9 @@ final class ComposeViewModel {
         let delay = environment.settings.undoSendDelaySeconds
         let bannerDuration = TimeInterval(max(3, delay - 2))
         let coordinator = SendUndoCoordinator()
+        let bannerEnd = Date().addingTimeInterval(bannerDuration)
+        let (windows, windowFound) = AsyncStream<Date>.makeStream()
+        let undo = UndoableSend { windowFound.yield($0) }
 
         // Retire any pending draft auto-save/remote-sync timers BEFORE submitting so no stale
         // draft copy can be written or uploaded after Send.
@@ -1770,7 +1772,8 @@ final class ComposeViewModel {
                 mode: .undoSend(holdForSeconds: delay),
                 fromEmailOverride: fromOverride.isEmpty ? nil : fromOverride,
                 threading: threading,
-                isOffline: isOffline
+                isOffline: isOffline,
+                undo: undo
             )
         }
 
@@ -1795,31 +1798,43 @@ final class ComposeViewModel {
             }
         }
 
-        // Display floating Undo Send countdown banner immediately
-        router.showUndoBanner(
-            message: isOffline ? "Queued to send..." : "Sending...",
-            systemImage: "paperplane.fill",
-            undoTitle: "Undo",
-            duration: bannerDuration,
-            onUndo: {
-                guard coordinator.beginUndo() else { return }
-                router.showUndoBanner(
-                    message: "Canceling send...",
-                    systemImage: "arrow.uturn.backward",
-                    duration: 8.0
-                )
-                Task { @MainActor in
-                    await Self.performUndoSend(
-                        sendTask: sendTask,
-                        originalDraft: draftSnapshot,
-                        database: environment.database,
-                        engine: engine,
-                        router: router,
-                        coordinator: coordinator
+        let showBanner: @MainActor (TimeInterval) -> Void = { duration in
+            router.showUndoBanner(
+                message: isOffline ? "Queued to send..." : "Sending...",
+                systemImage: "paperplane.fill",
+                undoTitle: "Undo",
+                duration: duration,
+                onUndo: {
+                    guard coordinator.beginUndo() else { return }
+                    router.showUndoBanner(
+                        message: "Canceling send...",
+                        systemImage: "arrow.uturn.backward",
+                        duration: 8.0
                     )
+                    Task { @MainActor in
+                        await Self.performUndoSend(
+                            undo: undo,
+                            originalDraft: draftSnapshot,
+                            engine: engine,
+                            router: router,
+                            coordinator: coordinator
+                        )
+                    }
                 }
+            )
+        }
+        // Display floating Undo Send countdown banner immediately
+        showBanner(bannerDuration)
+
+        // A server may hold mail for less than the user's setting: end the offer with the real window.
+        Task { @MainActor in
+            for await end in windows {
+                if end < bannerEnd.addingTimeInterval(-1), coordinator.outcome == .active {
+                    showBanner(max(0.1, end.timeIntervalSinceNow))
+                }
+                break
             }
-        )
+        }
     }
 
     /// Sends as a Scheduled Send (`HOLDUNTIL`), dismissing Compose with a confirmation toast.
@@ -1861,6 +1876,7 @@ final class ComposeViewModel {
         let threading = threadingContext.inReplyTo.isEmpty ? nil : threadingContext
         let isOffline = environment.isOffline
         let coordinator = SendUndoCoordinator()
+        let undo = UndoableSend()
 
         let formatter = DateFormatter()
         formatter.dateStyle = .medium
@@ -1873,7 +1889,8 @@ final class ComposeViewModel {
                 mode: .scheduled(sendAt: date),
                 fromEmailOverride: fromOverride.isEmpty ? nil : fromOverride,
                 threading: threading,
-                isOffline: isOffline
+                isOffline: isOffline,
+                undo: undo
             )
         }
 
@@ -1910,9 +1927,8 @@ final class ComposeViewModel {
                 )
                 Task { @MainActor in
                     await Self.performUndoSend(
-                        sendTask: sendTask,
+                        undo: undo,
                         originalDraft: capturedDraft,
-                        database: environment.database,
                         engine: engine,
                         router: router,
                         coordinator: coordinator
@@ -1945,7 +1961,7 @@ final class ComposeViewModel {
 
         let friendlyError = friendlySendErrorMessage(for: error)
         do {
-            let saved = try await engine.draftSync.saveLocalDraft(restored)
+            let saved = try await engine.draftSync.saveLocalDraft(restored, replacing: originalDraft.clientId)
             router.showUndoBanner(
                 message: "Couldn't \(actionVerb): \(friendlyError)",
                 systemImage: "exclamationmark.triangle.fill",
@@ -1971,57 +1987,18 @@ final class ComposeViewModel {
         }
     }
 
-    /// Executes safe two-step `cancelSubmission`: shows *"Already sent"* if `.alreadySent`,
-    /// or restores the draft (preserving Bcc + `fromEmail` + metadata with a fresh `clientId`)
-    /// and reopens `ComposeSheetView(.editDraft(...))` at most once.
+    /// Undoes the send: shows *"Already sent"* if `.alreadySent`, or reopens
+    /// `ComposeSheetView(.editDraft(...))` on the restored draft at most once.
     private static func performUndoSend(
-        sendTask: Task<SendSubmissionResult, Error>,
+        undo: UndoableSend,
         originalDraft: LocalDraftRecord,
-        database: AppGroupDatabase,
         engine: SyncEngine,
         router: AppRouter,
         coordinator: SendUndoCoordinator
     ) async {
-        let sendResult: SendSubmissionResult
         do {
-            sendResult = try await sendTask.value
-        } catch {
-            // The original send failed while Undo was already requested: restore the draft cleanly once
-            // without showing a duplicate failure banner.
-            var restoredDraft = originalDraft
-            restoredDraft.clientId = UUID().uuidString
-            restoredDraft.scheduledSendAt = nil
-            restoredDraft.updatedAt = Date().timeIntervalSince1970
-            coordinator.markUndone()
-            do {
-                let saved = try await engine.draftSync.saveLocalDraft(restoredDraft)
-                if coordinator.claimComposePresentation() {
-                    router.presentCompose(
-                        .editDraft(
-                            localDraftId: saved.clientId,
-                            serverEmailId: saved.serverEmailId,
-                            threadId: saved.threadId
-                        )
-                    )
-                }
-            } catch let saveError {
-                router.showUndoBanner(
-                    message: "Send failed and draft could not be saved: \(saveError.localizedDescription)",
-                    systemImage: "exclamationmark.triangle.fill",
-                    duration: 6.0
-                )
-            }
-            return
-        }
-
-        do {
-            let cancelResult: CancelSubmissionResult
-            switch sendResult.state {
-            case .submittedOnline(let submissionId, _):
-                cancelResult = try await engine.submissionManager.cancelSubmission(submissionId: submissionId)
-            case .queuedOffline(let mutationId):
-                cancelResult = try await engine.submissionManager.cancelOfflineSubmission(mutationId: mutationId)
-            }
+            // Doesn't wait for the send to finish: a stalled one must not use up the undo window.
+            let cancelResult = try await engine.submissionManager.undoSend(undo, draft: originalDraft)
 
             coordinator.markUndone()
 
@@ -2033,90 +2010,22 @@ final class ComposeViewModel {
                     duration: 3.0
                 )
 
-            case .canceled(let restoredEmailId):
-                var restoredDraft = originalDraft
-                restoredDraft.clientId = UUID().uuidString
-                restoredDraft.serverEmailId = restoredEmailId
-                restoredDraft.scheduledSendAt = nil
-                restoredDraft.updatedAt = Date().timeIntervalSince1970
-                do {
-                    let saved = try await engine.draftSync.saveLocalDraft(restoredDraft)
-                    if coordinator.claimComposePresentation() {
-                        router.presentCompose(
-                            .editDraft(
-                                localDraftId: saved.clientId,
-                                serverEmailId: restoredEmailId,
-                                threadId: saved.threadId
-                            )
-                        )
-                    }
-                } catch let saveError {
-                    router.showUndoBanner(
-                        message: "Canceled send, but local draft save failed: \(saveError.localizedDescription)",
-                        systemImage: "exclamationmark.triangle.fill",
-                        undoTitle: "Open Draft",
-                        duration: 6.0,
-                        onUndo: {
-                            guard coordinator.claimComposePresentation() else { return }
-                            router.presentCompose(
-                                .editDraft(
-                                    localDraftId: nil,
-                                    serverEmailId: restoredEmailId,
-                                    threadId: restoredDraft.threadId
-                                )
-                            )
-                        }
+            case .canceled, .canceledOffline:
+                // The draft is back under its own ID, complete.
+                if coordinator.claimComposePresentation() {
+                    router.presentCompose(
+                        .editDraft(localDraftId: originalDraft.clientId, threadId: originalDraft.threadId)
                     )
                 }
 
             case .cancelPending:
-                // The outbox finds out and reports which way it went; the local draft stays until then.
+                // The outbox finds out and reports which way it went; the draft comes back if it is canceled.
                 router.showUndoBanner(
                     message: "Will cancel if it hasn't been sent yet",
                     systemImage: "hourglass",
                     duration: 4.0
                 )
                 _ = try? await engine.flushOutbox()
-
-            case .canceledOffline:
-                // The queued send left its local draft behind; it may know a newer server copy.
-                let queuedDraft = try? await database.reader.read { db in
-                    try LocalDraftRecord.fetchOne(
-                        db,
-                        sql: "SELECT * FROM local_drafts WHERE accountId = ? AND clientId = ?",
-                        arguments: [originalDraft.accountId, originalDraft.clientId]
-                    )
-                }
-                var restoredDraft = originalDraft
-                restoredDraft.serverEmailId = queuedDraft?.serverEmailId ?? originalDraft.serverEmailId
-                restoredDraft.clientId = UUID().uuidString
-                restoredDraft.scheduledSendAt = nil
-                restoredDraft.updatedAt = Date().timeIntervalSince1970
-                do {
-                    let saved = try await engine.draftSync.saveLocalDraft(restoredDraft)
-                    // Replaced by the restored copy, so don't leave a second draft.
-                    _ = try? await database.writer.write { db in
-                        try db.execute(
-                            sql: "DELETE FROM local_drafts WHERE accountId = ? AND clientId = ?",
-                            arguments: [originalDraft.accountId, originalDraft.clientId]
-                        )
-                    }
-                    if coordinator.claimComposePresentation() {
-                        router.presentCompose(
-                            .editDraft(
-                                localDraftId: saved.clientId,
-                                serverEmailId: saved.serverEmailId,
-                                threadId: saved.threadId
-                            )
-                        )
-                    }
-                } catch let saveError {
-                    router.showUndoBanner(
-                        message: "Canceled queued send, but draft could not be saved: \(saveError.localizedDescription)",
-                        systemImage: "exclamationmark.triangle.fill",
-                        duration: 6.0
-                    )
-                }
             }
         } catch {
             coordinator.markUndone()
