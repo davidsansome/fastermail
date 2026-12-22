@@ -25,6 +25,9 @@ public final class PooledWebView: Identifiable {
     /// Untrusted HTML is NEVER rendered while `hasContentRuleList == false`.
     public private(set) var hasContentRuleList: Bool
 
+    /// Installed instead of the pool's rule list, until this web view is released.
+    fileprivate var ruleListOverride: WKContentRuleList?
+
     /// Pending HTML queued while waiting for a compiled `WKContentRuleList` to be installed.
     public private(set) var pendingHTML: String?
 
@@ -144,7 +147,7 @@ public final class PooledWebView: Identifiable {
         let controller = webView.configuration.userContentController
         controller.removeAllContentRuleLists()
         if let ruleList {
-            controller.add(ruleList)
+            controller.add(ruleListOverride ?? ruleList)
             hasContentRuleList = true
             ruleListError = nil
             if let queued = pendingHTML {
@@ -189,6 +192,7 @@ public final class WebViewPool {
     private var checkedOut: [UUID: PooledWebView] = [:]
     private var defaultRuleCompileTask: Task<WKContentRuleList, Error>?
     private let fallbackRuleListCompiler: @MainActor () async throws -> WKContentRuleList
+    private var directImagesRuleList: WKContentRuleList?
 
     /// Number of idle pre-warmed WebViews currently waiting in the pool.
     public var availableCount: Int { idlePool.count }
@@ -237,6 +241,27 @@ public final class WebViewPool {
         }
         for pooled in checkedOut.values {
             pooled.applyContentRuleList(ruleList)
+        }
+    }
+
+    /// Compiles the rule list that ``setLoadsImagesDirectly(_:for:)`` installs.
+    public func prepareDirectImages() async throws {
+        guard directImagesRuleList == nil else { return }
+        directImagesRuleList = try await ContentRuleListBuilder(
+            proxyHost: nil,
+            allowProxiedImages: false,
+            allowDirectHTTPSImages: true
+        ).compile()
+    }
+
+    /// Lets `pooled` alone load images straight from their senders, for a message the user chose to
+    /// load that way. Does nothing unless ``prepareDirectImages()`` has finished, leaving them blocked.
+    public func setLoadsImagesDirectly(_ direct: Bool, for pooled: PooledWebView) {
+        let override = direct ? directImagesRuleList : nil
+        guard pooled.ruleListOverride !== override else { return }
+        pooled.ruleListOverride = override
+        if let contentRuleList {
+            pooled.applyContentRuleList(contentRuleList)
         }
     }
 
@@ -339,6 +364,7 @@ public final class WebViewPool {
             return
         }
         pooled.resetForReuse()
+        setLoadsImagesDirectly(false, for: pooled)
         if idlePool.count < maxPoolSize && !idlePool.contains(where: { $0.id == pooled.id }) {
             idlePool.append(pooled)
         }

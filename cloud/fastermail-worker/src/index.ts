@@ -470,6 +470,80 @@ async function handlePushRegister(
   return jsonResponse(responseBody, 201);
 }
 
+/**
+ * Issues the caller's image/unsubscribe proxy key without creating a push channel, so the proxy
+ * works without notifications. Authenticated and rate limited like registration.
+ */
+async function handleProxyKey(
+  request: Request,
+  env: Env,
+  deps?: WorkerDeps,
+): Promise<Response> {
+  const nowMs = deps?.nowMs ? deps.nowMs() : Date.now();
+  const rateLimiter = deps?.registerRateLimiter ?? defaultRegisterRateLimiter;
+  const limitPerMin = parsePositiveInt(
+    env.REGISTER_RATE_LIMIT_PER_MIN,
+    DEFAULT_REGISTER_RATE_LIMIT_PER_MIN,
+  );
+
+  const clientIp = request.headers.get("cf-connecting-ip")?.trim() ?? "local";
+  const ipRate = rateLimiter.check(`reg-ip:${clientIp}`, limitPerMin, RATE_WINDOW_MS, nowMs);
+  if (!ipRate.allowed) {
+    return jsonResponse(
+      { error: "Registration rate limit exceeded" },
+      429,
+      { "retry-after": String(ipRate.retryAfterSeconds) },
+    );
+  }
+
+  const rawBody = await readBoundedBytes(request, MAX_CONTROL_JSON_BYTES);
+  if (rawBody === null) {
+    return jsonResponse({ error: "Request body too large" }, 413);
+  }
+
+  const auth = await authenticateClientRequest(request, env, { rawBody });
+  if (!auth.ok) {
+    return jsonResponse({ error: auth.error }, 401);
+  }
+
+  let body: { deviceId?: unknown } | null;
+  try {
+    body = JSON.parse(utf8Decode(rawBody)) as { deviceId?: unknown } | null;
+  } catch {
+    return jsonResponse({ error: "Invalid JSON body" }, 400);
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return jsonResponse({ error: "Invalid JSON body" }, 400);
+  }
+  const requestedDeviceId =
+    typeof body.deviceId === "string" ? body.deviceId.trim() : "";
+
+  // As for registration: with App Attest the deviceId is only ever the server-derived one.
+  if (auth.mode === "app-attest" && requestedDeviceId && requestedDeviceId !== auth.deviceId) {
+    return jsonResponse({ error: "deviceId must match server-assigned attested deviceId" }, 403);
+  }
+  const deviceId = auth.mode === "app-attest" ? auth.deviceId! : requestedDeviceId;
+  if (!DEVICE_ID_REGEX.test(deviceId)) {
+    return jsonResponse({ error: "Invalid deviceId" }, 400);
+  }
+  if (isDeviceDenied(deviceId, env)) {
+    return jsonResponse({ error: "Device is revoked" }, 403);
+  }
+
+  const devRate = rateLimiter.check(`reg-dev:${deviceId}`, limitPerMin, RATE_WINDOW_MS, nowMs);
+  if (!devRate.allowed) {
+    return jsonResponse(
+      { error: "Device registration rate limit exceeded" },
+      429,
+      { "retry-after": String(devRate.retryAfterSeconds) },
+    );
+  }
+
+  const deviceKey = base64UrlEncode(await deriveDeviceKey(env.FASTERMAIL_MASTER_SECRET, deviceId));
+  // The key is a long-lived secret.
+  return jsonResponse({ deviceId, deviceKey }, 200, { "cache-control": "no-store" });
+}
+
 async function handlePushVerificationPoll(
   request: Request,
   env: Env,
@@ -711,6 +785,13 @@ export async function handleRequest(
       return jsonResponse({ error: "Method not allowed" }, 405, { allow: "POST" });
     }
     return handlePushRegister(request, env, deps);
+  }
+
+  if (pathname === "/push/proxy-key") {
+    if (method !== "POST") {
+      return jsonResponse({ error: "Method not allowed" }, 405, { allow: "POST" });
+    }
+    return handleProxyKey(request, env, deps);
   }
 
   if (pathname === "/push/activate") {

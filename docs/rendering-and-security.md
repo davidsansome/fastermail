@@ -39,6 +39,16 @@ Raw Email HTML / Plain Text
   - Rewrites safe remote image URLs to `GET /img?did=<deviceId>&u=<base64url>&exp=<nextWeekBucket>&sig=<hmac>` using `HMAC-SHA256(deviceKey, "v1|" + u + "|" + exp)`.
   - Uses weekly expiry buckets (`exp` pinned to next-week boundary, >= 7d / <= 14d) so Cloudflare `caches.default` gets high cache hit rates across reloads.
   - **Never passes through attacker-supplied `/img` URLs:** unwraps or strips inbound `/img` URLs before tracker checks and re-signs only verified safe targets.
+#### The output means one thing
+Every check reads `HTMLTokenizer`'s tokens, so `serialize` must write something WebKit reads as those same tokens: `<` in text is escaped (removing a tag must not join text into a new one), attributes are escaped by Unicode scalar, only `<svg>`/`<math>` are written self-closed (HTML ignores `<style/>`'s slash), raw-text content can't close its own element, and `srcset` is rewritten from its parsed candidates. A new transformation must go through tokens, not edit the string. `ImageProxyTests` checks this against a real `WKWebView`.
+
+#### When the proxy is unavailable
+`ImageProxy` (`ThreadDetailModels.swift`) is `off` (the user's choice: images load directly), `ready`, or `unavailable` (on, but no key or no Worker URL). Unavailable never loads directly by itself:
+- The rule list allows no remote images, and the renderer removes every remote reference from the message (`HTMLSanitizer.holdingBackRemoteImages`), including CSS ones. CSS fails closed: a declaration that could fetch and isn't plain (an escape, `var()`) is dropped, and so is a whole style block or attribute that can't be split into declarations with certainty (unbalanced quotes or parentheses, comments). The same removal applies to any message whose images are not loaded.
+- The message shows "Image proxy unavailable · Load directly". Tapping it loads that message's images from their senders until the user leaves the thread, and the line then reads "Images loaded directly". Only that web view gets a rule list allowing direct images (`WebViewPool.setLoadsImagesDirectly`); the thread's other messages stay held because their references are gone. "Load images" tapped while the proxy worked does not count.
+- One-click unsubscribe opens the `mailto:` fallback, or says it can't, instead of posting to the sender.
+- The off/ready/unavailable state is part of every render cache key, and an open thread rebuilds, after the matching rule list is installed, when it changes.
+
 - **DKIM-Verified One-Click Unsubscribe (`DKIMUnsubscribeValidator.swift`):**
   - Trusts **only** the topmost Fastmail `Authentication-Results` header matching Fastmail's `authserv-id`.
   - Requires `dkim=pass`, matching `header.d` and `header.b`/`header.s`, and a matching `DKIM-Signature` that covers **both** `List-Unsubscribe` and `List-Unsubscribe-Post` (rejecting prefix collisions and cross-signature spoofing).

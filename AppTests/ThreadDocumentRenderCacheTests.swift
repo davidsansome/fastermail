@@ -67,6 +67,7 @@ struct ThreadDocumentRenderCacheTests {
             loadRemoteImages: true,
             trackerBlockingEnabled: true,
             isCompactWidth: true,
+            imageProxy: .off,
             workerBaseURL: "",
             proxyKeyFingerprint: ""
         )

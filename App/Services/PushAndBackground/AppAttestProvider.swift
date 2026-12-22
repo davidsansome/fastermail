@@ -137,6 +137,8 @@ public actor AppAttestWorkerAuthProvider: PushWorkerAuthProviding {
         inFlightAttestation = nil
         try? keychain.delete(forKey: PushKeychainKey.appAttestKeyId)
         try? keychain.delete(forKey: PushKeychainKey.appAttestVerified)
+        // A key from an earlier build is paired with its deviceId while that is still known.
+        _ = WorkerProxyKey.load(from: keychain)
         try? keychain.delete(forKey: PushKeychainKey.workerDeviceId)
     }
 

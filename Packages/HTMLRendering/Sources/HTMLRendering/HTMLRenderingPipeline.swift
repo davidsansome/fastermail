@@ -119,7 +119,7 @@ public struct HTMLRenderingPipeline: Sendable {
         let trackerResult = effectiveStripper.strip(withCIDs)
 
         // Detect whether safe remote images remain after tracker stripping.
-        let hasRemoteImages = Self.containsRemoteImageURLs(trackerResult.html)
+        var hasRemoteImages = Self.containsRemoteImageURLs(trackerResult.html)
 
         // Stage 4: Rewrite remaining safe remote images through the signed image proxy (when enabled).
         let afterProxy: String
@@ -129,8 +129,13 @@ public struct HTMLRenderingPipeline: Sendable {
                 now: options.now,
                 trackerStripper: effectiveStripper
             )
-        } else {
+        } else if options.loadRemoteImages {
             afterProxy = trackerResult.html
+        } else {
+            let holding = HTMLSanitizer.holdingBackRemoteImages(in: trackerResult.html)
+            afterProxy = holding.html
+            // Also true for images only CSS asks for, which the check above doesn't see.
+            hasRemoteImages = hasRemoteImages || holding.held
         }
 
         // Stage 5: Apply Dark Mode detection / styling (preserving CSP as first element of <head>).

@@ -802,7 +802,7 @@ struct MessageCardView: View {
     // MARK: - Off-Main-Thread Rendering & Link Handling
 
     private func renderBodyOffMainThread() async {
-        let rewriter = ThreadProxyFactory.makeRewriter(environment: environment)
+        let proxy = ThreadProxyFactory.imageProxy(environment: environment)
         let input = EmailRenderInput(
             htmlBody: email.htmlBody,
             textBody: email.textBody,
@@ -815,8 +815,12 @@ struct MessageCardView: View {
             forceLightMode: forceLightMode,
             showQuotedText: showQuotedText,
             trackerBlockingEnabled: environment.settings.trackerBlockingEnabled,
-            loadRemoteImages: environment.settings.loadRemoteImagesAutomatically,
-            imageProxyRewriter: rewriter
+            loadRemoteImages: proxy.loads(
+                automatically: environment.settings.loadRemoteImagesAutomatically,
+                asked: false,
+                askedDirectly: false
+            ),
+            imageProxyRewriter: proxy.rewriter
         )
 
         let payload = await Task.detached(priority: .userInitiated) {

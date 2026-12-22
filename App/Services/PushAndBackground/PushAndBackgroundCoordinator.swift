@@ -46,6 +46,12 @@ public final class PushAndBackgroundCoordinator {
     private var didRegisterNotificationCenter = false
     private var lastBackgroundRenewalCheckAt: Date?
     private var activeSyncOrRegisterTask: Task<Void, Never>?
+    private var proxyKeyTask: Task<Void, Never>?
+    private var proxyKeyRetryTask: Task<Void, Never>?
+    private var proxyKeyNotBefore: Date?
+    private var proxyKeyFailures = 0
+    private var isProxyKeyFetchStopped = false
+    private var isUnregistering = false
     private var pendingForceRegistration = false
     private var devBypassSecretProvider: () -> String?
     private var registerForRemoteNotificationsHandler: @MainActor () -> Void
@@ -101,11 +107,11 @@ public final class PushAndBackgroundCoordinator {
             self.deviceTokenHex = storedToken
             self.healthStatus.hasDeviceToken = true
         }
-        if let storedDeviceKey = try? environment.keychain.string(forKey: PushKeychainKey.workerDeviceKey),
-           !storedDeviceKey.isEmpty,
+        // Also pairs a key stored by an earlier build with its deviceId, before anything can replace that.
+        if let stored = WorkerProxyKey.load(from: environment.keychain),
            environment.settings.deviceProxyKey.isEmpty
         {
-            environment.settings.deviceProxyKey = storedDeviceKey
+            environment.settings.deviceProxyKey = stored.deviceKey
         }
 
         Self.activeCoordinator = self
@@ -393,11 +399,19 @@ public final class PushAndBackgroundCoordinator {
 
     /// Cleans up JMAP subscriptions and deletes the Worker channel when signing out or disabling push.
     public func unregisterPushOnSignOut() async {
+        // No key request may start while the channel is being deleted: the Worker rejects
+        // assertions that arrive out of order.
+        isUnregistering = true
+        defer { isUnregistering = false }
         pendingForceRegistration = false
-        if let activeTask = activeSyncOrRegisterTask {
-            activeTask.cancel()
-            await activeTask.value
-        }
+        proxyKeyRetryTask?.cancel()
+        // Both cancelled before either is waited for, as a key request waits for a registration.
+        let keyRequest = proxyKeyTask
+        let registration = activeSyncOrRegisterTask
+        keyRequest?.cancel()
+        registration?.cancel()
+        await keyRequest?.value
+        await registration?.value
         lastBackgroundRenewalCheckAt = nil
 
         guard let env = environment, let manager = subscriptionManager else { return }
@@ -432,9 +446,110 @@ public final class PushAndBackgroundCoordinator {
         )
     }
 
+    // MARK: - Image Proxy Key
+
+    public enum ProxyKeyTrigger: Sendable {
+        case accountActivated, settingChanged, cameOnline, becameActive, retry
+    }
+
+    /// How long to leave a Worker without the route, or a device without App Attest.
+    static let proxyKeyUnavailableRetryInterval: TimeInterval = 6 * 60 * 60
+
+    /// If the image proxy is on but this device has no key, asks the Worker for one. Failures back
+    /// off; nothing here runs per message.
+    public func fetchProxyKeyIfNeeded(_ trigger: ProxyKeyTrigger) async {
+        switch trigger {
+        case .accountActivated:
+            isProxyKeyFetchStopped = false
+        case .settingChanged:
+            proxyKeyRetryTask?.cancel()
+            proxyKeyFailures = 0
+            proxyKeyNotBefore = nil
+            environment?.settings.proxyKeyRetryAfter = nil
+        case .cameOnline:
+            proxyKeyNotBefore = nil
+        case .becameActive, .retry:
+            break
+        }
+
+        if let proxyKeyTask {
+            await proxyKeyTask.value
+            return
+        }
+        guard !isProxyKeyFetchStopped, !isUnregistering, needsProxyKey, let env = environment else { return }
+        let now = Date()
+        if let notBefore = proxyKeyNotBefore, now < notBefore { return }
+        if let notBefore = env.settings.proxyKeyRetryAfter, now < notBefore { return }
+        proxyKeyRetryTask?.cancel()
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.proxyKeyTask = nil }
+            while let registration = self.activeSyncOrRegisterTask {
+                await registration.value
+            }
+            await self.fetchProxyKey()
+        }
+        proxyKeyTask = task
+        await task.value
+    }
+
+    /// Cancels any attempt and allows no more until the next account. ``unregisterPushOnSignOut()``
+    /// waits for it, so that nothing writes a key after sign-out wipes the Keychain.
+    public func stopFetchingProxyKey() {
+        isProxyKeyFetchStopped = true
+        proxyKeyRetryTask?.cancel()
+        proxyKeyTask?.cancel()
+        proxyKeyNotBefore = nil
+        proxyKeyFailures = 0
+    }
+
+    private var needsProxyKey: Bool {
+        guard let env = environment else { return false }
+        return env.isAuthenticated && !env.isOffline && env.settings.workerBaseURL != nil
+            && ThreadProxyFactory.imageProxy(environment: env) == .unavailable
+    }
+
+    private func fetchProxyKey() async {
+        // A registration just waited for may have brought the key.
+        guard !Task.isCancelled, needsProxyKey, let env = environment, let manager = subscriptionManager,
+              let workerBaseURL = env.settings.workerBaseURL else { return }
+        do {
+            let deviceKey = try await manager.fetchProxyKey(workerBaseURL: workerBaseURL)
+            proxyKeyFailures = 0
+            env.settings.proxyKeyRetryAfter = nil
+            await env.proxyKeyDidChange(deviceKey)
+        } catch {
+            guard !Task.isCancelled else { return }
+            Self.logger.error("Image proxy key request failed: \(error.localizedDescription, privacy: .public)")
+            if case PushRegistrationError.workerHTTPFailure(statusCode: 404, _) = error {
+                env.settings.proxyKeyRetryAfter = Date().addingTimeInterval(Self.proxyKeyUnavailableRetryInterval)
+            } else if case AppAttestProviderError.unsupportedOnDevice = error {
+                env.settings.proxyKeyRetryAfter = Date().addingTimeInterval(Self.proxyKeyUnavailableRetryInterval)
+            } else {
+                scheduleProxyKeyRetry()
+            }
+        }
+    }
+
+    private func scheduleProxyKeyRetry() {
+        let delay = min(30 * pow(2, Double(proxyKeyFailures)), 60 * 60)
+        proxyKeyFailures += 1
+        proxyKeyNotBefore = Date().addingTimeInterval(delay)
+        proxyKeyRetryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled else { return }
+            await self?.fetchProxyKeyIfNeeded(.retry)
+        }
+    }
+
     // MARK: - Private Gated Registration & Renewal Helpers
 
     private func runGatedPushAction(_ action: PushGateAction) async {
+        // One signed request at a time: the Worker rejects an assertion that arrives out of order.
+        while let proxyKeyTask {
+            await proxyKeyTask.value
+        }
         if let existingTask = activeSyncOrRegisterTask {
             if case .register(let force) = action, force {
                 pendingForceRegistration = true
@@ -492,8 +607,7 @@ public final class PushAndBackgroundCoordinator {
                     apnsEnvironment: APNsEnvironment.detectCurrent(),
                     force: force
                 )
-                // Keep in-memory settings mirror synced with Keychain without persisting to UserDefaults.
-                env.settings.deviceProxyKey = result.deviceKey
+                await env.proxyKeyDidChange(result.deviceKey)
                 healthStatus = result.healthStatus
                 Self.logger.info("Push registration succeeded (state: \(result.healthStatus.state.rawValue, privacy: .public), env: \(result.healthStatus.apnsEnvironment.rawValue, privacy: .public))")
             } catch {
@@ -511,7 +625,7 @@ public final class PushAndBackgroundCoordinator {
                     apnsEnvironment: APNsEnvironment.detectCurrent()
                 )
                 if case .reRegistered(let result) = outcome {
-                    env.settings.deviceProxyKey = result.deviceKey
+                    await env.proxyKeyDidChange(result.deviceKey)
                     healthStatus = result.healthStatus
                 } else if refreshHealthOnSuccess {
                     _ = await refreshPushHealth()

@@ -76,7 +76,7 @@ struct ThreadDocumentRenderInput: Sendable, Equatable {
     let isDarkMode: Bool
     let isCompactWidth: Bool
     let trackerBlockingEnabled: Bool
-    let imageProxyRewriter: ImageProxyRewriter?
+    let imageProxy: ImageProxy
     let messages: [ThreadMessageRenderItem]
 }
 
@@ -124,10 +124,10 @@ enum ThreadHTMLDocumentBuilder {
 
         let actionNonce = generateActionNonce()
         let anyWantsRemoteImages = input.messages.contains(where: { $0.loadRemoteImages })
-        let allowRemoteProxy = input.imageProxyRewriter != nil && anyWantsRemoteImages
-        let allowDirectRemote = input.imageProxyRewriter == nil && anyWantsRemoteImages
+        let allowRemoteProxy = input.imageProxy.rewriter != nil && anyWantsRemoteImages
+        let allowDirectRemote = input.imageProxy.rewriter == nil && anyWantsRemoteImages
         let sanitizer = HTMLSanitizer(
-            proxyBaseURL: allowRemoteProxy ? input.imageProxyRewriter?.proxyBaseURL : nil,
+            proxyBaseURL: allowRemoteProxy ? input.imageProxy.rewriter?.proxyBaseURL : nil,
             allowDirectRemoteImages: allowDirectRemote
         )
         let cspMetaTag = sanitizer.cspMetaTag
@@ -171,7 +171,7 @@ enum ThreadHTMLDocumentBuilder {
                     priorMessages: priorMessages,
                     isDarkMode: input.isDarkMode,
                     trackerBlockingEnabled: input.trackerBlockingEnabled,
-                    imageProxyRewriter: input.imageProxyRewriter
+                    imageProxy: input.imageProxy
                 )
                 mainShadow = rendered.mainShadowHTML
                 quotedShadow = rendered.quotedShadowHTML
@@ -220,7 +220,8 @@ enum ThreadHTMLDocumentBuilder {
                     meta: meta,
                     isBodyHydrated: isBodyHydrated,
                     actionNonce: actionNonce,
-                    isDarkMode: input.isDarkMode
+                    imageProxy: input.imageProxy,
+                isDarkMode: input.isDarkMode
                 )
             )
 
@@ -328,7 +329,7 @@ enum ThreadHTMLDocumentBuilder {
         priorMessages: [PriorThreadMessage],
         isDarkMode: Bool,
         trackerBlockingEnabled: Bool,
-        imageProxyRewriter: ImageProxyRewriter?
+        imageProxy: ImageProxy
     ) -> (mainShadowHTML: String, quotedShadowHTML: String?, meta: RenderedThreadMessageMeta) {
         if isAwaitingFullBody(item) {
             let emptyMeta = RenderedThreadMessageMeta(
@@ -356,7 +357,7 @@ enum ThreadHTMLDocumentBuilder {
             showQuotedText: false,
             trackerBlockingEnabled: trackerBlockingEnabled,
             loadRemoteImages: item.loadRemoteImages,
-            imageProxyRewriter: imageProxyRewriter
+            imageProxyRewriter: imageProxy.rewriter
         )
         let shadow = EmailBodyDocumentBuilder.renderForShadowDOM(renderInput)
         let meta = RenderedThreadMessageMeta(
@@ -492,18 +493,23 @@ enum ThreadHTMLDocumentBuilder {
         actionNonce: String,
         meta: RenderedThreadMessageMeta,
         loadRemoteImages: Bool,
+        imageProxy: ImageProxy,
         isDarkMode: Bool,
         forceLightMode: Bool
     ) -> String {
         let encodedId = encodeActionSegment(emailId)
         var banners: [String] = []
         if meta.hasRemoteImages && !loadRemoteImages {
+            let isUnavailable = imageProxy == .unavailable
             banners.append("""
             <div class="fm-banner">
-              <span>Remote images blocked</span>
-              <a class="fm-banner-action" href="\(actionScheme)://\(actionNonce)/load-images/\(encodedId)">Load images</a>
+              <span>\(isUnavailable ? "Image proxy unavailable" : "Remote images blocked")</span>
+              <a class="fm-banner-action" href="\(actionScheme)://\(actionNonce)/load-images/\(encodedId)">\(isUnavailable ? "Load directly" : "Load images")</a>
             </div>
             """)
+        } else if imageProxy == .unavailable && loadRemoteImages {
+            // Holds the banner's line, so the message doesn't move up once the user has chosen.
+            banners.append("<div class=\"fm-banner\"><span>Images loaded directly</span></div>")
         }
         if isDarkMode && forceLightMode {
             let pill = "<a class=\"fm-status-pill\" href=\"\(actionScheme)://\(actionNonce)/toggle-light-mode/\(encodedId)\">\(Self.sunIconSVG)<span>Light mode · Switch to dark</span></a>"
@@ -712,6 +718,7 @@ enum ThreadHTMLDocumentBuilder {
         meta: RenderedThreadMessageMeta,
         isBodyHydrated: Bool,
         actionNonce: String,
+        imageProxy: ImageProxy,
         isDarkMode: Bool
     ) -> String {
         let encodedId = encodeActionSegment(item.emailId)
@@ -813,6 +820,7 @@ enum ThreadHTMLDocumentBuilder {
             actionNonce: actionNonce,
             meta: meta,
             loadRemoteImages: item.loadRemoteImages,
+            imageProxy: imageProxy,
             isDarkMode: isDarkMode,
             forceLightMode: item.forceLightMode
         )

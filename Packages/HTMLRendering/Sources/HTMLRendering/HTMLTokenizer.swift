@@ -29,7 +29,8 @@ internal enum HTMLToken: Sendable, Equatable {
 /// - Single-quoted, double-quoted, unquoted, and boolean attributes
 /// - Raw-text / RCDATA elements (`script`, `style`, `iframe`, `xmp`, `noembed`, `noframes`, `noscript`, `textarea`, `title`)
 /// - HTML character entity decoding (named, decimal, hexadecimal, with or without trailing `;`)
-/// - Canonical safe re-serialization
+/// - Canonical safe re-serialization: ``serialize(_:)``'s output is read by WebKit as the tokens it was
+///   given, whatever the input was. Whoever inspects tokens relies on that.
 internal enum HTMLTokenizer {
     private static let rawTextElements: Set<String> = [
         "script", "style", "iframe", "xmp", "noembed", "noframes", "noscript", "textarea", "title"
@@ -112,23 +113,31 @@ internal enum HTMLTokenizer {
                 flushText(upTo: i)
 
                 if matchASCIIPrefixCI(i, "<!--") {
-                    var j = i + 4
-                    var foundEnd = false
-                    while j + 2 < count {
-                        if scalars[j] == "-" && scalars[j + 1] == "-" && scalars[j + 2] == ">" {
-                            tokens.append(.comment(slice(i + 4, j)))
-                            i = j + 3
-                            textStart = i
-                            foundEnd = true
-                            break
+                    let bodyStart = i + 4
+                    // As HTML: `<!-->` and `<!--->` are whole comments, and `--!>` also ends one.
+                    var bodyEnd = count
+                    var end = count
+                    if matchASCIIPrefixCI(bodyStart, ">") {
+                        (bodyEnd, end) = (bodyStart, bodyStart + 1)
+                    } else if matchASCIIPrefixCI(bodyStart, "->") {
+                        (bodyEnd, end) = (bodyStart, bodyStart + 2)
+                    } else {
+                        var j = bodyStart
+                        while j < count {
+                            if matchASCIIPrefixCI(j, "-->") {
+                                (bodyEnd, end) = (j, j + 3)
+                                break
+                            }
+                            if matchASCIIPrefixCI(j, "--!>") {
+                                (bodyEnd, end) = (j, j + 4)
+                                break
+                            }
+                            j += 1
                         }
-                        j += 1
                     }
-                    if !foundEnd {
-                        tokens.append(.comment(slice(i + 4, count)))
-                        i = count
-                        textStart = i
-                    }
+                    tokens.append(.comment(slice(bodyStart, bodyEnd)))
+                    i = end
+                    textStart = i
                     continue
                 }
 
@@ -218,7 +227,8 @@ internal enum HTMLTokenizer {
                 let tagName = slice(nameStart, j).lowercased()
 
                 var attributes: [HTMLAttribute] = []
-                var selfClosing = false
+                var attributeNames: Set<String> = []
+                var hasSlash = false
 
                 // Parse attributes
                 while j < count {
@@ -234,7 +244,7 @@ internal enum HTMLTokenizer {
 
                     if scalars[j] == "/" {
                         if j + 1 < count && scalars[j + 1] == ">" {
-                            selfClosing = true
+                            hasSlash = true
                             j += 2
                             break
                         }
@@ -283,11 +293,8 @@ internal enum HTMLTokenizer {
                                 }
                             } else {
                                 let valStart = j
+                                // A `/` here is part of the value, even before `>`.
                                 while j < count && !isASCIIWhitespace(scalars[j]) && scalars[j] != ">" {
-                                    // Handle trailing '/>' in unquoted attr only if immediately followed by '>'
-                                    if scalars[j] == "/" && j + 1 < count && scalars[j + 1] == ">" {
-                                        break
-                                    }
                                     j += 1
                                 }
                                 let rawVal = slice(valStart, j)
@@ -298,30 +305,33 @@ internal enum HTMLTokenizer {
                         }
                     }
 
-                    attributes.append(HTMLAttribute(name: attrName, value: attrValue))
+                    // HTML keeps the first of two attributes with one name.
+                    if attributeNames.insert(attrName).inserted {
+                        attributes.append(HTMLAttribute(name: attrName, value: attrValue))
+                    }
                 }
+
+                // HTML ignores the `/` of `<div/>`: only void and foreign elements can close themselves.
+                let isForeign = !foreignStack.isEmpty || foreignContentRoots.contains(tagName)
+                let selfClosing = hasSlash && (isForeign || voidElements.contains(tagName))
+                let startTag = HTMLToken.startTag(name: tagName, attributes: attributes, selfClosing: selfClosing)
 
                 // Track foreign-content roots (<svg>, <math>). Inside foreign content, elements like
                 // <style>, <title>, and <textarea> are parsed as normal markup, NOT HTML raw text.
-                if foreignContentRoots.contains(tagName) {
-                    if !selfClosing {
-                        foreignStack.append(tagName)
-                    }
-                    tokens.append(.startTag(name: tagName, attributes: attributes, selfClosing: selfClosing))
-                    i = j
-                    textStart = i
-                    continue
+                if foreignContentRoots.contains(tagName) && !selfClosing {
+                    foreignStack.append(tagName)
                 }
 
-                // If this is a raw text element (not self-closing and NOT inside foreign content),
-                // capture content until matching </tagName>.
-                if foreignStack.isEmpty && rawTextElements.contains(tagName) && !selfClosing {
+                // A raw text element (NOT inside foreign content): capture content until </tagName>.
+                if !isForeign && rawTextElements.contains(tagName) {
                     let contentStart = j
-                    var k = j
+                    var contentEnd = count
+                    var end = count
                     var foundClose = false
                     let closeTagPrefix = "</" + tagName
                     let closeTagLen = closeTagPrefix.unicodeScalars.count
 
+                    var k = j
                     while k < count {
                         if scalars[k] == "<" && matchASCIIPrefixCI(k, closeTagPrefix) {
                             let afterName = k + closeTagLen
@@ -330,10 +340,7 @@ internal enum HTMLTokenizer {
                                 while closeEnd < count && scalars[closeEnd] != ">" {
                                     closeEnd += 1
                                 }
-                                let rawContent = slice(contentStart, k)
-                                tokens.append(.rawTextElement(name: tagName, attributes: attributes, content: rawContent))
-                                i = min(closeEnd + 1, count)
-                                textStart = i
+                                (contentEnd, end) = (k, min(closeEnd + 1, count))
                                 foundClose = true
                                 break
                             }
@@ -341,16 +348,18 @@ internal enum HTMLTokenizer {
                         k += 1
                     }
 
-                    if !foundClose {
-                        let rawContent = slice(contentStart, count)
-                        tokens.append(.rawTextElement(name: tagName, attributes: attributes, content: rawContent))
-                        i = count
-                        textStart = i
+                    // XHTML-style `<title/>` with no end tag would swallow the whole message. All but a
+                    // style sheet are dropped, so reading what follows as markup only inspects more.
+                    if !foundClose && hasSlash && tagName != "style" {
+                        (contentEnd, end) = (contentStart, j)
                     }
+                    tokens.append(.rawTextElement(name: tagName, attributes: attributes, content: slice(contentStart, contentEnd)))
+                    i = end
+                    textStart = i
                     continue
                 }
 
-                tokens.append(.startTag(name: tagName, attributes: attributes, selfClosing: selfClosing))
+                tokens.append(startTag)
                 i = j
                 textStart = i
                 continue
@@ -371,17 +380,22 @@ internal enum HTMLTokenizer {
             switch token {
             case .doctype(let raw):
                 out.append(raw)
+                // One cut off by the end of the input would swallow whatever is put after it.
+                if raw.unicodeScalars.last != ">" {
+                    out.append(">")
+                }
             case .comment(let body):
                 out.append("<!--")
                 out.append(body)
                 out.append("-->")
             case .text(let text):
-                out.append(text)
+                // A `<` in text is literal, but dropping the tag or comment after it could make it one.
+                out.append(text.replacingOccurrences(of: "<", with: "&lt;", options: .literal))
             case .startTag(let name, let attributes, let selfClosing):
                 out.append("<")
                 out.append(name)
                 serializeAttributes(attributes, into: &out)
-                if selfClosing && !voidElements.contains(name) {
+                if selfClosing && foreignContentRoots.contains(name) {
                     out.append(" />")
                 } else {
                     out.append(">")
@@ -395,7 +409,10 @@ internal enum HTMLTokenizer {
                 out.append(name)
                 serializeAttributes(attributes, into: &out)
                 out.append(">")
-                out.append(content)
+                // Content that would close its own element goes.
+                if content.range(of: "</" + name, options: [.caseInsensitive, .literal]) == nil {
+                    out.append(content)
+                }
                 out.append("</")
                 out.append(name)
                 out.append(">")
@@ -419,14 +436,14 @@ internal enum HTMLTokenizer {
 
     static func escapeAttributeValue(_ value: String) -> String {
         var out = String()
-        out.reserveCapacity(value.count)
-        for ch in value {
+        out.reserveCapacity(value.utf8.count)
+        for ch in value.unicodeScalars {
             switch ch {
             case "&": out.append("&amp;")
             case "\"": out.append("&quot;")
             case "<": out.append("&lt;")
             case ">": out.append("&gt;")
-            default: out.append(ch)
+            default: out.unicodeScalars.append(ch)
             }
         }
         return out
@@ -434,15 +451,15 @@ internal enum HTMLTokenizer {
 
     static func escapeHTMLText(_ value: String) -> String {
         var out = String()
-        out.reserveCapacity(value.count)
-        for ch in value {
+        out.reserveCapacity(value.utf8.count)
+        for ch in value.unicodeScalars {
             switch ch {
             case "&": out.append("&amp;")
             case "<": out.append("&lt;")
             case ">": out.append("&gt;")
             case "\"": out.append("&quot;")
             case "'": out.append("&#39;")
-            default: out.append(ch)
+            default: out.unicodeScalars.append(ch)
             }
         }
         return out

@@ -34,18 +34,28 @@ final class MessageUnsubscribeCoordinator {
         decision: UnsubscribeDecision,
         environment: AppEnvironment
     ) -> String {
-        if case .oneClickPost(let url, _, _) = decision {
+        if case .oneClickPost(let url, let fallbackMailto, _) = decision {
             let targetHost = url.host ?? "the unsubscribe endpoint"
-            if ThreadProxyFactory.makeRewriter(environment: environment) != nil {
+            switch ThreadProxyFactory.imageProxy(environment: environment) {
+            case .ready:
                 return "Fastermail will send a private RFC 8058 one-click unsubscribe request via your proxy to \(targetHost)."
+            case .off:
+                return "Fastermail will send an RFC 8058 one-click unsubscribe request directly to \(targetHost)."
+            case .unavailable:
+                return fallbackMailto == nil
+                    ? Self.proxyUnavailableMessage
+                    : "The private proxy is unavailable, so this opens an unsubscribe email instead."
             }
-            return "Fastermail will send an RFC 8058 one-click unsubscribe request directly to \(targetHost)."
         }
         return "Send a one-click unsubscribe request?"
     }
 
+    private static let proxyUnavailableMessage =
+        "The private proxy is unavailable, so Fastermail can't unsubscribe without revealing your IP address. Try again later, or turn off Safe Image Proxy in Settings."
+
     func performOneClickUnsubscribe(
         targetURL: URL,
+        fallbackMailto: URL?,
         email: EmailRecord,
         environment: AppEnvironment,
         router: AppRouter,
@@ -57,31 +67,41 @@ final class MessageUnsubscribeCoordinator {
 
         do {
             let requestURL: URL
-            if let rewriter = ThreadProxyFactory.makeRewriter(environment: environment),
-               let proxied = rewriter.proxiedUnsubscribeURL(for: targetURL) {
-                requestURL = proxied
-            } else if targetURL.scheme?.lowercased() == "https" {
-                guard let host = targetURL.host, !host.isEmpty else {
+            switch ThreadProxyFactory.imageProxy(environment: environment) {
+            case .ready(let rewriter):
+                guard let proxied = rewriter.proxiedUnsubscribeURL(for: targetURL) else {
                     errorMessage = "Invalid unsubscribe URL."
                     return
                 }
-                if Self.isPrivateOrLoopbackHost(host) && !isAllowedDebugLoopback(targetURL, environment: environment) {
-                    errorMessage = "Blocked direct unsubscribe request to a private or loopback address."
+                requestURL = proxied
+            case .unavailable:
+                // Never direct: the proxy is there to keep the IP address from the sender.
+                if isAllowedDebugLoopback(targetURL, environment: environment) {
+                    requestURL = targetURL
+                } else if let fallbackMailto {
+                    _ = router.handleURL(fallbackMailto)
+                    return
+                } else {
+                    errorMessage = Self.proxyUnavailableMessage
                     return
                 }
-                requestURL = targetURL
-            } else {
-                #if DEBUG
-                if isAllowedDebugLoopback(targetURL, environment: environment) {
+            case .off:
+                if targetURL.scheme?.lowercased() == "https" {
+                    guard let host = targetURL.host, !host.isEmpty else {
+                        errorMessage = "Invalid unsubscribe URL."
+                        return
+                    }
+                    if Self.isPrivateOrLoopbackHost(host) && !isAllowedDebugLoopback(targetURL, environment: environment) {
+                        errorMessage = "Blocked direct unsubscribe request to a private or loopback address."
+                        return
+                    }
+                    requestURL = targetURL
+                } else if isAllowedDebugLoopback(targetURL, environment: environment) {
                     requestURL = targetURL
                 } else {
                     errorMessage = "One-click unsubscribe requires HTTPS or a configured proxy."
                     return
                 }
-                #else
-                errorMessage = "One-click unsubscribe requires HTTPS or a configured proxy."
-                return
-                #endif
             }
 
             var request = URLRequest(url: requestURL)
@@ -208,10 +228,11 @@ private struct MessageUnsubscribeAlertsModifier: ViewModifier {
                 titleVisibility: .visible
             ) {
                 Button("Unsubscribe", role: .destructive) {
-                    if case .oneClickPost(let targetURL, _, _) = decision {
+                    if case .oneClickPost(let targetURL, let fallbackMailto, _) = decision {
                         Task {
                             await coordinator.performOneClickUnsubscribe(
                                 targetURL: targetURL,
+                                fallbackMailto: fallbackMailto,
                                 email: email,
                                 environment: environment,
                                 router: router,

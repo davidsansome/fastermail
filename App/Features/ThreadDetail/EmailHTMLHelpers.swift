@@ -677,10 +677,13 @@ enum EmailBodyDocumentBuilder {
         let sanitized = sanitizer.sanitize(rawHTML)
         let withCIDs = CIDURLUtility.rewriteCIDReferences(in: sanitized)
         let afterProxy: String
+        var held = false
         if allowRemoteProxy, let rewriter {
             afterProxy = rewriter.rewriteHTML(withCIDs, now: options.now)
-        } else {
+        } else if options.loadRemoteImages {
             afterProxy = withCIDs
+        } else {
+            (afterProxy, held) = HTMLSanitizer.holdingBackRemoteImages(in: withCIDs)
         }
         let darkResult = themeDarkModeStyler.apply(
             to: afterProxy,
@@ -697,7 +700,7 @@ enum EmailBodyDocumentBuilder {
         } else {
             finalHTML = darkResult.html
         }
-        let hasRemote = afterProxy.range(of: #"(?i)src\s*=\s*["']https?://"#, options: .regularExpression) != nil
+        let hasRemote = held || afterProxy.range(of: #"(?i)src\s*=\s*["']https?://"#, options: .regularExpression) != nil
         return RenderedEmailHTML(
             html: finalHTML,
             blockedTrackerCount: 0,

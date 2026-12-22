@@ -266,6 +266,9 @@ public final class AppEnvironment {
         // Ends a wind-down, so nothing more is sent for this account, and keeps the database open.
         let teardown = await lifecycle.beginTeardown()
 
+        // No more key requests for this account. The next step waits for one already out.
+        pushCoordinator.stopFetchingProxyKey()
+
         // 1. Tear down JMAP PushSubscriptions and Worker channel BEFORE wiping Keychain / JMAP client.
         await pushCoordinator.unregisterPushOnSignOut()
 
@@ -316,6 +319,7 @@ public final class AppEnvironment {
         // Clear again after all async teardown finishes so no in-flight render/warm-up
         // that completed during sign-out can leave stale entries behind.
         ThreadDocumentRenderCache.clearAllCaches()
+        await reconfigureContentRuleList()
         await lifecycle.endWork(teardown)
     }
 
@@ -358,6 +362,7 @@ public final class AppEnvironment {
             if isAuthenticated {
                 refreshLocalMetrics()
                 startLiveSync()
+                Task { await pushCoordinator.fetchProxyKeyIfNeeded(.becameActive) }
             }
 
         case .inactive:
@@ -438,6 +443,13 @@ public final class AppEnvironment {
         }
     }
 
+    /// Called when the Worker has issued this device's proxy key, which is already in the Keychain.
+    func proxyKeyDidChange(_ deviceKey: String) async {
+        // The rule list first: pages redrawn for the new key load their images at once.
+        await reconfigureContentRuleList()
+        settings.deviceProxyKey = deviceKey
+    }
+
     /// Rebuilds and applies the default-deny `WKContentRuleList` to `webViewPool`.
     /// Serialized via a single owned `contentRuleTask` + monotonic generation counter so latest-wins
     /// even when multiple rapid edits/toggles trigger concurrent compiles.
@@ -446,16 +458,7 @@ public final class AppEnvironment {
         let generation = contentRuleGeneration
         contentRuleTask?.cancel()
 
-        let hasProxyRewriter = ThreadProxyFactory.makeRewriter(environment: self) != nil
-        let proxyURL = hasProxyRewriter ? settings.workerBaseURL : nil
-        let allowProxiedImages = hasProxyRewriter
-        let allowDirectHTTPSImages = !hasProxyRewriter
-        let builder = ContentRuleListBuilder(
-            proxyBaseURL: proxyURL,
-            allowProxiedImages: allowProxiedImages,
-            allowDirectHTTPSImages: allowDirectHTTPSImages
-        )
-
+        let builder = ThreadProxyFactory.imageProxy(environment: self).contentRuleListBuilder
         let task = Task { @MainActor [weak self] in
             do {
                 let ruleList = try await builder.compile()
@@ -475,7 +478,13 @@ public final class AppEnvironment {
             }
         }
         contentRuleTask = task
-        await task.value
+        // A later call supersedes this one, so wait for whichever installs the rule list.
+        var awaited = task
+        while true {
+            await awaited.value
+            guard let latest = contentRuleTask, latest != awaited else { return }
+            awaited = latest
+        }
     }
 
     private struct LocalMetricsSnapshot: Sendable {
@@ -1016,6 +1025,8 @@ public final class AppEnvironment {
             pendingNotificationThread = nil
             openThreadFromNotification(threadId: pending.threadId, accountId: pending.accountId)
         }
+
+        Task { await pushCoordinator.fetchProxyKeyIfNeeded(.accountActivated) }
     }
 
     private func persistAccountAndCredentials(
@@ -1253,7 +1264,11 @@ public final class AppEnvironment {
             let offline = path.status != .satisfied
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                let cameOnline = self.isOffline && !offline
                 self.isOffline = offline
+                if cameOnline {
+                    Task { await self.pushCoordinator.fetchProxyKeyIfNeeded(.cameOnline) }
+                }
                 // The engine syncs and reconnects by itself when the network returns.
                 self.updateEngineReachability()
                 if offline {

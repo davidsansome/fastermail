@@ -23,8 +23,8 @@ public struct ContentRuleListBuilder: Sendable, Equatable {
     public let proxyPathPrefix: String?
     /// Whether proxied remote images are allowed (set to `false` when remote image loading is disabled).
     public let allowProxiedImages: Bool
-    /// When `true` and no proxy host rule is emitted, permits direct `https://` image loads (`resourceType: ["image"]`)
-    /// so remote images still load when the optional image proxy has not been configured/registered yet.
+    /// When `true` and no proxy host rule is emitted, permits direct `https://` image loads (`resourceType: ["image"]`):
+    /// the user turned the image proxy off, or chose to load one message's images without it.
     public let allowDirectHTTPSImages: Bool
 
     /// Creates a rule builder allowing `fastermail-cid:` and optionally an HTTPS proxy host.
@@ -171,8 +171,7 @@ public struct ContentRuleListBuilder: Sendable, Equatable {
             )
         }
 
-        // 5. Allow image loads from the configured Fastermail proxy host, or direct HTTPS images
-        //    when remote images are enabled without an active proxy key.
+        // 5. Allow image loads from the configured Fastermail proxy host, or direct HTTPS images.
         if allowProxiedImages, let scheme = proxyScheme, let host = proxyHost, !host.isEmpty {
             let escapedHost = Self.escapeRegexLiteral(host)
             let portPattern = proxyPort.map { ":\($0)" } ?? ""

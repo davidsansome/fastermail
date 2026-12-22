@@ -27,6 +27,7 @@ public struct ThreadDetailView: View {
     @State private var quotedOpenEmailIds: Set<String> = []
     @State private var recipientsOpenEmailIds: Set<String> = []
     @State private var loadRemoteImagesEmailIds: Set<String> = []
+    @State private var directImagesEmailIds: Set<String> = []
     @State private var initializedExpansionThreadId: String?
     @State private var initialScrollTargetEmailId: String?
     @State private var renderCacheWarmTask: Task<Void, Never>?
@@ -138,6 +139,7 @@ public struct ThreadDetailView: View {
             forceLightModeIds: forceLightModeEmailIds,
             fetchingBodyIds: fetchingBodyIds,
             loadRemoteImagesIds: loadRemoteImagesEmailIds,
+            directImagesIds: directImagesEmailIds,
             reloadGeneration: webViewReloadGeneration
         )
     }
@@ -175,6 +177,7 @@ public struct ThreadDetailView: View {
             loadRemoteImages: loadRemoteImages,
             trackerBlockingEnabled: environment.settings.trackerBlockingEnabled,
             isCompactWidth: isFullWidthCompact,
+            imageProxy: ThreadProxyFactory.imageProxy(environment: environment).mode,
             workerBaseURL: environment.settings.workerBaseURLString,
             proxyKeyFingerprint: ThreadProxyFactory.proxyKeyFingerprint(environment: environment)
         )
@@ -211,6 +214,12 @@ public struct ThreadDetailView: View {
 
     private var documentBuildKey: ThreadRenderState.BuildKey {
         renderState.buildKey
+    }
+
+    /// Follows the document on screen, which lags behind the settings while it is rebuilt.
+    private var loadsImagesDirectly: Bool {
+        let shown = renderedDocumentKey ?? documentBuildKey
+        return shown.imageProxy == .unavailable && shown.needsRemoteProxyCSP
     }
 
     private func evaluateUnsubscribeDecision(for email: EmailRecord) -> UnsubscribeDecision {
@@ -431,6 +440,12 @@ public struct ThreadDetailView: View {
             }
         }
         .task(id: documentBuildKey) {
+            // The rule list for a new proxy state has to be in before a page that relies on it.
+            if let shown = renderedDocumentKey,
+               shown.imageProxy != documentBuildKey.imageProxy || shown.workerBaseURL != documentBuildKey.workerBaseURL {
+                await environment.reconfigureContentRuleList()
+                guard !Task.isCancelled else { return }
+            }
             await rebuildThreadDocumentOffMainThread()
         }
         .onDisappear {
@@ -529,6 +544,7 @@ public struct ThreadDetailView: View {
                 html: document.html,
                 inlineParts: mergedInlineCIDParts,
                 webViewPool: environment.webViewPool,
+                loadsImagesDirectly: loadsImagesDirectly,
                 attachmentCache: environment.attachmentCache,
                 syncEngine: environment.syncEngine,
                 controller: webViewController,
@@ -580,9 +596,7 @@ public struct ThreadDetailView: View {
     )? {
         guard threadId != nil, !emails.isEmpty else { return nil }
         let state = renderState
-        let input = state.renderInput(
-            imageProxyRewriter: ThreadProxyFactory.makeRewriter(environment: environment)
-        )
+        let input = state.renderInput()
         let signatures = Dictionary(
             uniqueKeysWithValues: emails.map { email in
                 (email.id, bodySignature(for: email))
@@ -900,6 +914,7 @@ public struct ThreadDetailView: View {
                 actionNonce: existing.actionNonce,
                 meta: entry.meta,
                 loadRemoteImages: item.loadRemoteImages,
+                imageProxy: ThreadProxyFactory.imageProxy(environment: environment),
                 isDarkMode: isDarkMode,
                 forceLightMode: forceLightModeEmailIds.contains(emailId)
             )
@@ -939,7 +954,7 @@ public struct ThreadDetailView: View {
         let item = renderState.renderItem(for: email)
         let priors = priorMessagesByEmailId[email.id] ?? []
         let trackerBlocking = environment.settings.trackerBlockingEnabled
-        let rewriter = ThreadProxyFactory.makeRewriter(environment: environment)
+        let proxy = ThreadProxyFactory.imageProxy(environment: environment)
         let emailId = email.id
         let expectedThreadId = threadId
         let shouldUseBodyCache = !ThreadHTMLDocumentBuilder.isAwaitingFullBody(item) && email.bodyFetched
@@ -979,7 +994,7 @@ public struct ThreadDetailView: View {
                     priorMessages: priors,
                     isDarkMode: isDark,
                     trackerBlockingEnabled: trackerBlocking,
-                    imageProxyRewriter: rewriter
+                    imageProxy: proxy
                 )
                 let built = RenderedMessageBodyEntry(
                     mainShadowHTML: res.mainShadowHTML,
@@ -1058,7 +1073,7 @@ public struct ThreadDetailView: View {
                 let item = self.renderState.renderItem(for: email)
                 let priors = self.priorMessagesByEmailId[emailId] ?? []
                 let trackerBlocking = self.environment.settings.trackerBlockingEnabled
-                let rewriter = ThreadProxyFactory.makeRewriter(environment: self.environment)
+                let proxy = ThreadProxyFactory.imageProxy(environment: self.environment)
                 let cacheKey = self.messageBodyCacheKey(
                     for: email,
                     priors: priors,
@@ -1076,7 +1091,7 @@ public struct ThreadDetailView: View {
                             priorMessages: priors,
                             isDarkMode: isDark,
                             trackerBlockingEnabled: trackerBlocking,
-                            imageProxyRewriter: rewriter
+                            imageProxy: proxy
                         )
                         return RenderedMessageBodyEntry(
                             mainShadowHTML: res.mainShadowHTML,
@@ -1180,13 +1195,22 @@ public struct ThreadDetailView: View {
 
         case .loadImages(let emailId):
             guard let email = emails.first(where: { $0.id == emailId }) else { return }
-            let hadRemoteCSP = documentBuildKey.needsRemoteProxyCSP
-            loadRemoteImagesEmailIds.insert(emailId)
-            if hadRemoteCSP {
-                updateSingleMessageBodyInPlace(for: email)
+            if ThreadProxyFactory.imageProxy(environment: environment) == .unavailable {
+                let expectedThreadId = threadId
+                Task {
+                    // Ready before the document that needs it loads.
+                    // Failing leaves the banner, to try again.
+                    do {
+                        try await environment.webViewPool.prepareDirectImages()
+                    } catch {
+                        return
+                    }
+                    guard threadId == expectedThreadId else { return }
+                    loadImages(of: email) { directImagesEmailIds.insert(email.id) }
+                }
+            } else {
+                loadImages(of: email) { loadRemoteImagesEmailIds.insert(email.id) }
             }
-            // If CSP didn't allow proxy yet, changing `loadRemoteImagesEmailIds` flips
-            // `documentBuildKey.needsRemoteProxyCSP` and rebuilds the document with proxy img-src.
 
         case .showTrackers(let emailId):
             if let meta = renderedDocument?.messageMeta[emailId], meta.blockedTrackerCount > 0 {
@@ -1232,6 +1256,16 @@ public struct ThreadDetailView: View {
             }) {
                 triggerUnsubscribe(for: email)
             }
+        }
+    }
+
+    private func loadImages(of email: EmailRecord, allowing allow: () -> Void) {
+        let hadRemoteCSP = documentBuildKey.needsRemoteProxyCSP
+        allow()
+        // Otherwise the change flips `needsRemoteProxyCSP`, which rebuilds the document with a
+        // policy that lets images in.
+        if hadRemoteCSP {
+            updateSingleMessageBodyInPlace(for: email)
         }
     }
 
@@ -1721,6 +1755,7 @@ public struct ThreadDetailView: View {
             quotedOpenEmailIds = []
             recipientsOpenEmailIds = []
             loadRemoteImagesEmailIds = []
+            directImagesEmailIds = []
             initializedExpansionThreadId = nil
             autoScrolledThreadId = nil
             retargetsScrollOnLoad = false
@@ -1757,6 +1792,7 @@ public struct ThreadDetailView: View {
             quotedOpenEmailIds = []
             recipientsOpenEmailIds = []
             loadRemoteImagesEmailIds = []
+            directImagesEmailIds = []
             initializedExpansionThreadId = nil
             autoScrolledThreadId = nil
             retargetsScrollOnLoad = false

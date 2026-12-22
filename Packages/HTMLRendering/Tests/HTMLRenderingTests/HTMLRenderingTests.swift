@@ -1523,3 +1523,127 @@ struct HTMLRenderingPipelineTests {
         #expect(!blockedRemote.html.contains("https://proxy.fastermail.app/img"))
     }
 }
+
+@Suite("Holding back remote images")
+struct HoldingBackRemoteImagesTests {
+    @Test("Every remote reference goes, escaped and image-set forms included, and local ones stay")
+    func removesOnlyRemote() {
+        let html = """
+        <style>a { background: image-set("https://s.example/1.png" 1x) } b { background: u\\72l(https://s.example/2.png) }</style>
+        <img src=" HTTPS://s.example/3.png"><image src="//s.example/4.png"><video poster="https://s.example/5.png"></video>
+        <img srcset="data:image/png;base64,AA== 1x, https://s.example/6.png 2x" src="data:image/png;base64,AA==">
+        <img src="fastermail-cid://logo"><a href="https://s.example/link">link</a>
+        """
+        let result = HTMLSanitizer.holdingBackRemoteImages(in: html)
+
+        #expect(result.held)
+        for index in 1...6 {
+            #expect(!result.html.lowercased().contains("s.example/\(index).png"))
+        }
+        #expect(result.html.contains("data:image/png;base64,AA=="))
+        #expect(result.html.contains("fastermail-cid://logo"))
+        #expect(result.html.contains("https://s.example/link"))
+        #expect(!HTMLSanitizer.holdingBackRemoteImages(in: "<img src=\"cid:x\">").held)
+    }
+
+    @Test("A message whose only remote image is in CSS still reports remote images")
+    func cssOnlyImagesAreReported() {
+        let rendered = HTMLRenderingPipeline().render(
+            "<div style=\"background-image:url(https://s.example/bg.png)\">x</div>",
+            options: HTMLRenderOptions(loadRemoteImages: false)
+        )
+        #expect(rendered.hasRemoteImages)
+        #expect(!rendered.html.contains("s.example"))
+    }
+}
+
+@Suite("CSS in held-back messages")
+struct HeldBackCSSTests {
+    private func held(_ style: String) -> String {
+        HTMLSanitizer.holdingBackRemoteImages(in: "<style>\(style)</style>").html
+    }
+
+    @Test("A declaration that could fetch and isn't plain goes", arguments: [
+        #"a { b: url("data:image/png;base64,\""); c: url("https://s.example/x.png") }"#,
+        #"a { b: u\72l(https://s.example/x.png) }"#,
+        #"a { b: url(\68ttps://s.example/x.png) }"#,
+        #"a { b: url("\68ttps://s.example/x.png") }"#,
+        #"a { b: url(a'); c: url(https://s.example/x.png); d: ')' }"#,
+        #"a { b: url(https://s.example/x.png"#,
+        #"a { content: "x; b: url(https://s.example/x.png) }"#,
+        #"a { b: image-set("https://s.example/x.png" 1x) }"#,
+        #"a { b: image-set(var(--u) 1x) }"#,
+        #"a { b: url(/*)*/https://s.example/x.png) }"#,
+    ])
+    func dropped(css: String) {
+        let out = held(css)
+        #expect(!out.contains("s.example"))
+        #expect(!out.contains("var("))
+    }
+
+    @Test("Strings and declarations that can't fetch are left alone")
+    func kept() {
+        let css = #"a { font-family: "Helvetica Neue"; content: "\201C https://s.example" }"#
+        #expect(held(css).contains(css))
+
+        let mixed = #"a { font-family: "Gill \"Sans"; b: url(https://s.example/x.png); c: url("data:image/png;base64,AA==") }"#
+        let out = held(mixed)
+        #expect(out.contains(#"font-family: "Gill \"Sans";"#))
+        #expect(out.contains("data:image/png;base64,AA=="))
+        #expect(!out.contains("s.example"))
+    }
+
+    @Test("An escaped quote doesn't hide the URL after it from the sanitizer")
+    func sanitizerReadsEscapedQuotes() {
+        let css = HTMLSanitizer.sanitizeCSS(
+            #"a { b: url("data:image/png;base64,\""); c: url("javascript:alert(1)") }"#
+        )
+        #expect(!css.contains("javascript:"))
+    }
+}
+
+/// The sanitizer's output has to mean to WebKit what it meant to the sanitizer.
+@Suite("Unambiguous output")
+struct UnambiguousOutputTests {
+    private func sanitized(_ html: String) -> String {
+        HTMLSanitizer(allowDirectRemoteImages: true).sanitize(html)
+    }
+
+    @Test("A slash doesn't close <style>, so its CSS is still checked")
+    func selfClosedStyle() {
+        let html = #"<style/>@import "https://s.example/a.css"; b { c: url(https://s.example/b.png) }</style><p>Hi</p>"#
+        let out = sanitized(html)
+        #expect(!out.contains("@import"))
+        #expect(!HTMLSanitizer.holdingBackRemoteImages(in: out).html.contains("s.example"))
+        #expect(out.contains("<p>Hi</p>"))
+        #expect(!sanitized("<svg></p><object><svg></object><style>x</style>").contains("<style"))
+    }
+
+    @Test("srcset is read as HTML reads it and written from what was read")
+    func srcset() {
+        let parsed = HTMLSanitizer.parseSrcset("data:image/png;base64,, https://s.example/a.png 2x,b,c.png 100w, d.png nonsense")
+        #expect(parsed.map(\.url) == ["data:image/png;base64", "https://s.example/a.png", "b,c.png"])
+        #expect(parsed.map(\.descriptor) == [nil, "2x", "100w"])
+
+        let held = HTMLSanitizer.holdingBackRemoteImages(in: #"<img srcset="data:image/png;base64, https://s.example/a.png 2x">"#)
+        #expect(held.held)
+        #expect(!held.html.contains("s.example"))
+    }
+
+    @Test("Text and attributes can't become markup")
+    func escaping() {
+        #expect(!sanitized(#"<<!---->img src="https://s.example/a.png">"#).contains("<img"))
+        #expect(!sanitized(#"<<script></script>img src=x>"#).contains("<img"))
+        // A quote followed by a combining mark is one `Character`.
+        let attribute = sanitized("<div title=\"a&#34;&#769;b\">x</div>")
+        #expect(attribute.contains("a&quot;\u{301}b"))
+    }
+
+    @Test("Only foreign roots are written with a closing slash")
+    func selfClosing() {
+        let out = sanitized("<div/>a<p />b<br/><a href=https://example.com/>link</a>")
+        #expect(!out.contains("/>"))
+        #expect(out.contains(#"href="https://example.com/""#))
+        #expect(sanitized("<head><title/></head><body><p>Shown</p></body>").contains("<p>Shown</p>"))
+    }
+}

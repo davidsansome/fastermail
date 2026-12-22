@@ -528,6 +528,7 @@ public struct SettingsView: View {
             .onChange(of: settings.imageProxyEnabled) { _, _ in
                 Task {
                     await environment.reconfigureContentRuleList()
+                    await environment.pushCoordinator.fetchProxyKeyIfNeeded(.settingChanged)
                 }
             }
             .listRowBackground(ThemePalette.backgroundElevated)

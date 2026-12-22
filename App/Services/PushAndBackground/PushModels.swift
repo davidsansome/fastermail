@@ -1,4 +1,5 @@
 import Foundation
+import Storage
 
 /// APNs push delivery environment detected at runtime from entitlements/provisioning profile.
 public enum APNsEnvironment: String, Codable, Hashable, Sendable {
@@ -193,7 +194,49 @@ public struct WorkerFastmailCredentials: Codable, Equatable, Sendable {
     public let token: String
 }
 
-/// `POST /push/register` body. Never carries RFC 8291 private/auth secrets.
+/// The image proxy key with the deviceId the Worker derived it from. Kept as one Keychain item, as
+/// either is useless with another's half.
+public struct WorkerProxyKey: Equatable, Sendable {
+    public let deviceId: String
+    public let deviceKey: String
+
+    public init(deviceId: String, deviceKey: String) {
+        self.deviceId = deviceId
+        self.deviceKey = deviceKey
+    }
+
+    /// The stored pair, or `nil` if there is none that is whole.
+    public static func load(from keychain: any KeychainStoring) -> WorkerProxyKey? {
+        if let stored = try? keychain.string(forKey: PushKeychainKey.workerProxyKey) {
+            let parts = stored.split(separator: "\n").map(String.init)
+            return parts.count == 2 ? WorkerProxyKey(deviceId: parts[0], deviceKey: parts[1]) : nil
+        }
+        // Builds before this item kept the key alone, issued for the id in `workerDeviceId`.
+        guard let deviceKey = try? keychain.string(forKey: PushKeychainKey.workerDeviceKey), !deviceKey.isEmpty,
+              let deviceId = try? keychain.string(forKey: PushKeychainKey.workerDeviceId), !deviceId.isEmpty
+        else {
+            return nil
+        }
+        let pair = WorkerProxyKey(deviceId: deviceId, deviceKey: deviceKey)
+        try? pair.store(in: keychain)
+        return pair
+    }
+
+    public func store(in keychain: any KeychainStoring) throws {
+        try keychain.setString("\(deviceId)\n\(deviceKey)", forKey: PushKeychainKey.workerProxyKey)
+    }
+}
+
+/// `POST /push/proxy-key` body.
+public struct WorkerProxyKeyRequest: Codable, Equatable, Sendable {
+    public let deviceId: String
+}
+
+public struct WorkerProxyKeyResponse: Codable, Equatable, Sendable {
+    public let deviceId: String
+    public let deviceKey: String
+}
+
 public struct WorkerRegisterRequest: Codable, Equatable, Sendable {
     public let deviceId: String
     public let deviceToken: String

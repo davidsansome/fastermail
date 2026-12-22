@@ -42,12 +42,23 @@ Fastmail pushes `EmailDelivery` for every delivery, including mail that rules ar
 - **Handover:** the app keeps a hash of the credentials it registered with and re-registers when they change, on launch or background renewal.
 
 ### Apple App Attest Authentication (`src/appAttest.ts`, `AppAttestProvider.swift`)
-Control endpoints (`/push/register`, `/push/verification/:channelId`, `/push/activate`, `/push/status/:channelId`, `DELETE /push/channel/:channelId`) require **Apple App Attest** (`DCAppAttestService`):
+Control endpoints (`/push/register`, `/push/proxy-key`, `/push/verification/:channelId`, `/push/activate`, `/push/status/:channelId`, `DELETE /push/channel/:channelId`) require **Apple App Attest** (`DCAppAttestService`):
 1. App fetches a single-use 5-minute server challenge from `POST /push/attest/challenge`.
 2. App generates/attests a hardware-backed key and submits the CBOR attestation object to `POST /push/attest`.
 3. Worker verifies the x5c certificate chain against the official **Apple App Attestation Root CA SPKI** (`APP_ATTEST_ROOT_CA_SPKI_BASE64` in `wrangler.toml`), Apple nonce OID, AAGUID, `APP_ATTEST_APP_ID` (`7B2GP77Y4A.com.davidsansome.fastermail`), and `keyId == SHA256(pubKey)`, binding a server-derived `deviceId`.
 4. Subsequent control requests sign assertions with that attested key. On app reinstall (Keychain persisted vs. fresh App Attest state), `PushSubscriptionManager` handles clean re-attestation automatically (`dd88f17`).
 5. **Dev bypass:** Only active when `DEV_MODE = "true"` **and** `FASTERMAIL_DEV_ATTEST_BYPASS_SECRET` is set. The deployed Worker has no such secret, so the bypass is off.
+
+### Image Proxy Key Without Push (`POST /push/proxy-key`)
+The proxy must not depend on notifications, so an attested device can ask for its key alone: body `{ deviceId? }`, response `{ deviceId, deviceKey }`, with no channel, APNs token or storage. It has the same App Attest authentication, per-IP and per-device rate limits (shared with registration) and revocation list as `/push/register`, and in App Attest mode only ever answers for the server-derived `deviceId` (`403` for any other).
+
+The app (`PushAndBackgroundCoordinator.fetchProxyKeyIfNeeded`) asks when the proxy is on and it has no usable key: on activating an account, turning the setting on, coming back online or returning to the foreground; never per message.
+- Transient failures back off from 30 s, doubling to 1 hour.
+- `404` (a Worker deployed before this route) or no App Attest (Simulator) waits 6 hours, remembered across launches.
+- It takes turns with push registration, because the Worker rejects assertions that arrive out of order.
+- Sign-out cancels it and any registration, and awaits both before wiping the Keychain. None starts while the channel is being deleted.
+
+The key and the `deviceId` it was issued for are one Keychain item (`WorkerProxyKey`), and proxy URLs are signed with that pair. Registration stores the same item. A key stored by an earlier build is paired with `workerDeviceId` on first read, including just before a re-attestation forgets that id.
 
 ### Diagnosing Push Failures
 - **On the phone:** Settings → Notifications shows the registration status and the last error.
@@ -56,6 +67,7 @@ Control endpoints (`/push/register`, `/push/verification/:channelId`, `/push/act
 - **App Attest chain:** Apple signs the P-256 leaf with SHA-256 using a **P-384** intermediate key, so a certificate's signature hash never implies the issuer's curve. `test/appAttest.test.ts` covers this chain shape.
 
 ### Safe Image Proxy & Unsubscribe Proxy (`src/imageProxy.ts`, `src/unsubProxy.ts`, `src/ssrf.ts`)
+- The app never contacts a sender directly while "Safe Image Proxy" is on and no key is available; see [`rendering-and-security.md`](rendering-and-security.md#when-the-proxy-is-unavailable).
 - **`GET /img?did=&u=&exp=&sig=`**:
   - Verifies `HMAC-SHA256(deviceKey, "v1|" + u + "|" + exp)` (canonical 43-char unpadded base64url; 64-char hex fallback) and `now <= exp <= now + 14 days`.
   - **SSRF protection (`ssrf.ts`):** Blocks private/loopback/link-local/CGNAT/IPv6-mapped IP ranges, non-HTTP(S) schemes, credentials in URLs, redirect loops, and self-requests to `WORKER_HOSTNAMES`.

@@ -103,6 +103,8 @@ struct ThreadWebView: UIViewRepresentable {
     let html: String
     let inlineParts: [EmailAttachmentValue]
     let webViewPool: WebViewPool
+    /// The document holds a message the user chose to load without the proxy.
+    var loadsImagesDirectly = false
     let attachmentCache: AttachmentDiskCache
     let syncEngine: SyncEngine?
     let controller: ThreadWebViewController
@@ -283,6 +285,9 @@ struct ThreadWebView: UIViewRepresentable {
                 lastInlineParts = parent.inlineParts
                 pooled.cidSchemeHandler.setProvider(makeCIDProvider(for: parent.inlineParts))
             }
+
+            // Before the load below, so the new document's images are allowed.
+            parent.webViewPool.setLoadsImagesDirectly(parent.loadsImagesDirectly, for: pooled)
 
             if lastLoadedKey != parent.documentKey || lastLoadedHTML != parent.html {
                 reloadRetryTask?.cancel()

@@ -88,6 +88,7 @@ public final class AppSettings {
         public static let undoSendDelaySeconds = "settings.undoSendDelaySeconds"
         public static let trackerBlockingEnabled = "settings.trackerBlockingEnabled"
         public static let imageProxyEnabled = "settings.imageProxyEnabled"
+        public static let proxyKeyRetryAfter = "settings.proxyKeyRetryAfter"
         public static let loadRemoteImagesAutomatically = "settings.loadRemoteImagesAutomatically"
         public static let attachmentCacheLimitMB = "settings.attachmentCacheLimitMB"
         public static let workerBaseURL = "settings.workerBaseURL"
@@ -174,6 +175,11 @@ public final class AppSettings {
     /// NEVER persisted to `UserDefaults`; the canonical secret lives in Keychain (`PushKeychainKey.workerDeviceKey`).
     public var deviceProxyKey: String = ""
 
+    /// Set when the Worker can't issue this device a proxy key, so it isn't asked at every launch.
+    public var proxyKeyRetryAfter: Date? {
+        didSet { defaults.set(proxyKeyRetryAfter, forKey: Keys.proxyKeyRetryAfter) }
+    }
+
     public var notificationsEnabled: Bool {
         didSet { defaults.set(notificationsEnabled, forKey: Keys.notificationsEnabled) }
     }
@@ -222,6 +228,7 @@ public final class AppSettings {
         // Purge any legacy plaintext secret from UserDefaults; keep strictly in Keychain.
         resolvedDefaults.removeObject(forKey: Keys.deviceProxyKey)
         self.deviceProxyKey = ""
+        self.proxyKeyRetryAfter = resolvedDefaults.object(forKey: Keys.proxyKeyRetryAfter) as? Date
         self.notificationsEnabled = resolvedDefaults.object(forKey: Keys.notificationsEnabled) as? Bool ?? true
         self.confirmBeforeDelete = resolvedDefaults.object(forKey: Keys.confirmBeforeDelete) as? Bool ?? false
         self.preferPlainTextCompose = resolvedDefaults.object(forKey: Keys.preferPlainTextCompose) as? Bool ?? false
@@ -289,6 +296,7 @@ public final class AppSettings {
         undoSendDelaySeconds = Self.defaultUndoSendDelaySeconds
         trackerBlockingEnabled = true
         imageProxyEnabled = true
+        proxyKeyRetryAfter = nil
         loadRemoteImagesAutomatically = true
         attachmentCacheLimitMB = Self.defaultAttachmentCacheLimitMB
         workerBaseURLString = Self.defaultWorkerBaseURLString

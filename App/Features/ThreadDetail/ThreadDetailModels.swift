@@ -233,6 +233,7 @@ struct RenderedMessageBodyCacheKey: Hashable, Sendable {
     let loadRemoteImages: Bool
     let trackerBlockingEnabled: Bool
     let isCompactWidth: Bool
+    let imageProxy: ImageProxy.Mode
     let workerBaseURL: String
     let proxyKeyFingerprint: String
 }
@@ -468,12 +469,64 @@ enum ThreadFormatting {
 
 // MARK: - Proxy & Device Key Factory
 
+/// How remote images may be fetched.
+enum ImageProxy: Sendable, Equatable {
+    /// The user turned the proxy off: images load straight from their senders.
+    case off
+    case ready(ImageProxyRewriter)
+    /// The proxy is on but can't be used (no key, or no Worker URL). Nothing loads unless the user
+    /// asks to load a message's images directly.
+    case unavailable
+
+    /// The state alone, for cache keys: a page built for one must never be shown in another.
+    enum Mode: Hashable, Sendable {
+        case off, ready, unavailable
+    }
+
+    var mode: Mode {
+        switch self {
+        case .off: .off
+        case .ready: .ready
+        case .unavailable: .unavailable
+        }
+    }
+
+    var rewriter: ImageProxyRewriter? {
+        if case .ready(let rewriter) = self { return rewriter }
+        return nil
+    }
+
+    /// Whether a message's remote images load, given the automatic setting and what the user tapped.
+    /// "Load images" tapped while the proxy worked is not permission to load without it.
+    func loads(automatically: Bool, asked: Bool, askedDirectly: Bool) -> Bool {
+        self == .unavailable ? askedDirectly : automatically || asked || askedDirectly
+    }
+
+    var contentRuleListBuilder: ContentRuleListBuilder {
+        switch self {
+        case .off:
+            ContentRuleListBuilder(proxyHost: nil, allowProxiedImages: false, allowDirectHTTPSImages: true)
+        case .ready(let rewriter):
+            ContentRuleListBuilder(proxyBaseURL: rewriter.proxyBaseURL)
+        case .unavailable:
+            ContentRuleListBuilder(proxyHost: nil, allowProxiedImages: false)
+        }
+    }
+}
+
 enum ThreadProxyFactory {
     private static let logger = Logger(subsystem: "com.davidsansome.fastermail", category: "ThreadProxyFactory")
     private static let deviceIdDefaultsKey = "fastermail.proxy.deviceId"
 
     @MainActor
     static func resolveDeviceId(environment: AppEnvironment) -> String {
+        // The Worker derives the key from the id it issued, so that id must sign with it.
+        if let pair = WorkerProxyKey.load(from: environment.keychain) {
+            return pair.deviceId
+        }
+        if let issued = try? environment.keychain.string(forKey: PushKeychainKey.workerDeviceId), !issued.isEmpty {
+            return issued
+        }
         if let stored = try? environment.keychain.string(forKey: PushKeychainKey.deviceClientId),
            !stored.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return stored.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -490,15 +543,14 @@ enum ThreadProxyFactory {
         return generated
     }
 
-    /// Reads the per-device image proxy key strictly from Keychain (`PushKeychainKey.workerDeviceKey`),
+    /// Reads the per-device image proxy key strictly from Keychain (``WorkerProxyKey``),
     /// with a `#if DEBUG`-only fallback to launch-argument / in-memory debug configuration.
     @MainActor
     static func readDeviceProxyKey(environment: AppEnvironment) -> (rawKey: String, isDebugFallback: Bool)? {
-        if let keychainKey = try? environment.keychain.string(forKey: PushKeychainKey.workerDeviceKey) {
-            let trimmed = keychainKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                return (trimmed, false)
-            }
+        // The Keychain can't be observed; this mirror is what redraws views when a key arrives.
+        _ = environment.settings.deviceProxyKey
+        if let pair = WorkerProxyKey.load(from: environment.keychain) {
+            return (pair.deviceKey, false)
         }
         #if DEBUG
         if let launchKey = environment.launchConfiguration.deviceProxyKey?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -524,15 +576,12 @@ enum ThreadProxyFactory {
     }
 
     @MainActor
-    static func makeRewriter(environment: AppEnvironment) -> ImageProxyRewriter? {
+    static func imageProxy(environment: AppEnvironment) -> ImageProxy {
         let settings = environment.settings
-        guard settings.imageProxyEnabled,
-              let baseURL = settings.workerBaseURL else {
-            return nil
-        }
-
-        guard let resolvedKey = readDeviceProxyKey(environment: environment) else {
-            return nil
+        guard settings.imageProxyEnabled else { return .off }
+        guard let baseURL = settings.workerBaseURL,
+              let resolvedKey = readDeviceProxyKey(environment: environment) else {
+            return .unavailable
         }
 
         let deviceId = resolveDeviceId(environment: environment)
@@ -542,10 +591,10 @@ enum ThreadProxyFactory {
             allowDebugMasterKeyDerivation: resolvedKey.isDebugFallback
         ) else {
             logger.error("Malformed image proxy device key (expected 32-byte base64url or 64-char hex); refusing to sign proxy requests.")
-            return nil
+            return .unavailable
         }
 
-        return ImageProxyRewriter(proxyBaseURL: baseURL, deviceId: deviceId, deviceKey: keyData)
+        return .ready(ImageProxyRewriter(proxyBaseURL: baseURL, deviceId: deviceId, deviceKey: keyData))
     }
 
     /// Resolves a configured device proxy key into raw 32-byte HMAC key material:

@@ -81,7 +81,6 @@ final class VisibleThreadPreloader {
             isDarkMode: request.isDarkMode,
             isCompactWidth: request.isCompactWidth
         )
-        let rewriter = ThreadProxyFactory.makeRewriter(environment: request.environment)
         let reader = request.environment.database.reader
 
         for threadId in request.threadIds {
@@ -99,7 +98,7 @@ final class VisibleThreadPreloader {
             else { continue }
             guard !Task.isCancelled else { return }
             let document = await Task.detached(priority: .utility) {
-                ThreadHTMLDocumentBuilder.render(state.renderInput(imageProxyRewriter: rewriter))
+                ThreadHTMLDocumentBuilder.render(state.renderInput())
             }.value
             // Signing out or switching account clears the cache; don't put this account's mail back.
             guard request.environment.accountId == accountId else { return }

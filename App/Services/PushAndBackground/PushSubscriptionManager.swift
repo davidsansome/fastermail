@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import HTMLRendering
 import JMAPClient
 import Storage
 
@@ -159,7 +160,7 @@ public actor PushSubscriptionManager {
 
     /// Returns the persisted per-device HMAC `deviceKey` (base64url) used by `ImageProxyRewriter`.
     public func storedDeviceKey() -> String? {
-        try? keychain.string(forKey: PushKeychainKey.workerDeviceKey)
+        WorkerProxyKey.load(from: keychain)?.deviceKey
     }
 
     /// Returns the persisted `deviceId` confirmed by the Push Worker.
@@ -310,7 +311,7 @@ public actor PushSubscriptionManager {
            let existingChannelId = previousChannelId, Self.isValidWorkerIdentifier(existingChannelId),
            let existingDeviceId = try? keychain.string(forKey: PushKeychainKey.workerDeviceId),
            Self.isValidWorkerIdentifier(existingDeviceId),
-           let existingDeviceKey = try? keychain.string(forKey: PushKeychainKey.workerDeviceKey), !existingDeviceKey.isEmpty,
+           let existingDeviceKey = storedDeviceKey(),
            let existingAlertSubId = previousAlertSubId, !existingAlertSubId.isEmpty,
            let existingSyncSubId = previousSyncSubId, !existingSyncSubId.isEmpty
         {
@@ -458,8 +459,7 @@ public actor PushSubscriptionManager {
 
         // Commit all new channel/subscription metadata to Keychain ONLY after activation succeeds,
         // writing `lastRegisteredApnsToken` last.
-        try keychain.setString(registerResp.deviceKey, forKey: PushKeychainKey.workerDeviceKey)
-        try keychain.setString(registerResp.deviceId, forKey: PushKeychainKey.workerDeviceId)
+        try storeProxyKey(registerResp.deviceKey, deviceId: registerResp.deviceId)
         try keychain.setString(registerResp.channelId, forKey: PushKeychainKey.workerChannelId)
         try keychain.setString(alertUrl, forKey: PushKeychainKey.workerAlertURL)
         try keychain.setString(syncUrl, forKey: PushKeychainKey.workerSyncURL)
@@ -505,6 +505,39 @@ public actor PushSubscriptionManager {
             syncExpiresAt: syncExpiresAt,
             healthStatus: health
         )
+    }
+
+    // MARK: - Image Proxy Key
+
+    /// Asks the Worker for this device's image proxy key alone, which needs neither notification
+    /// permission nor an APNs token. Returns the key, now stored.
+    public func fetchProxyKey(workerBaseURL: URL) async throws -> String {
+        guard Self.isAllowedWorkerURL(workerBaseURL) else {
+            throw PushRegistrationError.insecureWorkerURL
+        }
+        // The same choice as registration, so both end up with one id and key.
+        let preferredDeviceId = try keychain.string(forKey: PushKeychainKey.workerDeviceId) ?? deviceClientId()
+        let response: WorkerProxyKeyResponse = try await postForDevice(
+            path: "/push/proxy-key",
+            workerBaseURL: workerBaseURL,
+            preferredDeviceId: preferredDeviceId
+        ) { WorkerProxyKeyRequest(deviceId: $0) }
+
+        guard Self.isValidWorkerIdentifier(response.deviceId) else {
+            throw PushRegistrationError.invalidWorkerIdentifier("deviceId")
+        }
+        guard Base64URL.decode(response.deviceKey)?.count == 32 else {
+            throw PushRegistrationError.invalidWorkerIdentifier("deviceKey")
+        }
+        // Signing out cancels this, then wipes the Keychain.
+        try Task.checkCancellation()
+        try storeProxyKey(response.deviceKey, deviceId: response.deviceId)
+        return response.deviceKey
+    }
+
+    private func storeProxyKey(_ deviceKey: String, deviceId: String) throws {
+        try WorkerProxyKey(deviceId: deviceId, deviceKey: deviceKey).store(in: keychain)
+        try keychain.setString(deviceId, forKey: PushKeychainKey.workerDeviceId)
     }
 
     // MARK: - Proactive Renewal (App Launch & BGProcessingTask)
@@ -774,21 +807,34 @@ public actor PushSubscriptionManager {
         apnsEnvironment: APNsEnvironment,
         fastmail: WorkerFastmailCredentials?
     ) async throws -> WorkerRegisterResponse {
+        try await postForDevice(
+            path: "/push/register",
+            workerBaseURL: workerBaseURL,
+            preferredDeviceId: preferredDeviceId
+        ) { deviceId in
+            WorkerRegisterRequest(
+                deviceId: deviceId,
+                deviceToken: deviceTokenHex,
+                apnsEnvironment: apnsEnvironment,
+                channelType: "dual",
+                fastmail: fastmail
+            )
+        }
+    }
+
+    /// POSTs an authenticated request whose body names this device.
+    private func postForDevice<Body: Encodable, Response: Decodable>(
+        path: String,
+        workerBaseURL: URL,
+        preferredDeviceId: String,
+        body: (String) -> Body
+    ) async throws -> Response {
         try await executeWithAuthRetry {
-            let path = "/push/register"
             let url = Self.endpointURL(base: workerBaseURL, path: path)
 
             // Note: In App Attest mode, authProvider may supply the server-bound attested deviceId.
             // We compute auth headers against the exact JSON bytes we transmit.
-            let initialBody = try encoder.encode(
-                WorkerRegisterRequest(
-                    deviceId: preferredDeviceId,
-                    deviceToken: deviceTokenHex,
-                    apnsEnvironment: apnsEnvironment,
-                    channelType: "dual",
-                    fastmail: fastmail
-                )
-            )
+            let initialBody = try encoder.encode(body(preferredDeviceId))
             var auth = try await authProvider.authHeaders(
                 for: "POST",
                 pathAndQuery: path,
@@ -800,15 +846,7 @@ public actor PushSubscriptionManager {
             var bodyToSend = initialBody
             if let attestedDeviceId = auth.attestedDeviceId, attestedDeviceId != preferredDeviceId {
                 // Re-encode with the server-assigned attested deviceId and re-sign assertion for exact body hash.
-                bodyToSend = try encoder.encode(
-                    WorkerRegisterRequest(
-                        deviceId: attestedDeviceId,
-                        deviceToken: deviceTokenHex,
-                        apnsEnvironment: apnsEnvironment,
-                        channelType: "dual",
-                        fastmail: fastmail
-                    )
-                )
+                bodyToSend = try encoder.encode(body(attestedDeviceId))
                 auth = try await authProvider.authHeaders(
                     for: "POST",
                     pathAndQuery: path,
@@ -828,7 +866,7 @@ public actor PushSubscriptionManager {
 
             let (data, response) = try await urlSession.data(for: request)
             try Self.validateHTTP(response: response, data: data)
-            return try decoder.decode(WorkerRegisterResponse.self, from: data)
+            return try decoder.decode(Response.self, from: data)
         }
     }
 

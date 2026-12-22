@@ -14,6 +14,7 @@ struct ThreadRenderSettings: Sendable {
     let loadRemoteImagesAutomatically: Bool
     let workerBaseURL: String
     let proxyKeyFingerprint: String
+    let imageProxy: ImageProxy
     let attachmentCache: AttachmentDiskCache
 
     @MainActor
@@ -26,6 +27,7 @@ struct ThreadRenderSettings: Sendable {
         loadRemoteImagesAutomatically = environment.settings.loadRemoteImagesAutomatically
         workerBaseURL = environment.settings.workerBaseURLString
         proxyKeyFingerprint = ThreadProxyFactory.proxyKeyFingerprint(environment: environment)
+        imageProxy = ThreadProxyFactory.imageProxy(environment: environment)
         attachmentCache = environment.attachmentCache
     }
 }
@@ -67,6 +69,7 @@ struct ThreadRenderState: Sendable {
         let trackerBlockingEnabled: Bool
         let loadRemoteImagesAutomatically: Bool
         let needsRemoteProxyCSP: Bool
+        let imageProxy: ImageProxy.Mode
         let workerBaseURL: String
         let proxyKeyFingerprint: String
         let reloadGeneration: Int
@@ -80,6 +83,7 @@ struct ThreadRenderState: Sendable {
         let forceLight: [String]
         let loadingBodies: [String]
         let loadRemoteImages: [String]
+        let directImages: [String]
         let accountId: String?
         let accountEmail: String?
         let emailStates: [String]
@@ -96,6 +100,8 @@ struct ThreadRenderState: Sendable {
     var forceLightModeIds: Set<String> = []
     var fetchingBodyIds: Set<String> = []
     var loadRemoteImagesIds: Set<String> = []
+    /// Messages the user chose to load without the proxy while it was unavailable.
+    var directImagesIds: Set<String> = []
     var reloadGeneration = 0
 
     /// The state in which `ThreadDetailView` first shows a thread, or `nil` if a body still has to be downloaded.
@@ -175,7 +181,12 @@ struct ThreadRenderState: Sendable {
             isCompactWidth: settings.isCompactWidth,
             trackerBlockingEnabled: settings.trackerBlockingEnabled,
             loadRemoteImagesAutomatically: settings.loadRemoteImagesAutomatically,
-            needsRemoteProxyCSP: settings.loadRemoteImagesAutomatically || !loadRemoteImagesIds.isEmpty,
+            needsRemoteProxyCSP: settings.imageProxy.loads(
+                automatically: settings.loadRemoteImagesAutomatically,
+                asked: !loadRemoteImagesIds.isEmpty,
+                askedDirectly: !directImagesIds.isEmpty
+            ),
+            imageProxy: settings.imageProxy.mode,
             workerBaseURL: settings.workerBaseURL,
             proxyKeyFingerprint: settings.proxyKeyFingerprint,
             reloadGeneration: reloadGeneration
@@ -191,6 +202,7 @@ struct ThreadRenderState: Sendable {
             forceLight: forceLightModeIds.sorted(),
             loadingBodies: fetchingBodyIds.sorted(),
             loadRemoteImages: loadRemoteImagesIds.sorted(),
+            directImages: directImagesIds.sorted(),
             accountId: settings.accountId,
             accountEmail: settings.accountEmail,
             emailStates: emails.map { email in
@@ -240,7 +252,11 @@ struct ThreadRenderState: Sendable {
             bodyFetched: email.bodyFetched,
             forceLightMode: forceLightModeIds.contains(email.id),
             showQuotedText: quotedOpenIds.contains(email.id),
-            loadRemoteImages: settings.loadRemoteImagesAutomatically || loadRemoteImagesIds.contains(email.id),
+            loadRemoteImages: settings.imageProxy.loads(
+                automatically: settings.loadRemoteImagesAutomatically,
+                asked: loadRemoteImagesIds.contains(email.id),
+                askedDirectly: directImagesIds.contains(email.id)
+            ),
             htmlBody: email.htmlBody,
             textBody: email.textBody,
             preview: email.preview,
@@ -252,7 +268,7 @@ struct ThreadRenderState: Sendable {
         )
     }
 
-    func renderInput(imageProxyRewriter: ImageProxyRewriter?) -> ThreadDocumentRenderInput {
+    func renderInput() -> ThreadDocumentRenderInput {
         let isDark = settings.isDarkMode
         return ThreadDocumentRenderInput(
             subject: subject,
@@ -267,7 +283,7 @@ struct ThreadRenderState: Sendable {
             isDarkMode: isDark,
             isCompactWidth: settings.isCompactWidth,
             trackerBlockingEnabled: settings.trackerBlockingEnabled,
-            imageProxyRewriter: imageProxyRewriter,
+            imageProxy: settings.imageProxy,
             messages: emails.map(renderItem(for:))
         )
     }

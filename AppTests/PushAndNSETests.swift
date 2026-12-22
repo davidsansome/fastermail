@@ -11,7 +11,7 @@ import Testing
 
 // MARK: - Thread-Safe Mock URLProtocol for Worker + JMAP Integration Tests
 
-private final class PushTestURLProtocol: URLProtocol, @unchecked Sendable {
+final class PushTestURLProtocol: URLProtocol, @unchecked Sendable {
     typealias Handler = @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
 
     private static let handlers = Mutex<[String: Handler]>([:])
@@ -715,7 +715,7 @@ struct PushAndNSETests {
         #expect(reg1.healthStatus.sentAlertCount == 4)
         #expect(reg1.healthStatus.sentSyncCount == 9)
         #expect(reg1.healthStatus.apnsEnvironment == .sandbox)
-        #expect(try keychain.string(forKey: PushKeychainKey.workerDeviceKey) == reg1.deviceKey)
+        #expect(WorkerProxyKey.load(from: keychain)?.deviceKey == reg1.deviceKey)
 
         // Verify both JMAP PushSubscriptions were created with exact types & verified
         let subsAfterReg1 = server.withLock { $0.subscriptions }

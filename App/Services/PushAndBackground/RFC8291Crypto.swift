@@ -11,6 +11,8 @@ public enum PushKeychainKey: Sendable {
     public static let deviceClientId = "push.deviceClientId"
     public static let workerDeviceId = "push.worker.deviceId"
     public static let workerDeviceKey = "push.worker.deviceKey"
+    /// ``WorkerProxyKey``. `workerDeviceKey` is where builds before it kept the key alone.
+    public static let workerProxyKey = "push.worker.proxyKey"
     public static let workerChannelId = "push.worker.channelId"
     public static let workerAlertURL = "push.worker.alertURL"
     public static let workerSyncURL = "push.worker.syncURL"
