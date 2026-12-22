@@ -71,6 +71,7 @@ public actor ComposeSubmissionManager {
 
     private let projector = ThreadSummaryProjector()
     private var inFlightSendClientIds: Set<String> = []
+    private var sendWaiters: [CheckedContinuation<Void, Never>] = []
 
     public init(
         accountId: String,
@@ -89,6 +90,12 @@ public actor ComposeSubmissionManager {
     }
 
     // MARK: - Send (Immediate, Undo Send, Scheduled Send, Offline Policy)
+
+    /// Returns once no `send` is running.
+    func waitForSends() async {
+        guard !inFlightSendClientIds.isEmpty else { return }
+        await withCheckedContinuation { sendWaiters.append($0) }
+    }
 
     /// Sends a draft using immediate send, Undo Send (`HOLDFOR`), or Scheduled Send (`HOLDUNTIL`).
     ///
@@ -111,6 +118,11 @@ public actor ComposeSubmissionManager {
         }
         defer {
             inFlightSendClientIds.remove(draft.clientId)
+            if inFlightSendClientIds.isEmpty {
+                let waiters = sendWaiters
+                sendWaiters = []
+                waiters.forEach { $0.resume() }
+            }
         }
 
         // Reject duplicate sends if an active submitEmail already exists in pending_mutations for this draft.

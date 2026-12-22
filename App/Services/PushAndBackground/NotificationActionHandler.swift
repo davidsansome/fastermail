@@ -129,16 +129,7 @@ public final class NotificationActionHandler {
 
         guard let engine = environment.syncEngine else { return }
 
-        await runWithBackgroundTask(name: "FastermailNotificationAction") {
-            #if canImport(UIKit)
-            let startedInBackground = UIApplication.shared.applicationState == .background
-            if startedInBackground {
-                environment.database.resume()
-            }
-            #else
-            environment.database.resume()
-            #endif
-
+        await runWithBackgroundTask(name: "FastermailNotificationAction", environment: environment) {
             do {
                 try Task.checkCancellation()
                 switch action {
@@ -170,46 +161,24 @@ public final class NotificationActionHandler {
             } catch {
                 // Local optimistic enqueue failed or background task expired; ignore cleanly.
             }
-            #if canImport(UIKit)
-            await environment.suspendDatabaseIfInBackground(stopping: engine)
-            #endif
         }
     }
-
-    #if canImport(UIKit)
-    @MainActor
-    private final class BackgroundTaskHolder {
-        var taskId: UIBackgroundTaskIdentifier = .invalid
-        var workTask: Task<Void, Never>?
-
-        func endIfNeeded() {
-            guard taskId != .invalid else { return }
-            let idToEnd = taskId
-            taskId = .invalid
-            UIApplication.shared.endBackgroundTask(idToEnd)
-        }
-    }
-    #endif
 
     private func runWithBackgroundTask(
         name: String,
+        environment: AppEnvironment,
         operation: @escaping @MainActor () async -> Void
     ) async {
         #if canImport(UIKit)
-        let holder = BackgroundTaskHolder()
-        holder.taskId = UIApplication.shared.beginBackgroundTask(withName: name) {
-            Task { @MainActor in
-                holder.workTask?.cancel()
-                holder.endIfNeeded()
-            }
-        }
-
+        var running: Task<Void, Never>?
+        // Opens the database, and keeps the app running until the action is done or out of time.
+        let backgroundWork = environment.lifecycle.beginWork(name) { running?.cancel() }
         let task = Task { @MainActor in
             await operation()
         }
-        holder.workTask = task
+        running = task
         await task.value
-        holder.endIfNeeded()
+        await environment.lifecycle.endWork(backgroundWork)
         #else
         await operation()
         #endif

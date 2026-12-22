@@ -100,6 +100,11 @@ public actor MutationOutbox {
     private let projector = ThreadSummaryProjector()
     private var isFlushing = false
     private var isFlushRequested = false
+    /// Whether flushes are to take no more rows, and how often that has been lifted. One lock, so that
+    /// a halt decided before a resume can't land after it.
+    private let halt = Mutex((isHalted: false, resumptions: 0))
+    private var isHaltRequested: Bool { halt.withLock { $0.isHalted } }
+    private var flushWaiters: [CheckedContinuation<Void, Never>] = []
     /// Set when a flush stops short because trying again at once would be no use.
     private var isHeldUp = false
     private var didRestore = false
@@ -1082,7 +1087,12 @@ public actor MutationOutbox {
             return OutboxFlushResult()
         }
         isFlushing = true
-        defer { isFlushing = false }
+        defer {
+            isFlushing = false
+            let waiters = flushWaiters
+            flushWaiters = []
+            waiters.forEach { $0.resume() }
+        }
 
         var total = OutboxFlushResult()
         // As of the last pass that could tell.
@@ -1105,7 +1115,7 @@ public actor MutationOutbox {
             if isHeldUp || passProgressed {
                 heldUp = isHeldUp
             }
-        } while isFlushRequested
+        } while isFlushRequested && !isHaltRequested
         if heldUp {
             heldUpFlushes += 1
             let delay = min(
@@ -1117,6 +1127,59 @@ public actor MutationOutbox {
             resetRetryPacing()
         }
         return total
+    }
+
+    /// Returns once no flush is running.
+    func waitForFlush() async {
+        guard isFlushing else { return }
+        await withCheckedContinuation { flushWaiters.append($0) }
+    }
+
+    /// How many times `resumeFlushing` has been called.
+    nonisolated var resumption: Int {
+        halt.withLock { $0.resumptions }
+    }
+
+    /// Has flushes finish the request they are on and take nothing more, until `resumeFlushing`.
+    /// - Returns: the `resumption` this halt follows.
+    @discardableResult
+    nonisolated func haltFlush() -> Int {
+        halt.withLock {
+            $0.isHalted = true
+            return $0.resumptions
+        }
+    }
+
+    /// `haltFlush`, unless flushing has been resumed since `resumption` was read.
+    nonisolated func haltFlush(ifStill resumption: Int) -> Bool {
+        halt.withLock {
+            guard $0.resumptions == resumption else { return false }
+            $0.isHalted = true
+            return true
+        }
+    }
+
+    nonisolated func resumeFlushing() {
+        halt.withLock {
+            $0.isHalted = false
+            $0.resumptions += 1
+        }
+    }
+
+    /// Whether any change has yet to reach the server.
+    func hasUnsentChanges() async -> Bool {
+        (try? await database.reader.read { [accountId] db in
+            try Int.fetchOne(
+                db,
+                sql: "SELECT 1 FROM pending_mutations WHERE accountId = ? AND state IN (?, ?, ?) LIMIT 1",
+                arguments: [
+                    accountId,
+                    PendingMutationState.queued.rawValue,
+                    PendingMutationState.inFlight.rawValue,
+                    PendingMutationState.needsReconcile.rawValue,
+                ]
+            ) != nil
+        }) ?? false
     }
 
     // MARK: - Retry Schedule
@@ -1193,7 +1256,7 @@ public actor MutationOutbox {
         let tDrain = SyncPerfLogger.now()
         var serverErrorsInARow = 0
         // A cancelled flush takes no more rows: nothing would get through.
-        drain: while !Task.isCancelled, let inFlight = try await dequeueNextToInFlight(footprints: &footprints) {
+        drain: while !Task.isCancelled, !isHaltRequested, let inFlight = try await dequeueNextToInFlight(footprints: &footprints) {
             let attemptId = inFlight.attemptId
             defer {
                 if let attemptId {
@@ -1268,6 +1331,7 @@ public actor MutationOutbox {
         var unreachable = false
 
         for row in rows {
+            if isHaltRequested { break }
             guard let type = MutationType(rawValue: row.mutationType) else {
                 await markFailedShielded(mutationId: row.id, error: "Unknown mutationType \(row.mutationType)")
                 failedCount += 1
@@ -3222,6 +3286,7 @@ public actor MutationOutbox {
         }) ?? []
 
         for row in rows {
+            guard !Task.isCancelled, !isHaltRequested else { return }
             do {
                 try await restoreServerState(for: row)
             } catch {

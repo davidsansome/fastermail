@@ -110,12 +110,27 @@ public final class PushAndBackgroundCoordinator {
 
         Self.activeCoordinator = self
         self.scheduler = BackgroundSyncScheduler {
-            let active = await MainActor.run { PushAndBackgroundCoordinator.activeCoordinator }
-            // Proactively renew JMAP PushSubscriptions during BGProcessingTask / BGAppRefreshTask wakes.
-            await active?.renewSubscriptionsInBackgroundIfDue()
-            return await MainActor.run {
-                active?.environment?.syncEngine
+            let (active, work) = await MainActor.run {
+                let active = PushAndBackgroundCoordinator.activeCoordinator
+                // The app may be suspended in memory, with the database closed.
+                let work = active?.environment?.lifecycle.beginWork("FastermailBackgroundTask", holdsAssertion: false)
+                return (active, work)
             }
+            return BackgroundSyncSession(
+                engine: {
+                    // Proactively renew JMAP PushSubscriptions during BGProcessingTask / BGAppRefreshTask wakes.
+                    await active?.renewSubscriptionsInBackgroundIfDue()
+                    return await MainActor.run { active?.environment?.syncEngine }
+                },
+                end: {
+                    guard let work else { return }
+                    await active?.environment?.lifecycle.endWork(work)
+                },
+                expire: {
+                    guard let work else { return }
+                    await active?.environment?.lifecycle.expire(work)?.value
+                }
+            )
         }
     }
 
@@ -143,8 +158,9 @@ public final class PushAndBackgroundCoordinator {
     }
 
     /// Schedules `BGAppRefreshTask` and `BGProcessingTask` when entering background.
-    public func scheduleBackgroundWork() {
-        try? scheduler?.scheduleAppRefresh()
+    public func scheduleBackgroundWork(hasUnsentChanges: Bool = false) {
+        // Unsent changes ask for the earliest refresh iOS will give; when it runs is up to iOS.
+        try? scheduler?.scheduleAppRefresh(earliestBeginDelay: hasUnsentChanges ? 60 : 15 * 60)
         try? scheduler?.scheduleMaintenance()
     }
 
@@ -311,13 +327,13 @@ public final class PushAndBackgroundCoordinator {
             return .noData
         }
 
-        let startedInBackground = UIApplication.shared.applicationState == .background
-        if startedInBackground {
-            env.database.resume()
-        }
+        var sync: Task<DeltaSyncResult, any Error>?
+        let work = env.lifecycle.beginWork("FastermailPush") { sync?.cancel() }
+        let syncing = Task { try await engine.syncNow() }
+        sync = syncing
         let result: UIBackgroundFetchResult
         do {
-            let delta = try await engine.syncNow()
+            let delta = try await syncing.value
             env.refreshLocalMetrics()
             let hasChanges =
                 delta.emailsCreatedOrUpdated > 0 ||
@@ -329,7 +345,7 @@ public final class PushAndBackgroundCoordinator {
             result = .failed
         }
 
-        await env.suspendDatabaseIfInBackground(stopping: engine)
+        await env.lifecycle.endWork(work)
         return result
     }
     #endif
@@ -619,20 +635,3 @@ private final class NotificationCenterDelegateProxy: NSObject, UNUserNotificatio
         }
     }
 }
-
-#if canImport(UIKit)
-extension AppEnvironment {
-    /// Ends work done in the background. The sync engine may be listening, or have started downloads or
-    /// outbox retries, that would otherwise run into the suspension.
-    func suspendDatabaseIfInBackground(stopping engine: SyncEngine) async {
-        // Re-check applicationState each time: NEVER suspend the DB if the user foregrounded the app meanwhile!
-        guard UIApplication.shared.applicationState == .background else { return }
-        await engine.stopListening()
-        if UIApplication.shared.applicationState == .background {
-            database.suspend()
-        } else if syncEngine === engine {
-            startLiveSync()
-        }
-    }
-}
-#endif

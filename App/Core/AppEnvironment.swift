@@ -88,7 +88,9 @@ public final class AppEnvironment {
     /// A notification tapped before the stored session was restored, opened once the account is active.
     private var pendingNotificationThread: (threadId: String, accountId: String)?
     private let jmapURLSession: URLSession
-    private var isInBackground = false
+    private var isInBackground: Bool { lifecycle.isSceneAway }
+    /// Says when the database may be open in the background, and winds the app down.
+    @ObservationIgnored private(set) lazy var lifecycle = BackgroundLifecycle(host: makeLifecycleHost())
     private var isReportingFailures = false
     private var offeredFailureIds: Set<String> = []
     private var darwinToken: DarwinNotificationToken?
@@ -96,7 +98,6 @@ public final class AppEnvironment {
     private var backgroundSyncTask: Task<Void, Never>?
     private var statusStreamTask: Task<Void, Never>?
     private var statusStreamReadyTask: Task<Void, Never>?
-    private var lifecycleTask: Task<Void, Never>?
     private var contentRuleTask: Task<Void, Never>?
     private var contentRuleGeneration: UInt64 = 0
     private var pathMonitor: NWPathMonitor?
@@ -262,6 +263,9 @@ public final class AppEnvironment {
     /// stopping live SSE and wiping Keychain credentials.
     public func signOut() async {
         ThreadDocumentRenderCache.clearAllCaches()
+        // Ends a wind-down, so nothing more is sent for this account, and keeps the database open.
+        let teardown = await lifecycle.beginTeardown()
+
         // 1. Tear down JMAP PushSubscriptions and Worker channel BEFORE wiping Keychain / JMAP client.
         await pushCoordinator.unregisterPushOnSignOut()
 
@@ -312,6 +316,7 @@ public final class AppEnvironment {
         // Clear again after all async teardown finishes so no in-flight render/warm-up
         // that completed during sign-out can leave stale entries behind.
         ThreadDocumentRenderCache.clearAllCaches()
+        await lifecycle.endWork(teardown)
     }
 
     /// Opens the thread of a tapped notification, waiting for the session if the tap launched the app.
@@ -324,7 +329,7 @@ public final class AppEnvironment {
         guard payloadAccountId == accountId else { return }
         // A tap can arrive before the scene becomes active; opening marks the thread read, which
         // needs a writable database.
-        database.resume()
+        lifecycle.appIsReturning()
         // Uncover the thread. An open compose sheet stays, so no draft is interrupted.
         router.isSettingsPresented = false
         router.isSearchPresented = false
@@ -338,77 +343,21 @@ public final class AppEnvironment {
         router.handleURL(url, isAuthenticated: isAuthenticated)
     }
 
-    #if canImport(UIKit)
-    @MainActor
-    private final class SceneBackgroundTaskHolder {
-        var taskId: UIBackgroundTaskIdentifier = .invalid
-
-        func endIfNeeded() {
-            guard taskId != .invalid else { return }
-            let idToEnd = taskId
-            taskId = .invalid
-            UIApplication.shared.endBackgroundTask(idToEnd)
-        }
-    }
-    #endif
-
     /// Handles SwiftUI `scenePhase` transitions so SQLite WAL/SHM locks are released cleanly in background
-    /// (preventing `0xdead10cc` termination) and resumed immediately on foreground return without racing
-    /// in-flight `stopListening()` or background sync writes.
+    /// (preventing `0xdead10cc` termination) and resumed immediately on foreground return. The phase is the
+    /// app's, so it is `.background` only once every window is; each window reports it.
     public func handleScenePhaseChange(_ phase: ScenePhase) {
         switch phase {
         case .background:
-            isInBackground = true
             offeredFailureIds = []
-            let previousTask = lifecycleTask
-
-            #if canImport(UIKit)
-            let bgHolder = SceneBackgroundTaskHolder()
-            bgHolder.taskId = UIApplication.shared.beginBackgroundTask(withName: "FastermailSceneBackground") { [weak self] in
-                Task { @MainActor in
-                    self?.backgroundSyncTask?.cancel()
-                    if self?.isInBackground == true {
-                        self?.database.suspend()
-                    }
-                    bgHolder.endIfNeeded()
-                }
-            }
-            #endif
-
-            lifecycleTask = Task { @MainActor [weak self] in
-                #if canImport(UIKit)
-                defer { bgHolder.endIfNeeded() }
-                #endif
-                await previousTask?.value
-                guard let self else { return }
-
-                // Stop syncing and listening, and wait for both, before suspending SQLite.
-                let syncTask = self.backgroundSyncTask
-                self.backgroundSyncTask = nil
-                syncTask?.cancel()
-                await syncTask?.value
-
-                await self.syncEngine?.stopListening()
-
-                // Only suspend if we are STILL in background (user didn't foreground mid-teardown).
-                guard self.isInBackground else { return }
-                self.database.suspend()
-                self.pushCoordinator.scheduleBackgroundWork()
-            }
+            lifecycle.sceneDidEnterBackground()
 
         case .active:
-            isInBackground = false
-            let previousTask = lifecycleTask
-            lifecycleTask = Task { @MainActor [weak self] in
-                // Wait for any in-flight `.background` teardown to finish cleanly before resuming DB/SSE.
-                await previousTask?.value
-                guard let self, !self.isInBackground else { return }
-
-                self.database.resume()
-                if self.isAuthenticated {
-                    self.refreshLocalMetrics()
-                    self.startLiveSync()
-                }
+            // Nothing is waited for: a change still being sent finishes behind the UI.
+            lifecycle.sceneDidBecomeActive()
+            if isAuthenticated {
+                refreshLocalMetrics()
+                startLiveSync()
             }
 
         case .inactive:
@@ -416,6 +365,50 @@ public final class AppEnvironment {
         @unknown default:
             break
         }
+    }
+
+    private func makeLifecycleHost() -> BackgroundLifecycle.Host {
+        BackgroundLifecycle.Host(
+            isAppInBackground: {
+                #if canImport(UIKit)
+                UIApplication.shared.applicationState == .background
+                #else
+                false
+                #endif
+            },
+            timeRemaining: {
+                #if canImport(UIKit)
+                UIApplication.shared.backgroundTimeRemaining
+                #else
+                .greatestFiniteMagnitude
+                #endif
+            },
+            beginAssertion: { name, onExpiry in
+                #if canImport(UIKit)
+                let assertion = BackgroundAssertion(name: name, onExpiry: onExpiry)
+                return { assertion.end() }
+                #else
+                return {}
+                #endif
+            },
+            stopSyncing: { [weak self] budget in
+                let liveSync = self?.backgroundSyncTask
+                self?.backgroundSyncTask = nil
+                liveSync?.cancel()
+                await liveSync?.value
+                return await self?.syncEngine?.stopForBackground(within: budget) ?? false
+            },
+            abandonSyncing: { [weak self] in
+                self?.backgroundSyncTask?.cancel()
+                return self?.syncEngine?.abandonForExpiry()
+            },
+            resumeSending: { [weak self] in self?.syncEngine?.resumeSending() },
+            openDatabase: { [database] in database.resume() },
+            closeDatabase: { [database] in database.suspend() },
+            scheduleBackgroundWork: { [pushCoordinator] hasUnsent in
+                pushCoordinator.scheduleBackgroundWork(hasUnsentChanges: hasUnsent)
+            }
+        )
     }
 
     /// Triggers an explicit foreground sync (e.g., pull-to-refresh or Retry on OfflineBannerView).

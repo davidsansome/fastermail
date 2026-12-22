@@ -51,6 +51,27 @@ private final class TaskCompletionGuard: Sendable {
     }
 }
 
+/// What the app lends one background task.
+public struct BackgroundSyncSession: Sendable {
+    let engine: @Sendable () async -> SyncEngine?
+    let end: @Sendable () async -> Void
+    let expire: @Sendable () async -> Void
+
+    /// - Parameters:
+    ///   - engine: the engine to work with, if anyone is signed in.
+    ///   - end: called once the work is over, before the task is completed.
+    ///   - expire: called instead of, or during, `end` when iOS cuts the task short.
+    public init(
+        engine: @escaping @Sendable () async -> SyncEngine?,
+        end: @escaping @Sendable () async -> Void,
+        expire: @escaping @Sendable () async -> Void
+    ) {
+        self.engine = engine
+        self.end = end
+        self.expire = expire
+    }
+}
+
 /// Registers and schedules iOS `BGAppRefreshTask`, `BGProcessingTask`, and iOS 26
 /// `BGContinuedProcessingTask` handlers backed by `SyncEngine`.
 public final class BackgroundSyncScheduler: Sendable {
@@ -58,10 +79,11 @@ public final class BackgroundSyncScheduler: Sendable {
     /// repeated registration calls never crash `BGTaskScheduler.shared.register(...)`.
     private static let registeredIdentifiers = Mutex<Set<String>>([])
 
-    private let engineProvider: @Sendable () async -> SyncEngine?
+    private let beginSession: @Sendable () async -> BackgroundSyncSession
 
-    public init(engineProvider: @escaping @Sendable () async -> SyncEngine?) {
-        self.engineProvider = engineProvider
+    /// - Parameter beginSession: asked once at the start of each task.
+    public init(beginSession: @escaping @Sendable () async -> BackgroundSyncSession) {
+        self.beginSession = beginSession
     }
 
     /// Registers `identifier` with `BGTaskScheduler.shared` at most once per process.
@@ -151,106 +173,74 @@ public final class BackgroundSyncScheduler: Sendable {
 
     // MARK: - Task Execution Handlers
 
-    /// iOS suspends the app once a task completes, so downloads its sync started must not be left
-    /// running. With the app in front they are the user's, and carry on.
-    private static func stopFetchesIfInBackground(_ engine: SyncEngine) async {
-        guard await MainActor.run(body: { UIApplication.shared.applicationState == .background }) else { return }
-        await engine.stopBackgroundFetches()
-    }
-
-    private func handleAppRefresh(_ task: BGAppRefreshTask) {
-        try? scheduleAppRefresh()
+    /// Runs one task's `body` between the start and the end, or expiry, of its session.
+    private func run(_ task: BGTask, _ body: @escaping @Sendable (SyncEngine) async throws -> Void) {
         let completion = TaskCompletionGuard(task)
+        let session = Task { [beginSession] in await beginSession() }
 
-        let work = Task { [engineProvider] in
-            guard let engine = await engineProvider() else {
-                completion.finish(success: false)
-                return
+        let work = Task {
+            let session = await session.value
+            var success = false
+            if !Task.isCancelled, let engine = await session.engine(), !Task.isCancelled {
+                success = (try? await body(engine)) != nil
             }
-            do {
-                _ = try await engine.flushOutbox()
-                _ = try await engine.syncNow()
-                // App refresh gets about 30 seconds in total.
-                await engine.backfillBodies(maxDuration: .seconds(12))
-                await Self.stopFetchesIfInBackground(engine)
-                completion.finish(success: true)
-            } catch {
-                await Self.stopFetchesIfInBackground(engine)
-                completion.finish(success: false)
-            }
+            // Cut short, this is left to the expiration handler: completing the task before the database
+            // is closed would let iOS suspend the app with it open.
+            guard !Task.isCancelled else { return }
+            await session.end()
+            guard !Task.isCancelled else { return }
+            completion.finish(success: success)
         }
 
         task.expirationHandler = {
             work.cancel()
-            completion.finish(success: false)
+            Task {
+                await session.value.expire()
+                completion.finish(success: false)
+            }
+        }
+    }
+
+    private func handleAppRefresh(_ task: BGAppRefreshTask) {
+        try? scheduleAppRefresh()
+        run(task) { engine in
+            _ = try await engine.flushOutbox()
+            _ = try await engine.syncNow()
+            // App refresh gets about 30 seconds in total.
+            await engine.backfillBodies(maxDuration: .seconds(12))
         }
     }
 
     private func handleMaintenance(_ task: BGProcessingTask) {
         try? scheduleMaintenance()
-        let completion = TaskCompletionGuard(task)
-
-        let work = Task { [engineProvider] in
-            guard let engine = await engineProvider() else {
-                completion.finish(success: false)
-                return
-            }
-            do {
-                _ = try await engine.flushOutbox()
-                _ = try await engine.syncNow()
-                await engine.backfillBodies(maxDuration: .seconds(120))
-                _ = try await engine.indexAllPendingSearchEntries()
-                await engine.evictOldBodies()
-                await engine.evictAttachmentCacheIfNeeded()
-                await Self.stopFetchesIfInBackground(engine)
-                completion.finish(success: true)
-            } catch {
-                await Self.stopFetchesIfInBackground(engine)
-                completion.finish(success: false)
-            }
-        }
-
-        task.expirationHandler = {
-            work.cancel()
-            completion.finish(success: false)
+        run(task) { engine in
+            _ = try await engine.flushOutbox()
+            _ = try await engine.syncNow()
+            await engine.backfillBodies(maxDuration: .seconds(120))
+            _ = try await engine.indexAllPendingSearchEntries()
+            await engine.evictOldBodies()
+            await engine.evictAttachmentCacheIfNeeded()
         }
     }
 
     @available(iOS 26.0, *)
     private func handleInitialBootstrap(_ task: BGContinuedProcessingTask) {
-        let completion = TaskCompletionGuard(task)
         let taskBox = UncheckedSendableBox(value: task)
         let progressBox = UncheckedSendableBox(value: task.progress)
         progressBox.value.totalUnitCount = 100
         progressBox.value.completedUnitCount = 0
 
-        let work = Task { [engineProvider] in
-            guard let engine = await engineProvider() else {
-                completion.finish(success: false)
-                return
+        run(task) { engine in
+            _ = try await engine.bootstrap { completed, total in
+                let totalUnits = Int64(max(1, total))
+                progressBox.value.totalUnitCount = totalUnits
+                progressBox.value.completedUnitCount = min(Int64(completed), totalUnits)
+                taskBox.value.updateTitle(
+                    "Syncing Mail",
+                    subtitle: total > 0 ? "Synced \(completed) of \(total) messages" : "Syncing mailboxes..."
+                )
             }
-            do {
-                _ = try await engine.bootstrap { completed, total in
-                    let totalUnits = Int64(max(1, total))
-                    progressBox.value.totalUnitCount = totalUnits
-                    progressBox.value.completedUnitCount = min(Int64(completed), totalUnits)
-                    taskBox.value.updateTitle(
-                        "Syncing Mail",
-                        subtitle: total > 0 ? "Synced \(completed) of \(total) messages" : "Syncing mailboxes..."
-                    )
-                }
-                progressBox.value.completedUnitCount = progressBox.value.totalUnitCount
-                await Self.stopFetchesIfInBackground(engine)
-                completion.finish(success: true)
-            } catch {
-                await Self.stopFetchesIfInBackground(engine)
-                completion.finish(success: false)
-            }
-        }
-
-        task.expirationHandler = {
-            work.cancel()
-            completion.finish(success: false)
+            progressBox.value.completedUnitCount = progressBox.value.totalUnitCount
         }
     }
 }

@@ -116,7 +116,7 @@ public actor SyncEngine {
     }
 
     /// Between `startListening` and `stopListening`.
-    private var isListening = false
+    private(set) var isListening = false
     /// Syncs whenever one is owed. A stopped one is kept, so that every stop can await it.
     private var liveSyncLoop: Task<Void, Never>?
     /// Finishing it makes the loop look again.
@@ -149,6 +149,12 @@ public actor SyncEngine {
     /// Finishing it makes the loop look at the outbox again.
     private var outboxWake: AsyncStream<Never>.Continuation?
     private(set) var hasScheduledOutboxRetry = false
+    /// Flushes started by a sync, the retry timer or `stopForBackground`; see `flushApart`.
+    private var ownFlushes: [UUID: Task<Void, Never>] = [:]
+    /// The work of every `stopForBackground` still running, abandoned ones included.
+    private var backgroundDrains: [UUID: Task<Void, Never>] = [:]
+    /// Callers of `activeSyncTask` still waiting for it.
+    private var syncCallers: Set<UUID> = []
     private var isNetworkAvailable = true
     /// Set by `stopBackgroundFetches`, so a sync still finishing doesn't start more work.
     private var isStopped = false
@@ -339,7 +345,8 @@ public actor SyncEngine {
                 await self?.updateBootstrapProgress(completed: completed, total: total, token: bootstrapToken)
                 await onProgress?(completed, total)
             }
-            _ = try await outbox.flush()
+            await flushApart()
+            try Task.checkCancellation()
             activeBootstrapToken = nil
             updateStatus(restingStatus)
             syncDidSucceed(quietly: quietly)
@@ -349,7 +356,7 @@ public actor SyncEngine {
         } catch {
             activeBootstrapToken = nil
             syncDidFail(error)
-            throw Task.isCancelled ? CancellationError() : error
+            throw Task.isCancelled || Self.isDatabaseClosed(error) ? CancellationError() : error
         }
     }
 
@@ -374,7 +381,7 @@ public actor SyncEngine {
         let previous = activeSyncTask
         if let previous, !previous.isCancelled {
             pendingSyncRequested = true
-            return try await previous.value
+            return try await awaitSync(previous)
         }
 
         let task = Task<DeltaSyncResult, Error> {
@@ -382,12 +389,30 @@ public actor SyncEngine {
             return try await self.runSerializedSyncLoop(quietly: quietly, onProgress: onProgress)
         }
         activeSyncTask = task
+        syncCallers = []
         defer {
             if activeSyncTask == task {
                 activeSyncTask = nil
             }
         }
-        return try await task.value
+        return try await awaitSync(task)
+    }
+
+    /// Waits for a sync that others may share: it is cancelled once every caller has been.
+    private func awaitSync(_ task: Task<DeltaSyncResult, Error>) async throws -> DeltaSyncResult {
+        let caller = UUID()
+        syncCallers.insert(caller)
+        defer { syncCallers.remove(caller) }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            Task { await self.syncCallerCancelled(caller, of: task) }
+        }
+    }
+
+    private func syncCallerCancelled(_ caller: UUID, of task: Task<DeltaSyncResult, Error>) {
+        guard activeSyncTask == task, syncCallers.remove(caller) != nil, syncCallers.isEmpty else { return }
+        task.cancel()
     }
 
     private func runSerializedSyncLoop(
@@ -408,7 +433,7 @@ public actor SyncEngine {
                 let passToken = UUID()
                 activeSyncToken = passToken
                 // Never let an outbox flush error block incremental delta sync.
-                _ = try? await outbox.flush()
+                await flushApart()
                 try Task.checkCancellation()
                 // Whatever asked for a sync before this is covered by it.
                 isSyncOwed = false
@@ -439,7 +464,7 @@ public actor SyncEngine {
                 }
                 // If scheduled-send finalization enqueued a move patch, flush it immediately.
                 if passResult.scheduledSubmissionsFinalized > 0 {
-                    _ = try? await outbox.flush()
+                    await flushApart()
                 }
             } while pendingSyncRequested && !Task.isCancelled
 
@@ -455,7 +480,7 @@ public actor SyncEngine {
             activeSyncToken = nil
             syncDidFail(error)
             // However the request reports it, a stopped sync was cancelled, not refused.
-            throw Task.isCancelled ? CancellationError() : error
+            throw Task.isCancelled || Self.isDatabaseClosed(error) ? CancellationError() : error
         }
     }
 
@@ -463,6 +488,17 @@ public actor SyncEngine {
     @discardableResult
     public func flushOutbox() async throws -> OutboxFlushResult {
         try await outbox.flush()
+    }
+
+    /// Flushes in a task of its own, so that cancelling a sync or the retry timer to go to the background
+    /// doesn't cut off a change being sent. Only `stopListening` cancels it.
+    private func flushApart() async {
+        guard !Task.isCancelled else { return }
+        let id = UUID()
+        let task = Task { [outbox] in _ = try? await outbox.flush() }
+        ownFlushes[id] = task
+        await task.value
+        ownFlushes[id] = nil
     }
 
     // MARK: - Outbox Retries
@@ -518,7 +554,7 @@ public actor SyncEngine {
             while !Task.isCancelled {
                 guard let (woken, wake, wait) = await self?.prepareOutboxWait(atLeast: minimum) else { return }
                 if let wait, wait <= 0 {
-                    _ = try? await outbox.flush()
+                    await self?.flushApart()
                     minimum = configuration.outboxBaseRetryDelay
                     continue
                 }
@@ -590,6 +626,8 @@ public actor SyncEngine {
     /// `EventSource`, syncs on every (re)connection and advertised change, and retries what fails with
     /// backoff. Only a rejected token ends the retries. Call it again to retry a failure at once.
     public func startListening() {
+        resumeSending()
+        Task { [draftSync] in await draftSync.rearmTimers() }
         if isListening {
             if syncFailures > 0 {
                 catchUpAndListen()
@@ -612,27 +650,154 @@ public actor SyncEngine {
 
     /// Stops listening, syncing and any background downloads, and returns once all of them have finished
     /// with the database. A running sync is cancelled; each page of it is stored whole or not at all.
+    /// A change being sent by it is cut off and reconciled later: use `stopForBackground` to let it finish.
     public func stopListening() async {
+        let syncing = cancelSyncing()
+        let drains = Array(backgroundDrains.values)
+        drains.forEach { $0.cancel() }
+        let flushes = Array(ownFlushes.values)
+        flushes.forEach { $0.cancel() }
+        await draftSync.cancelAllPendingTimers()
+        for task in syncing + drains + flushes {
+            await task.value
+        }
+    }
+
+    /// Stops listening, syncing and downloading for the background, but first lets what the user did reach
+    /// the server: sends and draft syncs under way finish, and the outbox sends whatever falls due within
+    /// `budget`, a send held for undo included. Returns once none of that touches the database any more,
+    /// or when the budget runs out, from which point no further change is taken up. Cancel the calling
+    /// task on returning to the foreground; `startListening` may be called at any time.
+    /// - Returns: whether changes are still waiting to be sent.
+    @discardableResult
+    public func stopForBackground(within budget: Duration) async -> Bool {
+        // Already back in the foreground.
+        guard !Task.isCancelled else { return false }
+        resumeSending()
+        let resumption = outbox.resumption
+        // An earlier call's drain is superseded by this one.
+        backgroundDrains.values.forEach { $0.cancel() }
+        // Everything is cancelled before the first suspension, so a later `startListening` stands.
+        let syncing = cancelSyncing()
+        let started = ContinuousClock.now
+        let deadline = started + budget
+        let (finished, finish) = AsyncStream.makeStream(of: Void.self)
+        let id = UUID()
+        let work = Task {
+            // The cancelled reads end while the changes go out.
+            async let reads: Void = Self.wait(for: syncing)
+            await self.drainOutbox(until: deadline)
+            await reads
+            self.backgroundDrains[id] = nil
+            finish.yield()
+            finish.finish()
+        }
+        backgroundDrains[id] = work
+        let timer = Task { [outbox, draftSync] in
+            guard (try? await Task.sleep(until: deadline)) != nil else { return }
+            // Not if the app, or new work, has resumed sending since.
+            let isHalted = outbox.haltFlush(ifStill: resumption)
+            work.cancel()
+            if isHalted {
+                await draftSync.disarmTimers(ifStill: resumption)
+            }
+            // Even out of time, the cancelled reads are given a moment to let go of the database.
+            try? await Task.sleep(until: max(deadline, started + .seconds(1)))
+            finish.finish()
+        }
+        for await _ in finished {}
+        timer.cancel()
+        // Also when the caller was cancelled. Requests already out run in tasks of their own.
+        work.cancel()
+        return await outbox.hasUnsentChanges()
+    }
+
+    /// Lifts the stop that running out of time put on sending. Call it on returning to the app and when
+    /// new background work starts.
+    public nonisolated func resumeSending() {
+        outbox.resumeFlushing()
+    }
+
+    /// For when there is no time left: stops the outbox taking changes at once, then cancels listening,
+    /// syncing, downloads and the retry timer in the task returned, unless it is cancelled or
+    /// `resumeSending` comes first.
+    public nonisolated func abandonForExpiry() -> Task<Void, Never> {
+        let resumption = outbox.haltFlush()
+        return Task { await abandon(since: resumption) }
+    }
+
+    private func abandon(since resumption: Int) async {
+        guard !Task.isCancelled, resumption == outbox.resumption else { return }
+        _ = cancelSyncing()
+        backgroundDrains.values.forEach { $0.cancel() }
+        await draftSync.disarmTimers(ifStill: resumption)
+    }
+
+    private static func wait(for tasks: [Task<Void, Never>]) async {
+        for task in tasks {
+            await task.value
+        }
+    }
+
+    private func drainOutbox(until deadline: ContinuousClock.Instant) async {
+        // Sends and draft syncs don't go through the outbox unless they fail, and nothing waits for them.
+        async let others: Void = finishWorkOutsideOutbox(until: deadline)
+        await sendDueChanges(until: deadline)
+        await others
+        // What failed there has been queued.
+        await sendDueChanges(until: deadline)
+    }
+
+    private func finishWorkOutsideOutbox(until deadline: ContinuousClock.Instant) async {
+        await draftSync.finishPendingSyncs(until: deadline)
+        await submissionManager.waitForSends()
+    }
+
+    private func sendDueChanges(until deadline: ContinuousClock.Instant) async {
+        while !Task.isCancelled, isNetworkAvailable, ContinuousClock.now < deadline {
+            await flushApart()
+            // It may have joined a flush already running.
+            await outbox.waitForFlush()
+            guard let wait = try? await outbox.delayUntilNextAttempt() else { return }
+            // Something due already gets a gap, so that this can't spin.
+            let pause = wait > 0 ? wait : configuration.outboxBaseRetryDelay
+            guard ContinuousClock.now + .seconds(pause) < deadline,
+                  (try? await Task.sleep(for: .seconds(pause))) != nil
+            else { return }
+        }
+        await outbox.waitForFlush()
+    }
+
+    /// Cancels listening, syncing and downloads at once, and returns the tasks to wait for.
+    private func cancelSyncing() -> [Task<Void, Never>] {
         isListening = false
-        let tasks = [liveSyncLoop, sseTask]
         let initial = initialSync
         let sync = activeSyncTask
+        var tasks = [liveSyncLoop, sseTask].compactMap { $0 }
         liveSyncLoop?.cancel()
         initial?.cancel()
         sync?.cancel()
         stopEventStream()
-        await stopBackgroundFetches()
-        for task in tasks {
-            await task?.value
+        tasks += cancelBackgroundFetches()
+        if let initial {
+            tasks.append(Task { _ = await initial.result })
         }
-        _ = await initial?.result
-        _ = await sync?.result
+        if let sync {
+            tasks.append(Task { _ = await sync.result })
+        }
+        return tasks
     }
 
     /// Cancels the work that runs on after a sync (older mail, thread completion, bodies, outbox retries)
     /// and returns once it has finished with the database, so it can be suspended. What it hadn't got to
-    /// stays queued, and the next `syncNow` starts it again.
+    /// stays queued, and the next `syncNow` starts it again. A change being sent is left to finish.
     public func stopBackgroundFetches() async {
+        for task in cancelBackgroundFetches() {
+            await task.value
+        }
+    }
+
+    private func cancelBackgroundFetches() -> [Task<Void, Never>] {
         isStopped = true
         let tasks = [olderMailTask?.task, scheduledBodyBackfillTask, activeBodyBackfill?.task, outboxLoop]
         outboxLoop?.cancel()
@@ -641,9 +806,7 @@ public actor SyncEngine {
         olderMailTask?.task.cancel()
         olderMailTask = nil
         stopBodyBackfill()
-        for task in tasks {
-            await task?.value
-        }
+        return tasks.compactMap { $0 }
     }
 
     /// Syncs at once, and replaces the event stream so that nothing waits out an old backoff.
@@ -716,6 +879,14 @@ public actor SyncEngine {
             if case .failed = status {} else { updateStatus(restingStatus) }
             return
         }
+        // Nor is running into the database closing for the background.
+        guard !Self.isDatabaseClosed(error) else {
+            isSyncOwed = true
+            nextSyncAt = .now + .seconds(configuration.liveRetryPolicy.delay(forAttempt: 1))
+            if case .failed = status {} else { updateStatus(restingStatus) }
+            liveSyncWake?.finish()
+            return
+        }
         syncFailures += 1
         var delay = configuration.liveRetryPolicy.delay(forAttempt: syncFailures)
         if case JMAPError.rateLimited(let retryAfter?) = error {
@@ -730,6 +901,12 @@ public actor SyncEngine {
         }
         updateStatus(.failed(error.localizedDescription))
         liveSyncWake?.finish()
+    }
+
+    /// What a suspended database answers a write with.
+    private static func isDatabaseClosed(_ error: Error) -> Bool {
+        guard let code = (error as? DatabaseError)?.resultCode else { return false }
+        return code == .SQLITE_ABORT || code == .SQLITE_INTERRUPT
     }
 
     private static func isUnauthorized(_ error: Error) -> Bool {

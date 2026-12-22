@@ -32,6 +32,9 @@ public actor DraftSyncManager {
     private var inFlightSyncTasks: [String: Task<String?, Error>] = [:]
     private var dirtyDuringSync: Set<String> = []
     private var retiredDraftIds: Set<String> = []
+    /// Drafts whose remote sync has started and neither succeeded nor been queued in the outbox, e.g.
+    /// because the database closed under it.
+    private var owedSyncs: Set<String> = []
 
     /// Last error encountered by a debounced local auto-save (cleared on next successful save).
     public private(set) var lastAutoSaveError: String?
@@ -63,6 +66,7 @@ public actor DraftSyncManager {
         remoteSyncTasks.removeValue(forKey: clientId)
         pendingDraftSnapshots.removeValue(forKey: clientId)
         dirtyDuringSync.remove(clientId)
+        owedSyncs.remove(clientId)
     }
 
     /// Retires a draft and awaits any currently in-flight remote sync for `clientId` so no
@@ -201,6 +205,41 @@ public actor DraftSyncManager {
         }
     }
 
+    /// Saves what is still waiting out a debounce and syncs what is waiting out the idle delay, for when
+    /// the app may not get to run again. Offline, the sync queues it in the outbox. Once cancelled or past
+    /// the deadline, no further draft is started.
+    func finishPendingSyncs(until deadline: ContinuousClock.Instant) async {
+        var isOutOfTime: Bool { Task.isCancelled || ContinuousClock.now >= deadline }
+        for clientId in Array(pendingDraftSnapshots.keys) {
+            guard !isOutOfTime else { return }
+            try? await flushLocalAutoSave(clientId: clientId)
+        }
+        // Those in flight are awaited below.
+        for clientId in owedSyncs.union(remoteSyncTasks.keys).subtracting(inFlightSyncTasks.keys) {
+            guard !isOutOfTime else { return }
+            _ = try? await syncDraftNow(clientId: clientId)
+        }
+        for task in Array(inFlightSyncTasks.values) {
+            _ = try? await task.value
+        }
+    }
+
+    /// Stops the timers, so that none writes once the database is closed. What they were waiting to
+    /// write stays, for `rearmTimers` or `finishPendingSyncs`.
+    func disarmTimers(ifStill resumption: Int) {
+        guard outbox.resumption == resumption else { return }
+        for task in autoSaveTasks.values { task.cancel() }
+        for task in remoteSyncTasks.values { task.cancel() }
+    }
+
+    func rearmTimers() {
+        let unsaved = autoSaveTasks.filter(\.value.isCancelled).compactMap { pendingDraftSnapshots[$0.key] }
+        let unsynced = Set(remoteSyncTasks.filter(\.value.isCancelled).map(\.key))
+            .union(owedSyncs.subtracting(inFlightSyncTasks.keys).subtracting(remoteSyncTasks.keys))
+        unsaved.forEach(scheduleAutoSave)
+        unsynced.forEach(scheduleRemoteSync)
+    }
+
     // MARK: - Remote Draft Sync (Bundled Create-New + Destroy-Old)
 
     /// Syncs a local draft to the JMAP server immediately (called on 10s idle, backgrounding, or compose close).
@@ -219,6 +258,7 @@ public actor DraftSyncManager {
             return nil
         }
 
+        owedSyncs.insert(clientId)
         // Flush any buffered local auto-save before joining or starting a remote sync.
         try await flushLocalAutoSave(clientId: clientId)
         remoteSyncTasks[clientId]?.cancel()
@@ -254,7 +294,15 @@ public actor DraftSyncManager {
             inFlightSyncTasks.removeValue(forKey: clientId)
         }
 
-        let result = try await task.value
+        let result: String?
+        do {
+            result = try await task.value
+        } catch SyncEngineError.draftNotFound(let missing) {
+            owedSyncs.remove(clientId)
+            throw SyncEngineError.draftNotFound(missing)
+        }
+        // Synced, or queued in the outbox.
+        owedSyncs.remove(clientId)
 
         // If another edit arrived while we were syncing and the draft is still active, run one follow-up pass.
         if !retiredDraftIds.contains(clientId), dirtyDuringSync.remove(clientId) != nil {
@@ -615,6 +663,7 @@ public actor DraftSyncManager {
         for task in remoteSyncTasks.values { task.cancel() }
         remoteSyncTasks.removeAll()
         pendingDraftSnapshots.removeAll()
+        owedSyncs.removeAll()
     }
 
     // MARK: - Shared Message Builder Helpers (Also Used by ComposeSubmissionManager)
