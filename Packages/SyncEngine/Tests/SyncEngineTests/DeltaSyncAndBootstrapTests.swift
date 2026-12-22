@@ -26,7 +26,7 @@ struct DeltaSyncAndBootstrapTests {
         let oldEmail = Email(
             id: "em-old",
             threadId: "th-2",
-            mailboxIds: ["mb-inbox": true],
+            mailboxIds: ["mb-archive": true],
             keywords: ["$seen": true],
             receivedAt: now.addingTimeInterval(-120 * 86_400),
             from: [EmailAddress(name: "Bob", email: "bob@example.com")],
@@ -44,6 +44,7 @@ struct DeltaSyncAndBootstrapTests {
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
 
         let bootstrap = try await engine.bootstrap()
+        await engine.waitForOlderMail()
         #expect(bootstrap?.emailCount == 1)
         #expect(bootstrap?.mailboxCount == 8)
         #expect(bootstrap?.identityCount == 1)
@@ -64,7 +65,7 @@ struct DeltaSyncAndBootstrapTests {
         #expect(inboxPage.items.first?.isUnread == true)
 
         // On-demand pagination fetches the older email outside the 90-day window.
-        let older = try await engine.loadOlderMail(inMailbox: "mb-inbox", limit: 25)
+        let older = try await engine.loadOlderMail(inMailbox: "mb-archive", limit: 25)
         #expect(older.fetchedCount == 1)
         #expect(older.hasMore == false)
 
@@ -116,6 +117,7 @@ struct DeltaSyncAndBootstrapTests {
         let config = SyncEngineConfiguration(now: { now })
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
 
         // Cache `em-old-cached` via on-demand pagination (or direct cache simulation).
         _ = try await engine.loadOlderMail(inMailbox: "mb-archive", limit: 1)
@@ -227,6 +229,7 @@ struct DeltaSyncAndBootstrapTests {
         let config = SyncEngineConfiguration(now: { now })
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
 
         // Create a local draft AND a queued offline mutation (mark em-1 read).
         _ = try await engine.draftSync.saveLocalDraft(
@@ -297,6 +300,7 @@ struct DeltaSyncAndBootstrapTests {
         let config = SyncEngineConfiguration(now: { now })
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
 
         // Server transitions submission to `final`
         let finalSub = EmailSubmission(
@@ -357,6 +361,7 @@ struct DeltaSyncAndBootstrapTests {
             configuration: SyncEngineConfiguration(now: { now })
         )
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
 
         // Overdue and gone from the server, overdue but still on the server, and not due yet.
         func submission(_ id: String, sendAt: Date) -> EmailSubmission {
@@ -422,6 +427,7 @@ struct DeltaSyncAndBootstrapTests {
             configuration: SyncEngineConfiguration(now: { now })
         )
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
         await backend.putSubmission(submission(.final))
 
         _ = try await engine.syncNow()
@@ -485,6 +491,7 @@ struct DeltaSyncAndBootstrapTests {
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: SyncEngineConfiguration(now: { now }))
         await backend.clearRecordedRequests()
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
 
         // Verify pre-query `Email/get ids: []` occurred BEFORE `Email/query`!
         let methodSequence = await backend.recordedRequests.flatMap(\.methodCalls)
@@ -550,6 +557,7 @@ struct DeltaSyncAndBootstrapTests {
 
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: SyncEngineConfiguration(now: { now }))
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
 
         // Add a new email and add slight latency on Email/changes so two concurrent syncNow() calls overlap!
         await backend.putEmail(Email(
@@ -645,6 +653,7 @@ struct DeltaSyncAndBootstrapTests {
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db)
 
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
         try await db.writer.write { db in
             try MailboxRecord.updateSidebarVisibility(
                 .alwaysHide,
@@ -684,6 +693,7 @@ struct DeltaSyncAndBootstrapTests {
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: SyncEngineConfiguration(now: { now }))
         await engine.setPrefetchEnvironmentOverride(PrefetchEnvironmentSnapshot(isLowPowerMode: true, isConstrained: false, isExpensive: false))
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
 
         // 1. Small sync (3 emails < 10) -> no determinate SyncProgress emitted.
         let smallIds = (1...3).map { "em-small-\($0)" }

@@ -35,6 +35,10 @@ This document records **every major product, UX, protocol, and engineering decis
 - **Why:** Opening an uncached email always waits for a network round trip, which dominated the delay; rendering is a small part of it. Filtering by `emails.size` left short emails with large attachments permanently uncached, so the cap applies to body text instead.
 - **Not done:** Showing the plain-text preview while a body loads, because the text jumps when the formatted body replaces it.
 
+### Inbox, Drafts, Scheduled and Pinned Are Stored Whatever Their Age
+- **Decision:** The 90-day window limits only other mail. Old mail that is in these places, or is moved or pinned there from another device, is stored too; the older Inbox and pinned mail fetched unasked is capped, per account at first and per sync afterwards. It is fetched after the window, in the background.
+- **Why:** The user expects these lists to be complete. A user who never archives can have thousands of Inbox emails, hence the cap.
+
 ### Direct `/jmap/session` URL + `SameOriginAuthRedirectDelegate`
 - **Decision:** Default `JMAPClientConfiguration.defaultFastmailSessionURL` to `https://api.fastmail.com/jmap/session` (instead of `/.well-known/jmap`) and attach `SameOriginAuthRedirectDelegate`.
 - **Why:** During first real-iPhone login (`e805586`), `https://api.fastmail.com/.well-known/jmap` returned `302 → /jmap/session`, and `URLSession` strips the `Authorization` header on redirects, causing `JMAPError error 0`. Going direct avoids the extra round-trip on every session fetch, and `SameOriginAuthRedirectDelegate` protects custom/self-hosted JMAP servers that still redirect within the same HTTPS origin.

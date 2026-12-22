@@ -34,6 +34,7 @@ struct OutboxOfflineAndFailureTests {
             configuration: SyncEngineConfiguration(now: { clock.now() })
         )
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
         return (backend, db, engine)
     }
 

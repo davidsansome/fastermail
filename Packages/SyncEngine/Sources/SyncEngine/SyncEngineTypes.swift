@@ -27,6 +27,8 @@ public enum SyncDataType: String, CaseIterable, Codable, Sendable, Hashable {
     case emailSubmission = "EmailSubmission"
     case identity = "Identity"
     case contactCard = "ContactCard"
+    /// Not a JMAP type: the row marks that `fetchOlderEmailsIfNeeded` has finished.
+    case olderEmail = "OlderEmail"
 }
 
 /// Determinate progress reported during bootstrap, large incremental syncs, or history pagination.
@@ -68,6 +70,9 @@ public enum SyncStatus: Sendable, Equatable {
 public struct SyncEngineConfiguration: Sendable {
     /// Rolling eager sync window duration (default: 90 days).
     public var rollingWindowSeconds: TimeInterval
+    /// Most emails from before the window fetched unasked: from the Inbox, again from pinned mail, and
+    /// by any one delta sync.
+    public var maxOlderEagerEmails: Int
     /// Maximum email IDs fetched per `Email/query` page during bootstrap.
     public var bootstrapQueryPageSize: Int
     /// Maximum body bytes fetched during NSE lightweight sync.
@@ -95,6 +100,7 @@ public struct SyncEngineConfiguration: Sendable {
 
     public init(
         rollingWindowSeconds: TimeInterval = 90 * 24 * 60 * 60,
+        maxOlderEagerEmails: Int = 1000,
         bootstrapQueryPageSize: Int = 200,
         nseMaxBodyValueBytes: Int = 4096,
         nseFetchLimit: Int = 5,
@@ -109,6 +115,7 @@ public struct SyncEngineConfiguration: Sendable {
         now: @escaping @Sendable () -> Date = Date.init
     ) {
         self.rollingWindowSeconds = max(60, rollingWindowSeconds)
+        self.maxOlderEagerEmails = max(0, maxOlderEagerEmails)
         self.bootstrapQueryPageSize = max(1, bootstrapQueryPageSize)
         self.nseMaxBodyValueBytes = max(256, nseMaxBodyValueBytes)
         self.nseFetchLimit = max(1, nseFetchLimit)
@@ -233,6 +240,14 @@ public enum SyncEmailProperties: Sendable {
         EmailProperty.headerListUnsubscribePost,
         EmailProperty.headerAuthenticationResultsAll,
         EmailProperty.headerDKIMSignatureAll,
+    ]
+
+    /// Just enough to decide whether an email that isn't stored should be.
+    public static let eagerSyncCheck: [String] = [
+        EmailProperty.id,
+        EmailProperty.mailboxIds,
+        EmailProperty.keywords,
+        EmailProperty.receivedAt,
     ]
 
     /// Full message properties fetched on-demand when opening an email or thread.

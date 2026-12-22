@@ -1954,6 +1954,8 @@ public actor MutationOutbox {
                     return (created, updated, destroyed, finalState)
                 }
                 resp = available
+            case .olderEmail:
+                return (created, updated, destroyed, finalState)
             }
 
             created.append(contentsOf: resp.created)

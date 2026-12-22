@@ -67,6 +67,7 @@ struct PrefetchAndBatchingTests {
         // Suppress automatic background inbox prefetch so we count only explicit fetchEmailBodies calls.
         await engine.setPrefetchEnvironmentOverride(PrefetchEnvironmentSnapshot(isLowPowerMode: true, isConstrained: false, isExpensive: false))
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
         // Simulate real metadata-only bootstrap (MockJMAPBackend returns bodyValues unconditionally).
         try await db.writer.write { db in
             try db.execute(sql: "UPDATE emails SET bodyFetched = 0, textBody = NULL, htmlBody = NULL WHERE accountId = 'acc-test'")
@@ -114,6 +115,7 @@ struct PrefetchAndBatchingTests {
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: SyncEngineConfiguration(now: { now }))
         await engine.setPrefetchEnvironmentOverride(PrefetchEnvironmentSnapshot(isLowPowerMode: true, isConstrained: false, isExpensive: false))
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
         // Simulate real metadata-only bootstrap (MockJMAPBackend returns bodyValues unconditionally).
         try await db.writer.write { db in
             try db.execute(sql: "UPDATE emails SET bodyFetched = 0, textBody = NULL, htmlBody = NULL WHERE accountId = 'acc-test'")
@@ -158,6 +160,7 @@ struct PrefetchAndBatchingTests {
         )
         await engine.setPrefetchEnvironmentOverride(Self.lowPower)
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
         try await database.writer.write { db in
             try db.execute(sql: """
                 UPDATE emails SET bodyFetched = 0, bodyFetchedAt = NULL, textBody = NULL, htmlBody = NULL
@@ -416,6 +419,7 @@ struct PrefetchAndBatchingTests {
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, attachmentCache: cache, configuration: SyncEngineConfiguration(now: { now }))
         await engine.setPrefetchEnvironmentOverride(PrefetchEnvironmentSnapshot(isLowPowerMode: true, isConstrained: false, isExpensive: false))
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
         _ = try await engine.fetchEmailBody(emailId: "em-att-1")
 
         // 1. Concurrent downloadAttachment for same blobId triggers only 1 download.
@@ -474,6 +478,7 @@ struct PrefetchAndBatchingTests {
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: SyncEngineConfiguration(now: { now }))
         await engine.setPrefetchEnvironmentOverride(PrefetchEnvironmentSnapshot(isLowPowerMode: true, isConstrained: false, isExpensive: false))
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
         try await db.writer.write { db in
             try db.execute(sql: "UPDATE emails SET bodyFetched = 0, textBody = NULL, htmlBody = NULL WHERE accountId = 'acc-test'")
         }
@@ -557,6 +562,7 @@ struct PrefetchAndBatchingTests {
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: SyncEngineConfiguration(now: { now }))
         await engine.setPrefetchEnvironmentOverride(PrefetchEnvironmentSnapshot(isLowPowerMode: true, isConstrained: false, isExpensive: false))
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
         try await db.writer.write { db in
             try db.execute(sql: "UPDATE emails SET bodyFetched = 0, textBody = NULL, htmlBody = NULL WHERE accountId = 'acc-test'")
         }

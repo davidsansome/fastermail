@@ -11,13 +11,18 @@ import Testing
 struct StaleResponseTests {
     private static let now = Date(timeIntervalSince1970: 1_750_000_000)
 
-    private static func email(_ id: String, daysAgo: Double = 0, keywords: [String: Bool] = [:]) -> Email {
+    private static func email(
+        _ id: String,
+        daysAgo: Double = 0,
+        mailbox: String = "mb-inbox",
+        keywords: [String: Bool] = [:]
+    ) -> Email {
         let date = now.addingTimeInterval(-daysAgo * 86_400)
         return Email(
             id: id,
             blobId: "blob-\(id)",
             threadId: "th-\(id)",
-            mailboxIds: ["mb-inbox": true],
+            mailboxIds: [mailbox: true],
             keywords: keywords,
             size: 2_048,
             receivedAt: date,
@@ -89,6 +94,7 @@ struct StaleResponseTests {
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: SyncEngineConfiguration(now: { now }))
         await engine.setPrefetchEnvironmentOverride(PrefetchEnvironmentSnapshot(isLowPowerMode: true, isConstrained: false, isExpensive: false))
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
         // The mock returns bodies whatever is asked for; the server's bootstrap stores metadata only.
         try await db.writer.write { try $0.execute(sql: "UPDATE emails SET bodyFetched = 0, textBody = NULL") }
         return Fixture(backend: backend, db: db, client: client, engine: engine)
@@ -242,9 +248,9 @@ struct StaleResponseTests {
     @Test("A sync applies a `created` email outside the window that is already cached")
     func createdOutOfWindowButCached() async throws {
         let fixture = try await Self.makeFixture([])
-        await fixture.backend.putEmail(Self.email("em-old", daysAgo: 200))
+        await fixture.backend.putEmail(Self.email("em-old", daysAgo: 200, mailbox: "mb-archive"))
         _ = try await fixture.engine.fetchEmailBody(emailId: "em-old")
-        await fixture.backend.putEmail(Self.email("em-old", daysAgo: 200, keywords: ["$seen": true]))
+        await fixture.backend.putEmail(Self.email("em-old", daysAgo: 200, mailbox: "mb-archive", keywords: ["$seen": true]))
         await fixture.backend.setEmailState("e2")
         await fixture.backend.scriptChanges(
             method: "Email/changes",
@@ -276,11 +282,14 @@ struct StaleResponseTests {
 
     @Test("An email deleted by a sync during loadOlderMail does not come back")
     func destroyedDuringLoadOlder() async throws {
-        let fixture = try await Self.makeFixture([Self.email("em-old", daysAgo: 200), Self.email("em-older", daysAgo: 201)])
+        let fixture = try await Self.makeFixture([
+            Self.email("em-old", daysAgo: 200, mailbox: "mb-archive"),
+            Self.email("em-older", daysAgo: 201, mailbox: "mb-archive"),
+        ])
         #expect(try await fixture.record("em-old") == nil)
         await fixture.holdFirstGet(of: "em-old") { try await fixture.destroyAndSync("em-old") }
 
-        _ = try await fixture.engine.loadOlderMail(inMailbox: "mb-inbox")
+        _ = try await fixture.engine.loadOlderMail(inMailbox: "mb-archive")
 
         #expect(try await fixture.record("em-old") == nil)
         #expect(try await fixture.record("em-older") != nil)
@@ -307,7 +316,7 @@ struct StaleResponseTests {
     @Test("An update to an email cached while the delta sync was running is not skipped")
     func cachedDuringDeltaSync() async throws {
         let fixture = try await Self.makeFixture([])
-        await fixture.backend.putEmail(Self.email("em-new"))
+        await fixture.backend.putEmail(Self.email("em-new", daysAgo: 200, mailbox: "mb-archive"))
         await fixture.backend.putEmail(Self.email("em-other"))
         await fixture.backend.scriptChanges(
             method: "Email/changes",
@@ -320,7 +329,7 @@ struct StaleResponseTests {
         // The delta sync has already chosen to ignore the uncached em-new when it asks for em-other.
         await fixture.holdFirstGet(of: "em-other") {
             _ = try await fixture.engine.fetchEmailBody(emailId: "em-new")
-            await fixture.backend.putEmail(Self.email("em-new", keywords: ["$seen": true]))
+            await fixture.backend.putEmail(Self.email("em-new", daysAgo: 200, mailbox: "mb-archive", keywords: ["$seen": true]))
         }
 
         _ = try await fixture.engine.syncNow()

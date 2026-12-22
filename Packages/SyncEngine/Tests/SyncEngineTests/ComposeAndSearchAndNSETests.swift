@@ -24,6 +24,7 @@ struct ComposeAndSearchAndNSETests {
         )
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
 
         // First draft sync creates server draft #1.
         let draft1 = LocalDraftRecord(
@@ -84,6 +85,7 @@ struct ComposeAndSearchAndNSETests {
         let config = SyncEngineConfiguration(defaultUndoSendDelaySeconds: 10, undoWindowBufferSeconds: 2, now: { now })
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
         await backend.clearRecordedRequests()
 
         let draft = LocalDraftRecord(
@@ -146,6 +148,7 @@ struct ComposeAndSearchAndNSETests {
         let config = SyncEngineConfiguration(now: { now })
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
 
         // Request 5 hours from now -> must be clamped to 1 hour (3600s)!
         let requested = now.addingTimeInterval(5 * 3600)
@@ -205,6 +208,7 @@ struct ComposeAndSearchAndNSETests {
         defer { Task { await backend.teardown() } }
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db)
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
         try await db.writer.write {
             try EmailSubmissionRecord(
                 accountId: "acc-test", id: "sub-gone", identityId: "id-1", emailId: "em-gone",
@@ -235,6 +239,7 @@ struct ComposeAndSearchAndNSETests {
         let config = SyncEngineConfiguration(now: { now })
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
 
         // Case A: cannotUnsend on Step 1 -> MUST return .alreadySent and NOT send Step 2!
         let draftA = LocalDraftRecord(
@@ -308,6 +313,7 @@ struct ComposeAndSearchAndNSETests {
         let config = SyncEngineConfiguration(defaultUndoSendDelaySeconds: 10, undoWindowBufferSeconds: 2, now: { clock.withLock { $0 } })
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
 
         // 1. Offline send canceled locally before network flush -> zero network calls.
         let draftCancel = LocalDraftRecord(
@@ -395,9 +401,11 @@ struct ComposeAndSearchAndNSETests {
         let client = await backend.makeClient()
         defer { Task { await backend.teardown() } }
 
-        let config = SyncEngineConfiguration(now: { now })
+        // No older pinned mail at bootstrap, so that there is a remote-only result.
+        let config = SyncEngineConfiguration(maxOlderEagerEmails: 0, now: { now })
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
         _ = try await engine.indexAllPendingSearchEntries()
 
         var snapshots: [HybridSearchSnapshot] = []
@@ -455,6 +463,7 @@ struct ComposeAndSearchAndNSETests {
         let config = SyncEngineConfiguration(nseMaxBodyValueBytes: 2048, nseFetchLimit: 5, now: { now })
         let engine = SyncEngine(accountId: "acc-test", client: client, database: mainDB, configuration: config)
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
 
         // Capture sync_states before NSE runs.
         let beforeSyncState = try await mainDB.reader.read { db in
@@ -547,6 +556,7 @@ struct ComposeAndSearchAndNSETests {
         let config = SyncEngineConfiguration(outboxBaseRetryDelay: 0.2, now: { clock.withLock { $0 } })
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
 
         // 1. Strict wildcard validation: reject literal `*` local part and wrong domain, accept matching domain (case-insensitive).
         #expect(throws: SyncEngineError.self) {
@@ -624,6 +634,7 @@ struct ComposeAndSearchAndNSETests {
         let config = SyncEngineConfiguration(draftAutoSaveDebounce: 0.05, draftRemoteSyncIdleDelay: 60.0, now: { now })
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
 
         let initialDraft = LocalDraftRecord(
             accountId: "acc-test",
@@ -667,6 +678,7 @@ struct ComposeAndSearchAndNSETests {
         let config = SyncEngineConfiguration(defaultUndoSendDelaySeconds: 10, undoWindowBufferSeconds: 2, now: { clock.withLock { $0 } })
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
 
         // 1. Server reports maxDelayedSend == 0 -> Undo Send holds locally in outbox instead of sending invalid HOLDFOR!
         let draftHold = LocalDraftRecord(
@@ -751,6 +763,7 @@ struct ComposeAndSearchAndNSETests {
 
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: SyncEngineConfiguration(now: { now }))
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
         _ = try await engine.indexAllPendingSearchEntries()
 
         // Mark `em-local-opt` read optimistically (NOT flushed to server yet).
@@ -827,6 +840,7 @@ struct ComposeAndSearchAndNSETests {
         let config = SyncEngineConfiguration(now: { now })
         let engine = SyncEngine(accountId: "acc-test", client: client, database: mainDB, configuration: config)
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
 
         // New unread email arrives AND main-app SSE/delta sync writes it to SQLite BEFORE NSE runs!
         let raceEmail = Email(
@@ -954,6 +968,7 @@ struct ComposeAndSearchAndNSETests {
         let config = SyncEngineConfiguration(now: { now })
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
 
         // 1. Save local draft and lazily sync it to the server (sets local_drafts.serverEmailId).
         let clientId = "draft-send-cleanup-1"
@@ -1068,6 +1083,7 @@ struct ComposeAndSearchAndNSETests {
         let config = SyncEngineConfiguration(now: { now })
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
 
         let clientId = "draft-offline-cleanup-1"
         let draft = LocalDraftRecord(
@@ -1122,6 +1138,7 @@ struct ComposeAndSearchAndNSETests {
         let config = SyncEngineConfiguration(now: { now })
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
 
         let clientId = "draft-replace-local-1"
         var draft = LocalDraftRecord(
@@ -1192,6 +1209,7 @@ struct ComposeAndSearchAndNSETests {
         let config = SyncEngineConfiguration(now: { now })
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
 
         let clientId = "draft-midflight-retire-1"
         let draft = LocalDraftRecord(
@@ -1242,6 +1260,7 @@ struct ComposeAndSearchAndNSETests {
         let config = SyncEngineConfiguration(now: { now })
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
 
         let clientId = "draft-outbox-clean-1"
         let draft = LocalDraftRecord(
@@ -1318,6 +1337,7 @@ struct ComposeAndSearchAndNSETests {
         let config = SyncEngineConfiguration(now: { now })
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
 
         let cleanRichHTML = """
         <!DOCTYPE html><html><head><meta charset="utf-8"><title></title></head><body><div>Hello <b>team</b></div><div><br></div><blockquote type="cite" id="qt"><p>Original HTML quote</p></blockquote></body></html>

@@ -49,6 +49,7 @@ struct UndoQueuedSendTests {
         let db = try AppGroupDatabase.openInMemory()
         let engine = await Self.restart(backend, db, clock)
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
         // The mock's `/changes` report nothing, so lookups go by Message-ID.
         await backend.setCannotCalculateChanges(["Email/changes", "EmailSubmission/changes"])
         let result = try await engine.submissionManager.send(

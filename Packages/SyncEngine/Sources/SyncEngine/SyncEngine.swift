@@ -124,6 +124,7 @@ public actor SyncEngine {
     private var inFlightAttachmentDownloads: [String: InFlightAttachmentDownload] = [:]
     private var activeBodyBackfill: (token: UUID, task: Task<Void, Never>)?
     private var scheduledBodyBackfillTask: Task<Void, Never>?
+    private var olderMailTask: Task<Void, Never>?
     /// Number of viewport and foreground body fetches running; backfill waits until it drops to zero.
     private var higherPriorityBodyFetchCount = 0
     private var isBodyBackfillPaused = false
@@ -187,6 +188,7 @@ public actor SyncEngine {
         sseTask?.cancel()
         scheduledBodyBackfillTask?.cancel()
         activeBodyBackfill?.task.cancel()
+        olderMailTask?.cancel()
         for continuation in statusContinuations.values {
             continuation.finish()
         }
@@ -269,6 +271,7 @@ public actor SyncEngine {
                 }
                 updateStatus(sseTask != nil ? .listening : .idle)
                 scheduleBodyBackfill()
+                scheduleOlderMailFetch()
                 return result
             } catch {
                 if activeBootstrapToken == bootstrapToken {
@@ -357,6 +360,8 @@ public actor SyncEngine {
             updateStatus(sseTask != nil ? .listening : .idle)
             // Even when nothing changed, an earlier backfill may have been interrupted.
             scheduleBodyBackfill()
+            // Covers upgrades, and a fetch that was interrupted.
+            scheduleOlderMailFetch()
             return combinedResult
         } catch {
             activeSyncToken = nil
@@ -416,6 +421,7 @@ public actor SyncEngine {
 
     /// Stops the live SSE listener and any background body downloads cleanly.
     public func stopListening() {
+        olderMailTask?.cancel()
         stopBodyBackfill()
         stopEventStream()
     }
@@ -860,6 +866,24 @@ public actor SyncEngine {
         } onCancel: {
             Task { await self.stopBodyBackfill() }
         }
+    }
+
+    /// In its own task, so that neither the first screen nor new mail waits for old mail.
+    private func scheduleOlderMailFetch() {
+        guard olderMailTask == nil else { return }
+        olderMailTask = Task(priority: .utility) { [weak self, deltaSync] in
+            // A failure is retried after the next sync.
+            try? await deltaSync.fetchOlderEmailsIfNeeded()
+            await self?.olderMailFetchEnded()
+        }
+    }
+
+    private func olderMailFetchEnded() {
+        olderMailTask = nil
+    }
+
+    func waitForOlderMail() async {
+        await olderMailTask?.value
     }
 
     private func scheduleBodyBackfill() {

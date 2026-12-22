@@ -45,6 +45,7 @@ struct MutationOutboxAndRebaseTests {
         let config = SyncEngineConfiguration(now: { now })
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
         await backend.clearRecordedRequests()
 
         // 1. Removing the ONLY mailbox from `em-only-work` MUST add `mb-archive` in the same patch!
@@ -121,6 +122,7 @@ struct MutationOutboxAndRebaseTests {
         let config = SyncEngineConfiguration(now: { clock.withLock { $0 } })
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
 
         // Advance clock so acked mutation has updatedAt = t + 100.
         clock.withLock { $0 = $0.addingTimeInterval(100) }
@@ -229,6 +231,7 @@ struct MutationOutboxAndRebaseTests {
 
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db)
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
 
         // Create mailbox offline, rename it, AND label `em-1` with the client-generated ID.
         let (createdMb, _) = try await engine.outbox.createMailbox(name: "Receipts", localColor: "#FF8800")
@@ -268,6 +271,7 @@ struct MutationOutboxAndRebaseTests {
         let config = SyncEngineConfiguration(outboxBaseRetryDelay: 0.5, now: { clock.withLock { $0 } })
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
 
         // Queue an offline send, then inject commitThenDrop on the server so the server COMMITS
         // the Email + EmailSubmission, then drops the connection mid-response!
@@ -358,6 +362,7 @@ struct MutationOutboxAndRebaseTests {
 
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db)
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
 
         let mutation = try #require(try await engine.outbox.markRead(emailIds: ["em-crash"], isRead: true))
         // Simulate Jetsam kill while mutation was `inFlight`.
@@ -416,6 +421,7 @@ struct MutationOutboxAndRebaseTests {
 
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: SyncEngineConfiguration(now: { now }))
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
 
         // Insert a `needsReconcile` submitEmail row matching `<proof-msg-1@example.com>`.
         let payload = SubmitEmailPayload(
@@ -484,6 +490,7 @@ struct MutationOutboxAndRebaseTests {
 
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: SyncEngineConfiguration(now: { now }))
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
 
         // Insert a corrupt `submitEmail` payload ahead of a valid `markRead`.
         try await db.writer.write { db in
@@ -531,6 +538,7 @@ struct MutationOutboxAndRebaseTests {
 
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: SyncEngineConfiguration(now: { now }))
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
 
         // Queue offline mailboxCreate + dependent rename + emailPatch markRead.
         let (optimisticMb, createMut) = try await engine.outbox.createMailbox(name: "Forbidden")
@@ -611,6 +619,7 @@ struct MutationOutboxAndRebaseTests {
 
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: SyncEngineConfiguration(now: { now }))
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
 
         // Confirm em-old-trash is not cached locally.
         let cachedTrash = try await db.reader.read { db in
@@ -750,6 +759,7 @@ struct MutationOutboxAndRebaseTests {
             configuration: SyncEngineConfiguration(now: { now })
         )
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
 
         // 1. Marking read on a 3-message thread with 1 unread email must patch ONLY `em-unread-3`.
         let mutation = try #require(try await engine.outbox.markThreadRead(threadId: "th-mixed", isRead: true))

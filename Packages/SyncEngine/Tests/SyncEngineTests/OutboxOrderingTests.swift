@@ -36,6 +36,7 @@ struct OutboxOrderingTests {
             configuration: SyncEngineConfiguration(now: { clock.now() })
         )
         _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
         await backend.clearRecordedRequests()
         return (backend, db, engine)
     }
