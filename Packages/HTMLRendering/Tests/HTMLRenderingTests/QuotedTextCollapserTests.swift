@@ -596,4 +596,354 @@ struct QuotedTextCollapserTests {
         #expect(!collapsed.contains("On November 22"))
         #expect(!collapsed.contains("First outreach message"))
     }
+
+    @Test("Preserves inline reply after <hr> and quoted excerpt even when a repeated footer follows")
+    func inlineReplyAfterHRAndQuotedExcerptWithRepeatedFooter() {
+        let prior = PriorThreadMessage(
+            id: "m1",
+            htmlBody: """
+            <html><body>
+            <p><b>@alice</b> commented on this review.</p>
+            <hr>
+            <p>In <a href="https://example.com/project/review/42">src/Views/HeaderView.swift</a>:</p>
+            <pre>&gt; @@ -10,4 +10,5 @@
+            &gt;   let titleLabel = UILabel()
+            &gt; + titleLabel.numberOfLines = 1
+            </pre>
+            <p>Can we allow wrapping on smaller screens?</p>
+            <p>&mdash;<br>Reply to this email directly, <a href="https://example.com/project/review/42">view online</a> or <a href="https://example.com/unsubscribe">unsubscribe</a>.<br>You are receiving this email because you are subscribed to this thread.</p>
+            <p>Triage notifications on the go with Example Mobile.</p>
+            </body></html>
+            """,
+            senderEmail: "notifications@example.com",
+            subject: "Re: [acme/app] Update header layout (#42)"
+        )
+
+        let inlineReplyHTML = """
+        <html><body>
+        <p><b>@bob</b> commented on this review.</p>
+        <hr>
+        <p>In <a href="https://example.com/project/review/42">src/Views/HeaderView.swift</a>:</p>
+        <pre>&gt; @@ -10,4 +10,5 @@
+        &gt;   let titleLabel = UILabel()
+        &gt; + titleLabel.numberOfLines = 1
+        </pre>
+        <p dir="auto">Updated in commit 9a1b2c3: removed the fixed height constraint and enabled dynamic wrapping.</p>
+        <p>&mdash;<br>Reply to this email directly, <a href="https://example.com/project/review/42">view online</a> or <a href="https://example.com/unsubscribe">unsubscribe</a>.<br>You are receiving this email because you are subscribed to this thread.</p>
+        <p>Triage notifications on the go with Example Mobile.</p>
+        </body></html>
+        """
+
+        let result = QuotedTextCollapser.collapseHTML(
+            inlineReplyHTML,
+            subject: "Re: [acme/app] Update header layout (#42)",
+            senderEmail: "notifications@example.com",
+            hasReplyHeader: true,
+            priorMessages: [prior]
+        )
+        #expect(!result.hasQuotedText)
+        #expect((result.collapsedHTML ?? "").contains("Updated in commit 9a1b2c3"))
+
+        // Also verify very short (< 12 char) inline replies like "Done!" are never swallowed.
+        let shortReplyHTML = inlineReplyHTML.replacingOccurrences(
+            of: "Updated in commit 9a1b2c3: removed the fixed height constraint and enabled dynamic wrapping.",
+            with: "Done!"
+        )
+        let shortResult = QuotedTextCollapser.collapseHTML(
+            shortReplyHTML,
+            subject: "Re: [acme/app] Update header layout (#42)",
+            senderEmail: "notifications@example.com",
+            hasReplyHeader: true,
+            priorMessages: [prior]
+        )
+        #expect(!shortResult.hasQuotedText)
+        #expect((shortResult.collapsedHTML ?? "").contains("Done!"))
+    }
+
+    @Test("Preserves inline replies after wrapped blockquotes and >-prefixed quotes following attribution or header")
+    func inlineReplyAfterWrappedBlockquoteAndPrefixedQuote() {
+        let wrappedBQHTML = """
+        <html><body>
+        <div>On Mon, Dec 10, 2026 at 10:00 AM Alice &lt;alice@example.com&gt; wrote:</div>
+        <div>
+          <blockquote>Should we bump the minimum SDK version this sprint?</blockquote>
+          <p>Let's hold off until next month's release window.</p>
+        </div>
+        </body></html>
+        """
+        let wrappedRes = QuotedTextCollapser.collapseHTML(
+            wrappedBQHTML,
+            subject: "Re: SDK bump",
+            hasReplyHeader: true
+        )
+        #expect(!wrappedRes.hasQuotedText)
+        #expect((wrappedRes.collapsedHTML ?? "").contains("hold off until next month"))
+
+        let prefixedHTML = """
+        <html><body>
+        <div>On Mon, Dec 10, 2026 at 10:00 AM Alice &lt;alice@example.com&gt; wrote:</div>
+        <p>&gt; Should we deploy the migration tonight?</p>
+        <p>Yes, I verified the staging backup and we are good to go.</p>
+        </body></html>
+        """
+        let prefixedRes = QuotedTextCollapser.collapseHTML(
+            prefixedHTML,
+            subject: "Re: Migration",
+            hasReplyHeader: true
+        )
+        #expect(!prefixedRes.hasQuotedText)
+        #expect((prefixedRes.collapsedHTML ?? "").contains("verified the staging backup"))
+    }
+
+    @Test("Mixed inline reply followed later by a genuine trailing quote collapses only the trailing quote")
+    func mixedInlineReplyThenTrailingQuote() {
+        let prior1 = PriorThreadMessage(
+            id: "m1",
+            htmlBody: "<p>Please review the database indexing checklist before Friday.</p>",
+            senderEmail: "alice@example.com",
+            subject: "DB checklist"
+        )
+        let prior2 = PriorThreadMessage(
+            id: "m2",
+            htmlBody: "<p>We should also benchmark the cold-start query latency on older hardware.</p>",
+            senderEmail: "carol@example.com",
+            subject: "Re: DB checklist"
+        )
+
+        let html = """
+        <html><body>
+        <p>Quick answers inline:</p>
+        <blockquote><p>Please review the database indexing checklist before Friday.</p></blockquote>
+        <p>Done — every composite index is verified.</p>
+        <div class="gmail_quote">
+          <div class="gmail_attr">On Tue, Dec 11, 2026 at 3:15 PM Carol &lt;carol@example.com&gt; wrote:</div>
+          <blockquote><p>We should also benchmark the cold-start query latency on older hardware.</p></blockquote>
+        </div>
+        </body></html>
+        """
+
+        let result = QuotedTextCollapser.collapseHTML(
+            html,
+            subject: "Re: DB checklist",
+            senderEmail: "bob@example.com",
+            hasReplyHeader: true,
+            priorMessages: [prior1, prior2]
+        )
+        #expect(result.hasQuotedText)
+        let collapsed = result.collapsedHTML ?? ""
+        #expect(collapsed.contains("Please review the database indexing checklist"))
+        #expect(collapsed.contains("every composite index is verified"))
+        #expect(!collapsed.contains("benchmark the cold-start query latency"))
+    }
+
+    @Test("Still collapses top-posted replies above <hr> + mail headers or >-quoted lines with trailing footer")
+    func topPostedQuotesWithHRAndFooterStillCollapse() {
+        let prior = PriorThreadMessage(
+            id: "m1",
+            htmlBody: "<p>Can you confirm the staging deployment window for Thursday afternoon?</p>",
+            senderEmail: "alice@example.com",
+            subject: "Deployment window"
+        )
+
+        // 1. Top-posted reply + <hr> + Outlook-style From:/Sent:/To:/Subject: header block
+        let hrHeaderHTML = """
+        <html><body>
+        <p>Thursday at 2 PM works great for me.</p>
+        <hr>
+        <div><b>From:</b> Alice &lt;alice@example.com&gt;<br>
+        <b>Sent:</b> Wednesday, December 10, 2026 4:00 PM<br>
+        <b>To:</b> Bob &lt;bob@example.com&gt;<br>
+        <b>Subject:</b> Deployment window</div>
+        <p>Can you confirm the staging deployment window for Thursday afternoon?</p>
+        </body></html>
+        """
+        let hrResult = QuotedTextCollapser.collapseHTML(
+            hrHeaderHTML,
+            subject: "Re: Deployment window",
+            senderEmail: "bob@example.com",
+            hasReplyHeader: true,
+            priorMessages: [prior]
+        )
+        #expect(hrResult.hasQuotedText)
+        let hrCollapsed = hrResult.collapsedHTML ?? ""
+        #expect(hrCollapsed.contains("Thursday at 2 PM works great"))
+        #expect(!hrCollapsed.contains("staging deployment window"))
+
+        // 2. Top-posted flat >-quoted lines followed only by an automated &mdash; footer
+        let flatQuotedWithFooter = """
+        <html><body>
+        Looks good to me!<br><br>
+        &gt; Can you confirm the staging deployment window for Thursday afternoon?<br>
+        <p>&mdash;<br>Reply to this email directly or <a href="https://example.com/u">unsubscribe</a>.<br>You are receiving this email because you are subscribed to this thread.</p>
+        </body></html>
+        """
+        let flatResult = QuotedTextCollapser.collapseHTML(
+            flatQuotedWithFooter,
+            subject: "Re: Deployment window",
+            senderEmail: "bob@example.com",
+            hasReplyHeader: true,
+            priorMessages: [prior]
+        )
+        #expect(flatResult.hasQuotedText)
+        let flatCollapsed = flatResult.collapsedHTML ?? ""
+        #expect(flatCollapsed.contains("Looks good to me!"))
+        #expect(!flatCollapsed.contains("staging deployment window"))
+    }
+
+    @Test("Plain-text Stage 1 and divider paths preserve inline replies before repeated footers")
+    func plainTextInlineReplyBeforeRepeatedFooterPreserved() {
+        let prior = PriorThreadMessage(
+            id: "m1",
+            textBody: """
+            In src/Views/HeaderView.swift:
+            > let titleLabel = UILabel()
+            > titleLabel.numberOfLines = 1
+
+            Can we allow wrapping on smaller screens?
+
+            --
+            Reply to this email directly or unsubscribe.
+            You are receiving this email because you are subscribed to this thread.
+            """,
+            senderEmail: "notifications@example.com",
+            subject: "Re: [acme/app] Update header layout (#42)"
+        )
+
+        let reply = """
+        @bob commented on this review.
+
+        In src/Views/HeaderView.swift:
+        > let titleLabel = UILabel()
+        > titleLabel.numberOfLines = 1
+
+        Fixed in 9a1b2c3: removed the fixed height constraint.
+
+        --
+        Reply to this email directly or unsubscribe.
+        You are receiving this email because you are subscribed to this thread.
+        """
+
+        let result = QuotedTextCollapser.collapsePlainText(
+            reply,
+            subject: "Re: [acme/app] Update header layout (#42)",
+            senderEmail: "notifications@example.com",
+            hasReplyHeader: true,
+            priorMessages: [prior]
+        )
+        #expect(!result.hasQuotedText)
+        #expect((result.collapsedPlainText ?? "").contains("Fixed in 9a1b2c3"))
+
+        // Also check `-----Original Message-----` followed by `>` quote + inline reply
+        let origInline = """
+        See inline below.
+
+        -----Original Message-----
+        > Should we rotate the staging keys before launch?
+
+        Yes, rotating them tomorrow morning.
+        """
+        let origResult = QuotedTextCollapser.collapsePlainText(
+            origInline,
+            subject: "Re: Keys",
+            hasReplyHeader: true
+        )
+        #expect(!origResult.hasQuotedText)
+        #expect((origResult.collapsedPlainText ?? "").contains("rotating them tomorrow morning"))
+    }
+
+    @Test("Short top-posted reply ('Ok' / 'Hi') next to a prior short line never triggers a false Stage 1 cut")
+    func shortTopPostedReplyNextToPriorShortLine() {
+        let prior = PriorThreadMessage(
+            id: "m1",
+            htmlBody: """
+            <html><body>
+            <p>Hi</p>
+            <p>Ok</p>
+            <p>Please remember to upload the quarterly expense spreadsheet before Friday at 5 PM.</p>
+            </body></html>
+            """,
+            senderEmail: "alice@example.com",
+            subject: "Expenses"
+        )
+
+        // Short reply matching a prior short line followed by a real trailing quote -> keeps "Ok", collapses only the long quote.
+        let topReply = """
+        <html><body>
+        <p>Hi</p>
+        <p>Ok</p>
+        <p>Please remember to upload the quarterly expense spreadsheet before Friday at 5 PM.</p>
+        </body></html>
+        """
+        let topResult = QuotedTextCollapser.collapseHTML(
+            topReply,
+            subject: "Re: Expenses",
+            senderEmail: "bob@example.com",
+            hasReplyHeader: true,
+            priorMessages: [prior]
+        )
+        #expect(topResult.hasQuotedText)
+        #expect(topResult.strategy == .threadMatch)
+        let collapsed = topResult.collapsedHTML ?? ""
+        #expect(collapsed.contains("Hi"))
+        #expect(collapsed.contains("Ok"))
+        #expect(!collapsed.contains("quarterly expense spreadsheet"))
+
+        // Standalone short reply ("Hi" / "Ok") with no quoted body -> must NOT collapse.
+        let shortOnly = "<html><body><p>Hi</p><p>Ok</p></body></html>"
+        let shortOnlyResult = QuotedTextCollapser.collapseHTML(
+            shortOnly,
+            subject: "Re: Expenses",
+            senderEmail: "bob@example.com",
+            hasReplyHeader: true,
+            priorMessages: [prior]
+        )
+        #expect(!shortOnlyResult.hasQuotedText)
+    }
+
+    @Test("Strips &shy;, &zwnj;, and &zwj; invisible entities so they never break matching or trailing checks")
+    func stripsInvisibleHTMLEntitiesInMatchingAndTrailingChecks() {
+        let prior = PriorThreadMessage(
+            id: "m1",
+            htmlBody: "<p>Please confirm the updated production release checklist before Tuesday afternoon.</p>",
+            senderEmail: "alice@example.com",
+            subject: "Release checklist"
+        )
+
+        let htmlWithInvisibleEntities = """
+        <html><body>
+        <p>Confirmed, checklist is complete.</p>
+        <p>Please con&shy;firm the up&zwnj;dated production re&zwj;lease checklist before Tuesday afternoon.</p>
+        <div>&shy;&zwnj;&zwj;&nbsp;</div>
+        </body></html>
+        """
+        let result = QuotedTextCollapser.collapseHTML(
+            htmlWithInvisibleEntities,
+            subject: "Re: Release checklist",
+            senderEmail: "bob@example.com",
+            hasReplyHeader: true,
+            priorMessages: [prior]
+        )
+        #expect(result.hasQuotedText)
+        #expect(result.strategy == .threadMatch)
+        let collapsed = result.collapsedHTML ?? ""
+        #expect(collapsed.contains("Confirmed, checklist is complete."))
+        #expect(!collapsed.contains("production"))
+
+        // Also ensure an invisible-only trailing div after a blockquote does not break trailing blockquote collapse.
+        let bqWithInvisibleTail = """
+        <html><body>
+        <p>Sounds great!</p>
+        <blockquote><p>Can we move standup to 10:30 AM tomorrow?</p></blockquote>
+        <div>&shy;&zwnj;&zwj;</div>
+        </body></html>
+        """
+        let bqResult = QuotedTextCollapser.collapseHTML(
+            bqWithInvisibleTail,
+            subject: "Re: Standup",
+            hasReplyHeader: true
+        )
+        #expect(bqResult.hasQuotedText)
+        #expect((bqResult.collapsedHTML ?? "").contains("Sounds great!"))
+        #expect(!(bqResult.collapsedHTML ?? "").contains("move standup"))
+    }
 }

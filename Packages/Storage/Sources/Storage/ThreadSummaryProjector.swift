@@ -89,6 +89,9 @@ public struct ThreadSummaryProjector: Sendable {
         let uniqueThreadIds = Set(threadIds)
         guard !uniqueThreadIds.isEmpty else { return }
 
+        #if DEBUG
+        let t0 = StoragePerfLogger.now()
+        #endif
         let trashOrJunkIds = try fetchTrashAndJunkMailboxIds(accountId: accountId, in: db)
 
         for threadId in uniqueThreadIds {
@@ -99,6 +102,12 @@ public struct ThreadSummaryProjector: Sendable {
                 in: db
             )
         }
+        #if DEBUG
+        let elapsed = StoragePerfLogger.elapsedMs(since: t0)
+        StoragePerfLogger.log(
+            "[ThreadPerf] Storage.projector.recompute threads=\(uniqueThreadIds.count) ms=\(StoragePerfLogger.formatMs(elapsed))"
+        )
+        #endif
     }
 
     /// Recomputes `thread_mailbox_summaries` for every thread in the given account.

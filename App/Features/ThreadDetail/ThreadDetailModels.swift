@@ -5,6 +5,7 @@ import HTMLRendering
 import OSLog
 import Storage
 import SwiftUI
+import UIKit
 
 // MARK: - EmailRecord Thread Detail Helpers
 
@@ -52,8 +53,10 @@ extension EmailRecord {
     /// All PDFs, Office docs, `.eml` files, non-image parts, and any image not embedded via
     /// `cid:` in `htmlBody` remain visible.
     var visibleAttachments: [EmailAttachmentValue] {
+        let decoded = decodedAttachments
+        guard !decoded.isEmpty else { return [] }
         let referencedCIDs = referencedHTMLContentIDs
-        return decodedAttachments.filter { part in
+        return decoded.filter { part in
             let normalizedMIME = part.type
                 .split(separator: ";")
                 .first?
@@ -148,6 +151,237 @@ extension EmailRecord {
     /// Whether this email is currently in Trash.
     func isInTrash(mailboxesById: [String: MailboxRecord]) -> Bool {
         parsedMailboxIds.contains { mailboxesById[$0]?.isTrash == true }
+    }
+}
+
+// MARK: - Rendered Thread Document Cache
+
+/// Small in-memory LRU of fully rendered thread documents so reopening a thread (including large
+/// label/Sent threads over the synchronous Frame-0 size cap) skips the sanitize/render pass and
+/// paints immediately. Keys must capture every input that affects the rendered HTML.
+@MainActor
+final class ThreadDocumentRenderCache {
+    static let shared = ThreadDocumentRenderCache(capacity: 20)
+
+    private let capacity: Int
+    private var order: [AnyHashable] = []
+    private var storage: [AnyHashable: RenderedThreadDocument] = [:]
+
+    init(capacity: Int) {
+        self.capacity = max(1, capacity)
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.removeAll() }
+        }
+    }
+
+    nonisolated(unsafe) private var memoryWarningObserver: NSObjectProtocol?
+
+    deinit {
+        if let memoryWarningObserver {
+            NotificationCenter.default.removeObserver(memoryWarningObserver)
+        }
+    }
+
+    func document(for key: AnyHashable) -> RenderedThreadDocument? {
+        guard let doc = storage[key] else { return nil }
+        order.removeAll { $0 == key }
+        order.append(key)
+        return doc
+    }
+
+    func store(_ document: RenderedThreadDocument, for key: AnyHashable) {
+        storage[key] = document
+        order.removeAll { $0 == key }
+        order.append(key)
+        while order.count > capacity {
+            storage.removeValue(forKey: order.removeFirst())
+        }
+    }
+
+    func removeAll() {
+        order.removeAll()
+        storage.removeAll()
+    }
+
+    /// Clears all in-memory thread and per-message render caches (call on sign-out, account switch, or memory pressure).
+    static func clearAllCaches() {
+        ThreadDocumentRenderCache.shared.removeAll()
+        RenderedMessageBodyCache.shared.removeAll()
+    }
+}
+
+// MARK: - Per-Message Shadow Body LRU Cache
+
+struct RenderedMessageBodyEntry: Sendable, Equatable {
+    let mainShadowHTML: String
+    let quotedShadowHTML: String?
+    let meta: RenderedThreadMessageMeta
+}
+
+struct RenderedMessageBodyCacheKey: Hashable, Sendable {
+    let accountId: String?
+    let emailId: String
+    let contentHash: UInt64
+    let priorBodiesHash: UInt64
+    let isDarkMode: Bool
+    let forceLightMode: Bool
+    let loadRemoteImages: Bool
+    let trackerBlockingEnabled: Bool
+    let isCompactWidth: Bool
+    let workerBaseURL: String
+    let proxyKeyFingerprint: String
+}
+
+/// In-memory LRU of per-message sanitized Shadow DOM bodies (~100 entries) so tapping a collapsed
+/// message or reopening a thread with lazy collapsed hydration is instant even across thread switches.
+@MainActor
+final class RenderedMessageBodyCache {
+    static let shared = RenderedMessageBodyCache(capacity: 100)
+
+    private let capacity: Int
+    private var order: [RenderedMessageBodyCacheKey] = []
+    private var storage: [RenderedMessageBodyCacheKey: RenderedMessageBodyEntry] = [:]
+    nonisolated(unsafe) private var memoryWarningObserver: NSObjectProtocol?
+
+    init(capacity: Int) {
+        self.capacity = max(1, capacity)
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.removeAll() }
+        }
+    }
+
+    deinit {
+        if let memoryWarningObserver {
+            NotificationCenter.default.removeObserver(memoryWarningObserver)
+        }
+    }
+
+    func entry(for key: RenderedMessageBodyCacheKey) -> RenderedMessageBodyEntry? {
+        guard let value = storage[key] else { return nil }
+        order.removeAll { $0 == key }
+        order.append(key)
+        return value
+    }
+
+    func store(_ entry: RenderedMessageBodyEntry, for key: RenderedMessageBodyCacheKey) {
+        storage[key] = entry
+        order.removeAll { $0 == key }
+        order.append(key)
+        while order.count > capacity {
+            storage.removeValue(forKey: order.removeFirst())
+        }
+    }
+
+    func removeAll() {
+        order.removeAll()
+        storage.removeAll()
+    }
+}
+
+// MARK: - Fast Content Hashing & Lazy Hydration Ordering
+
+enum ThreadContentHash {
+    /// Fast, deterministic 64-bit FNV-1a hash over UTF-8 bytes so same-length body/attachment edits
+    /// invalidate render caches reliably without JSON decoding overhead.
+    static func fnv1a64(_ string: String?) -> UInt64 {
+        guard let string, !string.isEmpty else { return 0 }
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in string.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 0x100000001b3
+        }
+        return hash
+    }
+
+    static func bodyHash(html: String?, text: String?) -> UInt64 {
+        var hash = fnv1a64(html)
+        hash ^= 0x9e3779b97f4a7c15
+        hash &*= 0x100000001b3
+        hash ^= fnv1a64(text)
+        return hash
+    }
+
+    static func priorMessagesHash(_ priors: [PriorThreadMessage]) -> UInt64 {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for prior in priors {
+            hash ^= fnv1a64(prior.id)
+            hash &*= 0x100000001b3
+            hash ^= bodyHash(html: prior.htmlBody, text: prior.textBody)
+            hash &*= 0x100000001b3
+        }
+        return hash
+    }
+}
+
+enum ThreadLazyHydrationOrder {
+    /// Returns collapsed email IDs ordered nearest-to-expanded first, breaking ties bottom-to-top
+    /// (newest messages first), so rows closest to the user's current reading position hydrate first.
+    static func orderedCollapsedIds(
+        emailIds: [String],
+        expandedIds: Set<String>
+    ) -> [String] {
+        let expandedIndices = emailIds.enumerated().compactMap { idx, id in
+            expandedIds.contains(id) ? idx : nil
+        }
+        let collapsed = emailIds.enumerated().filter { !expandedIds.contains($0.element) }
+        guard !collapsed.isEmpty else { return [] }
+        if expandedIndices.isEmpty {
+            return collapsed.reversed().map(\.element)
+        }
+        return collapsed
+            .sorted { lhs, rhs in
+                let lDist = expandedIndices.map { abs($0 - lhs.offset) }.min() ?? Int.max
+                let rDist = expandedIndices.map { abs($0 - rhs.offset) }.min() ?? Int.max
+                if lDist != rDist {
+                    return lDist < rDist
+                }
+                return lhs.offset > rhs.offset
+            }
+            .map(\.element)
+    }
+}
+
+// MARK: - Initial Expansion & Scroll Target
+
+/// Pure logic deciding which messages are expanded when a thread first opens and which
+/// message the thread view should jump to. Must be evaluated BEFORE the thread is auto-marked read.
+struct ThreadInitialPresentation: Equatable {
+    let expandedIds: Set<String>
+    /// Message to scroll to on first paint (`nil` = natural top-of-thread position / existing behavior).
+    let scrollTargetEmailId: String?
+
+    /// Rules:
+    /// - 2+ unread (non-draft) messages: expand all of them and jump to the earliest unread.
+    /// - 1 unread message: expand it (existing behavior).
+    /// - 0 unread: expand the last message.
+    static func compute(
+        emails: [(id: String, isUnread: Bool, isDraft: Bool)]
+    ) -> ThreadInitialPresentation {
+        guard !emails.isEmpty else {
+            return ThreadInitialPresentation(expandedIds: [], scrollTargetEmailId: nil)
+        }
+        let unread = emails.filter { $0.isUnread && !$0.isDraft }
+        if unread.count >= 2 {
+            return ThreadInitialPresentation(
+                expandedIds: Set(unread.map(\.id)),
+                scrollTargetEmailId: unread.first?.id
+            )
+        }
+        if let only = unread.first {
+            return ThreadInitialPresentation(expandedIds: [only.id], scrollTargetEmailId: nil)
+        }
+        if let lastUnreadAny = emails.last(where: \.isUnread) {
+            return ThreadInitialPresentation(expandedIds: [lastUnreadAny.id], scrollTargetEmailId: nil)
+        }
+        return ThreadInitialPresentation(expandedIds: [emails[emails.count - 1].id], scrollTargetEmailId: nil)
     }
 }
 

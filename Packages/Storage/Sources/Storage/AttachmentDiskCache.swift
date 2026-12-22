@@ -50,6 +50,10 @@ public final class AttachmentDiskCache: Sendable {
     private struct State {
         var maxBytes: Int64
         var entries: [String: CachedAttachmentEntry] = [:]
+        /// In-memory index of cached blob IDs, seeded once from disk on init and maintained
+        /// atomically on every mutation/eviction so `contains(blobId:)` is strictly O(1) with
+        /// zero filesystem syscalls on hot UI paths.
+        var cachedBlobIds: Set<String> = []
         var pinCounts: [String: Int] = [:]
         /// Old file paths superseded while a blob was pinned; removed once its last pin releases.
         var deferredDeletions: [String: [URL]] = [:]
@@ -127,12 +131,16 @@ public final class AttachmentDiskCache: Sendable {
     /// under a single lock so no concurrent `store` can evict the blob between lookup and pin.
     /// The caller must balance every non-nil return with a matching `unpin(blobId:)`.
     public func pinnedURL(forBlobId blobId: String) -> URL? {
+        #if DEBUG
+        let t0 = StoragePerfLogger.now()
+        #endif
         let timestamp = now().timeIntervalSince1970
-        return state.withLock { state in
+        let result: URL? = state.withLock { state in
             guard var entry = state.entries[blobId] else { return nil }
             let fileURL = rootDirectory.appendingPathComponent(entry.relativePath)
             guard FileManager.default.fileExists(atPath: fileURL.path) else {
                 state.entries.removeValue(forKey: blobId)
+                state.cachedBlobIds.remove(blobId)
                 return nil
             }
             entry.lastAccessedAt = timestamp
@@ -140,6 +148,15 @@ public final class AttachmentDiskCache: Sendable {
             state.pinCounts[blobId, default: 0] += 1
             return fileURL
         }
+        #if DEBUG
+        let elapsed = StoragePerfLogger.elapsedMs(since: t0)
+        if elapsed >= 1.0 {
+            StoragePerfLogger.log(
+                "[ThreadPerf] Storage.attachmentCache.pinnedURL hit=\(result != nil) ms=\(StoragePerfLogger.formatMs(elapsed))"
+            )
+        }
+        #endif
+        return result
     }
 
     // MARK: - Store & Lookup
@@ -178,6 +195,9 @@ public final class AttachmentDiskCache: Sendable {
         filename: String,
         movingFileAt sourceURL: URL
     ) throws -> URL {
+        #if DEBUG
+        let t0 = StoragePerfLogger.now()
+        #endif
         try validateBlobID(blobId)
         let sanitizedName = Self.sanitizeFilename(filename)
         let blobDir = blobsDirectory.appendingPathComponent(blobId, isDirectory: true)
@@ -225,12 +245,23 @@ public final class AttachmentDiskCache: Sendable {
                 createdAt: timestamp
             )
             state.entries[blobId] = entry
+            state.cachedBlobIds.insert(blobId)
 
             evictLocked(&state, protectingBlobId: blobId)
             return state.entries
         }
 
+        #if DEBUG
+        let tPersist = StoragePerfLogger.now()
+        #endif
         persistMetadata(metadataSnapshot)
+        #if DEBUG
+        let persistMs = StoragePerfLogger.elapsedMs(since: tPersist)
+        let totalMs = StoragePerfLogger.elapsedMs(since: t0)
+        StoragePerfLogger.log(
+            "[ThreadPerf] Storage.attachmentCache.store bytes=\(byteSize) entries=\(metadataSnapshot.count) persistMs=\(StoragePerfLogger.formatMs(persistMs)) totalMs=\(StoragePerfLogger.formatMs(totalMs))"
+        )
+        #endif
         return destinationURL
     }
 
@@ -243,6 +274,7 @@ public final class AttachmentDiskCache: Sendable {
             let fileURL = rootDirectory.appendingPathComponent(entry.relativePath)
             guard FileManager.default.fileExists(atPath: fileURL.path) else {
                 state.entries.removeValue(forKey: blobId)
+                state.cachedBlobIds.remove(blobId)
                 return nil
             }
             entry.lastAccessedAt = timestamp
@@ -251,13 +283,10 @@ public final class AttachmentDiskCache: Sendable {
         }
     }
 
-    /// Returns `true` if `blobId` is currently cached on disk without modifying its LRU timestamp.
+    /// Returns `true` if `blobId` is currently cached without modifying its LRU timestamp.
+    /// Uses the in-memory `cachedBlobIds` set for strictly O(1) lookup with zero filesystem syscalls.
     public func contains(blobId: String) -> Bool {
-        state.withLock { state in
-            guard let entry = state.entries[blobId] else { return false }
-            let fileURL = rootDirectory.appendingPathComponent(entry.relativePath)
-            return FileManager.default.fileExists(atPath: fileURL.path)
-        }
+        state.withLock { $0.cachedBlobIds.contains(blobId) }
     }
 
     /// Total bytes across all entries currently tracked in the cache.
@@ -298,6 +327,7 @@ public final class AttachmentDiskCache: Sendable {
             guard state.entries.removeValue(forKey: blobId) != nil else {
                 return (false, nil)
             }
+            state.cachedBlobIds.remove(blobId)
             state.deferredDeletions.removeValue(forKey: blobId)
             let blobDir = blobsDirectory.appendingPathComponent(blobId, isDirectory: true)
             try? FileManager.default.removeItem(at: blobDir)
@@ -326,6 +356,7 @@ public final class AttachmentDiskCache: Sendable {
             let fm = FileManager.default
             for blobId in unpinnedIds {
                 state.entries.removeValue(forKey: blobId)
+                state.cachedBlobIds.remove(blobId)
                 state.deferredDeletions.removeValue(forKey: blobId)
                 let blobDir = blobsDirectory.appendingPathComponent(blobId, isDirectory: true)
                 try? fm.removeItem(at: blobDir)
@@ -441,6 +472,7 @@ public final class AttachmentDiskCache: Sendable {
         for candidate in candidates {
             guard total > state.maxBytes else { break }
             state.entries.removeValue(forKey: candidate.blobId)
+            state.cachedBlobIds.remove(candidate.blobId)
             state.deferredDeletions.removeValue(forKey: candidate.blobId)
             let blobDir = blobsDirectory.appendingPathComponent(candidate.blobId, isDirectory: true)
             try? fm.removeItem(at: blobDir)
@@ -466,6 +498,7 @@ public final class AttachmentDiskCache: Sendable {
                     let fileURL = rootDirectory.appendingPathComponent(entry.relativePath)
                     if fm.fileExists(atPath: fileURL.path) {
                         state.entries[blobId] = entry
+                        state.cachedBlobIds.insert(blobId)
                     }
                 }
             }

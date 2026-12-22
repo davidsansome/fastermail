@@ -73,11 +73,29 @@ public actor MutationOutbox {
         return try await enqueueEmailPatch(emailIds: emailIds, patch: patch)
     }
 
-    /// Marks all emails in a thread read or unread.
+    /// Marks emails in a thread read or unread, patching ONLY messages whose current `$seen`
+    /// keyword actually differs from `isRead`. Returns `nil` with zero SQLite writes when no
+    /// messages need updating.
     @discardableResult
     public func markThreadRead(threadId: String, isRead: Bool) async throws -> PendingMutationRecord? {
-        let emailIds = try fetchThreadEmailIds(threadId: threadId)
-        return try await markRead(emailIds: emailIds, isRead: isRead)
+        let t0 = SyncPerfLogger.now()
+        let tFetch = SyncPerfLogger.now()
+        let (targetIds, totalInThread) = try fetchThreadEmailIdsNeedingReadState(threadId: threadId, isRead: isRead)
+        let fetchIdsMs = SyncPerfLogger.elapsedMs(since: tFetch)
+        guard !targetIds.isEmpty else {
+            SyncPerfLogger.log(
+                "[ThreadPerf] MutationOutbox.markThreadRead isRead=\(isRead) totalInThread=\(totalInThread) changed=0 fetchIdsMs=\(SyncPerfLogger.formatMs(fetchIdsMs)) enqueueMs=0.00 totalMs=\(SyncPerfLogger.formatMs(SyncPerfLogger.elapsedMs(since: t0)))"
+            )
+            return nil
+        }
+        let tEnqueue = SyncPerfLogger.now()
+        let result = try await markRead(emailIds: targetIds, isRead: isRead)
+        let enqueueMs = SyncPerfLogger.elapsedMs(since: tEnqueue)
+        let totalMs = SyncPerfLogger.elapsedMs(since: t0)
+        SyncPerfLogger.log(
+            "[ThreadPerf] MutationOutbox.markThreadRead isRead=\(isRead) totalInThread=\(totalInThread) changed=\(targetIds.count) fetchIdsMs=\(SyncPerfLogger.formatMs(fetchIdsMs)) enqueueMs=\(SyncPerfLogger.formatMs(enqueueMs)) totalMs=\(SyncPerfLogger.formatMs(totalMs))"
+        )
+        return result
     }
 
     /// Pins (`$flagged: true`) or unpins (`$flagged: null`) emails.
@@ -579,9 +597,14 @@ public actor MutationOutbox {
     ) async throws -> PendingMutationRecord? {
         guard !emailIds.isEmpty, !patch.isEmpty else { return nil }
         let now = configuration.now()
+        let t0 = SyncPerfLogger.now()
 
-        return try await database.writer.write { db in
+        let outcome = try await database.writer.write { db -> (record: PendingMutationRecord, fetchThreadsMs: Double, applyMs: Double, projectorMs: Double) in
+            let tFetch = SyncPerfLogger.now()
             let affectedThreads = try Self.fetchThreadIds(accountId: accountId, emailIds: emailIds, in: db)
+            let fetchThreadsMs = SyncPerfLogger.elapsedMs(since: tFetch)
+
+            let tApply = SyncPerfLogger.now()
             let record = try Self.applyAndInsertEmailPatch(
                 accountId: accountId,
                 emailIds: emailIds,
@@ -590,11 +613,20 @@ public actor MutationOutbox {
                 now: now,
                 in: db
             )
+            let applyMs = SyncPerfLogger.elapsedMs(since: tApply)
+
+            let tProj = SyncPerfLogger.now()
             if !affectedThreads.isEmpty {
                 try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
             }
-            return record
+            let projectorMs = SyncPerfLogger.elapsedMs(since: tProj)
+            return (record, fetchThreadsMs, applyMs, projectorMs)
         }
+        let totalMs = SyncPerfLogger.elapsedMs(since: t0)
+        SyncPerfLogger.log(
+            "[ThreadPerf] MutationOutbox.enqueueEmailPatch emails=\(emailIds.count) patchKeys=\(patch.patches.count) fetchThreadsMs=\(SyncPerfLogger.formatMs(outcome.fetchThreadsMs)) applyMs=\(SyncPerfLogger.formatMs(outcome.applyMs)) projectorMs=\(SyncPerfLogger.formatMs(outcome.projectorMs)) totalWriteMs=\(SyncPerfLogger.formatMs(totalMs))"
+        )
+        return outcome.record
     }
 
     // MARK: - Optimistic Local Mailbox Mutations
@@ -980,8 +1012,11 @@ public actor MutationOutbox {
         isFlushing = true
         defer { isFlushing = false }
 
+        let tStart = SyncPerfLogger.now()
         // 0. Recover any stale `inFlight` rows from prior crashes or expired BGTasks.
+        let tRecover = SyncPerfLogger.now()
         _ = try? await recoverFromCrash()
+        let recoverMs = SyncPerfLogger.elapsedMs(since: tRecover)
 
         var processedCount = 0
         var ackedCount = 0
@@ -990,11 +1025,14 @@ public actor MutationOutbox {
         var failedCount = 0
 
         // 1. Reconcile eligible `needsReconcile` rows before dequeuing new work (isolated per row; never throws).
+        let tReconcile = SyncPerfLogger.now()
         let reconcileOutcome = await reconcileAllPending()
+        let reconcileMs = SyncPerfLogger.elapsedMs(since: tReconcile)
         reconciledCount += reconcileOutcome.reconciled
         failedCount += reconcileOutcome.failed
 
         // 2. Drain eligible `queued` mutations one by one in FIFO order.
+        let tDrain = SyncPerfLogger.now()
         while let inFlight = try await dequeueNextToInFlight() {
             let attemptId = inFlight.attemptId
             defer {
@@ -1009,6 +1047,11 @@ public actor MutationOutbox {
                 ackedCount += 1
             case .retrying:
                 retriedCount += 1
+                let drainMs = SyncPerfLogger.elapsedMs(since: tDrain)
+                let totalMs = SyncPerfLogger.elapsedMs(since: tStart)
+                SyncPerfLogger.log(
+                    "[ThreadPerf] MutationOutbox.flush processed=\(processedCount) acked=\(ackedCount) retrying=\(retriedCount) recoverMs=\(SyncPerfLogger.formatMs(recoverMs)) reconcileMs=\(SyncPerfLogger.formatMs(reconcileMs)) drainMs=\(SyncPerfLogger.formatMs(drainMs)) totalMs=\(SyncPerfLogger.formatMs(totalMs))"
+                )
                 // Stop draining on transport/rate-limit failure to preserve ordering and avoid hammering offline servers.
                 return OutboxFlushResult(
                     processedCount: processedCount,
@@ -1024,6 +1067,13 @@ public actor MutationOutbox {
             case .failed:
                 failedCount += 1
             }
+        }
+        let drainMs = SyncPerfLogger.elapsedMs(since: tDrain)
+        let totalMs = SyncPerfLogger.elapsedMs(since: tStart)
+        if processedCount > 0 || reconciledCount > 0 {
+            SyncPerfLogger.log(
+                "[ThreadPerf] MutationOutbox.flush processed=\(processedCount) acked=\(ackedCount) reconciled=\(reconciledCount) failed=\(failedCount) recoverMs=\(SyncPerfLogger.formatMs(recoverMs)) reconcileMs=\(SyncPerfLogger.formatMs(reconcileMs)) drainMs=\(SyncPerfLogger.formatMs(drainMs)) totalMs=\(SyncPerfLogger.formatMs(totalMs))"
+            )
         }
 
         return OutboxFlushResult(
@@ -3239,6 +3289,33 @@ public actor MutationOutbox {
                 sql: "SELECT id FROM emails WHERE accountId = ? AND threadId = ?",
                 arguments: [accountId, threadId]
             )
+        }
+    }
+
+    /// Lightweight 2-column query (`id`, `keywordsJson`) returning only the emails in `threadId`
+    /// whose current `$seen` keyword differs from `isRead` (avoiding reading large body columns or
+    /// re-upserting already-read rows on multi-message thread open).
+    private func fetchThreadEmailIdsNeedingReadState(
+        threadId: String,
+        isRead: Bool
+    ) throws -> (targetIds: [String], totalCount: Int) {
+        try database.reader.read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: "SELECT id, keywordsJson FROM emails WHERE accountId = ? AND threadId = ?",
+                arguments: [accountId, threadId]
+            )
+            var targets: [String] = []
+            targets.reserveCapacity(rows.count)
+            for row in rows {
+                let id: String = row["id"]
+                let keywordsJson: String = row["keywordsJson"]
+                let currentlyRead = StorageJSON.parseKeywords(from: keywordsJson)[EmailKeyword.seen] == true
+                if currentlyRead != isRead {
+                    targets.append(id)
+                }
+            }
+            return (targets, rows.count)
         }
     }
 

@@ -3,6 +3,7 @@ import GRDB
 import Storage
 import SwiftUI
 import SyncEngine
+import UIKit
 
 /// Primary navigation sidebar displaying system mailboxes in Fastmail order,
 /// collapsible nested user Labels/Folders with CRUD controls, Smart Views,
@@ -22,6 +23,17 @@ public struct SidebarView: View {
     @State private var localReloadToken: Int = 0
     @State private var loadGeneration: Int = 0
     @State private var isHiddenLabelsExpanded: Bool = false
+
+    /// Compact single-line row height (scales with Dynamic Type).
+    @ScaledMetric(relativeTo: .body) private var rowMinHeight: CGFloat = 40
+    /// Monochrome Fastmail icon size (scales with Dynamic Type).
+    @ScaledMetric(relativeTo: .body) private var iconSize: CGFloat = 20
+    /// Secondary glyphs (add, ⋯, bottom bar) size (scales with Dynamic Type).
+    @ScaledMetric(relativeTo: .body) private var smallIconSize: CGFloat = 18
+    /// Navigation bar toolbar glyph size (scales with Dynamic Type).
+    @ScaledMetric(relativeTo: .body) private var toolbarIconSize: CGFloat = 22
+    /// Disclosure chevron size (scales with Dynamic Type).
+    @ScaledMetric(relativeTo: .body) private var chevronSize: CGFloat = 14
 
     private let isDrawerPresentation: Bool
     private let onDismissDrawer: (() -> Void)?
@@ -62,9 +74,14 @@ public struct SidebarView: View {
         SidebarDataLoader.flatten(nodes: snapshot.hiddenUserMailboxTree, expandedIds: expandedParentIds)
     }
 
+    /// In the iPhone drawer, rows run flush to the drawer edges and carry their own horizontal padding.
+    /// On iPad (`NavigationSplitView` sidebar column) the system sidebar insets are kept.
+    private var rowHorizontalPadding: CGFloat {
+        isDrawerPresentation ? DesignMetrics.spacingLG : 0
+    }
+
     public var body: some View {
         sidebarList
-        .listStyle(.sidebar)
         .scrollContentBackground(.hidden)
         .background(ThemePalette.sidebarBackground)
         .navigationTitle(headerTitle)
@@ -87,7 +104,10 @@ public struct SidebarView: View {
                     }
                     router.isSearchPresented = true
                 } label: {
-                    Image(systemName: "magnifyingglass")
+                    SidebarIcon.search.image
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: toolbarIconSize, height: toolbarIconSize)
                         .foregroundStyle(ThemePalette.textPrimary)
                 }
                 .accessibilityLabel("Search")
@@ -96,8 +116,11 @@ public struct SidebarView: View {
                 Button {
                     editorMode = .create()
                 } label: {
-                    Image(systemName: isFolderMode ? "folder.badge.plus" : "tag")
-                        .foregroundStyle(ThemePalette.accent)
+                    (isFolderMode ? SidebarIcon.folder : SidebarIcon.label).image
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: toolbarIconSize, height: toolbarIconSize)
+                        .foregroundStyle(ThemePalette.textPrimary)
                 }
                 .accessibilityLabel(isFolderMode ? "New Folder" : "New Label")
                 .accessibilityIdentifier("sidebar.newLabelButton")
@@ -174,12 +197,16 @@ public struct SidebarView: View {
     @ViewBuilder
     private var sidebarList: some View {
         if isDrawerPresentation {
+            // Plain list: no inset section cards, no rounded corners clipping rows, no side margins.
             List {
                 systemMailboxesSection
                 smartViewsSection
                 userLabelsSection
                 savedSearchesSection
             }
+            .listStyle(.plain)
+            .listRowSeparator(.hidden)
+            .environment(\.defaultMinListRowHeight, 0)
         } else {
             @Bindable var bindableRouter = router
             List(selection: $bindableRouter.selectedDestination) {
@@ -188,7 +215,165 @@ public struct SidebarView: View {
                 userLabelsSection
                 savedSearchesSection
             }
+            .listStyle(.sidebar)
         }
+    }
+
+    // MARK: - Row Building Blocks
+
+    /// Compact single-line row: `[monochrome icon] [title] … [trailing]`, icon tinted with the text colour.
+    private func sidebarRowContent<Trailing: View>(
+        icon: SidebarIcon,
+        title: String,
+        isSelected: Bool,
+        isDimmed: Bool = false,
+        indentLevel: Int = 0,
+        padsTrailingEdge: Bool = true,
+        @ViewBuilder trailing: () -> Trailing
+    ) -> some View {
+        let isHighlighted = isSelected && isDrawerPresentation
+        let tint: Color = isHighlighted
+            ? ThemePalette.accent
+            : (isDimmed ? ThemePalette.textSecondary : ThemePalette.textPrimary)
+
+        return HStack(spacing: DesignMetrics.spacingMD) {
+            icon.image
+                .resizable()
+                .scaledToFit()
+                .frame(width: iconSize, height: iconSize)
+                .accessibilityHidden(true)
+
+            Text(title)
+                .font(isHighlighted ? .body.weight(.semibold) : .body)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: DesignMetrics.spacingSM)
+
+            trailing()
+        }
+        .foregroundStyle(tint)
+        .padding(.leading, rowHorizontalPadding + CGFloat(indentLevel) * 16)
+        .padding(.trailing, padsTrailingEdge ? rowHorizontalPadding : 0)
+        .frame(minHeight: rowMinHeight)
+    }
+
+    private func sidebarRowContent(
+        icon: SidebarIcon,
+        title: String,
+        isSelected: Bool,
+        isDimmed: Bool = false,
+        indentLevel: Int = 0,
+        padsTrailingEdge: Bool = true
+    ) -> some View {
+        sidebarRowContent(
+            icon: icon,
+            title: title,
+            isSelected: isSelected,
+            isDimmed: isDimmed,
+            indentLevel: indentLevel,
+            padsTrailingEdge: padsTrailingEdge
+        ) {
+            EmptyView()
+        }
+    }
+
+    /// Drawer: flat section with an inline (non-sticky) header row so rows stay flush.
+    /// iPad split view: native `Section(header:)` so headers keep system styling, are never
+    /// selectable rows, and keep native header accessibility semantics.
+    @ViewBuilder
+    private func sidebarSection<Content: View, Trailing: View>(
+        _ title: String,
+        isFirst: Bool = false,
+        @ViewBuilder content: () -> Content,
+        @ViewBuilder trailing: () -> Trailing
+    ) -> some View {
+        if isDrawerPresentation {
+            Section {
+                sectionHeaderRow(title, isFirst: isFirst, trailing: trailing)
+                content()
+            }
+            .listSectionSeparator(.hidden)
+        } else {
+            Section {
+                content()
+            } header: {
+                HStack(spacing: DesignMetrics.spacingSM) {
+                    Text(title)
+                        .font(Typography.sectionHeader)
+                        .foregroundStyle(ThemePalette.textTertiary)
+
+                    Spacer(minLength: DesignMetrics.spacingSM)
+
+                    trailing()
+                }
+            }
+        }
+    }
+
+    private func sidebarSection<Content: View>(
+        _ title: String,
+        isFirst: Bool = false,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        sidebarSection(title, isFirst: isFirst, content: content) {
+            EmptyView()
+        }
+    }
+
+    /// Inline (non-sticky) section header row so plain-list headers never float over rows.
+    private func sectionHeaderRow<Trailing: View>(
+        _ title: String,
+        isFirst: Bool = false,
+        @ViewBuilder trailing: () -> Trailing
+    ) -> some View {
+        HStack(spacing: DesignMetrics.spacingSM) {
+            Text(title)
+                .font(Typography.sectionHeader)
+                .foregroundStyle(ThemePalette.textTertiary)
+                .accessibilityAddTraits(.isHeader)
+
+            Spacer(minLength: DesignMetrics.spacingSM)
+
+            trailing()
+        }
+        .padding(.top, isFirst ? DesignMetrics.spacingSM : DesignMetrics.spacingLG)
+        .padding(.bottom, DesignMetrics.spacingXS)
+        .padding(.horizontal, rowHorizontalPadding)
+        .sidebarRowChrome(isFlush: isDrawerPresentation, background: ThemePalette.clear)
+    }
+
+
+    private func icon(for role: SystemMailboxRoleOrder) -> SidebarIcon {
+        switch role {
+        case .inbox: .inbox
+        case .archive: .archive
+        case .drafts: .drafts
+        case .sent: .sent
+        case .scheduled: .scheduled
+        case .trash: .trash
+        case .junk: .spam
+        }
+    }
+
+    private func icon(for smart: SmartView) -> SidebarIcon {
+        switch smart {
+        case .unread: .unread
+        case .pinned: .pinned
+        case .attachments: .attachments
+        }
+    }
+
+    /// Fastmail chevron, pointing down when expanded and toward the trailing edge when collapsed
+    /// (mirrored in right-to-left layouts).
+    private func disclosureChevron(isExpanded: Bool) -> some View {
+        SidebarIcon.chevronDown.image
+            .resizable()
+            .scaledToFit()
+            .frame(width: chevronSize, height: chevronSize)
+            .rotationEffect(.degrees(isExpanded ? 0 : -90))
+            .flipsForRightToLeftLayoutDirection(true)
+            .foregroundStyle(ThemePalette.textTertiary)
     }
 
     @ViewBuilder
@@ -218,23 +403,16 @@ public struct SidebarView: View {
     }
 
     private var systemMailboxesSection: some View {
-        Section {
+        sidebarSection("Mailboxes", isFirst: true) {
+
             ForEach(snapshot.systemMailboxes) { item in
                 let isSelected = isDestinationSelected(item.destination, isInbox: item.role == .inbox)
                 destinationRow(for: item.destination) {
-                    HStack(spacing: DesignMetrics.spacingSM) {
-                        Image(systemName: item.systemImage)
-                            .font(.subheadline.weight(isSelected && isDrawerPresentation ? .semibold : .medium))
-                            .foregroundStyle(iconTint(for: item.role))
-                            .frame(width: 22, alignment: .center)
-
-                        Text(item.title)
-                            .font(isSelected && isDrawerPresentation ? .body.weight(.semibold) : .body)
-                            .foregroundStyle(isSelected && isDrawerPresentation ? ThemePalette.accent : ThemePalette.textPrimary)
-                            .lineLimit(1)
-
-                        Spacer(minLength: DesignMetrics.spacingSM)
-
+                    sidebarRowContent(
+                        icon: icon(for: item.role),
+                        title: item.title,
+                        isSelected: isSelected
+                    ) {
                         if item.badgeCount > 0 {
                             UnreadCountBadgeView(
                                 count: item.badgeCount,
@@ -244,35 +422,27 @@ public struct SidebarView: View {
                         }
                     }
                 }
-                .listRowBackground(rowBackground(for: item.destination, isInbox: item.role == .inbox))
+                .sidebarRowChrome(
+                    isFlush: isDrawerPresentation,
+                    background: rowBackground(for: item.destination, isInbox: item.role == .inbox)
+                )
                 .accessibilityIdentifier(item.accessibilityID)
             }
-        } header: {
-            Text("Mailboxes")
-                .font(Typography.sectionHeader)
-                .foregroundStyle(ThemePalette.textTertiary)
         }
     }
 
     private var smartViewsSection: some View {
-        Section {
+        sidebarSection("Smart Views") {
+
             ForEach(snapshot.smartViews) { item in
                 let destination = SidebarDestination.smartView(item.smartView)
                 let isSelected = isDestinationSelected(destination)
                 destinationRow(for: destination) {
-                    HStack(spacing: DesignMetrics.spacingSM) {
-                        Image(systemName: item.smartView == .pinned ? "pin.fill" : item.systemImage)
-                            .font(.subheadline.weight(isSelected && isDrawerPresentation ? .semibold : .medium))
-                            .foregroundStyle(smartViewTint(for: item.smartView))
-                            .frame(width: 22, alignment: .center)
-
-                        Text(item.title)
-                            .font(isSelected && isDrawerPresentation ? .body.weight(.semibold) : .body)
-                            .foregroundStyle(isSelected && isDrawerPresentation ? ThemePalette.accent : ThemePalette.textPrimary)
-                            .lineLimit(1)
-
-                        Spacer(minLength: DesignMetrics.spacingSM)
-
+                    sidebarRowContent(
+                        icon: icon(for: item.smartView),
+                        title: item.title,
+                        isSelected: isSelected
+                    ) {
                         if item.count > 0 {
                             UnreadCountBadgeView(
                                 count: item.count,
@@ -282,32 +452,54 @@ public struct SidebarView: View {
                         }
                     }
                 }
-                .listRowBackground(rowBackground(for: destination))
+                .sidebarRowChrome(isFlush: isDrawerPresentation, background: rowBackground(for: destination))
                 .accessibilityIdentifier("sidebar.smartView.\(item.smartView.rawValue)")
             }
-        } header: {
-            Text("Smart Views")
-                .font(Typography.sectionHeader)
-                .foregroundStyle(ThemePalette.textTertiary)
         }
     }
 
     private var userLabelsSection: some View {
-        Section {
+        sidebarSection(userSectionTitle) {
+            userLabelsContent
+        } trailing: {
+            addLabelButton
+        }
+    }
+
+    private var addLabelButton: some View {
+        Button {
+            editorMode = .create()
+        } label: {
+            SidebarIcon.add.image
+                .resizable()
+                .scaledToFit()
+                .frame(width: smallIconSize, height: smallIconSize)
+                .foregroundStyle(ThemePalette.textSecondary)
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Add \(isFolderMode ? "Folder" : "Label")")
+        .accessibilityIdentifier("sidebar.labels.addButton")
+    }
+
+    @ViewBuilder
+    private var userLabelsContent: some View {
             if flattenedUserItems.isEmpty && snapshot.hiddenUserMailboxCount == 0 {
                 Button {
                     editorMode = .create()
                 } label: {
-                    HStack(spacing: DesignMetrics.spacingSM) {
-                        Image(systemName: "plus.circle")
-                            .foregroundStyle(ThemePalette.accent)
-                            .frame(width: 22, alignment: .center)
-                        Text("New \(isFolderMode ? "Folder" : "Label")")
-                            .font(.subheadline)
-                            .foregroundStyle(ThemePalette.accent)
-                    }
+                    sidebarRowContent(
+                        icon: .add,
+                        title: "New \(isFolderMode ? "Folder" : "Label")",
+                        isSelected: false,
+                        isDimmed: true
+                    )
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
-                .listRowBackground(ThemePalette.clear)
+                .buttonStyle(.plain)
+                .sidebarRowChrome(isFlush: isDrawerPresentation, background: ThemePalette.clear)
                 .accessibilityIdentifier("sidebar.emptyNewLabelButton")
             } else {
                 ForEach(flattenedUserItems) { item in
@@ -324,28 +516,6 @@ public struct SidebarView: View {
                     }
                 }
             }
-        } header: {
-            HStack {
-                Text(userSectionTitle)
-                    .font(Typography.sectionHeader)
-                    .foregroundStyle(ThemePalette.textTertiary)
-
-                Spacer()
-
-                Button {
-                    editorMode = .create()
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(ThemePalette.accent)
-                        .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Add \(isFolderMode ? "Folder" : "Label")")
-                .accessibilityIdentifier("sidebar.labels.addButton")
-            }
-        }
     }
 
     private var hiddenLabelsDisclosureRow: some View {
@@ -354,11 +524,9 @@ public struct SidebarView: View {
                 isHiddenLabelsExpanded.toggle()
             }
         } label: {
-            HStack(spacing: DesignMetrics.spacingSM) {
-                Image(systemName: isHiddenLabelsExpanded ? "chevron.down" : "chevron.right")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(ThemePalette.textTertiary)
-                    .frame(width: 22, alignment: .center)
+            HStack(spacing: DesignMetrics.spacingMD) {
+                disclosureChevron(isExpanded: isHiddenLabelsExpanded)
+                    .frame(width: iconSize, height: iconSize)
 
                 Text("Hidden \(isFolderMode ? "folders" : "labels") (\(snapshot.hiddenUserMailboxCount))")
                     .font(.subheadline)
@@ -367,11 +535,13 @@ public struct SidebarView: View {
 
                 Spacer(minLength: DesignMetrics.spacingSM)
             }
+            .padding(.horizontal, rowHorizontalPadding)
+            .frame(minHeight: rowMinHeight)
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .listRowBackground(ThemePalette.clear)
+        .sidebarRowChrome(isFlush: isDrawerPresentation, background: ThemePalette.clear)
         .accessibilityValue(isHiddenLabelsExpanded ? "Expanded" : "Collapsed")
         .accessibilityIdentifier("sidebar.hiddenLabels.toggle")
     }
@@ -383,53 +553,30 @@ public struct SidebarView: View {
         let isExpanded = expandedParentIds.contains(mailbox.id)
         let isSelected = isDestinationSelected(destination)
 
-        HStack(spacing: DesignMetrics.spacingXS) {
+        HStack(spacing: 0) {
             destinationRow(for: destination) {
-                HStack(spacing: DesignMetrics.spacingSM) {
-                    ZStack {
-                        Circle()
-                            .fill(item.node.colorToken.background.color)
-                            .frame(width: 20, height: 20)
-                            .overlay(
-                                Circle()
-                                    .strokeBorder(item.node.colorToken.border.color, lineWidth: DesignMetrics.hairlineWidth)
-                            )
-                        Circle()
-                            .fill(item.node.colorToken.foreground.color)
-                            .frame(width: 8, height: 8)
-                    }
-                    .frame(width: 22, alignment: .center)
-                    .accessibilityHidden(true)
-
-                    HStack(spacing: DesignMetrics.spacingXS) {
-                        Text(mailbox.name)
-                            .font(isSelected && isDrawerPresentation ? .body.weight(.semibold) : .body)
-                            .foregroundStyle(
-                                isSelected && isDrawerPresentation
-                                    ? ThemePalette.accent
-                                    : (isHidden ? ThemePalette.textSecondary : ThemePalette.textPrimary)
-                            )
-                            .lineLimit(1)
-
-                        if item.hasChildren {
-                            Button {
-                                withAnimation(.easeInOut(duration: 0.18)) {
-                                    toggleExpanded(mailbox.id)
-                                }
-                            } label: {
-                                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(ThemePalette.textTertiary)
-                                    .frame(width: 20, height: 22)
-                                    .contentShape(Rectangle())
+                sidebarRowContent(
+                    icon: isFolderMode ? .folder : .label,
+                    title: mailbox.name,
+                    isSelected: isSelected,
+                    isDimmed: isHidden,
+                    indentLevel: item.depth,
+                    padsTrailingEdge: false
+                ) {
+                    if item.hasChildren {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                toggleExpanded(mailbox.id)
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(isExpanded ? "Collapse \(mailbox.name)" : "Expand \(mailbox.name)")
-                            .accessibilityIdentifier("sidebar.mailbox.\(mailbox.id).disclosure")
+                        } label: {
+                            disclosureChevron(isExpanded: isExpanded)
+                                .frame(width: 28, height: 28)
+                                .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(isExpanded ? "Collapse \(mailbox.name)" : "Expand \(mailbox.name)")
+                        .accessibilityIdentifier("sidebar.mailbox.\(mailbox.id).disclosure")
                     }
-
-                    Spacer(minLength: DesignMetrics.spacingSM)
 
                     if item.node.unreadCount > 0 {
                         UnreadCountBadgeView(
@@ -439,25 +586,27 @@ public struct SidebarView: View {
                         )
                     }
                 }
-                .padding(.leading, item.depth > 0 ? CGFloat(item.depth) * 16 : 0)
             }
             .accessibilityIdentifier("sidebar.mailbox.\(mailbox.id)")
 
             Menu {
                 userMailboxMenuItems(for: item)
             } label: {
-                Image(systemName: "ellipsis")
-                    .font(.subheadline.weight(.medium))
+                SidebarIcon.more.image
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: smallIconSize, height: smallIconSize)
                     .foregroundStyle(ThemePalette.textTertiary)
-                    .frame(width: 28, height: 28)
+                    .frame(width: 32, height: rowMinHeight)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .padding(.trailing, max(rowHorizontalPadding - DesignMetrics.spacingXS, 0))
             .accessibilityLabel("Options for \(mailbox.name)")
             .accessibilityIdentifier("sidebar.labelMenu.\(mailbox.id)")
         }
         .opacity(isHidden ? 0.68 : 1.0)
-        .listRowBackground(rowBackground(for: destination))
+        .sidebarRowChrome(isFlush: isDrawerPresentation, background: rowBackground(for: destination))
         .contextMenu {
             userMailboxMenuItems(for: item)
         }
@@ -521,7 +670,8 @@ public struct SidebarView: View {
     }
 
     private var savedSearchesSection: some View {
-        Section {
+        sidebarSection("Saved Searches") {
+
             if snapshot.savedSearches.isEmpty {
                 Button {
                     if isDrawerPresentation {
@@ -529,44 +679,31 @@ public struct SidebarView: View {
                     }
                     router.isSearchPresented = true
                 } label: {
-                    HStack(spacing: DesignMetrics.spacingSM) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.subheadline)
-                            .foregroundStyle(ThemePalette.textTertiary)
-                            .frame(width: 22, alignment: .center)
-                        Text("Save a filter from Search")
-                            .font(Typography.previewSnippet)
-                            .foregroundStyle(ThemePalette.textSecondary)
-                    }
+                    sidebarRowContent(
+                        icon: .search,
+                        title: "Save a filter from Search",
+                        isSelected: false,
+                        isDimmed: true
+                    )
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
-                .listRowBackground(ThemePalette.clear)
+                .buttonStyle(.plain)
+                .sidebarRowChrome(isFlush: isDrawerPresentation, background: ThemePalette.clear)
                 .accessibilityIdentifier("sidebar.savedSearch.empty")
             } else {
                 ForEach(snapshot.savedSearches, id: \.id) { search in
                     let destination = SidebarDestination.savedSearch(id: search.id)
                     let isSelected = isDestinationSelected(destination)
+                    let symbolName = search.symbolName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                     destinationRow(for: destination) {
-                        HStack(spacing: DesignMetrics.spacingSM) {
-                            let symbolName = search.symbolName?.trimmingCharacters(in: .whitespacesAndNewlines)
-                            Image(systemName: (symbolName?.isEmpty == false) ? symbolName! : "bookmark")
-                                .font(.subheadline.weight(isSelected && isDrawerPresentation ? .semibold : .medium))
-                                .foregroundStyle(ThemePalette.accent)
-                                .frame(width: 22, alignment: .center)
-
-                            VStack(alignment: .leading, spacing: DesignMetrics.spacingXXS) {
-                                Text(search.name)
-                                    .font(isSelected && isDrawerPresentation ? .body.weight(.semibold) : .body)
-                                    .foregroundStyle(isSelected && isDrawerPresentation ? ThemePalette.accent : ThemePalette.textPrimary)
-                                    .lineLimit(1)
-
-                                Text(search.query)
-                                    .font(Typography.monoCaption)
-                                    .foregroundStyle(ThemePalette.textTertiary)
-                                    .lineLimit(1)
-                            }
-                        }
+                        sidebarRowContent(
+                            icon: symbolName.isEmpty ? .search : .symbol(symbolName),
+                            title: search.name,
+                            isSelected: isSelected
+                        )
                     }
-                    .listRowBackground(rowBackground(for: destination))
+                    .sidebarRowChrome(isFlush: isDrawerPresentation, background: rowBackground(for: destination))
                     .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                         Button(role: .destructive) {
                             Task { await deleteSavedSearch(search) }
@@ -575,13 +712,10 @@ public struct SidebarView: View {
                         }
                         .tint(ThemePalette.swipeDelete)
                     }
+                    .accessibilityHint(search.query)
                     .accessibilityIdentifier("sidebar.savedSearch.\(search.id)")
                 }
             }
-        } header: {
-            Text("Saved Searches")
-                .font(Typography.sectionHeader)
-                .foregroundStyle(ThemePalette.textTertiary)
         }
     }
 
@@ -601,8 +735,10 @@ public struct SidebarView: View {
                     router.isSettingsPresented = true
                 } label: {
                     HStack(spacing: DesignMetrics.spacingXS) {
-                        Image(systemName: "gearshape")
-                            .font(.subheadline.weight(.medium))
+                        SidebarIcon.settings.image
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: smallIconSize, height: smallIconSize)
                         Text("Settings")
                             .font(Typography.buttonLabel)
                     }
@@ -623,8 +759,10 @@ public struct SidebarView: View {
                     router.presentCompose(.new())
                 } label: {
                     HStack(spacing: DesignMetrics.spacingXS) {
-                        Image(systemName: "square.and.pencil")
-                            .font(.subheadline.weight(.semibold))
+                        SidebarIcon.compose.image
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: smallIconSize, height: smallIconSize)
                         Text("Compose")
                             .font(Typography.buttonLabel)
                     }
@@ -660,40 +798,22 @@ public struct SidebarView: View {
     private func rowBackground(for destination: SidebarDestination, isInbox: Bool = false) -> some View {
         Group {
             if isDestinationSelected(destination, isInbox: isInbox) {
-                RoundedRectangle(cornerRadius: DesignMetrics.radiusMD, style: .continuous)
-                    .fill(ThemePalette.selectedRowBackground)
-                    .overlay {
-                        if isDrawerPresentation {
-                            RoundedRectangle(cornerRadius: DesignMetrics.radiusMD, style: .continuous)
-                                .strokeBorder(
-                                    ThemePalette.accent.opacity(0.28),
-                                    lineWidth: DesignMetrics.hairlineWidth
-                                )
+                if isDrawerPresentation {
+                    // Flush, full-bleed highlight (no rounded corners) with a slim leading accent bar.
+                    Rectangle()
+                        .fill(ThemePalette.selectedRowBackground)
+                        .overlay(alignment: .leading) {
+                            Rectangle()
+                                .fill(ThemePalette.accent)
+                                .frame(width: 3)
                         }
-                    }
+                } else {
+                    RoundedRectangle(cornerRadius: DesignMetrics.radiusMD, style: .continuous)
+                        .fill(ThemePalette.selectedRowBackground)
+                }
             } else {
                 ThemePalette.clear
             }
-        }
-    }
-
-    private func iconTint(for role: SystemMailboxRoleOrder) -> Color {
-        switch role {
-        case .inbox: ThemePalette.accent
-        case .archive: ThemePalette.success
-        case .drafts: ThemePalette.textSecondary
-        case .sent: ThemePalette.accent
-        case .scheduled: ThemePalette.warning
-        case .junk: ThemePalette.warning
-        case .trash: ThemePalette.destructive
-        }
-    }
-
-    private func smartViewTint(for smart: SmartView) -> Color {
-        switch smart {
-        case .unread: ThemePalette.unreadIndicator
-        case .pinned: ThemePalette.pinHighlight
-        case .attachments: ThemePalette.accent
         }
     }
 
@@ -896,5 +1016,87 @@ public struct SidebarView: View {
             alertTitle = "Could Not Delete Saved Search"
             alertMessage = error.localizedDescription
         }
+    }
+}
+
+// MARK: - Fastmail Sidebar Icons
+
+/// Template-rendered vector assets in `Assets.xcassets/SidebarIcons`
+/// (Fastmail's 24pt / 1.5 stroke icon set).
+enum SidebarAsset: String, CaseIterable, Sendable {
+    case inbox = "fm-inbox"
+    case archive = "fm-archive"
+    case drafts = "fm-draft"
+    case sent = "fm-sent"
+    case scheduled = "fm-scheduled"
+    case trash = "fm-trash"
+    case spam = "fm-spam"
+    case unread = "fm-unread"
+    case pinned = "fm-pin"
+    case attachments = "fm-attachment"
+    case label = "fm-label"
+    case folder = "fm-folder"
+    case search = "fm-search"
+    case settings = "fm-settings"
+    case compose = "fm-compose"
+    case add = "fm-add"
+    case more = "fm-more"
+    case chevronDown = "fm-chevron-down"
+
+    var assetName: String { rawValue }
+}
+
+/// Monochrome sidebar icon: either a bundled Fastmail asset or a user-chosen SF Symbol
+/// (e.g. a saved search's custom symbol). Every icon renders as a template image so it
+/// inherits the row's text colour in Light and Dark mode.
+enum SidebarIcon: Equatable, Sendable {
+    case asset(SidebarAsset)
+    case symbol(String)
+
+    static let inbox = SidebarIcon.asset(.inbox)
+    static let archive = SidebarIcon.asset(.archive)
+    static let drafts = SidebarIcon.asset(.drafts)
+    static let sent = SidebarIcon.asset(.sent)
+    static let scheduled = SidebarIcon.asset(.scheduled)
+    static let trash = SidebarIcon.asset(.trash)
+    static let spam = SidebarIcon.asset(.spam)
+    static let unread = SidebarIcon.asset(.unread)
+    static let pinned = SidebarIcon.asset(.pinned)
+    static let attachments = SidebarIcon.asset(.attachments)
+    static let label = SidebarIcon.asset(.label)
+    static let folder = SidebarIcon.asset(.folder)
+    static let search = SidebarIcon.asset(.search)
+    static let settings = SidebarIcon.asset(.settings)
+    static let compose = SidebarIcon.asset(.compose)
+    static let add = SidebarIcon.asset(.add)
+    static let more = SidebarIcon.asset(.more)
+    static let chevronDown = SidebarIcon.asset(.chevronDown)
+
+    /// Falls back to the search icon when a custom SF Symbol name doesn't exist on this OS,
+    /// so a stale or mistyped saved-search symbol never renders as a blank icon.
+    var resolved: SidebarIcon {
+        if case .symbol(let name) = self, UIImage(systemName: name) == nil {
+            return .search
+        }
+        return self
+    }
+
+    var image: Image {
+        switch resolved {
+        case .asset(let asset):
+            Image(asset.assetName).renderingMode(.template)
+        case .symbol(let name):
+            Image(systemName: name)
+        }
+    }
+}
+
+private extension View {
+    /// Shared list-row chrome: flush (zero) insets in the drawer, hidden separators, custom background.
+    func sidebarRowChrome<Background: View>(isFlush: Bool, background: Background) -> some View {
+        self
+            .listRowInsets(isFlush ? EdgeInsets() : nil)
+            .listRowSeparator(.hidden)
+            .listRowBackground(background)
     }
 }

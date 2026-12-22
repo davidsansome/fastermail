@@ -30,6 +30,10 @@ public struct ThreadListView: View {
     @State private var hasMoreLocalPages: Bool = false
     @State private var loadedPageLimit: Int = 50
     @State private var isLoadingOlderRemote: Bool = false
+    @State private var activePullToRefreshCount: Int = 0
+    @State private var suppressSyncingBannerUntilIdle: Bool = false
+    @State private var showSyncingNewMailBanner: Bool = false
+    @State private var pendingOlderLoadAfterBootstrap: Bool = false
     @State private var remoteOlderExhausted: Bool = false
     @State private var isLoadingLocalPage: Bool = false
     @State private var isRemoteSearchPending: Bool = false
@@ -94,6 +98,18 @@ public struct ThreadListView: View {
             trailingSecondary: environment.settings.trailingSecondarySwipeAction,
             isTrashOrJunk: displayInfo.isTrashOrJunk,
             canArchive: displayInfo.canArchive
+        )
+    }
+
+    private var loadingBannerState: ThreadListLoadingBannerState? {
+        ThreadListLoadingBannerState.resolve(
+            syncStatus: environment.syncStatus,
+            isLoadingOlderRemote: isLoadingOlderRemote,
+            isPullToRefreshing: activePullToRefreshCount > 0 || suppressSyncingBannerUntilIdle,
+            hasCachedRows: !rows.isEmpty,
+            cachedRowCount: rows.count,
+            mailboxTotalThreads: displayInfo.totalThreads,
+            syncingBannerVisible: showSyncingNewMailBanner
         )
     }
 
@@ -185,11 +201,54 @@ public struct ThreadListView: View {
         .task(id: ReloadKey(accountId: environment.accountId, destination: destination, dbRev: environment.dbChangeRevision, localRev: localReloadToken)) {
             await reloadCurrentDestination()
         }
+        .task(id: environment.syncStatus.isSyncing) {
+            if environment.syncStatus.isSyncing {
+                if rows.isEmpty {
+                    showSyncingNewMailBanner = true
+                } else {
+                    showSyncingNewMailBanner = false
+                    try? await Task.sleep(for: .milliseconds(350))
+                    guard !Task.isCancelled, environment.syncStatus.isSyncing else { return }
+                    showSyncingNewMailBanner = true
+                }
+            } else {
+                showSyncingNewMailBanner = false
+            }
+        }
+        .onChange(of: environment.syncStatus) { oldStatus, newStatus in
+            let isActiveSync: Bool
+            switch newStatus {
+            case .syncing, .bootstrapping:
+                isActiveSync = true
+            case .idle, .listening, .offline, .failed:
+                isActiveSync = false
+            }
+            if !isActiveSync && activePullToRefreshCount == 0 {
+                suppressSyncingBannerUntilIdle = false
+            }
+
+            if case .bootstrapping = oldStatus {
+                switch newStatus {
+                case .bootstrapping:
+                    break
+                case .idle, .listening, .syncing:
+                    if pendingOlderLoadAfterBootstrap {
+                        pendingOlderLoadAfterBootstrap = false
+                        loadNextPageOrOlderMail()
+                    }
+                case .offline, .failed:
+                    pendingOlderLoadAfterBootstrap = false
+                }
+            }
+        }
         .onDisappear {
             savedSearchTask?.cancel()
             savedSearchTask = nil
             loadOlderMailTask?.cancel()
             loadOlderMailTask = nil
+            showSyncingNewMailBanner = false
+            suppressSyncingBannerUntilIdle = false
+            pendingOlderLoadAfterBootstrap = false
             cancelAllViewportPrefetch()
         }
         .accessibilityIdentifier("threadList.root")
@@ -239,6 +298,7 @@ public struct ThreadListView: View {
                         swipeConfig: swipeConfig,
                         callbacks: ThreadListCollectionCallbacks(
                             onSelectThread: { threadId in
+                                ThreadPerfLogger.markTap(threadId: threadId, source: "threadList")
                                 if router.isSidebarDrawerOpen {
                                     router.closeSidebarDrawer()
                                 }
@@ -252,7 +312,20 @@ public struct ThreadListView: View {
                             },
                             onPullToRefresh: { finish in
                                 Task { @MainActor in
-                                    defer { finish() }
+                                    activePullToRefreshCount += 1
+                                    suppressSyncingBannerUntilIdle = true
+                                    defer {
+                                        activePullToRefreshCount = max(0, activePullToRefreshCount - 1)
+                                        showSyncingNewMailBanner = false
+                                        if activePullToRefreshCount == 0 && !environment.syncStatus.isSyncing {
+                                            if case .bootstrapping = environment.syncStatus {
+                                                // Keep suppressed until bootstrap finishes
+                                            } else {
+                                                suppressSyncingBannerUntilIdle = false
+                                            }
+                                        }
+                                        finish()
+                                    }
                                     await withTaskGroup(of: Void.self) { group in
                                         group.addTask {
                                             await environment.triggerSync()
@@ -290,8 +363,8 @@ public struct ThreadListView: View {
                     )
                 }
 
-                if isLoadingOlderRemote {
-                    olderMailLoadingPill
+                if let loadingState = loadingBannerState {
+                    loadingStatusPill(for: loadingState)
                         .padding(.bottom, DesignMetrics.spacingMD)
                 }
             }
@@ -446,27 +519,42 @@ public struct ThreadListView: View {
         .accessibilityIdentifier("threadList.multiSelectHeader")
     }
 
-    private var olderMailLoadingPill: some View {
+    private func loadingStatusPill(for state: ThreadListLoadingBannerState) -> some View {
         HStack(spacing: DesignMetrics.spacingSM) {
             ProgressView()
                 .controlSize(.small)
                 .tint(ThemePalette.accent)
-            Text("Loading older mail…")
+            Text(state.title)
                 .font(Typography.labelPill)
+                .monospacedDigit()
                 .foregroundStyle(ThemePalette.textSecondary)
         }
         .padding(.horizontal, DesignMetrics.spacingMD)
         .padding(.vertical, DesignMetrics.spacingXS + 2)
-        .background(
-            Capsule(style: .continuous)
-                .fill(ThemePalette.backgroundElevated)
-                .shadow(color: ThemePalette.shadow, radius: 6, y: 2)
-        )
+        .background(ThemePalette.backgroundElevated)
+        .overlay(alignment: .bottomLeading) {
+            if let fraction = state.progress?.fraction {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Rectangle()
+                            .fill(ThemePalette.accent.opacity(0.18))
+                        Rectangle()
+                            .fill(ThemePalette.accent)
+                            .frame(width: geo.size.width * fraction)
+                            .animation(.easeOut(duration: 0.2), value: fraction)
+                    }
+                }
+                .frame(height: 2)
+                .accessibilityIdentifier("\(state.accessibilityIdentifier).progressBar")
+            }
+        }
+        .clipShape(Capsule(style: .continuous))
         .overlay(
             Capsule(style: .continuous)
                 .strokeBorder(ThemePalette.borderSubtle, lineWidth: DesignMetrics.hairlineWidth)
         )
-        .accessibilityIdentifier("threadList.loadingOlder")
+        .shadow(color: ThemePalette.shadow, radius: 6, y: 2)
+        .accessibilityIdentifier(state.accessibilityIdentifier)
     }
 
     // MARK: - Bulk Action Toolbar
@@ -742,6 +830,7 @@ public struct ThreadListView: View {
         isLoadingLocalPage = false
         remoteOlderExhausted = false
         isLoadingOlderRemote = false
+        pendingOlderLoadAfterBootstrap = false
         isRemoteSearchPending = false
         await reloadCurrentDestination()
     }
@@ -892,6 +981,14 @@ public struct ThreadListView: View {
         }
 
         // 2. Local SQLite pages exhausted: automatically paginate older mail from JMAP server.
+        // If an initial bootstrap sync is still populating the 90-day window, defer until
+        // bootstrap finishes so pagination resumes automatically without requiring another scroll.
+        if case .bootstrapping = environment.syncStatus {
+            if resolvedInfo.isRealMailbox && !remoteOlderExhausted && !environment.isOffline {
+                pendingOlderLoadAfterBootstrap = true
+            }
+            return
+        }
         guard resolvedInfo.isRealMailbox,
               !isLoadingOlderRemote,
               !remoteOlderExhausted,

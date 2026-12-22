@@ -90,6 +90,8 @@ public final class AppEnvironment {
     private var darwinToken: DarwinNotificationToken?
     private var metricsObservationCancellable: AnyDatabaseCancellable?
     private var backgroundSyncTask: Task<Void, Never>?
+    private var statusStreamTask: Task<Void, Never>?
+    private var statusStreamReadyTask: Task<Void, Never>?
     private var lifecycleTask: Task<Void, Never>?
     private var contentRuleTask: Task<Void, Never>?
     private var contentRuleGeneration: UInt64 = 0
@@ -254,6 +256,7 @@ public final class AppEnvironment {
     /// Signs out of the current account, unregisters Push subscriptions & Worker channel BEFORE
     /// stopping live SSE and wiping Keychain credentials.
     public func signOut() async {
+        ThreadDocumentRenderCache.clearAllCaches()
         // 1. Tear down JMAP PushSubscriptions and Worker channel BEFORE wiping Keychain / JMAP client.
         await pushCoordinator.unregisterPushOnSignOut()
 
@@ -265,6 +268,10 @@ public final class AppEnvironment {
 
         metricsObservationCancellable?.cancel()
         metricsObservationCancellable = nil
+        statusStreamTask?.cancel()
+        statusStreamTask = nil
+        statusStreamReadyTask?.cancel()
+        statusStreamReadyTask = nil
 
         if let engine = syncEngine {
             await engine.stopListening()
@@ -293,6 +300,9 @@ public final class AppEnvironment {
         router.pendingMailtoContext = nil
         router.presentedAttachment = nil
         router.activeUndoBanner = nil
+        // Clear again after all async teardown finishes so no in-flight render/warm-up
+        // that completed during sign-out can leave stale entries behind.
+        ThreadDocumentRenderCache.clearAllCaches()
     }
 
     /// Handles incoming deep-link URLs (`mailto:`) while respecting authentication state.
@@ -382,20 +392,17 @@ public final class AppEnvironment {
 
     /// Triggers an explicit foreground sync (e.g., pull-to-refresh or Retry on OfflineBannerView).
     public func triggerSync() async {
+        await statusStreamReadyTask?.value
         guard let engine = syncEngine else { return }
         let needsBootstrap = accountId.map { !hasCompletedBootstrap(for: $0) } ?? false
         if needsBootstrap {
             syncStatus = .bootstrapping(completed: 0, total: 0)
         } else {
-            syncStatus = .syncing
+            syncStatus = .syncing(nil)
         }
         do {
             if needsBootstrap {
-                _ = try await engine.bootstrap { [weak self] completed, total in
-                    Task { @MainActor in
-                        self?.handleBootstrapProgress(completed: completed, total: total)
-                    }
-                }
+                _ = try await engine.bootstrap()
                 refreshLocalMetrics()
                 isAwaitingInitialInboxLoad = false
                 try await engine.startListening()
@@ -403,7 +410,6 @@ public final class AppEnvironment {
                 _ = try await engine.syncNow()
                 refreshLocalMetrics()
             }
-            syncStatus = await engine.status
         } catch {
             syncStatus = isOffline ? .offline : .failed(error.localizedDescription)
             isAwaitingInitialInboxLoad = false
@@ -827,6 +833,9 @@ public final class AppEnvironment {
         sessionURL: URL,
         client: JMAPClient
     ) {
+        if self.accountId != accountId {
+            ThreadDocumentRenderCache.clearAllCaches()
+        }
         self.accountId = accountId
         self.accountEmail = email
         self.accountDisplayName = displayName
@@ -852,13 +861,15 @@ public final class AppEnvironment {
             rollingWindowSeconds: rollingWindowSeconds,
             defaultUndoSendDelaySeconds: settings.undoSendDelaySeconds
         )
-        self.syncEngine = SyncEngine(
+        let engine = SyncEngine(
             accountId: accountId,
             client: client,
             database: database,
             attachmentCache: attachmentCache,
             configuration: config
         )
+        self.syncEngine = engine
+        startStatusStreamObservation(for: engine)
 
         self.isAuthenticated = true
         refreshLocalMetrics()
@@ -914,11 +925,63 @@ public final class AppEnvironment {
         backgroundSyncTask?.cancel()
         backgroundSyncTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            await self.statusStreamReadyTask?.value
+            guard !Task.isCancelled else { return }
             if runBootstrap {
                 await self.runBootstrapAndStartSSE()
             } else {
                 await self.runDeltaSyncAndStartSSE()
             }
+        }
+    }
+
+    private func startStatusStreamObservation(for engine: SyncEngine) {
+        statusStreamTask?.cancel()
+        statusStreamReadyTask?.cancel()
+
+        let (readyStream, readyContinuation) = AsyncStream.makeStream(of: Void.self)
+        statusStreamReadyTask = Task { @MainActor in
+            for await _ in readyStream {
+                break
+            }
+        }
+
+        statusStreamTask = Task { @MainActor [weak self, engine] in
+            defer { readyContinuation.finish() }
+            let stream = await engine.statusUpdates()
+            guard !Task.isCancelled, self?.syncEngine === engine else { return }
+            var iterator = stream.makeAsyncIterator()
+            // Consume and apply the initial replayed status before signaling readiness
+            // so subsequent bootstrap/sync launches never race the initial replay.
+            if let initialStatus = await iterator.next() {
+                guard !Task.isCancelled, let env = self, env.syncEngine === engine else { return }
+                env.applyEngineStatus(initialStatus)
+            }
+            readyContinuation.finish()
+            while let newStatus = await iterator.next() {
+                guard !Task.isCancelled, let env = self, env.syncEngine === engine else { break }
+                env.applyEngineStatus(newStatus)
+            }
+        }
+    }
+
+    private func applyEngineStatus(_ newStatus: SyncStatus) {
+        if isOffline {
+            switch newStatus {
+            case .idle, .listening, .failed:
+                syncStatus = .offline
+                return
+            case .offline:
+                syncStatus = .offline
+                return
+            case .bootstrapping, .syncing:
+                break
+            }
+        }
+        if case .bootstrapping(let completed, let total) = newStatus {
+            handleBootstrapProgress(completed: completed, total: total)
+        } else {
+            syncStatus = newStatus
         }
     }
 
@@ -929,16 +992,11 @@ public final class AppEnvironment {
         }
         syncStatus = .bootstrapping(completed: 0, total: 0)
         do {
-            _ = try await engine.bootstrap { [weak self] completed, total in
-                Task { @MainActor in
-                    self?.handleBootstrapProgress(completed: completed, total: total)
-                }
-            }
+            _ = try await engine.bootstrap()
             refreshLocalMetrics()
             // Dismiss the initial loading screen once bootstrap completes (even for a genuinely empty Inbox).
             isAwaitingInitialInboxLoad = false
             try await engine.startListening()
-            syncStatus = await engine.status
         } catch is CancellationError {
             return
         } catch {
@@ -970,13 +1028,12 @@ public final class AppEnvironment {
             isAwaitingInitialInboxLoad = false
             return
         }
-        syncStatus = .syncing
+        syncStatus = .syncing(nil)
         do {
             _ = try await engine.syncNow()
             refreshLocalMetrics()
             isAwaitingInitialInboxLoad = false
             try await engine.startListening()
-            syncStatus = await engine.status
         } catch is CancellationError {
             return
         } catch {

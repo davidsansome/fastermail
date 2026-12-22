@@ -1,6 +1,7 @@
 import Foundation
 import JMAPClient
 import Storage
+import Synchronization
 import Testing
 @testable import SyncEngine
 
@@ -572,5 +573,125 @@ struct DeltaSyncAndBootstrapTests {
         }
         #expect(persisted?.name == "Projects Renamed")
         #expect(persisted?.sidebarVisibility == SidebarVisibility.alwaysHide)
+    }
+
+    @Test("DeltaSyncCoordinator emits chunked SyncProgress for >= 10 changes and stays indeterminate for < 10")
+    func deltaSyncChunkProgressEmission() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+        await backend.setEmailState("e1")
+
+        let db = try AppGroupDatabase.openInMemory()
+        defer { try? db.close() }
+        let client = await backend.makeClient()
+        defer { Task { await backend.teardown() } }
+        let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: SyncEngineConfiguration(now: { now }))
+        await engine.setPrefetchEnvironmentOverride(PrefetchEnvironmentSnapshot(isLowPowerMode: true, isConstrained: false, isExpensive: false))
+        _ = try await engine.bootstrap()
+
+        // 1. Small sync (3 emails < 10) -> no determinate SyncProgress emitted.
+        let smallIds = (1...3).map { "em-small-\($0)" }
+        for (i, id) in smallIds.enumerated() {
+            await backend.putEmail(Email(
+                id: id,
+                threadId: "th-small-\(i)",
+                mailboxIds: ["mb-inbox": true],
+                keywords: [:],
+                receivedAt: now.addingTimeInterval(TimeInterval(-i)),
+                subject: "Small \(i)"
+            ))
+        }
+        await backend.setEmailState("e2")
+        await backend.scriptChanges(
+            method: "Email/changes",
+            sinceState: "e1",
+            response: ChangesResponse(
+                accountId: "acc-test",
+                oldState: "e1",
+                newState: "e2",
+                hasMoreChanges: false,
+                created: smallIds,
+                updated: [],
+                destroyed: []
+            )
+        )
+
+        let smallEvents = Mutex<[SyncProgress?]>([])
+        _ = try await engine.syncNow { progress in
+            smallEvents.withLock { $0.append(progress) }
+        }
+        #expect(smallEvents.withLock { $0 }.isEmpty)
+
+        // 2. Large sync (65 emails >= 10) -> chunks into 50 + 15 and emits 0/65, 50/65, 65/65.
+        let largeIds = (1...65).map { String(format: "em-large-%02d", $0) }
+        for (i, id) in largeIds.enumerated() {
+            await backend.putEmail(Email(
+                id: id,
+                threadId: "th-large-\(i)",
+                mailboxIds: ["mb-inbox": true],
+                keywords: [:],
+                receivedAt: now.addingTimeInterval(TimeInterval(-i)),
+                subject: "Large \(i)"
+            ))
+        }
+        await backend.setEmailState("e3")
+        await backend.scriptChanges(
+            method: "Email/changes",
+            sinceState: "e2",
+            response: ChangesResponse(
+                accountId: "acc-test",
+                oldState: "e2",
+                newState: "e3",
+                hasMoreChanges: false,
+                created: largeIds,
+                updated: [],
+                destroyed: []
+            )
+        )
+
+        let stream = await engine.statusUpdates()
+        let collectedStatuses = Mutex<[SyncStatus]>([])
+        let consumerTask = Task {
+            var sawSyncing = false
+            for await status in stream {
+                collectedStatuses.withLock { $0.append(status) }
+                if status.isSyncing {
+                    sawSyncing = true
+                } else if sawSyncing && status == .idle {
+                    break
+                }
+            }
+        }
+
+        let largeEvents = Mutex<[SyncProgress?]>([])
+        _ = try await engine.syncNow { progress in
+            largeEvents.withLock { $0.append(progress) }
+        }
+        await consumerTask.value
+
+        let captured = largeEvents.withLock { $0 }
+        #expect(captured == [
+            SyncProgress(completed: 0, total: 65, hasMore: false),
+            SyncProgress(completed: 50, total: 65, hasMore: false),
+            SyncProgress(completed: 65, total: 65, hasMore: false),
+            nil,
+        ])
+
+        // Initial subscribe yields current `.idle`, and final engine status + stream emission MUST be `.idle`.
+        let finalStatus = await engine.status
+        #expect(finalStatus == .idle)
+        let emittedStatuses = collectedStatuses.withLock { $0 }
+        #expect(emittedStatuses.first == .idle)
+        #expect(emittedStatuses.last == .idle)
+        #expect(emittedStatuses == [
+            .idle,
+            .syncing(nil),
+            .syncing(SyncProgress(completed: 0, total: 65, hasMore: false)),
+            .syncing(SyncProgress(completed: 50, total: 65, hasMore: false)),
+            .syncing(SyncProgress(completed: 65, total: 65, hasMore: false)),
+            .syncing(nil),
+            .idle,
+        ])
     }
 }

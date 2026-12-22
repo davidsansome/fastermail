@@ -707,4 +707,78 @@ struct MutationOutboxAndRebaseTests {
             #expect(finalCount == 0)
         }
     }
+
+    @Test("markThreadRead only patches emails whose $seen state differs and is a zero-write no-op when already read")
+    func markThreadReadOnlyPatchesEmailsNeedingChange() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+
+        await backend.putEmail(Email(
+            id: "em-read-1",
+            threadId: "th-mixed",
+            mailboxIds: ["mb-inbox": true],
+            keywords: ["$seen": true],
+            receivedAt: now.addingTimeInterval(-300),
+            subject: "Mixed thread"
+        ))
+        await backend.putEmail(Email(
+            id: "em-read-2",
+            threadId: "th-mixed",
+            mailboxIds: ["mb-inbox": true],
+            keywords: ["$seen": true],
+            receivedAt: now.addingTimeInterval(-200),
+            subject: "Mixed thread"
+        ))
+        await backend.putEmail(Email(
+            id: "em-unread-3",
+            threadId: "th-mixed",
+            mailboxIds: ["mb-inbox": true],
+            keywords: [:],
+            receivedAt: now.addingTimeInterval(-100),
+            subject: "Mixed thread"
+        ))
+
+        let db = try AppGroupDatabase.openInMemory()
+        let client = await backend.makeClient()
+        defer { Task { await backend.teardown() } }
+
+        let engine = SyncEngine(
+            accountId: "acc-test",
+            client: client,
+            database: db,
+            configuration: SyncEngineConfiguration(now: { now })
+        )
+        _ = try await engine.bootstrap()
+
+        // 1. Marking read on a 3-message thread with 1 unread email must patch ONLY `em-unread-3`.
+        let mutation = try #require(try await engine.outbox.markThreadRead(threadId: "th-mixed", isRead: true))
+        let payload = try #require(StorageJSON.decode(EmailPatchPayload.self, from: mutation.payloadJson))
+        #expect(payload.emailIds == ["em-unread-3"])
+
+        let allRead = try await db.reader.read { db in
+            let rows = try EmailRecord.fetchAll(
+                db,
+                sql: "SELECT * FROM emails WHERE accountId = 'acc-test' AND threadId = 'th-mixed'"
+            )
+            return rows.allSatisfy { !$0.isUnread }
+        }
+        #expect(allRead)
+
+        // 2. Marking read again when all messages are already read must be a zero-write no-op returning nil.
+        let beforeCount = try await db.reader.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM pending_mutations") ?? 0
+        }
+        let noOp = try await engine.outbox.markThreadRead(threadId: "th-mixed", isRead: true)
+        #expect(noOp == nil)
+        let afterCount = try await db.reader.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM pending_mutations") ?? 0
+        }
+        #expect(afterCount == beforeCount)
+
+        // 3. Marking unread patches all 3 currently-read emails.
+        let unreadMutation = try #require(try await engine.outbox.markThreadRead(threadId: "th-mixed", isRead: false))
+        let unreadPayload = try #require(StorageJSON.decode(EmailPatchPayload.self, from: unreadMutation.payloadJson))
+        #expect(Set(unreadPayload.emailIds) == Set(["em-read-1", "em-read-2", "em-unread-3"]))
+    }
 }

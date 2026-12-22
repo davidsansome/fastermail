@@ -17,6 +17,100 @@ enum ThreadListSection: Int, Hashable, Sendable {
     }
 }
 
+/// Distinguishes the bottom thread-list loading pill between loading/syncing mail
+/// and paginating older remote history beyond the local SQLite window.
+enum ThreadListLoadingBannerState: Equatable, Sendable {
+    case loading(SyncProgress?)
+    case loadingOlderMail(SyncProgress?)
+
+    var baseTitle: String {
+        switch self {
+        case .loading:
+            return "Loading"
+        case .loadingOlderMail:
+            return "Loading older mail"
+        }
+    }
+
+    var progress: SyncProgress? {
+        switch self {
+        case .loading(let value), .loadingOlderMail(let value):
+            guard let value, value.total > 0 else { return nil }
+            return value
+        }
+    }
+
+    /// Formatted determinate count string (e.g. `"42/146"`, `"42/146+"`, `"150/1,240"`).
+    var formattedCount: String? {
+        guard let progress else { return nil }
+        let completed = Self.formatInteger(min(progress.completed, progress.total))
+        let total = Self.formatInteger(progress.total)
+        let suffix = progress.hasMore ? "+" : ""
+        return "\(completed)/\(total)\(suffix)"
+    }
+
+    var title: String {
+        if let formattedCount {
+            return "\(baseTitle) · \(formattedCount)"
+        }
+        return "\(baseTitle)…"
+    }
+
+    var accessibilityIdentifier: String {
+        switch self {
+        case .loading:
+            return "threadList.loadingNew"
+        case .loadingOlderMail:
+            return "threadList.loadingOlder"
+        }
+    }
+
+    private static func formatInteger(_ value: Int) -> String {
+        value.formatted(.number.grouping(.automatic))
+    }
+
+    static func resolve(
+        syncStatus: SyncStatus,
+        isLoadingOlderRemote: Bool,
+        isPullToRefreshing: Bool,
+        hasCachedRows: Bool,
+        cachedRowCount: Int = 0,
+        mailboxTotalThreads: Int? = nil,
+        syncingBannerVisible: Bool = true
+    ) -> ThreadListLoadingBannerState? {
+        if !isPullToRefreshing {
+            switch syncStatus {
+            case .bootstrapping(let completed, let total):
+                let progress = total > 0 ? SyncProgress(completed: completed, total: total) : nil
+                return .loading(progress)
+            case .syncing(let progress):
+                if !hasCachedRows || syncingBannerVisible {
+                    let validProgress = (progress?.total ?? 0) > 0 ? progress : nil
+                    return .loading(validProgress)
+                }
+            case .idle, .listening, .offline, .failed:
+                break
+            }
+        }
+        if isLoadingOlderRemote {
+            if hasCachedRows {
+                let olderProgress: SyncProgress?
+                if let total = mailboxTotalThreads, total > 0, cachedRowCount < total {
+                    olderProgress = SyncProgress(
+                        completed: cachedRowCount,
+                        total: total
+                    )
+                } else {
+                    olderProgress = nil
+                }
+                return .loadingOlderMail(olderProgress)
+            }
+            return .loading(nil)
+        }
+        return nil
+    }
+}
+
 /// Compact colored label badge displayed on a thread row.
 struct ThreadLabelBadge: Hashable, Sendable, Identifiable {
     let id: String
@@ -116,6 +210,25 @@ struct ResolvedDestinationInfo: Equatable, Sendable {
     let savedSearch: SavedSearchRecord?
     let isScheduled: Bool
     let isRealMailbox: Bool
+    let totalThreads: Int?
+
+    init(
+        title: String,
+        mailboxId: String?,
+        mailboxRole: String?,
+        savedSearch: SavedSearchRecord?,
+        isScheduled: Bool,
+        isRealMailbox: Bool,
+        totalThreads: Int? = nil
+    ) {
+        self.title = title
+        self.mailboxId = mailboxId
+        self.mailboxRole = mailboxRole
+        self.savedSearch = savedSearch
+        self.isScheduled = isScheduled
+        self.isRealMailbox = isRealMailbox
+        self.totalThreads = totalThreads
+    }
 
     var isInbox: Bool {
         mailboxRole?.lowercased() == StorageConstants.MailboxRole.inbox
@@ -312,7 +425,8 @@ enum ThreadListDataLoader {
                 mailboxRole: role,
                 savedSearch: nil,
                 isScheduled: isSched,
-                isRealMailbox: !isSched
+                isRealMailbox: !isSched,
+                totalThreads: (record?.totalThreads ?? 0) > 0 ? record?.totalThreads : nil
             )
 
         case .smartView(let smart):
@@ -373,7 +487,8 @@ enum ThreadListDataLoader {
                 mailboxRole: StorageConstants.MailboxRole.inbox,
                 savedSearch: nil,
                 isScheduled: false,
-                isRealMailbox: inbox != nil
+                isRealMailbox: inbox != nil,
+                totalThreads: (inbox?.totalThreads ?? 0) > 0 ? inbox?.totalThreads : nil
             )
         }
     }

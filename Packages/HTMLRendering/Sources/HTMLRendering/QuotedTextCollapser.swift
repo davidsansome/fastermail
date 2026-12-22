@@ -477,6 +477,7 @@ private final class DOMNode {
     var hasBRDescendant: Bool = false
     var blockDescendantCount: Int = 0
     var cachedContainerKind: ContainerKind? = nil
+    var cachedIsFooterOrSignatureOnly: Bool? = nil
 
     init(kind: Kind) {
         self.kind = kind
@@ -1037,24 +1038,23 @@ private func stage1ThreadMatch(bodyRoot: DOMNode, context: CollapseContext) -> C
     collectCandidateBlocks(in: bodyRoot, into: &blocks)
     guard !blocks.isEmpty else { return nil }
 
-    // Precompute anchor matches & O(N) suffix counts once to avoid O(blocks^2) scanning.
+    // Precompute anchor matches, O(N) suffix counts, and O(N) trailing-reply DP mask once
+    // to guarantee linear time even on large multi-thousand-block emails.
     let matchedAnchors: [PriorAnchor?] = blocks.map {
         matchPriorAnchor($0.normalized, anchors: context.priorAnchors, exactSet: context.priorAnchorSet)
     }
     var suffixBodyBlocks = Array(repeating: 0, count: blocks.count + 1)
     var suffixBodyChars = Array(repeating: 0, count: blocks.count + 1)
-    var lastMatchedPos = -1
     for i in stride(from: blocks.count - 1, through: 0, by: -1) {
         suffixBodyBlocks[i] = suffixBodyBlocks[i + 1]
         suffixBodyChars[i] = suffixBodyChars[i + 1]
-        if let anchor = matchedAnchors[i] {
-            if lastMatchedPos == -1 { lastMatchedPos = i }
-            if !anchor.isSignatureOrFooter && !anchor.isWeakAnchor {
-                suffixBodyBlocks[i] += 1
-                suffixBodyChars[i] += blocks[i].normalized.count
-            }
+        if let anchor = matchedAnchors[i],
+           !anchor.isSignatureOrFooter && !anchor.isWeakAnchor {
+            suffixBodyBlocks[i] += 1
+            suffixBodyChars[i] += blocks[i].normalized.count
         }
     }
+    let trailingReplyDP = computeHTMLTrailingReplyDP(blocks: blocks, matchedAnchors: matchedAnchors)
 
     // Search for the earliest block whose text matches a prior message's *body* anchor and passes trailing validation.
     for (blockPos, block) in blocks.enumerated() {
@@ -1109,9 +1109,9 @@ private func stage1ThreadMatch(bodyRoot: DOMNode, context: CollapseContext) -> C
                 continue
             }
         } else {
-            // Flat / uncontained match: strictly enforce Option A trailing-only so any bottom-posted
-            // reply paragraph after flat pasted prior text is NEVER collapsed!
-            if hasUnquotedTrailingReply(afterBlockPos: blockPos, lastMatchPos: lastMatchedPos, in: blocks) {
+            // Flat / uncontained match: strictly enforce Option A trailing-only in O(1) via precomputed
+            // suffix DP so any inline or bottom-posted reply paragraph after flat pasted prior text is NEVER collapsed!
+            if (trailingReplyDP[blockPos + 1] & 1) != 0 {
                 continue
             }
         }
@@ -1144,44 +1144,167 @@ private func stage1ThreadMatch(bodyRoot: DOMNode, context: CollapseContext) -> C
     return nil
 }
 
-/// Strictly enforces Option A (trailing-only) on the flat/uncontained Stage 1 path:
-/// if ANY non-quoted, non-boilerplate/signature/disclaimer prose block appears after the last
-/// matched prior-message block (even inside the same parent container!), treat it as a bottom-posted
-/// reply and do NOT collapse.
-private func hasUnquotedTrailingReply(
-    afterBlockPos: Int,
-    lastMatchPos: Int,
-    in blocks: [(node: DOMNode, childIndex: Int, parent: DOMNode, rawText: String, normalized: String)]
-) -> Bool {
-    let tailStart = max(afterBlockPos, lastMatchPos) + 1
-    guard tailStart < blocks.count else { return false }
+/// Classification of a block/line for the `O(n)` trailing-reply finite-state backward DP.
+private enum TrailingReplyTokenKind {
+    case explicitQuote
+    case matchedFooter
+    case matchedBody
+    case punctuationDash
+    case punctuationOther
+    case nestedQuoteHeader
+    case singleHeaderOrAttribution
+    case footerOrSignoff
+    case weakOrBareURL
+    case freshProse
+}
 
-    // If a quoted sender's sign-off (`Regards,`, `Cheers`, `--`) appears directly after their matched body,
-    // allow their own trailing contact/disclaimer lines, but reject any fresh unquoted reply prose!
-    var inQuotedSignoff = false
-    for i in tailStart..<blocks.count {
-        let b = blocks[i]
-        if isInsideAnyQuoteElement(b.node) { continue }
-        if b.rawText.trimmingCharacters(in: .whitespaces).hasPrefix(">") { continue }
-        if Patterns.isSingleMailHeaderLine(b.rawText)
-            || Patterns.containsMailHeaderBlock(b.rawText)
-            || Patterns.isAttributionLine(b.rawText)
-            || Patterns.isBoilerplateLine(b.normalized)
-            || Patterns.isDisclaimerOrFooterLine(b.normalized)
-            || Patterns.isContactSignatureLine(b.normalized) {
-            continue
+/// Computes an `O(n)` backward DP table of 5-bit masks (1 byte per element) where bit `s` of `dp[i]`
+/// is `1` iff scanning `i ..< kinds.count` starting from state `s` encounters an unmatched, unquoted
+/// inline/trailing reply:
+/// - state 0: normal (`inNested = false, inSignoff = false`)
+/// - state 1: sign-off (`inNested = false, inSignoff = true`)
+/// - state 2: nested unquoted flat quote (`inNested = true, sawExplicitQuote = false`)
+/// - state 3: nested after explicit quote (`inNested = true, sawExplicitQuote = true, inSignoff = false`)
+/// - state 4: nested after explicit quote + sign-off (`inNested = true, sawExplicitQuote = true, inSignoff = true`)
+private func computeTrailingReplyDP(kinds: [TrailingReplyTokenKind]) -> [UInt8] {
+    var dp = Array<UInt8>(repeating: 0, count: kinds.count + 1)
+    for i in stride(from: kinds.count - 1, through: 0, by: -1) {
+        let next = dp[i + 1]
+        let b0 = (next >> 0) & 1
+        let b1 = (next >> 1) & 1
+        let b2 = (next >> 2) & 1
+        let b3 = (next >> 3) & 1
+        let b4 = (next >> 4) & 1
+
+        let mask: UInt8
+        switch kinds[i] {
+        case .explicitQuote:
+            // 0,1 -> 0; 2,3,4 -> 3
+            mask = (b0 << 0) | (b0 << 1) | (b3 << 2) | (b3 << 3) | (b3 << 4)
+        case .matchedFooter, .punctuationDash, .footerOrSignoff:
+            // 0,1 -> 1; 2 -> 2; 3,4 -> 4
+            mask = (b1 << 0) | (b1 << 1) | (b2 << 2) | (b4 << 3) | (b4 << 4)
+        case .matchedBody, .singleHeaderOrAttribution:
+            // 0,1 -> 0; 2 -> 2; 3,4 -> 3
+            mask = (b0 << 0) | (b0 << 1) | (b2 << 2) | (b3 << 3) | (b3 << 4)
+        case .punctuationOther:
+            // identity
+            mask = next
+        case .nestedQuoteHeader:
+            // all -> 2
+            mask = (b2 << 0) | (b2 << 1) | (b2 << 2) | (b2 << 3) | (b2 << 4)
+        case .weakOrBareURL:
+            // 0,3 -> true; 1 -> 1; 2 -> 2; 4 -> 4
+            mask = (1 << 0) | (b1 << 1) | (b2 << 2) | (1 << 3) | (b4 << 4)
+        case .freshProse:
+            // 2 -> 2; 0,1,3,4 -> true
+            mask = (1 << 0) | (1 << 1) | (b2 << 2) | (1 << 3) | (1 << 4)
         }
-        if Patterns.isSignatureOrFooterStart(b.normalized) {
-            inQuotedSignoff = true
-            continue
-        }
-        if inQuotedSignoff && Patterns.isWeakAnchorLine(b.normalized) {
-            continue
-        }
-        // Any other unquoted visible block after the matched prior message is treated as new reply text!
-        return true
+        dp[i] = mask
     }
-    return false
+    return dp
+}
+
+private func computeHTMLTrailingReplyDP(
+    blocks: [(node: DOMNode, childIndex: Int, parent: DOMNode, rawText: String, normalized: String)],
+    matchedAnchors: [PriorAnchor?]
+) -> [UInt8] {
+    var kinds: [TrailingReplyTokenKind] = []
+    kinds.reserveCapacity(blocks.count)
+    for (i, b) in blocks.enumerated() {
+        if isInsideAnyQuoteElement(b.node) || isQuotePrefixedBlock(b.rawText, isPreformatted: b.node.tagName == "pre") {
+            kinds.append(.explicitQuote)
+        } else if let anchor = matchedAnchors[i] {
+            kinds.append(anchor.isSignatureOrFooter ? .matchedFooter : .matchedBody)
+        } else if !b.normalized.contains(where: { $0.isLetter || $0.isNumber }) {
+            let isDash = (b.normalized == "-" || b.normalized == "--" || b.normalized == "---")
+            kinds.append(isDash ? .punctuationDash : .punctuationOther)
+        } else if Patterns.containsMailHeaderBlock(b.rawText) || Patterns.isOriginalMessageDivider(b.rawText) {
+            kinds.append(.nestedQuoteHeader)
+        } else if Patterns.isSingleMailHeaderLine(b.rawText) || Patterns.isAttributionLine(b.rawText) {
+            kinds.append(.singleHeaderOrAttribution)
+        } else if Patterns.isBoilerplateLine(b.normalized)
+            || Patterns.isDisclaimerOrFooterLine(b.normalized)
+            || Patterns.isContactSignatureLine(b.normalized)
+            || Patterns.isSignatureOrFooterStart(b.normalized) {
+            kinds.append(.footerOrSignoff)
+        } else if Patterns.isWeakAnchorLine(b.normalized) || isBareURLOrLinkText(b.normalized) {
+            kinds.append(.weakOrBareURL)
+        } else {
+            kinds.append(.freshProse)
+        }
+    }
+    return computeTrailingReplyDP(kinds: kinds)
+}
+
+private func computePlainTextTrailingReplyDP(
+    lines: [String],
+    matchedAnchors: [PriorAnchor?]
+) -> [UInt8] {
+    var kinds: [TrailingReplyTokenKind] = []
+    kinds.reserveCapacity(lines.count)
+    for (i, raw) in lines.enumerated() {
+        let t = raw.trimmingCharacters(in: .whitespaces)
+        if t.isEmpty {
+            kinds.append(.punctuationOther)
+        } else if t.hasPrefix(">") {
+            kinds.append(.explicitQuote)
+        } else if let anchor = matchedAnchors[i] {
+            kinds.append(anchor.isSignatureOrFooter ? .matchedFooter : .matchedBody)
+        } else {
+            let n = TextNormalizer.normalizeLine(t)
+            if !n.contains(where: { $0.isLetter || $0.isNumber }) {
+                let isDash = (n == "-" || n == "--" || n == "---")
+                kinds.append(isDash ? .punctuationDash : .punctuationOther)
+            } else if Patterns.isOriginalMessageDivider(t)
+                || (Patterns.startsWithFromHeader(t)
+                    && Patterns.containsMailHeaderBlock(lines[i..<min(lines.count, i + 6)].joined(separator: "\n"))) {
+                kinds.append(.nestedQuoteHeader)
+            } else if Patterns.isSingleMailHeaderLine(t) || Patterns.isAttributionLine(t) {
+                kinds.append(.singleHeaderOrAttribution)
+            } else if Patterns.isBoilerplateLine(n)
+                || Patterns.isSignatureOrFooterStart(n)
+                || Patterns.isDisclaimerOrFooterLine(n)
+                || Patterns.isContactSignatureLine(n) {
+                kinds.append(.footerOrSignoff)
+            } else if Patterns.isWeakAnchorLine(n) || isBareURLOrLinkText(n) {
+                kinds.append(.weakOrBareURL)
+            } else {
+                kinds.append(.freshProse)
+            }
+        }
+    }
+    return computeTrailingReplyDP(kinds: kinds)
+}
+
+private func isQuotePrefixedBlock(_ rawText: String, isPreformatted: Bool = false) -> Bool {
+    guard isPreformatted else {
+        return rawText.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix(">")
+    }
+    let lines = rawText
+        .replacingOccurrences(of: "\r\n", with: "\n")
+        .replacingOccurrences(of: "\r", with: "\n")
+        .components(separatedBy: "\n")
+    var sawQuoteLine = false
+    for line in lines {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty { continue }
+        if trimmed.hasPrefix(">") {
+            sawQuoteLine = true
+            continue
+        }
+        // If a multi-line `<pre>` block mixes `>` lines with non-`>` prose lines, it is NOT purely quote-prefixed.
+        return false
+    }
+    return sawQuoteLine
+}
+
+private func isBareURLOrLinkText(_ normalized: String) -> Bool {
+    let s = normalized.trimmingCharacters(in: .whitespaces)
+    guard !s.contains(" ") else { return false }
+    return s.hasPrefix("http://") || s.hasPrefix("https://")
+        || s.hasPrefix("<http://") || s.hasPrefix("<https://")
+        || s.hasPrefix("www.")
 }
 
 private func isInsideAnyQuoteElement(_ node: DOMNode) -> Bool {
@@ -1239,7 +1362,7 @@ private func collectCandidateBlocks(
             let trimmed = runText.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 let norm = TextNormalizer.normalizeLine(trimmed)
-                if norm.count >= 12 {
+                if !norm.isEmpty {
                     out.append((node: parent.children[start], childIndex: start, parent: parent, rawText: trimmed, normalized: norm))
                 }
             }
@@ -1266,7 +1389,7 @@ private func collectCandidateBlocks(
                         collectCandidateBlocks(in: child, into: &out)
                     } else if !trimmed.isEmpty {
                         let norm = TextNormalizer.normalizeLine(trimmed)
-                        if norm.count >= 12 {
+                        if !norm.isEmpty {
                             out.append((node: child, childIndex: idx, parent: node, rawText: trimmed, normalized: norm))
                         }
                     }
@@ -1846,23 +1969,250 @@ private func nextMeaningfulSibling(in parent: DOMNode, after index: Int) -> DOMN
     return nil
 }
 
-/// Checks if the immediate next meaningful element after `(parent, afterIndex)` (crossing wrapper `<div>`s
-/// if `(parent, afterIndex)` is at the tail of its wrapper) is a `<blockquote>` followed by meaningful
-/// non-quote reply text — i.e., an interleaved inline reply (`On ... wrote: <blockquote>...</blockquote> Reply!`).
+/// Checks if the quoted region immediately following `(parent, afterIndex)` starts with an explicit
+/// quote block (`<blockquote>` — direct or wrapped in a `<div>`/`<p>` — or `>`-prefixed lines/blocks)
+/// that is later followed by meaningful non-quote, non-footer reply text — i.e., an interleaved inline
+/// reply (`On ... wrote: <blockquote>...</blockquote> Reply!` or `On ... wrote: <p>&gt; ...</p><p>Reply!</p>`).
 private func isFollowedByNonTrailingBlockquote(parent: DOMNode, afterIndex: Int, stopAt: DOMNode) -> Bool {
-    if let nextSib = nextMeaningfulSibling(in: parent, after: afterIndex) {
-        if nextSib.tagName == "blockquote", let bqIdx = parent.childIndex(of: nextSib) {
-            return hasMeaningfulFollowingContent(parent: parent, afterIndex: bqIdx, stopAt: stopAt)
-        }
+    guard let (firstSib, firstParent, firstIdx) = findNextMeaningfulNode(parent: parent, afterIndex: afterIndex, stopAt: stopAt) else {
         return false
+    }
+
+    // Pattern A: Direct `<blockquote>` followed by meaningful non-quote, non-footer content.
+    if firstSib.tagName == "blockquote" {
+        return hasNonQuoteNonFooterFollowingContent(parent: firstParent, afterIndex: firstIdx, stopAt: stopAt)
+    }
+
+    // Pattern A2: Wrapper container (e.g. `<div><blockquote>...</blockquote><p>Reply</p></div>` or
+    // `<div><blockquote>...</blockquote></div><p>Reply</p>`) starting with a `<blockquote>`.
+    if let wrappedBQ = firstLeadingBlockquoteInsideWrapper(firstSib, maxDepth: 4),
+       let bqParent = wrappedBQ.parent,
+       let bqIdx = bqParent.childIndex(of: wrappedBQ) {
+        return hasNonQuoteNonFooterFollowingContent(parent: bqParent, afterIndex: bqIdx, stopAt: stopAt)
+    }
+
+    // Pattern B: `>`-prefixed quoted block or inline `<br>`-separated `>` run followed by non-quoted prose.
+    if startsWithQuotePrefixedContent(firstSib) {
+        return hasUnquotedProseAfterQuoteBlock(parent: firstParent, startIndex: firstIdx, stopAt: stopAt)
+    }
+
+    return false
+}
+
+private func findNextMeaningfulNode(
+    parent: DOMNode,
+    afterIndex: Int,
+    stopAt: DOMNode
+) -> (node: DOMNode, parent: DOMNode, index: Int)? {
+    if let nextSib = nextMeaningfulSibling(in: parent, after: afterIndex),
+       let idx = parent.childIndex(of: nextSib) {
+        return (nextSib, parent, idx)
     }
     var cur = parent
     while cur !== stopAt, let p = cur.parent {
-        if let idx = p.childIndex(of: cur), let nextSib = nextMeaningfulSibling(in: p, after: idx) {
-            if nextSib.tagName == "blockquote", let bqIdx = p.childIndex(of: nextSib) {
-                return hasMeaningfulFollowingContent(parent: p, afterIndex: bqIdx, stopAt: stopAt)
+        if let idx = p.childIndex(of: cur),
+           let nextSib = nextMeaningfulSibling(in: p, after: idx),
+           let nextIdx = p.childIndex(of: nextSib) {
+            return (nextSib, p, nextIdx)
+        }
+        cur = p
+    }
+    return nil
+}
+
+private func firstLeadingBlockquoteInsideWrapper(_ node: DOMNode, maxDepth: Int) -> DOMNode? {
+    guard maxDepth > 0 else { return nil }
+    guard let tag = node.tagName, (tag == "div" || tag == "section" || tag == "article") else {
+        return nil
+    }
+    for child in node.children {
+        if !child.isMeaningfulVisible { continue }
+        if child.tagName == "blockquote" {
+            return child
+        }
+        return firstLeadingBlockquoteInsideWrapper(child, maxDepth: maxDepth - 1)
+    }
+    return nil
+}
+
+private func startsWithQuotePrefixedContent(_ node: DOMNode) -> Bool {
+    let trimmed = node.decodedText.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.hasPrefix(">")
+}
+
+private func isFooterOrSignatureOnlyNode(_ node: DOMNode) -> Bool {
+    if let cached = node.cachedIsFooterOrSignatureOnly {
+        return cached
+    }
+    if node.hasVisibleImage {
+        node.cachedIsFooterOrSignatureOnly = false
+        return false
+    }
+    var sawAny = false
+    var inSignoff = false
+
+    func checkLine(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return true }
+        let norm = TextNormalizer.normalizeLine(trimmed)
+        if norm.isEmpty { return true }
+        sawAny = true
+        if !norm.contains(where: { $0.isLetter || $0.isNumber }) {
+            if norm == "-" || norm == "--" || norm == "---" { inSignoff = true }
+            return true
+        }
+        if Patterns.isBoilerplateLine(norm)
+            || Patterns.isDisclaimerOrFooterLine(norm)
+            || Patterns.isContactSignatureLine(norm)
+            || Patterns.isSignatureOrFooterStart(norm) {
+            inSignoff = true
+            return true
+        }
+        if inSignoff && (Patterns.isWeakAnchorLine(norm) || isBareURLOrLinkText(norm)) {
+            return true
+        }
+        return false
+    }
+
+    let result: Bool
+    if !node.hasBlockDescendant && !node.hasBRDescendant {
+        result = checkLine(node.decodedText) && sawAny
+    } else {
+        var lines: [String] = []
+        node.collectLogicalLines(into: &lines)
+        var allFooter = true
+        for line in lines {
+            if !checkLine(line) {
+                allFooter = false
+                break
+            }
+        }
+        result = allFooter && sawAny
+    }
+    node.cachedIsFooterOrSignatureOnly = result
+    return result
+}
+
+/// Returns `true` if any meaningful non-quote, non-footer content follows `(parent, afterIndex)` up to `stopAt`.
+private func hasNonQuoteNonFooterFollowingContent(parent: DOMNode, afterIndex: Int, stopAt: DOMNode) -> Bool {
+    func scanSiblings(in container: DOMNode, after idx: Int) -> Bool {
+        guard idx + 1 < container.children.count else { return false }
+        var inSignoff = false
+        for i in (idx + 1)..<container.children.count {
+            let sib = container.children[i]
+            if !sib.isMeaningfulVisible { continue }
+            if sib.tagName == "blockquote" || classifyClientContainer(sib) != nil { continue }
+            if isQuotePrefixedBlock(sib.decodedText, isPreformatted: sib.tagName == "pre") { continue }
+            if isFooterOrSignatureOnlyNode(sib) {
+                inSignoff = true
+                continue
+            }
+            let norm = TextNormalizer.normalizeLine(sib.decodedText)
+            if !norm.contains(where: { $0.isLetter || $0.isNumber }) {
+                if norm == "-" || norm == "--" || norm == "---" { inSignoff = true }
+                continue
+            }
+            if inSignoff && (Patterns.isWeakAnchorLine(norm) || isBareURLOrLinkText(norm)) {
+                continue
+            }
+            return true
+        }
+        return false
+    }
+
+    if scanSiblings(in: parent, after: afterIndex) {
+        return true
+    }
+    var cur = parent
+    while cur !== stopAt, let p = cur.parent {
+        if let idx = p.childIndex(of: cur), scanSiblings(in: p, after: idx) {
+            return true
+        }
+        cur = p
+    }
+    return false
+}
+
+/// Checks if a `>`-prefixed run starting at `(parent, startIndex)` is followed (either inside the same
+/// node after a `<br>` or in following siblings up to `stopAt`) by non-quoted, non-footer prose.
+/// Streams sibling-by-sibling with early exit instead of collecting every logical line in the tail.
+private func hasUnquotedProseAfterQuoteBlock(parent: DOMNode, startIndex: Int, stopAt: DOMNode) -> Bool {
+    var sawQuote = false
+    var inFooterOrSignoff = false
+    var stoppedAtAttachments = false
+
+    func inspectLine(_ rawLine: String) -> Bool {
+        let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return false }
+        if trimmed.hasPrefix(">") {
+            sawQuote = true
+            inFooterOrSignoff = false
+            return false
+        }
+        let norm = TextNormalizer.normalizeLine(trimmed)
+        if !trimmed.contains(where: { $0.isLetter || $0.isNumber }) {
+            if norm == "-" || norm == "--" || norm == "---" {
+                inFooterOrSignoff = true
             }
             return false
+        }
+        let lower = trimmed.lowercased()
+        if lower == "attachments:" {
+            stoppedAtAttachments = true
+            return false
+        }
+        if lower.hasPrefix("<http://") || lower.hasPrefix("<https://") || lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            return false
+        }
+        if sawQuote {
+            if Patterns.isDisclaimerOrFooterLine(norm)
+                || Patterns.isContactSignatureLine(norm)
+                || Patterns.isSignatureOrFooterStart(norm) {
+                inFooterOrSignoff = true
+                return false
+            }
+            if inFooterOrSignoff && (Patterns.isWeakAnchorLine(norm) || Patterns.isBoilerplateLine(norm)) {
+                return false
+            }
+            return true
+        }
+        return false
+    }
+
+    func inspectNode(_ sib: DOMNode) -> Bool {
+        if sib.isHiddenByStyle { return false }
+        if sib.tagName == "blockquote" || classifyClientContainer(sib) != nil {
+            sawQuote = true
+            inFooterOrSignoff = false
+            return false
+        }
+        if sawQuote && isFooterOrSignatureOnlyNode(sib) {
+            inFooterOrSignoff = true
+            return false
+        }
+        if !sib.hasBlockDescendant && !sib.hasBRDescendant {
+            return inspectLine(sib.decodedText)
+        }
+        var lines: [String] = []
+        sib.collectLogicalLines(into: &lines)
+        for line in lines {
+            if inspectLine(line) { return true }
+            if stoppedAtAttachments { return false }
+        }
+        return false
+    }
+
+    for i in startIndex..<parent.children.count {
+        if inspectNode(parent.children[i]) { return true }
+        if stoppedAtAttachments { return false }
+    }
+    var cur = parent
+    while cur !== stopAt, let p = cur.parent {
+        if let idx = p.childIndex(of: cur), idx + 1 < p.children.count {
+            for i in (idx + 1)..<p.children.count {
+                if inspectNode(p.children[i]) { return true }
+                if stoppedAtAttachments { return false }
+            }
         }
         cur = p
     }
@@ -2261,7 +2611,11 @@ private func findPlainTextCut(lines: [String], context: CollapseContext) -> Plai
 
             // `-----Original Message-----`
             if context.isLikelyReply && Patterns.isOriginalMessageDivider(trimmed) {
-                if nextNonEmptyLineIndex(in: lines, after: idx) != nil {
+                if let nextIdx = nextNonEmptyLineIndex(in: lines, after: idx) {
+                    if lines[nextIdx].trimmingCharacters(in: .whitespaces).hasPrefix(">")
+                        && hasNonQuotedPlainTextAfter(lines: lines, from: nextIdx) {
+                        continue
+                    }
                     let cutIdx = expandPlainTextBackward(lines: lines, from: idx, allowForwardHeader: false)
                     if cutIdx > 0 && hasNonEmptyPlainText(lines[..<cutIdx]) {
                         structuralCut = PlainTextCut(lineIndex: cutIdx, strategy: .headerBlock, snippet: String(trimmed.prefix(120)))
@@ -2276,6 +2630,21 @@ private func findPlainTextCut(lines: [String], context: CollapseContext) -> Plai
                 let block = lines[idx..<windowEnd].joined(separator: "\n")
                 if Patterns.containsMailHeaderBlock(block) {
                     if !context.isLikelyReply && Patterns.isForwardedMarker(block) {
+                        continue
+                    }
+                    // Find first non-header line after the header block to check for inline-reply `>` quoting.
+                    var bodyStart = idx + 1
+                    while bodyStart < lines.count {
+                        let t = lines[bodyStart].trimmingCharacters(in: .whitespaces)
+                        if t.isEmpty || Patterns.isSingleMailHeaderLine(t) {
+                            bodyStart += 1
+                            continue
+                        }
+                        break
+                    }
+                    if bodyStart < lines.count,
+                       lines[bodyStart].trimmingCharacters(in: .whitespaces).hasPrefix(">"),
+                       hasNonQuotedPlainTextAfter(lines: lines, from: bodyStart) {
                         continue
                     }
                     let cutIdx = expandPlainTextBackward(lines: lines, from: idx, allowForwardHeader: false)
@@ -2296,16 +2665,13 @@ private func findPlainTextCut(lines: [String], context: CollapseContext) -> Plai
             return matchPriorAnchor(norm, anchors: context.priorAnchors, exactSet: context.priorAnchorSet)
         }
         var suffixBodyLines = Array(repeating: 0, count: lines.count + 1)
-        var lastMatchLine = -1
         for i in stride(from: lines.count - 1, through: 0, by: -1) {
             suffixBodyLines[i] = suffixBodyLines[i + 1]
-            if let a = matchedAnchors[i] {
-                if lastMatchLine == -1 { lastMatchLine = i }
-                if !a.isSignatureOrFooter && !a.isWeakAnchor {
-                    suffixBodyLines[i] += 1
-                }
+            if let a = matchedAnchors[i], !a.isSignatureOrFooter && !a.isWeakAnchor {
+                suffixBodyLines[i] += 1
             }
         }
+        let plainTrailingReplyDP = computePlainTextTrailingReplyDP(lines: lines, matchedAnchors: matchedAnchors)
 
         for idx in 1..<searchLimit {
             let trimmed = lines[idx].trimmingCharacters(in: .whitespaces)
@@ -2325,26 +2691,10 @@ private func findPlainTextCut(lines: [String], context: CollapseContext) -> Plai
                 continue
             }
 
-            // Strict Option A on unquoted flat plain-text path: do not collapse if fresh reply prose follows!
-            if !isQuotedLine && lastMatchLine >= idx && lastMatchLine + 1 < lines.count {
-                var hasTrailingProse = false
-                for j in (lastMatchLine + 1)..<lines.count {
-                    let t = lines[j].trimmingCharacters(in: .whitespaces)
-                    if t.isEmpty || t.hasPrefix(">") { continue }
-                    let n = TextNormalizer.normalizeLine(t)
-                    if Patterns.isSingleMailHeaderLine(t)
-                        || Patterns.isAttributionLine(t)
-                        || Patterns.isBoilerplateLine(n)
-                        || Patterns.isSignatureOrFooterStart(n)
-                        || Patterns.isDisclaimerOrFooterLine(n)
-                        || Patterns.isContactSignatureLine(n)
-                        || Patterns.isWeakAnchorLine(n) {
-                        continue
-                    }
-                    hasTrailingProse = true
-                    break
-                }
-                if hasTrailingProse { continue }
+            // Strict Option A on unquoted flat plain-text path: O(1) lookup via precomputed suffix DP
+            // so inline replies between a quoted excerpt and a repeated footer or later quote are NEVER hidden!
+            if !isQuotedLine && (plainTrailingReplyDP[idx + 1] & 1) != 0 {
+                continue
             }
 
             if cutIdx > 0 && hasNonEmptyPlainText(lines[..<cutIdx]) {
@@ -2430,16 +2780,22 @@ private func nextNonEmptyLineIndex(in lines: [String], after idx: Int) -> Int? {
 
 private func hasNonQuotedPlainTextAfter(lines: [String], from start: Int) -> Bool {
     var sawQuote = false
+    var inFooterOrSignoff = false
     for i in start..<lines.count {
         let trimmed = lines[i].trimmingCharacters(in: .whitespaces)
         if trimmed.isEmpty { continue }
         if trimmed.hasPrefix(">") {
             sawQuote = true
+            inFooterOrSignoff = false
             continue
         }
-        // Ignore punctuation-only lines (e.g. Fastmail markdown-wrapped `**`), bare wrapped URLs
-        // (`<https://...>`), and trailing `Attachments:` summaries inside/after a quoted block.
+        // Ignore punctuation-only lines (e.g. Fastmail markdown-wrapped `**`, `--`, `—`),
+        // bare wrapped URLs (`<https://...>`), and trailing `Attachments:` summaries.
+        let norm = TextNormalizer.normalizeLine(trimmed)
         if !trimmed.contains(where: { $0.isLetter || $0.isNumber }) {
+            if norm == "-" || norm == "--" || norm == "---" {
+                inFooterOrSignoff = true
+            }
             continue
         }
         let lower = trimmed.lowercased()
@@ -2450,6 +2806,15 @@ private func hasNonQuotedPlainTextAfter(lines: [String], from start: Int) -> Boo
             continue
         }
         if sawQuote {
+            if Patterns.isDisclaimerOrFooterLine(norm)
+                || Patterns.isContactSignatureLine(norm)
+                || Patterns.isSignatureOrFooterStart(norm) {
+                inFooterOrSignoff = true
+                continue
+            }
+            if inFooterOrSignoff && (Patterns.isWeakAnchorLine(norm) || Patterns.isBoilerplateLine(norm)) {
+                continue
+            }
             return true
         }
     }
@@ -2635,7 +3000,7 @@ private enum Patterns {
     /// lines are tagged `isSignatureOrFooter` and never trigger an early cut on same-sender replies.
     static func isSignatureOrFooterStart(_ normalized: String) -> Bool {
         if boilerplateExact.contains(normalized) { return true }
-        if normalized == "--" || normalized == "---" || normalized == "—" { return true }
+        if normalized == "-" || normalized == "--" || normalized == "---" || normalized == "—" { return true }
         let prefixes = [
             "regards,", "best regards", "kind regards", "warm regards", "many thanks",
             "best wishes", "all the best", "sincerely,", "yours sincerely", "yours faithfully",
@@ -2643,7 +3008,7 @@ private enum Patterns {
             "reply to this email directly", "you are receiving this email because",
             "not interested in ", "to unsubscribe"
         ]
-        for p in prefixes where normalized == p || (normalized.hasPrefix(p) && normalized.count <= 60) {
+        for p in prefixes where normalized == p || (normalized.hasPrefix(p) && normalized.count <= 80) {
             return true
         }
         return false
@@ -2651,11 +3016,13 @@ private enum Patterns {
 
     /// Detects standalone legal disclaimers, unsubscribe links, and automated footers.
     static func isDisclaimerOrFooterLine(_ normalized: String) -> Bool {
-        if normalized.contains("unsubscribe") && normalized.count <= 120 { return true }
+        if normalized.contains("unsubscribe") && normalized.count <= 140 { return true }
         if normalized.contains("confidentiality") || normalized.contains("liability limited by a scheme") { return true }
         if normalized.hasPrefix("this email is sent on behalf of ") { return true }
         if normalized.hasPrefix("all communications to ") { return true }
         if normalized.hasPrefix("triage notifications on the go") { return true }
+        if normalized.hasPrefix("you are receiving this email because") && normalized.count <= 180 { return true }
+        if normalized.hasPrefix("reply to this email directly") && normalized.count <= 180 { return true }
         return false
     }
 

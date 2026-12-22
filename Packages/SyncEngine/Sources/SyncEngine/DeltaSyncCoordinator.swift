@@ -36,7 +36,7 @@ public actor DeltaSyncCoordinator {
     /// Bootstraps local SQLite with mailboxes, identities, optional contacts, pending submissions,
     /// and all emails received within the rolling 90-day window.
     public func performInitialSync(
-        onProgress: (@Sendable (Int, Int) -> Void)? = nil
+        onProgress: (@Sendable (Int, Int) async -> Void)? = nil
     ) async throws -> SyncBootstrapResult {
         let now = configuration.now()
         let cutoffDate = now.addingTimeInterval(-configuration.rollingWindowSeconds)
@@ -174,7 +174,7 @@ public actor DeltaSyncCoordinator {
 
         // 7. Fetch Emails in chunks respecting session.maxObjectsInGet.
         let totalEmails = emailIds.count
-        onProgress?(0, totalEmails)
+        await onProgress?(0, totalEmails)
 
         let chunkSize = max(1, min(session.maxObjectsInGet, 100))
         let idChunks = emailIds.isEmpty ? [] : JMAPRequestChunker.chunkIDs(emailIds, maxObjectsInGet: chunkSize)
@@ -211,7 +211,7 @@ public actor DeltaSyncCoordinator {
             }
 
             fetchedEmailsCount += records.count
-            onProgress?(fetchedEmailsCount, totalEmails)
+            await onProgress?(fetchedEmailsCount, totalEmails)
         }
 
         // 8. Save pre-query Email & Thread sync states, mark lastFullSyncAt, and initialize
@@ -284,7 +284,9 @@ public actor DeltaSyncCoordinator {
     /// Runs incremental `/changes` loops for Mailbox, Thread, Email, EmailSubmission, Identity,
     /// and ContactCard (if supported), respecting `hasMoreChanges`, out-of-window policy,
     /// atomic mutation rebasing, `cannotCalculateChanges` recovery, and scheduled submission finalization.
-    public func performDeltaSync() async throws -> DeltaSyncResult {
+    public func performDeltaSync(
+        onProgress: (@Sendable (SyncProgress?) async -> Void)? = nil
+    ) async throws -> DeltaSyncResult {
         let syncStartedAt = configuration.now().timeIntervalSince1970
         let session = try await client.discoverSession()
 
@@ -324,7 +326,8 @@ public actor DeltaSyncCoordinator {
             syncStartedAt: syncStartedAt,
             extraAffectedThreads: threadRes.affectedThreads,
             maxObjectsInGet: maxObjectsInGet,
-            maxChanges: maxChangesPerPage
+            maxChanges: maxChangesPerPage,
+            onProgress: onProgress
         )
         emailsCreatedOrUpdated = emailRes.createdOrUpdated
         emailsDestroyed = emailRes.destroyed
@@ -596,7 +599,8 @@ public actor DeltaSyncCoordinator {
         syncStartedAt: Double,
         extraAffectedThreads: Set<String>,
         maxObjectsInGet: Int,
-        maxChanges: Int
+        maxChanges: Int,
+        onProgress: (@Sendable (SyncProgress?) async -> Void)? = nil
     ) async throws -> (createdOrUpdated: Int, destroyed: Int, outOfWindowIgnored: Int, recalculated: Bool) {
         let syncStateRecord = try await readSyncStateRecord(for: .email)
         let now = configuration.now()
@@ -615,6 +619,7 @@ public actor DeltaSyncCoordinator {
         var totalDestroyed = 0
         var totalOutOfWindowIgnored = 0
         var pendingExtraThreads = extraAffectedThreads
+        var emittedDeterminateProgress = false
 
         while true {
             let changes: ChangesResponse
@@ -654,9 +659,22 @@ public actor DeltaSyncCoordinator {
             let createdSet = Set(changes.created)
             let cachedUpdatedSet = Set(cachedUpdatedIds)
             let fetchIds = Array(createdSet.union(cachedUpdatedSet))
+            let shouldReportProgress = fetchIds.count >= 10
+            let effectiveChunkSize = shouldReportProgress ? min(maxObjectsInGet, 50) : maxObjectsInGet
+            if shouldReportProgress {
+                emittedDeterminateProgress = true
+                await onProgress?(
+                    SyncProgress(
+                        completed: 0,
+                        total: fetchIds.count,
+                        hasMore: changes.hasMoreChanges
+                    )
+                )
+            }
 
             var recordsToUpsert: [EmailRecord] = []
-            for chunk in JMAPRequestChunker.chunkIDs(fetchIds, maxObjectsInGet: maxObjectsInGet) where !chunk.isEmpty {
+            var fetchedInPage = 0
+            for chunk in JMAPRequestChunker.chunkIDs(fetchIds, maxObjectsInGet: effectiveChunkSize) where !chunk.isEmpty {
                 let getResponse = try await client.getEmails(
                     accountId: accountId,
                     ids: chunk,
@@ -677,6 +695,16 @@ public actor DeltaSyncCoordinator {
                     } else {
                         totalOutOfWindowIgnored += 1
                     }
+                }
+                fetchedInPage = min(fetchIds.count, fetchedInPage + chunk.count)
+                if shouldReportProgress {
+                    await onProgress?(
+                        SyncProgress(
+                            completed: fetchedInPage,
+                            total: fetchIds.count,
+                            hasMore: changes.hasMoreChanges
+                        )
+                    )
                 }
             }
 
@@ -744,6 +772,10 @@ public actor DeltaSyncCoordinator {
                 break
             }
             sinceState = changes.newState
+        }
+
+        if emittedDeterminateProgress {
+            await onProgress?(nil)
         }
 
         return (totalCreatedOrUpdated, totalDestroyed, totalOutOfWindowIgnored, false)

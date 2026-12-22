@@ -901,7 +901,11 @@ public struct SettingsView: View {
             return "Up to date"
         case .listening:
             return "Live push sync connected"
-        case .syncing:
+        case .syncing(let progress):
+            if let progress, progress.total > 0 {
+                let suffix = progress.hasMore ? "+" : ""
+                return "Syncing (\(progress.completed) / \(progress.total)\(suffix))"
+            }
             return "Syncing changes…"
         case .bootstrapping(let completed, let total):
             if total > 0 {

@@ -29,14 +29,39 @@ public enum SyncDataType: String, CaseIterable, Codable, Sendable, Hashable {
     case contactCard = "ContactCard"
 }
 
+/// Determinate progress reported during bootstrap, large incremental syncs, or history pagination.
+public struct SyncProgress: Equatable, Sendable {
+    public let completed: Int
+    public let total: Int
+    public let hasMore: Bool
+
+    public init(completed: Int, total: Int, hasMore: Bool = false) {
+        self.completed = max(0, completed)
+        self.total = max(0, total)
+        self.hasMore = hasMore
+    }
+
+    /// Clamped completion fraction in `0.0...1.0` when `total > 0`, otherwise `nil`.
+    public var fraction: Double? {
+        guard total > 0 else { return nil }
+        return min(1.0, max(0.0, Double(completed) / Double(total)))
+    }
+}
+
 /// Lifecycle status of the sync engine.
 public enum SyncStatus: Sendable, Equatable {
     case idle
     case bootstrapping(completed: Int, total: Int)
-    case syncing
+    case syncing(SyncProgress? = nil)
     case listening
     case offline
     case failed(String)
+
+    /// True whenever the engine is running an incremental sync pass (with or without determinate progress).
+    public var isSyncing: Bool {
+        if case .syncing = self { return true }
+        return false
+    }
 }
 
 /// Configuration for `SyncEngine`, `DeltaSyncCoordinator`, `MutationOutbox`, and compose managers.

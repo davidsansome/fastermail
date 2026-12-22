@@ -289,6 +289,29 @@ struct CacheAndKeychainTests {
         try keychain.deleteAll()
         #expect(try keychain.codable(TokenPayload.self, forKey: "k2") == nil)
     }
+
+    @Test("O(1) contains(blobId:) stays accurate across store, remove, eviction, and external file disappearance")
+    func containsInMemorySetTracksLifecycle() throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let cache = try AttachmentDiskCache(rootDirectory: dir, maxBytes: 20)
+        #expect(!cache.contains(blobId: "b1"))
+
+        let url1 = try cache.store(blobId: "b1", filename: "a.bin", data: Data(repeating: 1, count: 10))
+        _ = try cache.store(blobId: "b2", filename: "b.bin", data: Data(repeating: 2, count: 10))
+        #expect(cache.contains(blobId: "b1"))
+        #expect(cache.contains(blobId: "b2"))
+
+        // Removing b2 immediately clears the in-memory set.
+        #expect(cache.remove(blobId: "b2"))
+        #expect(!cache.contains(blobId: "b2"))
+
+        // If b1 disappears externally, url(forBlobId:) discovers it and reconciles the in-memory set.
+        try FileManager.default.removeItem(at: url1)
+        #expect(cache.url(forBlobId: "b1") == nil)
+        #expect(!cache.contains(blobId: "b1"))
+    }
 }
 
 private final class MutableClock: Sendable {

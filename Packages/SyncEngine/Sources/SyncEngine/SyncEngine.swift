@@ -107,7 +107,10 @@ public actor SyncEngine {
 
     private var sseTask: Task<Void, Never>?
     private var activeSyncTask: Task<DeltaSyncResult, Error>?
+    private var activeBootstrapToken: UUID?
+    private var activeSyncToken: UUID?
     private var pendingSyncRequested = false
+    private var statusContinuations: [UUID: AsyncStream<SyncStatus>.Continuation] = [:]
     private var inFlightBodyFetches: [String: InFlightBodyFetch] = [:]
     private var inFlightAttachmentDownloads: [String: InFlightAttachmentDownload] = [:]
     private var activeInboxPrefetch: (token: UUID, task: Task<Void, Never>)?
@@ -172,6 +175,45 @@ public actor SyncEngine {
         sseTask?.cancel()
         scheduledInboxPrefetchTask?.cancel()
         activeInboxPrefetch?.task.cancel()
+        for continuation in statusContinuations.values {
+            continuation.finish()
+        }
+    }
+
+    /// Returns a strictly FIFO-ordered stream of `SyncEngine.status` transitions
+    /// (including live `.bootstrapping` and `.syncing(SyncProgress?)` updates),
+    /// immediately yielding the current `status` upon subscription.
+    public func statusUpdates() -> AsyncStream<SyncStatus> {
+        let id = UUID()
+        let currentStatus = status
+        return AsyncStream { continuation in
+            statusContinuations[id] = continuation
+            continuation.yield(currentStatus)
+            continuation.onTermination = { [weak self] _ in
+                Task { await self?.removeStatusContinuation(id: id) }
+            }
+        }
+    }
+
+    private func removeStatusContinuation(id: UUID) {
+        statusContinuations.removeValue(forKey: id)
+    }
+
+    private func updateStatus(_ newStatus: SyncStatus) {
+        status = newStatus
+        for continuation in statusContinuations.values {
+            continuation.yield(newStatus)
+        }
+    }
+
+    private func updateBootstrapProgress(completed: Int, total: Int, token: UUID) {
+        guard activeBootstrapToken == token, case .bootstrapping = status else { return }
+        updateStatus(.bootstrapping(completed: completed, total: total))
+    }
+
+    private func updateSyncProgress(_ progress: SyncProgress?, token: UUID) {
+        guard activeSyncToken == token, case .syncing = status else { return }
+        updateStatus(.syncing(progress))
     }
 
     // MARK: - Bootstrap & Sync
@@ -182,7 +224,7 @@ public actor SyncEngine {
     /// 3. Flushes the mutation outbox.
     @discardableResult
     public func bootstrap(
-        onProgress: (@Sendable (Int, Int) -> Void)? = nil
+        onProgress: (@Sendable (Int, Int) async -> Void)? = nil
     ) async throws -> SyncBootstrapResult? {
         _ = try await outbox.recoverFromCrash()
 
@@ -196,17 +238,31 @@ public actor SyncEngine {
         }
 
         if !hasSyncedBefore {
-            status = .bootstrapping(completed: 0, total: 0)
+            let bootstrapToken = UUID()
+            activeBootstrapToken = bootstrapToken
+            defer {
+                if activeBootstrapToken == bootstrapToken {
+                    activeBootstrapToken = nil
+                }
+            }
+            updateStatus(.bootstrapping(completed: 0, total: 0))
             do {
-                let result = try await deltaSync.performInitialSync { completed, total in
-                    onProgress?(completed, total)
+                let result = try await deltaSync.performInitialSync { [weak self] completed, total in
+                    await self?.updateBootstrapProgress(completed: completed, total: total, token: bootstrapToken)
+                    await onProgress?(completed, total)
                 }
                 _ = try await outbox.flush()
-                status = sseTask != nil ? .listening : .idle
+                if activeBootstrapToken == bootstrapToken {
+                    activeBootstrapToken = nil
+                }
+                updateStatus(sseTask != nil ? .listening : .idle)
                 scheduleBackgroundInboxPrefetch()
                 return result
             } catch {
-                status = .failed(error.localizedDescription)
+                if activeBootstrapToken == bootstrapToken {
+                    activeBootstrapToken = nil
+                }
+                updateStatus(.failed(error.localizedDescription))
                 throw error
             }
         } else {
@@ -220,14 +276,16 @@ public actor SyncEngine {
     /// actual completion rather than receiving a premature empty result, and schedules one extra pass
     /// if another sync was requested while running. Outbox flush errors never block delta sync.
     @discardableResult
-    public func syncNow() async throws -> DeltaSyncResult {
+    public func syncNow(
+        onProgress: (@Sendable (SyncProgress?) async -> Void)? = nil
+    ) async throws -> DeltaSyncResult {
         if let existingTask = activeSyncTask {
             pendingSyncRequested = true
             return try await existingTask.value
         }
 
         let task = Task<DeltaSyncResult, Error> {
-            try await self.runSerializedSyncLoop()
+            try await self.runSerializedSyncLoop(onProgress: onProgress)
         }
         activeSyncTask = task
         defer {
@@ -236,16 +294,29 @@ public actor SyncEngine {
         return try await task.value
     }
 
-    private func runSerializedSyncLoop() async throws -> DeltaSyncResult {
-        status = .syncing
+    private func runSerializedSyncLoop(
+        onProgress: (@Sendable (SyncProgress?) async -> Void)? = nil
+    ) async throws -> DeltaSyncResult {
+        updateStatus(.syncing(nil))
         var combinedResult = DeltaSyncResult()
         var hasRun = false
+        defer {
+            activeSyncToken = nil
+        }
         do {
             repeat {
                 pendingSyncRequested = false
+                let passToken = UUID()
+                activeSyncToken = passToken
                 // Never let an outbox flush error block incremental delta sync.
                 _ = try? await outbox.flush()
-                let passResult = try await deltaSync.performDeltaSync()
+                let passResult = try await deltaSync.performDeltaSync { [weak self] progress in
+                    await self?.updateSyncProgress(progress, token: passToken)
+                    await onProgress?(progress)
+                }
+                if activeSyncToken == passToken {
+                    activeSyncToken = nil
+                }
                 if hasRun {
                     combinedResult = DeltaSyncResult(
                         mailboxesUpdated: combinedResult.mailboxesUpdated + passResult.mailboxesUpdated,
@@ -270,13 +341,15 @@ public actor SyncEngine {
                 }
             } while pendingSyncRequested
 
-            status = sseTask != nil ? .listening : .idle
+            activeSyncToken = nil
+            updateStatus(sseTask != nil ? .listening : .idle)
             if combinedResult.emailsCreatedOrUpdated > 0 {
                 scheduleBackgroundInboxPrefetch()
             }
             return combinedResult
         } catch {
-            status = .failed(error.localizedDescription)
+            activeSyncToken = nil
+            updateStatus(.failed(error.localizedDescription))
             throw error
         }
     }
@@ -302,7 +375,7 @@ public actor SyncEngine {
             pingInterval: pingInterval
         )
 
-        status = .listening
+        updateStatus(.listening)
         sseTask = Task { [weak self] in
             let stream = eventSource.stateChanges()
             do {
@@ -325,7 +398,7 @@ public actor SyncEngine {
         activeInboxPrefetch?.task.cancel()
         activeInboxPrefetch = nil
         if status == .listening {
-            status = .idle
+            updateStatus(.idle)
         }
     }
 
@@ -355,7 +428,7 @@ public actor SyncEngine {
 
     private func handleSSEFailure(_ error: Error) {
         if !(error is CancellationError) {
-            status = .failed(error.localizedDescription)
+            updateStatus(.failed(error.localizedDescription))
         }
     }
 
@@ -405,6 +478,7 @@ public actor SyncEngine {
         emailIds: [String],
         maxBodyValueBytes: Int?
     ) async throws -> Set<String> {
+        let tStart = SyncPerfLogger.now()
         // Deduplicate preserving order and dropping empty IDs.
         var seen = Set<String>()
         var uniqueIds: [String] = []
@@ -418,6 +492,7 @@ public actor SyncEngine {
         let immutableIds = uniqueIds
 
         // Filter out emails already cached with `bodyFetched == 1` in local SQLite.
+        let tCacheCheck = SyncPerfLogger.now()
         let uncachedIds = try await database.reader.read { db -> [String] in
             let placeholders = Array(repeating: "?", count: immutableIds.count).joined(separator: ",")
             var arguments: [DatabaseValueConvertible] = [accountId]
@@ -434,7 +509,13 @@ public actor SyncEngine {
             )
             return immutableIds.filter { !alreadyFetched.contains($0) }
         }
-        guard !uncachedIds.isEmpty else { return [] }
+        let cacheCheckMs = SyncPerfLogger.elapsedMs(since: tCacheCheck)
+        guard !uncachedIds.isEmpty else {
+            SyncPerfLogger.log(
+                "[ThreadPerf] SyncEngine.fetchEmailBodies requested=\(immutableIds.count) uncached=0 cacheCheckMs=\(SyncPerfLogger.formatMs(cacheCheckMs)) totalMs=\(SyncPerfLogger.formatMs(SyncPerfLogger.elapsedMs(since: tStart)))"
+            )
+            return []
+        }
 
         // Read `maxObjectsInGet` BEFORE inspecting/mutating `inFlightBodyFetches` so there is
         // zero actor suspension point between check and insert.
@@ -461,16 +542,27 @@ public actor SyncEngine {
             }
         }
 
+        let joinedCount = uncachedIds.count - idsToFetchNow.count
+        let plannedChunks = idsToFetchNow.isEmpty ? 0 : (idsToFetchNow.count + chunkSize - 1) / chunkSize
+        SyncPerfLogger.log(
+            "[ThreadPerf] SyncEngine.fetchEmailBodies.start requested=\(immutableIds.count) uncached=\(uncachedIds.count) joinedInFlight=\(joinedCount) toFetch=\(idsToFetchNow.count) chunks=\(plannedChunks) capped=\(!isUncappedRequest) cacheCheckMs=\(SyncPerfLogger.formatMs(cacheCheckMs))"
+        )
+
         if !idsToFetchNow.isEmpty {
             var chunkStart = 0
+            var chunkIndex = 0
             while chunkStart < idsToFetchNow.count {
                 let chunkEnd = min(chunkStart + chunkSize, idsToFetchNow.count)
                 let chunk = Array(idsToFetchNow[chunkStart..<chunkEnd])
                 chunkStart = chunkEnd
+                chunkIndex += 1
+                let currentChunkIndex = chunkIndex
                 let fetchToken = UUID()
 
                 let chunkTask = Task<Set<String>, Error> { [weak self, client, database, accountId, dkimValidator] in
+                    let tChunk = SyncPerfLogger.now()
                     do {
+                        let tJmap = SyncPerfLogger.now()
                         let response = try await client.getEmails(
                             accountId: accountId,
                             ids: chunk,
@@ -479,9 +571,21 @@ public actor SyncEngine {
                             fetchHTMLBodyValues: true,
                             maxBodyValueBytes: maxBodyValueBytes
                         )
+                        let jmapRttMs = SyncPerfLogger.elapsedMs(since: tJmap)
                         let notFound = Set(response.notFound)
 
+                        var mapMs = 0.0
+                        var dbWriteMs = 0.0
+                        var upsertMs = 0.0
+                        var rebaseMs = 0.0
+                        var projectorMs = 0.0
+                        var completeCount = 0
+                        var truncatedCount = 0
+                        var totalHtmlBytes = 0
+                        var totalTextBytes = 0
+
                         if !response.list.isEmpty {
+                            let tMap = SyncPerfLogger.now()
                             var completeRecords: [EmailRecord] = []
                             var truncatedRecords: [EmailRecord] = []
 
@@ -508,14 +612,21 @@ public actor SyncEngine {
                                         bodyFetched: true,
                                         validator: dkimValidator
                                     )
+                                    totalHtmlBytes += record.htmlBody?.utf8.count ?? 0
+                                    totalTextBytes += record.textBody?.utf8.count ?? 0
                                     completeRecords.append(record)
                                 }
                             }
+                            mapMs = SyncPerfLogger.elapsedMs(since: tMap)
+                            completeCount = completeRecords.count
+                            truncatedCount = truncatedRecords.count
 
                             let immutableComplete = completeRecords
                             let immutableTruncated = truncatedRecords
-                            try await database.writer.write { db in
+                            let tDbWrite = SyncPerfLogger.now()
+                            let writeBreakdown = try await database.writer.write { db -> (upsertMs: Double, rebaseMs: Double, projectorMs: Double) in
                                 var affectedThreads = Set<String>()
+                                let tUpsert = SyncPerfLogger.now()
                                 for record in immutableComplete {
                                     try record.upsert(
                                         in: db,
@@ -534,16 +645,33 @@ public actor SyncEngine {
                                     )
                                     affectedThreads.insert(record.threadId)
                                 }
+                                let uMs = SyncPerfLogger.elapsedMs(since: tUpsert)
+                                let tRebase = SyncPerfLogger.now()
                                 let rebasedThreads = try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db)
+                                let rMs = SyncPerfLogger.elapsedMs(since: tRebase)
                                 affectedThreads.formUnion(rebasedThreads)
+                                let tProj = SyncPerfLogger.now()
                                 if !affectedThreads.isEmpty {
                                     try ThreadSummaryProjector().recompute(accountId: accountId, threadIds: affectedThreads, in: db)
                                 }
+                                let pMs = SyncPerfLogger.elapsedMs(since: tProj)
+                                return (uMs, rMs, pMs)
                             }
+                            dbWriteMs = SyncPerfLogger.elapsedMs(since: tDbWrite)
+                            upsertMs = writeBreakdown.upsertMs
+                            rebaseMs = writeBreakdown.rebaseMs
+                            projectorMs = writeBreakdown.projectorMs
                         }
+                        let chunkTotalMs = SyncPerfLogger.elapsedMs(since: tChunk)
+                        SyncPerfLogger.log(
+                            "[ThreadPerf] SyncEngine.fetchEmailBodies.chunk idx=\(currentChunkIndex)/\(plannedChunks) reqIds=\(chunk.count) complete=\(completeCount) truncated=\(truncatedCount) notFound=\(notFound.count) htmlBytes=\(totalHtmlBytes) textBytes=\(totalTextBytes) jmapRttMs=\(SyncPerfLogger.formatMs(jmapRttMs)) mapMs=\(SyncPerfLogger.formatMs(mapMs)) dbWriteMs=\(SyncPerfLogger.formatMs(dbWriteMs)) (upsertMs=\(SyncPerfLogger.formatMs(upsertMs)) rebaseMs=\(SyncPerfLogger.formatMs(rebaseMs)) projectorMs=\(SyncPerfLogger.formatMs(projectorMs))) chunkTotalMs=\(SyncPerfLogger.formatMs(chunkTotalMs))"
+                        )
                         await self?.clearInFlightBodyFetches(ids: chunk, token: fetchToken)
                         return notFound
                     } catch {
+                        SyncPerfLogger.log(
+                            "[ThreadPerf] SyncEngine.fetchEmailBodies.chunkError idx=\(currentChunkIndex)/\(plannedChunks) reqIds=\(chunk.count) ms=\(SyncPerfLogger.formatMs(SyncPerfLogger.elapsedMs(since: tChunk)))"
+                        )
                         await self?.clearInFlightBodyFetches(ids: chunk, token: fetchToken)
                         throw error
                     }
@@ -569,6 +697,10 @@ public actor SyncEngine {
                 }
             }
         }
+        let totalMs = SyncPerfLogger.elapsedMs(since: tStart)
+        SyncPerfLogger.log(
+            "[ThreadPerf] SyncEngine.fetchEmailBodies.done requested=\(immutableIds.count) uncached=\(uncachedIds.count) chunks=\(plannedChunks) failed=\(firstError != nil) totalMs=\(SyncPerfLogger.formatMs(totalMs))"
+        )
         if let firstError {
             throw firstError
         }
@@ -735,16 +867,22 @@ public actor SyncEngine {
     /// caches them in local SQLite (`emails`, `email_mailboxes`), rebases pending mutations, and recomputes
     /// `thread_mailbox_summaries` so remote-only search results open seamlessly in `ThreadDetailView`.
     public func fetchAndCacheThread(threadId: String) async throws {
+        let tStart = SyncPerfLogger.now()
         let session = try await client.discoverSession()
         let maxObjectsInGet = max(1, session.maxObjectsInGet)
 
+        let tThread = SyncPerfLogger.now()
         let threadResp = try await client.getThreads(accountId: accountId, ids: [threadId])
+        let threadGetMs = SyncPerfLogger.elapsedMs(since: tThread)
         let emailIds = threadResp.list.first?.emailIds ?? []
         guard !emailIds.isEmpty else {
             throw SyncEngineError.invalidOperation("Thread '\(threadId)' not found on server.")
         }
 
+        let tEmails = SyncPerfLogger.now()
         var fetchedRecords: [EmailRecord] = []
+        var totalHtmlBytes = 0
+        var totalTextBytes = 0
         for chunk in JMAPRequestChunker.chunkIDs(emailIds, maxObjectsInGet: maxObjectsInGet) where !chunk.isEmpty {
             let resp = try await client.getEmails(
                 accountId: accountId,
@@ -754,20 +892,25 @@ public actor SyncEngine {
                 fetchHTMLBodyValues: true
             )
             fetchedRecords.append(contentsOf: resp.list.map {
-                SyncRecordMapper.emailRecord(
+                let record = SyncRecordMapper.emailRecord(
                     from: $0,
                     accountId: accountId,
                     bodyFetched: true,
                     validator: dkimValidator
                 )
+                totalHtmlBytes += record.htmlBody?.utf8.count ?? 0
+                totalTextBytes += record.textBody?.utf8.count ?? 0
+                return record
             })
         }
+        let emailsGetMs = SyncPerfLogger.elapsedMs(since: tEmails)
 
         guard !fetchedRecords.isEmpty else {
             throw SyncEngineError.invalidOperation("No emails returned for thread '\(threadId)'.")
         }
 
         let recordsToPersist = fetchedRecords
+        let tDbWrite = SyncPerfLogger.now()
         try await database.writer.write { db in
             var affectedThreads = Set<String>([threadId])
             for record in recordsToPersist {
@@ -778,6 +921,11 @@ public actor SyncEngine {
             affectedThreads.formUnion(rebasedThreads)
             try ThreadSummaryProjector().recompute(accountId: accountId, threadIds: affectedThreads, in: db)
         }
+        let dbWriteMs = SyncPerfLogger.elapsedMs(since: tDbWrite)
+        let totalMs = SyncPerfLogger.elapsedMs(since: tStart)
+        SyncPerfLogger.log(
+            "[ThreadPerf] SyncEngine.fetchAndCacheThread emails=\(recordsToPersist.count) htmlBytes=\(totalHtmlBytes) textBytes=\(totalTextBytes) threadGetMs=\(SyncPerfLogger.formatMs(threadGetMs)) emailsGetMs=\(SyncPerfLogger.formatMs(emailsGetMs)) dbWriteMs=\(SyncPerfLogger.formatMs(dbWriteMs)) totalMs=\(SyncPerfLogger.formatMs(totalMs))"
+        )
     }
 
     /// Downloads an attachment blob on demand via `JMAPBlobTransfer`, caching it in `AttachmentDiskCache`.
@@ -788,17 +936,24 @@ public actor SyncEngine {
         filename: String,
         contentType: String = "application/octet-stream"
     ) async throws -> URL {
+        let tStart = SyncPerfLogger.now()
         if let cache = attachmentCache, let cachedURL = cache.url(forBlobId: blobId) {
             return cachedURL
         }
 
         if let existing = inFlightAttachmentDownloads[blobId] {
-            return try await existing.task.value
+            let url = try await existing.task.value
+            SyncPerfLogger.log(
+                "[ThreadPerf] SyncEngine.downloadAttachment outcome=joinedInFlight totalMs=\(SyncPerfLogger.formatMs(SyncPerfLogger.elapsedMs(since: tStart)))"
+            )
+            return url
         }
 
         let downloadToken = UUID()
         let task = Task<URL, Error> { [weak self, client, attachmentCache, accountId] in
+            let tTask = SyncPerfLogger.now()
             do {
+                let tNet = SyncPerfLogger.now()
                 let transfer = try await client.blobTransfer()
                 let (tempFileURL, _) = try await transfer.downloadToFile(
                     accountId: accountId,
@@ -806,7 +961,9 @@ public actor SyncEngine {
                     type: contentType,
                     name: filename
                 )
+                let netMs = SyncPerfLogger.elapsedMs(since: tNet)
 
+                let tStore = SyncPerfLogger.now()
                 let finalURL: URL
                 if let cache = attachmentCache {
                     do {
@@ -818,9 +975,17 @@ public actor SyncEngine {
                 } else {
                     finalURL = tempFileURL
                 }
+                let storeMs = SyncPerfLogger.elapsedMs(since: tStore)
+                let taskTotalMs = SyncPerfLogger.elapsedMs(since: tTask)
+                SyncPerfLogger.log(
+                    "[ThreadPerf] SyncEngine.downloadAttachment outcome=downloaded netMs=\(SyncPerfLogger.formatMs(netMs)) storeMs=\(SyncPerfLogger.formatMs(storeMs)) totalMs=\(SyncPerfLogger.formatMs(taskTotalMs))"
+                )
                 await self?.clearInFlightAttachmentDownload(blobId: blobId, token: downloadToken)
                 return finalURL
             } catch {
+                SyncPerfLogger.log(
+                    "[ThreadPerf] SyncEngine.downloadAttachment outcome=error ms=\(SyncPerfLogger.formatMs(SyncPerfLogger.elapsedMs(since: tTask)))"
+                )
                 await self?.clearInFlightAttachmentDownload(blobId: blobId, token: downloadToken)
                 throw error
             }
@@ -847,6 +1012,7 @@ public actor SyncEngine {
         maxAttachmentBytes: Int? = nil,
         maxInlineBytes: Int = 2_000_000
     ) async {
+        let tStart = SyncPerfLogger.now()
         guard !Task.isCancelled else { return }
         guard let cache = attachmentCache else { return }
         let env = currentPrefetchEnvironment()
@@ -871,6 +1037,7 @@ public actor SyncEngine {
             let contentType: String
         }
 
+        let tDbRead = SyncPerfLogger.now()
         let attachmentRows: [(attachmentsJson: String, inlinePartsJson: String)] = (try? await database.reader.read { db in
             let placeholders = Array(repeating: "?", count: immutableEmailIds.count).joined(separator: ",")
             var arguments: [DatabaseValueConvertible] = [accountId]
@@ -885,14 +1052,26 @@ public actor SyncEngine {
             )
             return rows.map { ($0["attachmentsJson"] as? String ?? "[]", $0["inlinePartsJson"] as? String ?? "[]") }
         }) ?? []
+        let dbReadMs = SyncPerfLogger.elapsedMs(since: tDbRead)
 
+        let tScan = SyncPerfLogger.now()
         var seenBlobs = Set<String>()
         var candidates: [AttachmentCandidate] = []
+        var totalParts = 0
+        var cacheHits = 0
+        var skippedSize = 0
 
         func consider(_ part: EmailAttachmentValue, maxBytes: Int) {
+            totalParts += 1
             guard !part.blobId.isEmpty else { return }
-            guard part.size <= Int64(maxBytes) else { return }
-            guard !cache.contains(blobId: part.blobId) else { return }
+            guard part.size <= Int64(maxBytes) else {
+                skippedSize += 1
+                return
+            }
+            guard !cache.contains(blobId: part.blobId) else {
+                cacheHits += 1
+                return
+            }
             guard seenBlobs.insert(part.blobId).inserted else { return }
             candidates.append(
                 AttachmentCandidate(
@@ -922,9 +1101,15 @@ public actor SyncEngine {
                 }
             }
         }
+        let scanMs = SyncPerfLogger.elapsedMs(since: tScan)
+
+        SyncPerfLogger.log(
+            "[ThreadPerf] SyncEngine.prefetchAttachments.plan emails=\(immutableEmailIds.count) parts=\(totalParts) cacheHits=\(cacheHits) skippedSize=\(skippedSize) toDownload=\(candidates.count) dbReadMs=\(SyncPerfLogger.formatMs(dbReadMs)) scanMs=\(SyncPerfLogger.formatMs(scanMs))"
+        )
 
         guard !candidates.isEmpty, !Task.isCancelled else { return }
 
+        let tDownload = SyncPerfLogger.now()
         let maxConcurrency = 3
         await withTaskGroup(of: Void.self) { group in
             var nextIndex = 0
@@ -964,6 +1149,11 @@ public actor SyncEngine {
                 }
             }
         }
+        let downloadMs = SyncPerfLogger.elapsedMs(since: tDownload)
+        let totalMs = SyncPerfLogger.elapsedMs(since: tStart)
+        SyncPerfLogger.log(
+            "[ThreadPerf] SyncEngine.prefetchAttachments.done candidates=\(candidates.count) cancelled=\(Task.isCancelled) downloadMs=\(SyncPerfLogger.formatMs(downloadMs)) totalMs=\(SyncPerfLogger.formatMs(totalMs))"
+        )
     }
 
     // MARK: - Maintenance Helpers (FTS5 & Cache)

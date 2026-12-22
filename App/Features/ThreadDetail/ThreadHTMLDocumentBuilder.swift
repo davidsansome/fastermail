@@ -116,6 +116,12 @@ enum ThreadHTMLDocumentBuilder {
     // MARK: - Document Rendering
 
     static func render(_ input: ThreadDocumentRenderInput) -> RenderedThreadDocument {
+        #if DEBUG
+        let totalStart = ThreadPerfLogger.nowNs()
+        let signpostState = ThreadPerfLogger.signposter.beginInterval("ThreadHTMLDocumentBuilder.render")
+        defer { ThreadPerfLogger.signposter.endInterval("ThreadHTMLDocumentBuilder.render", signpostState) }
+        #endif
+
         let actionNonce = generateActionNonce()
         let anyWantsRemoteImages = input.messages.contains(where: { $0.loadRemoteImages })
         let allowRemoteProxy = input.imageProxyRewriter != nil && anyWantsRemoteImages
@@ -133,14 +139,78 @@ enum ThreadHTMLDocumentBuilder {
         var messageSections: [String] = []
         messageSections.reserveCapacity(input.messages.count)
 
+        #if DEBUG
+        var expandedCount = 0
+        var collapsedCount = 0
+        var expandedBodyNs: UInt64 = 0
+        var collapsedBodyNs: UInt64 = 0
+        var sectionHTMLNs: UInt64 = 0
+        var maxMsgBodyNs: UInt64 = 0
+        var maxMsgExpanded = false
+        var maxMsgBytes = 0
+        var totalInputHTMLBytes = 0
+        var totalInputTextBytes = 0
+        #endif
+
         for item in input.messages {
-            let (mainShadow, quotedShadow, meta) = renderSingleMessageShadowBodies(
-                item,
-                priorMessages: priorMessages,
-                isDarkMode: input.isDarkMode,
-                trackerBlockingEnabled: input.trackerBlockingEnabled,
-                imageProxyRewriter: input.imageProxyRewriter
-            )
+            #if DEBUG
+            let itemHTMLBytes = item.htmlBody?.utf8.count ?? 0
+            let itemTextBytes = item.textBody?.utf8.count ?? 0
+            totalInputHTMLBytes += itemHTMLBytes
+            totalInputTextBytes += itemTextBytes
+            let bodyStart = ThreadPerfLogger.nowNs()
+            #endif
+
+            let mainShadow: String
+            let quotedShadow: String?
+            let meta: RenderedThreadMessageMeta
+            let isBodyHydrated: Bool
+            if item.isExpanded {
+                let rendered = renderSingleMessageShadowBodies(
+                    item,
+                    priorMessages: priorMessages,
+                    isDarkMode: input.isDarkMode,
+                    trackerBlockingEnabled: input.trackerBlockingEnabled,
+                    imageProxyRewriter: input.imageProxyRewriter
+                )
+                mainShadow = rendered.mainShadowHTML
+                quotedShadow = rendered.quotedShadowHTML
+                meta = rendered.meta
+                isBodyHydrated = !isAwaitingFullBody(item)
+            } else {
+                // Lazy expanded-only rendering: emit lightweight 1-line collapsed shell and skip
+                // all HTML sanitization/dark-mode/quote-collapsing until lazily hydrated or tapped.
+                mainShadow = ""
+                quotedShadow = nil
+                meta = RenderedThreadMessageMeta(
+                    emailId: item.emailId,
+                    hasQuotedText: false,
+                    hasRemoteImages: false,
+                    blockedTrackerCount: 0,
+                    blockedDomains: [],
+                    supportsNativeDarkMode: false,
+                    anchorTexts: [:]
+                )
+                isBodyHydrated = false
+            }
+
+            #if DEBUG
+            let bodyElapsed = ThreadPerfLogger.nowNs() - bodyStart
+            if item.isExpanded {
+                expandedCount += 1
+                expandedBodyNs += bodyElapsed
+            } else {
+                collapsedCount += 1
+                collapsedBodyNs += bodyElapsed
+            }
+            if bodyElapsed > maxMsgBodyNs {
+                maxMsgBodyNs = bodyElapsed
+                maxMsgExpanded = item.isExpanded
+                maxMsgBytes = itemHTMLBytes + itemTextBytes
+            }
+            let sectionStart = ThreadPerfLogger.nowNs()
+            #endif
+
             messageMeta[item.emailId] = meta
             messageSections.append(
                 renderMessageSectionHTML(
@@ -148,10 +218,16 @@ enum ThreadHTMLDocumentBuilder {
                     mainShadowHTML: mainShadow,
                     quotedShadowHTML: quotedShadow,
                     meta: meta,
+                    isBodyHydrated: isBodyHydrated,
                     actionNonce: actionNonce,
                     isDarkMode: input.isDarkMode
                 )
             )
+
+            #if DEBUG
+            sectionHTMLNs += ThreadPerfLogger.nowNs() - sectionStart
+            #endif
+
             priorMessages.append(
                 PriorThreadMessage(
                     id: item.emailId,
@@ -163,6 +239,9 @@ enum ThreadHTMLDocumentBuilder {
             )
         }
 
+        #if DEBUG
+        let assemblyStart = ThreadPerfLogger.nowNs()
+        #endif
         let headerHTML = renderThreadHeaderHTML(
             subject: input.subject,
             labels: input.labels
@@ -185,6 +264,35 @@ enum ThreadHTMLDocumentBuilder {
         </body>
         </html>
         """
+        #if DEBUG
+        let assemblyMs = ThreadPerfLogger.elapsedMs(since: assemblyStart)
+        let totalMs = ThreadPerfLogger.elapsedMs(since: totalStart)
+        let expandedMs = Double(expandedBodyNs) / 1_000_000.0
+        let collapsedMs = Double(collapsedBodyNs) / 1_000_000.0
+        let sectionMs = Double(sectionHTMLNs) / 1_000_000.0
+        let maxMsgMs = Double(maxMsgBodyNs) / 1_000_000.0
+        ThreadPerfLogger.logActive(
+            stage: "html_builder_render",
+            durationMs: totalMs,
+            details: String(
+                format: "msgs=%d expanded=%d collapsed=%d expandedBodyMs=%.1f collapsedBodyMs=%.1f maxMsgMs=%.1f maxMsgExpanded=%@ maxMsgBytes=%d sectionMs=%.1f assemblyMs=%.1f inHTMLBytes=%d inTextBytes=%d outHTMLBytes=%d isDark=%@",
+                input.messages.count,
+                expandedCount,
+                collapsedCount,
+                expandedMs,
+                collapsedMs,
+                maxMsgMs,
+                maxMsgExpanded ? "true" : "false",
+                maxMsgBytes,
+                sectionMs,
+                assemblyMs,
+                totalInputHTMLBytes,
+                totalInputTextBytes,
+                html.utf8.count,
+                input.isDarkMode ? "true" : "false"
+            )
+        )
+        #endif
 
         return RenderedThreadDocument(
             html: html,
@@ -192,6 +300,25 @@ enum ThreadHTMLDocumentBuilder {
             contentSecurityPolicy: sanitizer.contentSecurityPolicy,
             messageMeta: messageMeta
         )
+    }
+
+    /// Returns `true` when the message already has real HTML or plain-text body content cached.
+    private static func hasActualBodyContent(_ item: ThreadMessageRenderItem) -> Bool {
+        if let html = item.htmlBody, !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        if let text = item.textBody, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        return false
+    }
+
+    /// Returns `true` when the message's full body is still being fetched from the server and no
+    /// actual HTML/text body exists yet. In this state we suppress the unformatted `preview`
+    /// fallback so opening an uncached message never flashes plain-text preview that snaps into
+    /// formatted HTML moments later.
+    static func isAwaitingFullBody(_ item: ThreadMessageRenderItem) -> Bool {
+        !item.bodyFetched && item.isLoadingBody && !hasActualBodyContent(item)
     }
 
     /// Renders a single message's Shadow DOM main & quoted bodies plus metadata (for both initial build
@@ -203,6 +330,19 @@ enum ThreadHTMLDocumentBuilder {
         trackerBlockingEnabled: Bool,
         imageProxyRewriter: ImageProxyRewriter?
     ) -> (mainShadowHTML: String, quotedShadowHTML: String?, meta: RenderedThreadMessageMeta) {
+        if isAwaitingFullBody(item) {
+            let emptyMeta = RenderedThreadMessageMeta(
+                emailId: item.emailId,
+                hasQuotedText: false,
+                hasRemoteImages: false,
+                blockedTrackerCount: 0,
+                blockedDomains: [],
+                supportsNativeDarkMode: false,
+                anchorTexts: [:]
+            )
+            return ("", nil, emptyMeta)
+        }
+
         let renderInput = EmailRenderInput(
             htmlBody: item.htmlBody,
             textBody: item.textBody,
@@ -294,13 +434,25 @@ enum ThreadHTMLDocumentBuilder {
 
     // MARK: - Synchronous `.defaultClient` JS Helpers
 
-    static func toggleMessageExpandedJS(emailId: String, expanded: Bool) -> String {
+    static func toggleMessageExpandedJS(
+        emailId: String,
+        expanded: Bool,
+        isBodyLoading: Bool? = nil
+    ) -> String {
         let idLit = jsStringLiteral(emailId)
         let flag = expanded ? "true" : "false"
+        let loadingSnippet: String
+        if let isBodyLoading {
+            let loadingFlag = isBodyLoading ? "true" : "false"
+            loadingSnippet = "el.classList.toggle('is-body-loading', \(loadingFlag));"
+        } else {
+            loadingSnippet = ""
+        }
         return """
         (function() {
           var el = document.querySelector('[data-fm-email-id="' + CSS.escape(\(idLit)) + '"]');
           if (!el) return false;
+          \(loadingSnippet)
           el.classList.toggle('is-expanded', \(flag));
           return true;
         })();
@@ -373,6 +525,34 @@ enum ThreadHTMLDocumentBuilder {
         return "<a class=\"fm-status-pill\" href=\"\(actionScheme)://\(actionNonce)/show-trackers/\(encodedId)\">\(Self.shieldIconSVG)<span>\(escapeHTML(trackerLabel))</span></a>"
     }
 
+    /// Renders the inner HTML for `.fm-attachments` for both initial document builds
+    /// and in-place `updateMessageBodyJS` hydrations (avoiding full WebView reloads when
+    /// uncached messages finish fetching and populate attachment metadata).
+    static func renderAttachmentsInnerHTML(
+        emailId: String,
+        actionNonce: String,
+        attachments: [ThreadAttachmentItem]
+    ) -> String {
+        guard !attachments.isEmpty else { return "" }
+        let encodedId = encodeActionSegment(emailId)
+        let countLabel = attachments.count == 1 ? "1 ATTACHMENT" : "\(attachments.count) ATTACHMENTS"
+        let chips: String = attachments.map { att -> String in
+            let encodedBlob = encodeActionSegment(att.blobId)
+            let sizeText = formatBytes(att.byteCount)
+            let check = att.isDownloaded ? " ✓" : ""
+            return """
+            <a class="fm-att-chip" href="\(actionScheme)://\(actionNonce)/attachment/\(encodedId)/\(encodedBlob)">
+              <span class="fm-att-name">\(escapeHTML(att.filename))</span>
+              <span class="fm-att-size">\(escapeHTML(sizeText))\(check)</span>
+            </a>
+            """
+        }.joined(separator: "")
+        return """
+        <div class="fm-att-header">\(countLabel)</div>
+        <div class="fm-att-strip">\(chips)</div>
+        """
+    }
+
     static func updateMessageBodyJS(
         emailId: String,
         mainBodyShadowHTML: String,
@@ -381,7 +561,10 @@ enum ThreadHTMLDocumentBuilder {
         showQuotedText: Bool,
         isForceLightCard: Bool,
         bannersInnerHTML: String? = nil,
-        trackerChipInnerHTML: String? = nil
+        trackerChipInnerHTML: String? = nil,
+        attachmentsInnerHTML: String? = nil,
+        isBodyLoading: Bool = false,
+        setExpanded: Bool? = nil
     ) -> String {
         let idLit = jsStringLiteral(emailId)
         let mainLit = jsStringLiteral(mainBodyShadowHTML)
@@ -389,6 +572,8 @@ enum ThreadHTMLDocumentBuilder {
         let hasQuoteFlag = (hasQuotedText && quotedBodyShadowHTML != nil) ? "true" : "false"
         let openQuoteFlag = showQuotedText ? "true" : "false"
         let forceLightFlag = isForceLightCard ? "true" : "false"
+        let isLoadingFlag = isBodyLoading ? "true" : "false"
+        let hydratedAttr = isBodyLoading ? "0" : "1"
         let updateBannersSnippet: String
         if let bannersInnerHTML {
             let bannersLit = jsStringLiteral(bannersInnerHTML)
@@ -409,10 +594,34 @@ enum ThreadHTMLDocumentBuilder {
         } else {
             updateTrackersSnippet = ""
         }
+        let updateAttachmentsSnippet: String
+        if let attachmentsInnerHTML {
+            let attachmentsLit = jsStringLiteral(attachmentsInnerHTML)
+            updateAttachmentsSnippet = """
+            var attEl = el.querySelector('.fm-attachments');
+            if (attEl) { attEl.innerHTML = \(attachmentsLit); }
+            """
+        } else {
+            updateAttachmentsSnippet = ""
+        }
+        let setExpandedSnippet: String
+        if let setExpanded {
+            let expandFlag = setExpanded ? "true" : "false"
+            setExpandedSnippet = """
+            if (\(expandFlag) && !wasExpanded) {
+              void el.offsetHeight;
+            }
+            el.classList.toggle('is-expanded', \(expandFlag));
+            """
+        } else {
+            setExpandedSnippet = ""
+        }
         return """
         (function() {
           var el = document.querySelector('[data-fm-email-id="' + CSS.escape(\(idLit)) + '"]');
           if (!el) return false;
+          var wasLoading = el.classList.contains('is-body-loading');
+          var wasExpanded = el.classList.contains('is-expanded');
           var mainHost = el.querySelector('.fm-body-host-main');
           if (mainHost) {
             var sr = mainHost.shadowRoot || mainHost.attachShadow({ mode: 'open' });
@@ -429,10 +638,17 @@ enum ThreadHTMLDocumentBuilder {
           }
           \(updateBannersSnippet)
           \(updateTrackersSnippet)
+          \(updateAttachmentsSnippet)
           el.classList.toggle('has-quoted-text', \(hasQuoteFlag));
           el.classList.toggle('is-quoted-open', \(openQuoteFlag));
+          el.classList.toggle('is-body-loading', \(isLoadingFlag));
+          el.setAttribute('data-body-hydrated', '\(hydratedAttr)');
+          if (wasLoading && !\(isLoadingFlag)) {
+            el.classList.add('is-body-hydrated');
+          }
           var loader = el.querySelector('.fm-body-loading');
           if (loader) loader.style.display = 'none';
+          \(setExpandedSnippet)
           return true;
         })();
         """
@@ -494,6 +710,7 @@ enum ThreadHTMLDocumentBuilder {
         mainShadowHTML: String,
         quotedShadowHTML: String?,
         meta: RenderedThreadMessageMeta,
+        isBodyHydrated: Bool,
         actionNonce: String,
         isDarkMode: Bool
     ) -> String {
@@ -504,6 +721,7 @@ enum ThreadHTMLDocumentBuilder {
         if item.isExpanded { classes.append("is-expanded") }
         if item.isUnread { classes.append("is-unread") }
         if item.isDraft { classes.append("is-draft") }
+        if item.isExpanded && isAwaitingFullBody(item) { classes.append("is-body-loading") }
         if meta.hasQuotedText { classes.append("has-quoted-text") }
         if item.showQuotedText { classes.append("is-quoted-open") }
         if item.isRecipientsOpen { classes.append("is-recipients-open") }
@@ -613,12 +831,10 @@ enum ThreadHTMLDocumentBuilder {
             """
             : ""
 
-        // Loading indicator when body is still fetching from server
-        let loadingHTML = (!item.bodyFetched && item.isLoadingBody)
-            ? "<div class=\"fm-body-loading\">Loading full message…</div>"
-            : ""
-
-        // Body surface (Declarative Shadow DOM for main body + inline collapsible quoted body)
+        // Body surface (Declarative Shadow DOM for main body + inline collapsible quoted body).
+        // When `is-body-loading` is active, `.fm-body-skeleton` reserves subtle vertical rhythm and
+        // fades in only after a 220ms CSS delay so fast fetches never flash loading chrome or raw
+        // preview text before the formatted HTML arrives.
         let forceLightClass = (isDarkMode && item.forceLightMode) ? " is-force-light" : ""
         let quoteTemplateInner = quotedShadowHTML ?? ""
         let quotedBlockHTML = """
@@ -635,31 +851,17 @@ enum ThreadHTMLDocumentBuilder {
         </div>
         """
 
-        // Attachment chips
-        var attachmentsHTML = ""
-        if !item.attachments.isEmpty {
-            let countLabel = item.attachments.count == 1 ? "1 ATTACHMENT" : "\(item.attachments.count) ATTACHMENTS"
-            let chips: String = item.attachments.map { att -> String in
-                let encodedBlob = encodeActionSegment(att.blobId)
-                let sizeText = formatBytes(att.byteCount)
-                let check = att.isDownloaded ? " ✓" : ""
-                return """
-                <a class="fm-att-chip" href="\(actionScheme)://\(actionNonce)/attachment/\(encodedId)/\(encodedBlob)">
-                  <span class="fm-att-name">\(escapeHTML(att.filename))</span>
-                  <span class="fm-att-size">\(escapeHTML(sizeText))\(check)</span>
-                </a>
-                """
-            }.joined(separator: "")
-            attachmentsHTML = """
-            <div class="fm-attachments">
-              <div class="fm-att-header">\(countLabel)</div>
-              <div class="fm-att-strip">\(chips)</div>
-            </div>
-            """
-        }
+        // Attachment chips container (always present so `updateMessageBodyJS` can hydrate in place)
+        let attachmentsInner = renderAttachmentsInnerHTML(
+            emailId: item.emailId,
+            actionNonce: actionNonce,
+            attachments: item.attachments
+        )
+        let attachmentsHTML = "<div class=\"fm-attachments\">\(attachmentsInner)</div>"
 
+        let hydratedAttr = isBodyHydrated ? "1" : "0"
         return """
-        <section class="\(classes.joined(separator: " "))" data-fm-email-id="\(escapedId)">
+        <section class="\(classes.joined(separator: " "))" data-fm-email-id="\(escapedId)" data-body-hydrated="\(hydratedAttr)">
           \(collapsedHeader)
           \(expandedHeader)
           <div class="fm-body-wrap">
@@ -667,8 +869,12 @@ enum ThreadHTMLDocumentBuilder {
               <div class="fm-divider"></div>
               \(draftBarHTML)
               \(bannersHTML)
-              \(loadingHTML)
               <div class="fm-body-surface\(forceLightClass)">
+                <div class="fm-body-skeleton" aria-hidden="true">
+                  <span class="fm-skel-line fm-skel-l1"></span>
+                  <span class="fm-skel-line fm-skel-l2"></span>
+                  <span class="fm-skel-line fm-skel-l3"></span>
+                </div>
                 <div class="fm-body-host fm-body-host-main"><template shadowrootmode="open">\(mainShadowHTML)</template></div>
               </div>
               \(quotedBlockHTML)
@@ -696,6 +902,7 @@ enum ThreadHTMLDocumentBuilder {
         let draftBg = isDarkMode ? "rgba(255, 107, 107, 0.18)" : "rgba(217, 48, 37, 0.12)"
         let draftText = isDarkMode ? "#ff7b7b" : "#c5221f"
         let draftBorder = isDarkMode ? "rgba(255, 107, 107, 0.35)" : "rgba(217, 48, 37, 0.25)"
+        let skeletonBar = isDarkMode ? "rgba(255, 255, 255, 0.08)" : "rgba(0, 0, 0, 0.07)"
 
         let cardLayoutCSS = isCompactWidth
             ? """
@@ -1034,10 +1241,50 @@ enum ThreadHTMLDocumentBuilder {
         }
         .fm-banner-action { color: \(accent); font-weight: 600; }
         .fm-status-pills { display: flex; flex-wrap: wrap; gap: 6px; }
-        .fm-body-loading {
-          padding: 0 16px 10px;
-          font-size: 13px;
-          color: \(textTertiary);
+        .fm-body-skeleton { display: none; }
+        .fm-msg.is-body-loading .fm-body-host-main { display: none; }
+        .fm-msg.is-body-loading .fm-body-skeleton {
+          display: flex;
+          flex-direction: column;
+          gap: 10px;
+          padding: 6px 0 18px;
+          opacity: 0;
+          animation: fm-skel-fade-in 0.22s ease 0.22s forwards;
+        }
+        .fm-skel-line {
+          display: block;
+          height: 12px;
+          border-radius: 6px;
+          background: \(skeletonBar);
+          animation: fm-skel-pulse 1.4s ease-in-out 0.44s infinite;
+        }
+        .fm-skel-l1 { width: 88%; }
+        .fm-skel-l2 { width: 72%; }
+        .fm-skel-l3 { width: 48%; }
+        @keyframes fm-skel-fade-in {
+          from { opacity: 0; }
+          to { opacity: 1; }
+        }
+        @keyframes fm-skel-pulse {
+          0%, 100% { opacity: 1; }
+          50% { opacity: 0.45; }
+        }
+        @keyframes fm-body-reveal {
+          from { opacity: 0; }
+          to { opacity: 1; }
+        }
+        .fm-msg.is-body-hydrated .fm-body-host-main {
+          animation: fm-body-reveal 0.14s ease-out;
+        }
+        @media (prefers-reduced-motion: reduce) {
+          .fm-msg.is-body-loading .fm-body-skeleton {
+            animation: none;
+            opacity: 1;
+          }
+          .fm-skel-line,
+          .fm-msg.is-body-hydrated .fm-body-host-main {
+            animation: none;
+          }
         }
         .fm-body-surface {
           padding: 0 16px 14px;
@@ -1102,6 +1349,7 @@ enum ThreadHTMLDocumentBuilder {
 
         /* Attachments Strip */
         .fm-attachments { padding: 4px 16px 16px; }
+        .fm-attachments:empty { display: none; padding: 0; }
         .fm-att-header {
           font-size: 11px;
           font-weight: 700;

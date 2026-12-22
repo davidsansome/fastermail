@@ -537,6 +537,18 @@ internal enum HTMLTokenizer {
         case "colon": return requireSemicolon ? nil : ":"
         case "tab": return requireSemicolon ? nil : "\t"
         case "newline": return requireSemicolon ? nil : "\n"
+        case "mdash": return requireSemicolon ? nil : "\u{2014}"
+        case "ndash": return requireSemicolon ? nil : "\u{2013}"
+        case "lsquo": return requireSemicolon ? nil : "\u{2018}"
+        case "rsquo": return requireSemicolon ? nil : "\u{2019}"
+        case "ldquo": return requireSemicolon ? nil : "\u{201C}"
+        case "rdquo": return requireSemicolon ? nil : "\u{201D}"
+        case "hellip": return requireSemicolon ? nil : "\u{2026}"
+        case "bull": return requireSemicolon ? nil : "\u{2022}"
+        case "middot": return requireSemicolon ? nil : "\u{00B7}"
+        case "shy": return requireSemicolon ? nil : "\u{00AD}"
+        case "zwnj": return requireSemicolon ? nil : "\u{200C}"
+        case "zwj": return requireSemicolon ? nil : "\u{200D}"
         default: return nil
         }
     }
