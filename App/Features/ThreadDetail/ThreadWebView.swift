@@ -12,6 +12,8 @@ import WebKit
 @MainActor
 final class ThreadWebViewController {
     fileprivate weak var coordinator: ThreadWebView.Coordinator?
+    /// Whether the user has dragged the conversation, after which it must not be moved for them.
+    var hasUserScrolled = false
 
     func toggleMessageExpanded(emailId: String, expanded: Bool, isBodyLoading: Bool? = nil) {
         coordinator?.evaluateAndSyncMenus(
@@ -104,6 +106,8 @@ struct ThreadWebView: UIViewRepresentable {
     let attachmentCache: AttachmentDiskCache
     let syncEngine: SyncEngine?
     let controller: ThreadWebViewController
+    /// A reload is going back to where the thread opens, not staying where it is, until the user scrolls.
+    var retargetsOpeningPosition = false
     let onAction: @MainActor (ThreadWebAction) -> Void
     let onExternalLink: @MainActor (URL) -> Void
     let onBuildMessageMenu: @MainActor (String) -> UIMenu?
@@ -249,6 +253,7 @@ struct ThreadWebView: UIViewRepresentable {
             recognizer.delegate = self
             webView.addGestureRecognizer(recognizer)
             self.tapRecognizer = recognizer
+            webView.scrollView.panGestureRecognizer.addTarget(self, action: #selector(handleUserPan))
 
             webView.removeFromSuperview()
             let initialBounds = container.bounds.width > 1
@@ -264,6 +269,10 @@ struct ThreadWebView: UIViewRepresentable {
 
             observeLoading(webView)
             syncIfNeeded(in: container)
+        }
+
+        @objc private func handleUserPan() {
+            parent.controller.hasUserScrolled = true
         }
 
         func syncIfNeeded(in container: ContainerView) {
@@ -357,6 +366,7 @@ struct ThreadWebView: UIViewRepresentable {
                 if let recognizer = tapRecognizer {
                     pooled.webView.removeGestureRecognizer(recognizer)
                 }
+                pooled.webView.scrollView.panGestureRecognizer.removeTarget(self, action: #selector(handleUserPan))
                 pooled.webView.removeFromSuperview()
                 parent.webViewPool.release(pooled)
                 self.pooled = nil
@@ -671,7 +681,11 @@ struct ThreadWebView: UIViewRepresentable {
                     )
                     if let anchor = self.pendingScrollAnchor {
                         self.pendingScrollAnchor = nil
-                        self.restoreVisibleScrollAnchor(anchor, in: webView)
+                        // `onDocumentLoaded` targets the opening position; it may be the very top,
+                        // which it doesn't scroll to.
+                        if !self.parent.retargetsOpeningPosition || self.parent.controller.hasUserScrolled {
+                            self.restoreVisibleScrollAnchor(anchor, in: webView)
+                        }
                     }
                     // Always notify so a pending initial scroll target is never dropped by an anchor reload.
                     self.parent.onDocumentLoaded?()

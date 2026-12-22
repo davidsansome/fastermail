@@ -30,6 +30,12 @@ public struct ThreadDetailView: View {
     @State private var initialScrollTargetEmailId: String?
     @State private var renderCacheWarmTask: Task<Void, Never>?
     @State private var autoScrolledThreadId: String?
+    /// The messages seen since the thread opened, the newest one then, and those unread when first seen.
+    @State private var seenEmailIds: Set<String> = []
+    @State private var openedNewestReceivedAt: Double = 0
+    @State private var openingUnreadIds: Set<String> = []
+    /// Earlier messages arrived, so each load targets the opening position again until the user takes over.
+    @State private var retargetsScrollOnLoad = false
     @State private var userInteractedWithExpansion = false
     @State private var autoMarkedReadThreadId: String?
     @State private var fetchingBodyIds: Set<String> = []
@@ -410,6 +416,13 @@ public struct ThreadDetailView: View {
         .task(id: ObservationKey(accountId: environment.accountId, threadId: threadId)) {
             startObservingThread(source: "task")
         }
+        // Usually done already by the last sync. Offline, the stored messages are all we can show, and
+        // this runs again on reconnect.
+        .task(id: CompletionKey(accountId: environment.accountId, threadId: threadId, isOffline: environment.isOffline)) {
+            if let threadId, !environment.isOffline {
+                try? await environment.syncEngine?.completeThread(threadId: threadId)
+            }
+        }
         .task(id: documentBuildKey) {
             await rebuildThreadDocumentOffMainThread()
         }
@@ -439,6 +452,12 @@ public struct ThreadDetailView: View {
     private struct ObservationKey: Equatable {
         let accountId: String?
         let threadId: String?
+    }
+
+    private struct CompletionKey: Equatable {
+        let accountId: String?
+        let threadId: String?
+        let isOffline: Bool
     }
 
     private var isFullWidthCompact: Bool {
@@ -506,6 +525,7 @@ public struct ThreadDetailView: View {
                 attachmentCache: environment.attachmentCache,
                 syncEngine: environment.syncEngine,
                 controller: webViewController,
+                retargetsOpeningPosition: retargetsScrollOnLoad && !userInteractedWithExpansion,
                 onAction: { action in
                     handleThreadWebAction(action)
                 },
@@ -1081,8 +1101,9 @@ public struct ThreadDetailView: View {
     }
 
     private func performInitialAutoScrollIfNeeded(for threadId: String) {
-        guard autoScrolledThreadId != threadId,
+        guard autoScrolledThreadId != threadId || retargetsScrollOnLoad,
               !userInteractedWithExpansion,
+              !webViewController.hasUserScrolled,
               initializedExpansionThreadId == threadId,
               !emails.isEmpty else {
             return
@@ -1090,7 +1111,6 @@ public struct ThreadDetailView: View {
         autoScrolledThreadId = threadId
 
         if let target = initialScrollTargetEmailId {
-            initialScrollTargetEmailId = nil
             ThreadPerfLogger.log(
                 threadId: threadId,
                 stage: "auto_scroll_trigger",
@@ -1736,6 +1756,8 @@ public struct ThreadDetailView: View {
             loadRemoteImagesEmailIds = []
             initializedExpansionThreadId = nil
             autoScrolledThreadId = nil
+            retargetsScrollOnLoad = false
+            webViewController.hasUserScrolled = false
             userInteractedWithExpansion = false
             autoMarkedReadThreadId = nil
             forceLightModeEmailIds = []
@@ -1770,6 +1792,8 @@ public struct ThreadDetailView: View {
             loadRemoteImagesEmailIds = []
             initializedExpansionThreadId = nil
             autoScrolledThreadId = nil
+            retargetsScrollOnLoad = false
+            webViewController.hasUserScrolled = false
             userInteractedWithExpansion = false
             autoMarkedReadThreadId = nil
             fetchingBodyIds = []
@@ -1898,6 +1922,9 @@ public struct ThreadDetailView: View {
             )
             expandedEmailIds = presentation.expandedIds
             initialScrollTargetEmailId = presentation.scrollTargetEmailId
+            seenEmailIds = Set(loadedEmails.map(\.id))
+            openedNewestReceivedAt = loadedEmails.map(\.receivedAt).max() ?? 0
+            openingUnreadIds = Set(loadedEmails.filter(\.isUnread).map(\.id))
         } else {
             // Prune deleted IDs and ensure single-message threads remain expanded.
             let validIds = Set(loadedEmails.map(\.id))
@@ -1905,6 +1932,7 @@ public struct ThreadDetailView: View {
             if loadedEmails.count == 1, let only = loadedEmails.first {
                 expandedEmailIds.insert(only.id)
             }
+            applyEarlierMessages(in: loadedEmails, threadId: threadId)
         }
         #if DEBUG
         let presMs = ThreadPerfLogger.elapsedMs(since: presStart)
@@ -1974,6 +2002,36 @@ public struct ThreadDetailView: View {
             // Unread→read (auto-mark-read) and other flag changes alter rendered HTML; keep the cache current
             // so reopening the thread still hits on Frame 0.
             scheduleRenderCacheWarmUp()
+        }
+    }
+
+    /// Completing the thread adds messages that were part of it when it opened, so they are treated as
+    /// if they had been stored then.
+    private func applyEarlierMessages(in loadedEmails: [EmailRecord], threadId: String) {
+        let earlier = ThreadEarlierMessages.find(
+            in: loadedEmails,
+            seenIds: seenEmailIds,
+            openedNewestReceivedAt: openedNewestReceivedAt
+        )
+        seenEmailIds.formUnion(loadedEmails.map(\.id))
+        guard !earlier.isEmpty else { return }
+
+        let unreadIds = earlier.filter(\.isUnread).map(\.id)
+        openingUnreadIds.formUnion(unreadIds)
+        if !userInteractedWithExpansion, !webViewController.hasUserScrolled {
+            let presentation = ThreadInitialPresentation.compute(
+                emails: loadedEmails.map { (id: $0.id, isUnread: openingUnreadIds.contains($0.id), isDraft: $0.isDraft) }
+            )
+            expandedEmailIds = presentation.expandedIds
+            initialScrollTargetEmailId = presentation.scrollTargetEmailId
+            retargetsScrollOnLoad = true
+        }
+        // If nothing was unread until now, the automatic mark-read below covers these.
+        if autoMarkedReadThreadId == threadId, !unreadIds.isEmpty, let engine = environment.syncEngine {
+            Task {
+                _ = try? await engine.outbox.markRead(emailIds: unreadIds, isRead: true)
+                _ = try? await engine.flushOutbox()
+            }
         }
     }
 

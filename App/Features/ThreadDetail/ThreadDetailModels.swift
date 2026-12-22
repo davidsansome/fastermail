@@ -386,6 +386,14 @@ struct ThreadInitialPresentation: Equatable {
     }
 }
 
+/// The messages an open thread gained that are no newer than what it opened with: not new mail, but
+/// parts of the conversation that weren't stored yet.
+enum ThreadEarlierMessages {
+    static func find(in emails: [EmailRecord], seenIds: Set<String>, openedNewestReceivedAt: Double) -> [EmailRecord] {
+        emails.filter { !seenIds.contains($0.id) && $0.receivedAt <= openedNewestReceivedAt }
+    }
+}
+
 // MARK: - Formatting Helpers
 
 enum ThreadFormatting {

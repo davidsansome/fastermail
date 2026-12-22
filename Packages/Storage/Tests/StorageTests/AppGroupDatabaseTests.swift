@@ -14,7 +14,7 @@ struct AppGroupDatabaseTests {
         return dir
     }
 
-    @Test("Migrations create all 14 tables and set PRAGMA user_version")
+    @Test("Migrations create all 15 tables and set PRAGMA user_version")
     func migrationsAndSchemaVersion() throws {
         let db = try AppGroupDatabase.openInMemory()
         defer { try? db.close() }
@@ -43,11 +43,36 @@ struct AppGroupDatabaseTests {
             "pending_mutations",
             "saved_searches",
             "sync_states",
+            "thread_completeness",
             "thread_mailbox_summaries",
         ]
         for expected in expectedTables {
             #expect(tables.contains(expected), "Missing table: \(expected)")
         }
+    }
+
+    @Test("Migration v5 adds thread_completeness to a v4 database, keeping its mail")
+    func migrationFromV4() throws {
+        let queue = try DatabaseQueue()
+        try Migrations.migrator.migrate(queue, upTo: "v4_body_cache_bookkeeping")
+        try queue.write { db in
+            try db.execute(sql: """
+                INSERT INTO sync_states (accountId, dataType, stateToken, updatedAt) VALUES ('acc', 'Thread', 't1', 0)
+            """)
+        }
+
+        try Migrations.migrator.migrate(queue)
+
+        let (version, token, rows) = try queue.read { db in
+            (
+                try Int.fetchOne(db, sql: "PRAGMA user_version"),
+                try String.fetchOne(db, sql: "SELECT stateToken FROM sync_states"),
+                try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM thread_completeness")
+            )
+        }
+        #expect(version == 5)
+        #expect(token == "t1")
+        #expect(rows == 0)
     }
 
     @Test("NSE openForExtension rejects missing database without creating a file")

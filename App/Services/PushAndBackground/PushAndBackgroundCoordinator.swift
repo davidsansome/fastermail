@@ -315,13 +315,7 @@ public final class PushAndBackgroundCoordinator {
         if startedInBackground {
             env.database.resume()
         }
-        defer {
-            // Re-check applicationState at exit: NEVER suspend the DB if the user foregrounded the app mid-sync!
-            if UIApplication.shared.applicationState == .background {
-                env.database.suspend()
-            }
-        }
-
+        let result: UIBackgroundFetchResult
         do {
             let delta = try await engine.syncNow()
             env.refreshLocalMetrics()
@@ -330,10 +324,20 @@ public final class PushAndBackgroundCoordinator {
                 delta.emailsDestroyed > 0 ||
                 delta.mailboxesUpdated > 0 ||
                 delta.mailboxesDestroyed > 0
-            return hasChanges ? .newData : .noData
+            result = hasChanges ? .newData : .noData
         } catch {
-            return .failed
+            result = .failed
         }
+
+        // Re-check applicationState each time: NEVER suspend the DB if the user foregrounded the app mid-sync!
+        if UIApplication.shared.applicationState == .background {
+            // The sync may have started downloads that would otherwise run into the suspension.
+            await engine.stopBackgroundFetches()
+            if UIApplication.shared.applicationState == .background {
+                env.database.suspend()
+            }
+        }
+        return result
     }
     #endif
 

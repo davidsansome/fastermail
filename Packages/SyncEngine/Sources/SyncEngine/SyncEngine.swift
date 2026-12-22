@@ -124,7 +124,10 @@ public actor SyncEngine {
     private var inFlightAttachmentDownloads: [String: InFlightAttachmentDownload] = [:]
     private var activeBodyBackfill: (token: UUID, task: Task<Void, Never>)?
     private var scheduledBodyBackfillTask: Task<Void, Never>?
-    private var olderMailTask: Task<Void, Never>?
+    private var olderMailTask: (token: UUID, task: Task<Void, Never>)?
+    private var isOlderMailFetchRequested = false
+    /// Set by `stopBackgroundFetches`, so a sync still finishing doesn't start more work.
+    private var isStopped = false
     /// Number of viewport and foreground body fetches running; backfill waits until it drops to zero.
     private var higherPriorityBodyFetchCount = 0
     private var isBodyBackfillPaused = false
@@ -188,7 +191,7 @@ public actor SyncEngine {
         sseTask?.cancel()
         scheduledBodyBackfillTask?.cancel()
         activeBodyBackfill?.task.cancel()
-        olderMailTask?.cancel()
+        olderMailTask?.task.cancel()
         for continuation in statusContinuations.values {
             continuation.finish()
         }
@@ -240,6 +243,7 @@ public actor SyncEngine {
     public func bootstrap(
         onProgress: (@Sendable (Int, Int) async -> Void)? = nil
     ) async throws -> SyncBootstrapResult? {
+        isStopped = false
         _ = try await outbox.recoverFromCrash()
 
         let hasSyncedBefore = try await database.reader.read { db -> Bool in
@@ -294,6 +298,7 @@ public actor SyncEngine {
     public func syncNow(
         onProgress: (@Sendable (SyncProgress?) async -> Void)? = nil
     ) async throws -> DeltaSyncResult {
+        isStopped = false
         if let existingTask = activeSyncTask {
             pendingSyncRequested = true
             return try await existingTask.value
@@ -419,11 +424,24 @@ public actor SyncEngine {
         }
     }
 
-    /// Stops the live SSE listener and any background body downloads cleanly.
-    public func stopListening() {
-        olderMailTask?.cancel()
-        stopBodyBackfill()
+    /// Stops the live SSE listener and any background downloads cleanly.
+    public func stopListening() async {
         stopEventStream()
+        await stopBackgroundFetches()
+    }
+
+    /// Cancels the downloads that run on after a sync (older mail, thread completion, bodies) and returns
+    /// once they have finished with the database, so it can be suspended. What they hadn't got to stays
+    /// queued, and the next `syncNow` starts them again.
+    public func stopBackgroundFetches() async {
+        isStopped = true
+        let tasks = [olderMailTask?.task, scheduledBodyBackfillTask, activeBodyBackfill?.task]
+        olderMailTask?.task.cancel()
+        olderMailTask = nil
+        stopBodyBackfill()
+        for task in tasks {
+            await task?.value
+        }
     }
 
     private func stopEventStream() {
@@ -453,7 +471,8 @@ public actor SyncEngine {
             return false
         }) ?? true
 
-        if needsSync {
+        // A listener cancelled meanwhile must not restart the background downloads.
+        if needsSync, !Task.isCancelled {
             _ = try? await syncNow()
         }
     }
@@ -468,7 +487,12 @@ public actor SyncEngine {
 
     /// Paginates older emails in `mailboxId` beyond the 90-day eager sync window.
     public func loadOlderMail(inMailbox mailboxId: String, limit: Int = 50) async throws -> PaginationResult {
-        try await deltaSync.loadOlderMail(inMailbox: mailboxId, limit: limit)
+        let result = try await deltaSync.loadOlderMail(inMailbox: mailboxId, limit: limit)
+        // Completes the threads of what was just stored.
+        if result.fetchedCount > 0 {
+            scheduleOlderMailFetch()
+        }
+        return result
     }
 
     /// Fetches the full body (`textBody`, `htmlBody`, `attachments`, `inlineParts`) for `emailId`
@@ -868,25 +892,50 @@ public actor SyncEngine {
         }
     }
 
-    /// In its own task, so that neither the first screen nor new mail waits for old mail.
+    /// Fetches the older mail that should be on the phone, then the rest of stored threads. In its own
+    /// task, so that neither the first screen nor new mail waits for old mail.
     private func scheduleOlderMailFetch() {
+        guard !isStopped else { return }
+        isOlderMailFetchRequested = true
         guard olderMailTask == nil else { return }
-        olderMailTask = Task(priority: .utility) { [weak self, deltaSync] in
-            // A failure is retried after the next sync.
-            try? await deltaSync.fetchOlderEmailsIfNeeded()
-            await self?.olderMailFetchEnded()
+        let token = UUID()
+        let task = Task(priority: .utility) { [weak self, deltaSync] in
+            while await self?.takeOlderMailRequest(token: token) == true {
+                // A failure is retried after the next sync.
+                try? await deltaSync.fetchOlderEmailsIfNeeded()
+                try? await deltaSync.completePendingThreads { [weak self] in await self?.waitToSweepThreads() ?? false }
+            }
         }
+        olderMailTask = (token, task)
     }
 
-    private func olderMailFetchEnded() {
-        olderMailTask = nil
+    /// Whether to do a pass; a sync that finished during the last one asks for another.
+    private func takeOlderMailRequest(token: UUID) -> Bool {
+        // A cancelled task must not take the request, or the place, of its successor.
+        guard !Task.isCancelled, olderMailTask?.token == token else { return false }
+        guard isOlderMailFetchRequested else {
+            olderMailTask = nil
+            return false
+        }
+        isOlderMailFetchRequested = false
+        return true
+    }
+
+    /// The sweep of old threads gives way to what the user is looking at, and stops as body backfill
+    /// does in Low Power and Low Data Mode.
+    private func waitToSweepThreads() async -> Bool {
+        while higherPriorityBodyFetchCount > 0 {
+            guard (try? await Task.sleep(for: .milliseconds(100))) != nil else { return false }
+        }
+        return !currentPrefetchEnvironment().shouldSkipPrefetch
     }
 
     func waitForOlderMail() async {
-        await olderMailTask?.value
+        await olderMailTask?.task.value
     }
 
     private func scheduleBodyBackfill() {
+        guard !isStopped else { return }
         scheduledBodyBackfillTask?.cancel()
         scheduledBodyBackfillTask = Task(priority: .utility) { [weak self] in
             try? await Task.sleep(for: .milliseconds(250))
@@ -994,12 +1043,20 @@ public actor SyncEngine {
         prefetchEnvironmentOverride = override
     }
 
+    /// Stores any of `threadId`'s emails the phone doesn't have yet. Makes no request if none can be missing.
+    public func completeThread(threadId: String) async throws {
+        try await deltaSync.completeThreads([threadId])
+    }
+
     /// Fetches `threadId`'s emails from the server (`Thread/get` + `Email/get`) and caches whatever is
     /// missing, so remote-only search results open seamlessly in `ThreadDetailView`.
     public func fetchAndCacheThread(threadId: String) async throws {
         let tStart = SyncPerfLogger.now()
         _ = try await client.discoverSession()
 
+        let stateBefore = try await database.reader.read { [accountId] db in
+            try FetchGuard.stateToken(.thread, accountId: accountId, in: db)
+        }
         let tThread = SyncPerfLogger.now()
         let threadResp = try await client.getThreads(accountId: accountId, ids: [threadId])
         let threadGetMs = SyncPerfLogger.elapsedMs(since: tThread)
@@ -1009,6 +1066,8 @@ public actor SyncEngine {
         }
 
         try await fetchEmailBodies(emailIds: emailIds)
+        // Opening it now needs no second `Thread/get`.
+        try await deltaSync.markThreadComplete(threadId, emailIds: emailIds, since: stateBefore, responseState: threadResp.state)
 
         let cachedCount = try await database.reader.read { [accountId] db in
             try emailIds.filter { try EmailRecord.fetchOne(accountId: accountId, id: $0, in: db) != nil }.count

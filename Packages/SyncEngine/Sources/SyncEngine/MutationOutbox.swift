@@ -1954,7 +1954,7 @@ public actor MutationOutbox {
                     return (created, updated, destroyed, finalState)
                 }
                 resp = available
-            case .olderEmail:
+            case .olderEmail, .threadSweep:
                 return (created, updated, destroyed, finalState)
             }
 

@@ -29,6 +29,8 @@ public enum SyncDataType: String, CaseIterable, Codable, Sendable, Hashable {
     case contactCard = "ContactCard"
     /// Not a JMAP type: the row marks that `fetchOlderEmailsIfNeeded` has finished.
     case olderEmail = "OlderEmail"
+    /// Not a JMAP type: the row marks that the stored threads are queued for completion.
+    case threadSweep = "ThreadSweep"
 }
 
 /// Determinate progress reported during bootstrap, large incremental syncs, or history pagination.

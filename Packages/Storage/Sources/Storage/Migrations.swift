@@ -10,7 +10,7 @@ import GRDB
 public enum Migrations: Sendable {
     /// Current `PRAGMA user_version` expected by both the main app and the NSE.
     /// Increment this whenever a new migration is registered.
-    public static let currentSchemaVersion: Int = 4
+    public static let currentSchemaVersion: Int = 5
 
     public static var migrator: DatabaseMigrator {
         var migrator = DatabaseMigrator()
@@ -386,6 +386,25 @@ public enum Migrations: Sendable {
                 WHERE bodyFetched = 0
             """)
             try db.execute(sql: "PRAGMA user_version = 4")
+        }
+
+        // Which threads are known to have all their emails stored (`pending = 0`), and which are waiting
+        // to be completed: 1 after a change on the server, 2 as part of a sweep of the stored mail.
+        migrator.registerMigration("v5_thread_completeness") { db in
+            try db.execute(sql: """
+                CREATE TABLE thread_completeness (
+                    accountId TEXT NOT NULL,
+                    threadId TEXT NOT NULL,
+                    pending INTEGER NOT NULL,
+                    PRIMARY KEY (accountId, threadId)
+                ) WITHOUT ROWID
+            """)
+            try db.execute(sql: """
+                CREATE INDEX idx_thread_completeness_pending
+                ON thread_completeness (accountId, pending)
+                WHERE pending > 0
+            """)
+            try db.execute(sql: "PRAGMA user_version = 5")
         }
 
         return migrator

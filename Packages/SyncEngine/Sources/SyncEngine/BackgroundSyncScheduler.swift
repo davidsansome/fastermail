@@ -24,6 +24,7 @@ public enum BackgroundSyncTaskIdentifier: Sendable {
 #if canImport(BackgroundTasks) && os(iOS)
 @preconcurrency import BackgroundTasks
 import Synchronization
+import UIKit
 
 private struct UncheckedSendableBox<Value>: @unchecked Sendable {
     let value: Value
@@ -150,6 +151,13 @@ public final class BackgroundSyncScheduler: Sendable {
 
     // MARK: - Task Execution Handlers
 
+    /// iOS suspends the app once a task completes, so downloads its sync started must not be left
+    /// running. With the app in front they are the user's, and carry on.
+    private static func stopFetchesIfInBackground(_ engine: SyncEngine) async {
+        guard await MainActor.run(body: { UIApplication.shared.applicationState == .background }) else { return }
+        await engine.stopBackgroundFetches()
+    }
+
     private func handleAppRefresh(_ task: BGAppRefreshTask) {
         try? scheduleAppRefresh()
         let completion = TaskCompletionGuard(task)
@@ -164,8 +172,10 @@ public final class BackgroundSyncScheduler: Sendable {
                 _ = try await engine.syncNow()
                 // App refresh gets about 30 seconds in total.
                 await engine.backfillBodies(maxDuration: .seconds(12))
+                await Self.stopFetchesIfInBackground(engine)
                 completion.finish(success: true)
             } catch {
+                await Self.stopFetchesIfInBackground(engine)
                 completion.finish(success: false)
             }
         }
@@ -192,8 +202,10 @@ public final class BackgroundSyncScheduler: Sendable {
                 _ = try await engine.indexAllPendingSearchEntries()
                 await engine.evictOldBodies()
                 await engine.evictAttachmentCacheIfNeeded()
+                await Self.stopFetchesIfInBackground(engine)
                 completion.finish(success: true)
             } catch {
+                await Self.stopFetchesIfInBackground(engine)
                 completion.finish(success: false)
             }
         }
@@ -228,8 +240,10 @@ public final class BackgroundSyncScheduler: Sendable {
                     )
                 }
                 progressBox.value.completedUnitCount = progressBox.value.totalUnitCount
+                await Self.stopFetchesIfInBackground(engine)
                 completion.finish(success: true)
             } catch {
+                await Self.stopFetchesIfInBackground(engine)
                 completion.finish(success: false)
             }
         }
