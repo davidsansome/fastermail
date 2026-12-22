@@ -1054,7 +1054,8 @@ public actor MutationOutbox {
     // MARK: - Serialized Flush Loop
 
     /// Recovers stale `inFlight` rows, reconciles eligible `needsReconcile` mutations,
-    /// and flushes eligible `queued` mutations sequentially.
+    /// and flushes eligible `queued` mutations sequentially. Rows touching the same object go out in
+    /// the order they were made; see `MutationFootprint`.
     @discardableResult
     public func flush() async throws -> OutboxFlushResult {
         guard !isFlushing else { return OutboxFlushResult() }
@@ -1075,22 +1076,20 @@ public actor MutationOutbox {
 
         // 1. Reconcile eligible `needsReconcile` rows before dequeuing new work (isolated per row; never throws).
         let tReconcile = SyncPerfLogger.now()
-        let reconcileOutcome = await reconcileAllPending()
+        var footprints: OutboxOrder.Cache = [:]
+        let reconcileOutcome = await reconcileAllPending(footprints: &footprints)
         let reconcileMs = SyncPerfLogger.elapsedMs(since: tReconcile)
         reconciledCount += reconcileOutcome.reconciled
         failedCount += reconcileOutcome.failed
 
-        // Offline: don't go on to send what would only fail too.
-        if reconcileOutcome.unreachable {
-            return OutboxFlushResult(reconciledCount: reconciledCount, failedCount: failedCount)
-        }
-
         // Failed mutations whose refetch did not get through still show a change that never happened.
         await restoreFailedMutations()
 
-        // 2. Drain eligible `queued` mutations one by one in FIFO order.
+        // 2. Drain eligible `queued` mutations one by one. A lookup that timed out above does not stop
+        // this: if the server really is unreachable, the first send here says so.
         let tDrain = SyncPerfLogger.now()
-        while let inFlight = try await dequeueNextToInFlight() {
+        var serverErrorsInARow = 0
+        drain: while let inFlight = try await dequeueNextToInFlight(footprints: &footprints) {
             let attemptId = inFlight.attemptId
             defer {
                 if let attemptId {
@@ -1102,21 +1101,15 @@ public actor MutationOutbox {
             switch outcome {
             case .acked:
                 ackedCount += 1
-            case .retrying:
+                serverErrorsInARow = 0
+            case .retrying(let serverAnswered):
                 retriedCount += 1
-                let drainMs = SyncPerfLogger.elapsedMs(since: tDrain)
-                let totalMs = SyncPerfLogger.elapsedMs(since: tStart)
-                SyncPerfLogger.log(
-                    "[ThreadPerf] MutationOutbox.flush processed=\(processedCount) acked=\(ackedCount) retrying=\(retriedCount) recoverMs=\(SyncPerfLogger.formatMs(recoverMs)) reconcileMs=\(SyncPerfLogger.formatMs(reconcileMs)) drainMs=\(SyncPerfLogger.formatMs(drainMs)) totalMs=\(SyncPerfLogger.formatMs(totalMs))"
-                )
-                // Stop draining on transport/rate-limit failure to preserve ordering and avoid hammering offline servers.
-                return OutboxFlushResult(
-                    processedCount: processedCount,
-                    ackedCount: ackedCount,
-                    reconciledCount: reconciledCount,
-                    retriedCount: retriedCount,
-                    failedCount: failedCount
-                )
+                // Server trouble may be this row's alone, so others still go; but stop when the server is
+                // unreachable, or keeps erroring and is probably down.
+                serverErrorsInARow += 1
+                if !serverAnswered || serverErrorsInARow >= 3 {
+                    break drain
+                }
             case .deferredLocally:
                 // Row was deferred to a future `nextAttemptAt` (e.g. local undo hold when maxDelayedSend == 0);
                 // keep draining other unrelated queued mutations!
@@ -1129,7 +1122,7 @@ public actor MutationOutbox {
         let totalMs = SyncPerfLogger.elapsedMs(since: tStart)
         if processedCount > 0 || reconciledCount > 0 {
             SyncPerfLogger.log(
-                "[ThreadPerf] MutationOutbox.flush processed=\(processedCount) acked=\(ackedCount) reconciled=\(reconciledCount) failed=\(failedCount) recoverMs=\(SyncPerfLogger.formatMs(recoverMs)) reconcileMs=\(SyncPerfLogger.formatMs(reconcileMs)) drainMs=\(SyncPerfLogger.formatMs(drainMs)) totalMs=\(SyncPerfLogger.formatMs(totalMs))"
+                "[ThreadPerf] MutationOutbox.flush processed=\(processedCount) acked=\(ackedCount) reconciled=\(reconciledCount) retrying=\(retriedCount) failed=\(failedCount) recoverMs=\(SyncPerfLogger.formatMs(recoverMs)) reconcileMs=\(SyncPerfLogger.formatMs(reconcileMs)) drainMs=\(SyncPerfLogger.formatMs(drainMs)) totalMs=\(SyncPerfLogger.formatMs(totalMs))"
             )
         }
 
@@ -1144,7 +1137,7 @@ public actor MutationOutbox {
 
     // MARK: - Reconciliation of `needsReconcile` Rows
 
-    private func reconcileAllPending() async -> (reconciled: Int, failed: Int, unreachable: Bool) {
+    private func reconcileAllPending(footprints: inout OutboxOrder.Cache) async -> (reconciled: Int, failed: Int) {
         let now = configuration.now().timeIntervalSince1970
         let rows: [PendingMutationRecord]
         do {
@@ -1156,13 +1149,13 @@ public actor MutationOutbox {
                         WHERE accountId = ?
                           AND state = ?
                           AND (nextAttemptAt IS NULL OR nextAttemptAt <= ?)
-                        ORDER BY createdAt ASC, rowid ASC
+                        ORDER BY COALESCE(nextAttemptAt, 0), rowid
                     """,
                     arguments: [accountId, PendingMutationState.needsReconcile.rawValue, now]
                 )
             }
         } catch {
-            return (0, 0, false)
+            return (0, 0)
         }
 
         var reconciledCount = 0
@@ -1186,6 +1179,9 @@ public actor MutationOutbox {
 
                 // One failed request is enough to know; don't try the rest while offline.
                 if unreachable { continue }
+
+                // Finishing this before an earlier change to the same object would reorder them.
+                if try await isBlocked(row.id, footprints: &footprints) { continue }
 
                 switch type {
                 case .mailboxCreate:
@@ -1224,7 +1220,18 @@ public actor MutationOutbox {
                 if didFail { failedCount += 1 }
             }
         }
-        return (reconciledCount, failedCount, unreachable)
+        return (reconciledCount, failedCount)
+    }
+
+    private func isBlocked(_ mutationId: String, footprints: inout OutboxOrder.Cache) async throws -> Bool {
+        let (isBlocked, decoded) = try await database.reader.read {
+            [accountId, footprints] db -> (Bool, OutboxOrder.Cache) in
+            var footprints = footprints
+            let rows = try OutboxOrder.unresolved(accountId: accountId, cache: &footprints, in: db)
+            return (rows.contains { $0.id == mutationId && $0.isBlocked }, footprints)
+        }
+        footprints = decoded
+        return isBlocked
     }
 
     private func recordReconcileTransientFailure(
@@ -1798,7 +1805,7 @@ public actor MutationOutbox {
 
     private enum ExecutionOutcome {
         case acked
-        case retrying
+        case retrying(serverAnswered: Bool)
         case deferredLocally
         case failed
     }
@@ -1809,35 +1816,28 @@ public actor MutationOutbox {
 
     /// Atomically selects the next eligible queued mutation, marks it `inFlight` with `inFlightSince`,
     /// launch-tagged `attemptId`, and snapshots `preRequestState` before any network `await`.
-    private func dequeueNextToInFlight() async throws -> PendingMutationRecord? {
+    /// `footprints` saves decoding each payload again within one flush.
+    private func dequeueNextToInFlight(
+        footprints: inout OutboxOrder.Cache
+    ) async throws -> PendingMutationRecord? {
         let now = configuration.now().timeIntervalSince1970
         let attemptId = Self.registerLiveAttemptId()
 
         do {
-            let chosen = try await database.writer.write { db -> PendingMutationRecord? in
-                let candidates = try PendingMutationRecord.fetchAll(
+            let (chosen, decoded) = try await database.writer.write {
+                [accountId, footprints] db -> (PendingMutationRecord?, OutboxOrder.Cache) in
+                var footprints = footprints
+                // Of the due, unblocked rows, take the one that has waited longest since it was last
+                // put off, so a row that keeps timing out can't stay ahead of everything else.
+                let next = try OutboxOrder.unresolved(accountId: accountId, cache: &footprints, in: db)
+                    .filter { $0.state == .queued && ($0.nextAttemptAt ?? 0) <= now && !$0.isBlocked }
+                    .min { ($0.nextAttemptAt ?? 0) < ($1.nextAttemptAt ?? 0) } // first of equals: rowid order
+                guard let next, var chosen = try PendingMutationRecord.fetchOne(
                     db,
-                    sql: """
-                        SELECT * FROM pending_mutations
-                        WHERE accountId = ?
-                          AND state = ?
-                          AND (nextAttemptAt IS NULL OR nextAttemptAt <= ?)
-                        ORDER BY createdAt ASC, rowid ASC
-                    """,
-                    arguments: [accountId, PendingMutationState.queued.rawValue, now]
-                )
-
-                // Pick the first candidate whose dependency (if any) is already resolved in id_mappings.
-                guard var chosen = try candidates.first(where: { row in
-                    guard let dep = row.dependsOnClientId, !dep.isEmpty else { return true }
-                    let mapped = try String.fetchOne(
-                        db,
-                        sql: "SELECT serverId FROM id_mappings WHERE accountId = ? AND clientId = ?",
-                        arguments: [accountId, dep]
-                    )
-                    return mapped != nil
-                }) else {
-                    return nil
+                    sql: "SELECT * FROM pending_mutations WHERE accountId = ? AND id = ?",
+                    arguments: [accountId, next.id]
+                ) else {
+                    return (nil, footprints)
                 }
 
                 // Snapshot current sync_states tokens BEFORE any network await.
@@ -1894,8 +1894,9 @@ public actor MutationOutbox {
                         chosen.id,
                     ]
                 )
-                return chosen
+                return (chosen, footprints)
             }
+            footprints = decoded
 
             if chosen == nil {
                 Self.unregisterLiveAttemptId(attemptId)
@@ -1914,6 +1915,7 @@ public actor MutationOutbox {
         }
 
         do {
+            try await requireDependency(of: row)
             switch type {
             case .emailPatch:
                 try await executeEmailPatch(row)
@@ -1959,6 +1961,21 @@ public actor MutationOutbox {
             return .failed
         } catch {
             return await handleExecutionError(error, row: row, type: type)
+        }
+    }
+
+    /// A row is only chosen with its dependency unmapped when nothing is left to create it.
+    private func requireDependency(of row: PendingMutationRecord) async throws {
+        guard let dependency = row.dependsOnClientId, !dependency.isEmpty else { return }
+        let isMapped = try await database.reader.read { [accountId] db in
+            try Int.fetchOne(
+                db,
+                sql: "SELECT 1 FROM id_mappings WHERE accountId = ? AND clientId = ?",
+                arguments: [accountId, dependency]
+            ) != nil
+        }
+        if !isMapped {
+            throw SyncEngineError.invalidOperation("Depends on \(dependency), which was never created")
         }
     }
 
@@ -2525,7 +2542,7 @@ public actor MutationOutbox {
                 )
             }
         }
-        return .retrying
+        return .retrying(serverAnswered: countsTowardLimit)
     }
 
     private func markAcked(mutationId: String, newState: String?) async throws {
@@ -2590,10 +2607,13 @@ public actor MutationOutbox {
                     ]
                 )
 
-                // Cascade-fail dependents of a failed `mailboxCreate` and remove its optimistic mailbox row!
-                if let existing,
-                   existing.mutationType == MutationType.mailboxCreate.rawValue,
-                   let payload = StorageJSON.decode(MailboxCreatePayload.self, from: existing.payloadJson) {
+                // Cascade-fail dependents of a failed `mailboxCreate` and remove its optimistic mailbox
+                // row. A dependent can itself create a mailbox with dependents of its own.
+                var failedCreates = [existing].compactMap { $0 }
+                while let failed = failedCreates.popLast() {
+                    guard failed.mutationType == MutationType.mailboxCreate.rawValue,
+                          let payload = StorageJSON.decode(MailboxCreatePayload.self, from: failed.payloadJson)
+                    else { continue }
                     try db.execute(
                         sql: "DELETE FROM mailboxes WHERE accountId = ? AND id = ?",
                         arguments: [accountId, payload.clientId]
@@ -2621,21 +2641,13 @@ public actor MutationOutbox {
                     }
 
                     // Cascade-fail all mutations depending on this failed clientId.
-                    try db.execute(
+                    let dependents = try PendingMutationRecord.fetchAll(
+                        db,
                         sql: """
-                            UPDATE pending_mutations
-                            SET state = ?, inFlightSince = NULL, lastError = ?, updatedAt = ?,
-                                nextAttemptAt = ?, attemptId = ?
-                            WHERE accountId = ?
-                              AND dependsOnClientId = ?
-                              AND state IN (?, ?, ?)
+                            SELECT * FROM pending_mutations
+                            WHERE accountId = ? AND dependsOnClientId = ? AND state IN (?, ?, ?)
                         """,
                         arguments: [
-                            PendingMutationState.failed.rawValue,
-                            "Parent mailbox creation failed: \(error)",
-                            now,
-                            now,
-                            Self.unreportedFailureMarker,
                             accountId,
                             payload.clientId,
                             PendingMutationState.queued.rawValue,
@@ -2643,6 +2655,26 @@ public actor MutationOutbox {
                             PendingMutationState.needsReconcile.rawValue,
                         ]
                     )
+                    for dependent in dependents {
+                        try db.execute(
+                            sql: """
+                                UPDATE pending_mutations
+                                SET state = ?, inFlightSince = NULL, lastError = ?, updatedAt = ?,
+                                    nextAttemptAt = ?, attemptId = ?
+                                WHERE accountId = ? AND id = ?
+                            """,
+                            arguments: [
+                                PendingMutationState.failed.rawValue,
+                                "Parent mailbox creation failed: \(error)",
+                                now,
+                                now,
+                                Self.unreportedFailureMarker,
+                                accountId,
+                                dependent.id,
+                            ]
+                        )
+                    }
+                    failedCreates += dependents
                 }
 
                 try recovery.localDraft?.save(db)
@@ -2876,7 +2908,7 @@ public actor MutationOutbox {
                 sql: """
                     SELECT * FROM pending_mutations
                     WHERE accountId = ? AND state = ? AND nextAttemptAt IS NOT NULL
-                    ORDER BY createdAt ASC, rowid ASC
+                    ORDER BY rowid
                 """,
                 arguments: [accountId, PendingMutationState.failed.rawValue]
             )
@@ -3329,7 +3361,7 @@ public actor MutationOutbox {
                 WHERE accountId = ?
                   AND state IN (\(placeholders))
                   AND mutationType NOT IN (?, ?)
-                ORDER BY createdAt ASC, rowid ASC
+                ORDER BY rowid
             """,
             arguments: StatementArguments(args)
         )
