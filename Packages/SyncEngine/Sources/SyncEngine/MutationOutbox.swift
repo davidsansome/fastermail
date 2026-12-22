@@ -1385,6 +1385,10 @@ public actor MutationOutbox {
 
         var candidateMailboxes: [Mailbox] = []
         var latestState: String?
+        var candidateState: String?
+        let stateBefore = try await database.reader.read { [accountId] db in
+            try FetchGuard.stateToken(.mailbox, accountId: accountId, in: db)
+        }
 
         if let sinceState = snapshot.state(for: .mailbox), !sinceState.isEmpty {
             do {
@@ -1394,16 +1398,20 @@ public actor MutationOutbox {
                     let fetched = try await fetchMailboxesChunked(ids: changes.created)
                     candidateMailboxes = fetched.list
                     if !fetched.state.isEmpty { latestState = fetched.state }
+                    // Only a single request's `state` speaks for the whole list.
+                    if await changes.created.count <= maxObjectsInGet() { candidateState = fetched.state }
                 }
             } catch let error as JMAPError where isCannotCalculateChanges(error) {
                 let all = try await client.getMailboxes(accountId: accountId)
                 candidateMailboxes = all.list
                 latestState = all.state
+                candidateState = all.state
             }
         } else {
             let all = try await client.getMailboxes(accountId: accountId)
             candidateMailboxes = all.list
             latestState = all.state
+            candidateState = all.state
         }
 
         if let matched = candidateMailboxes.first(where: {
@@ -1415,7 +1423,9 @@ public actor MutationOutbox {
                 serverMailbox: matched,
                 localColor: payload.localColor,
                 sidebarVisibility: payload.sidebarVisibility,
-                newState: latestState
+                newState: latestState,
+                stateBefore: stateBefore,
+                responseState: candidateState
             )
         } else {
             try await requeueDirectly(mutationId: row.id)
@@ -2195,6 +2205,9 @@ public actor MutationOutbox {
             isSubscribed: payload.isSubscribed
         )
 
+        let stateBefore = try await database.reader.read { [accountId] db in
+            try FetchGuard.stateToken(.mailbox, accountId: accountId, in: db)
+        }
         let response = try await client.setMailboxes(
             accountId: accountId,
             create: [payload.clientId: createObj]
@@ -2211,7 +2224,9 @@ public actor MutationOutbox {
             serverMailbox: created,
             localColor: payload.localColor,
             sidebarVisibility: payload.sidebarVisibility,
-            newState: response.newState
+            newState: response.newState,
+            stateBefore: stateBefore,
+            responseState: response.newState
         )
     }
 
@@ -3158,22 +3173,29 @@ public actor MutationOutbox {
         let resolvedIds = try await database.reader.read { db in
             try rawIds.map { try Self.resolveMappedId(accountId: accountId, entityType: .email, id: $0, in: db) }
         }
-        let fetched = try await fetchEmailsChunked(ids: resolvedIds, properties: SyncEmailProperties.metadata)
+        let limit = await maxObjectsInGet()
+        try await FetchGuard.retryingWhileOvertaken(accountId: accountId, database: database) { isCurrent in
+            let fetched = try await fetchEmailsChunked(ids: resolvedIds, properties: SyncEmailProperties.metadata)
 
-        let records = fetched.list.map { SyncRecordMapper.emailRecord(from: $0, accountId: accountId, bodyFetched: false) }
-        try await database.writer.write { db in
-            var affectedThreads = Set<String>()
-            for record in records {
-                if let existing = try EmailRecord.fetchOne(accountId: accountId, id: record.id, in: db) {
-                    affectedThreads.insert(existing.threadId)
+            let records = fetched.list.map { SyncRecordMapper.emailRecord(from: $0, accountId: accountId, bodyFetched: false) }
+            // Only a single request's `state` speaks for the whole list.
+            let responseState = resolvedIds.count <= limit ? fetched.state : nil
+            return try await database.writer.write { [accountId, projector] db in
+                guard try isCurrent(db, responseState) else { return false }
+                var affectedThreads = Set<String>()
+                for record in records {
+                    if let existing = try EmailRecord.fetchOne(accountId: accountId, id: record.id, in: db) {
+                        affectedThreads.insert(existing.threadId)
+                    }
+                    try record.upsert(in: db, preserveFetchedBody: true, syncMailboxIndex: true)
+                    affectedThreads.insert(record.threadId)
                 }
-                try record.upsert(in: db, preserveFetchedBody: true, syncMailboxIndex: true)
-                affectedThreads.insert(record.threadId)
-            }
-            let rebased = try Self.rebasePendingMutations(accountId: accountId, in: db)
-            affectedThreads.formUnion(rebased)
-            if !affectedThreads.isEmpty {
-                try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
+                let rebased = try Self.rebasePendingMutations(accountId: accountId, in: db)
+                affectedThreads.formUnion(rebased)
+                if !affectedThreads.isEmpty {
+                    try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
+                }
+                return true
             }
         }
     }
@@ -3184,17 +3206,22 @@ public actor MutationOutbox {
         }
         guard !Self.isClientGeneratedId(resolvedId) else { return }
 
-        guard let serverMb = try await fetchMailboxesChunked(ids: [resolvedId]).list.first else { return }
+        try await FetchGuard.retryingWhileOvertaken(.mailbox, accountId: accountId, database: database) { isCurrent in
+            let fetched = try await fetchMailboxesChunked(ids: [resolvedId])
+            guard let serverMb = fetched.list.first else { return true }
 
-        try await database.writer.write { db in
-            let existing = try MailboxRecord.fetchOne(
-                db,
-                sql: "SELECT * FROM mailboxes WHERE accountId = ? AND id = ?",
-                arguments: [accountId, serverMb.id]
-            )
-            let record = SyncRecordMapper.mailboxRecord(from: serverMb, accountId: accountId, existing: existing)
-            try record.save(db)
-            _ = try Self.rebasePendingMutations(accountId: accountId, in: db)
+            return try await database.writer.write { [accountId] db in
+                guard try isCurrent(db, fetched.state) else { return false }
+                let existing = try MailboxRecord.fetchOne(
+                    db,
+                    sql: "SELECT * FROM mailboxes WHERE accountId = ? AND id = ?",
+                    arguments: [accountId, serverMb.id]
+                )
+                let record = SyncRecordMapper.mailboxRecord(from: serverMb, accountId: accountId, existing: existing)
+                try record.save(db)
+                _ = try Self.rebasePendingMutations(accountId: accountId, in: db)
+                return true
+            }
         }
     }
 
@@ -3226,7 +3253,9 @@ public actor MutationOutbox {
         serverMailbox: Mailbox,
         localColor: String?,
         sidebarVisibility: SidebarVisibility? = nil,
-        newState: String?
+        newState: String?,
+        stateBefore: String?,
+        responseState: String?
     ) async throws {
         let now = configuration.now().timeIntervalSince1970
         let serverId = serverMailbox.id
@@ -3242,8 +3271,10 @@ public actor MutationOutbox {
             )
             try mapping.save(db)
 
-            // 2. Replace optimistic mailbox row with server ID (preserving localColor & sidebarVisibility).
-            let existing = try MailboxRecord.fetchOne(
+            // 2. Replace the optimistic row, keeping its local preferences. A sync may have stored the server's
+            // row meanwhile, which is newer than this response, or seen it deleted. If neither the row nor
+            // the deletion has been synced yet, `/changes` from the current token still lists the creation.
+            let optimistic = try MailboxRecord.fetchOne(
                 db,
                 sql: "SELECT * FROM mailboxes WHERE accountId = ? AND id = ?",
                 arguments: [accountId, clientId]
@@ -3252,14 +3283,23 @@ public actor MutationOutbox {
                 sql: "DELETE FROM mailboxes WHERE accountId = ? AND id = ?",
                 arguments: [accountId, clientId]
             )
-            var record = SyncRecordMapper.mailboxRecord(from: serverMailbox, accountId: accountId, existing: existing)
-            if record.localColor == nil {
-                record.localColor = localColor
+            let synced = try MailboxRecord.fetchOne(
+                db,
+                sql: "SELECT * FROM mailboxes WHERE accountId = ? AND id = ?",
+                arguments: [accountId, serverId]
+            )
+            var record = synced
+                ?? SyncRecordMapper.mailboxRecord(from: serverMailbox, accountId: accountId, existing: optimistic)
+            record.localColor = optimistic?.localColor ?? record.localColor ?? localColor
+            if let visibility = optimistic?.sidebarVisibility ?? sidebarVisibility {
+                record.sidebarVisibility = visibility
             }
-            if existing == nil, let sidebarVisibility {
-                record.sidebarVisibility = sidebarVisibility
+            let isCurrent = try FetchGuard.isCurrent(
+                .mailbox, since: stateBefore, responseState: responseState, accountId: accountId, in: db
+            )
+            if synced != nil || isCurrent {
+                try record.save(db)
             }
-            try record.save(db)
 
             // 3. Rewrite any local emails referencing the temporary client mailbox ID.
             let affectedEmailIds = try String.fetchAll(
@@ -3298,6 +3338,12 @@ public actor MutationOutbox {
                     mutationId,
                 ]
             )
+
+            // 5. Put changes still waiting to be sent back on top.
+            let rebasedThreads = try Self.rebasePendingMutations(accountId: accountId, in: db)
+            if !rebasedThreads.isEmpty {
+                try projector.recompute(accountId: accountId, threadIds: rebasedThreads, in: db)
+            }
         }
     }
 

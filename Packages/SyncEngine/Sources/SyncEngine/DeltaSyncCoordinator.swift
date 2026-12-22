@@ -641,9 +641,10 @@ public actor DeltaSyncCoordinator {
             // - For `updated` IDs: apply ONLY if already cached in local SQLite; ignore uncached out-of-window updates.
             // - For `created` IDs: fetch and apply if within the 90-day rolling window, already cached locally,
             //   or belonging to drafts/scheduled mailboxes.
-            let (cachedUpdatedIds, ignoredUpdatedCount, specialMailboxIds) = try await database.reader.read { db -> ([String], Int, Set<String>) in
+            let (cachedUpdatedIds, ignoredUpdatedIds, specialMailboxIds) = try await database.reader.read { db -> ([String], [String], Set<String>) in
                 let cached = try Self.filterCachedEmailIds(accountId: accountId, ids: changes.updated, in: db)
-                let ignored = max(0, changes.updated.count - cached.count)
+                let cachedSet = Set(cached)
+                let ignored = changes.updated.filter { !cachedSet.contains($0) }
                 let specials = try String.fetchAll(
                     db,
                     sql: """
@@ -654,7 +655,6 @@ public actor DeltaSyncCoordinator {
                 )
                 return (cached, ignored, Set(specials))
             }
-            totalOutOfWindowIgnored += ignoredUpdatedCount
 
             let createdSet = Set(changes.created)
             let cachedUpdatedSet = Set(cachedUpdatedIds)
@@ -673,6 +673,7 @@ public actor DeltaSyncCoordinator {
             }
 
             var recordsToUpsert: [EmailRecord] = []
+            var outOfWindow: [EmailRecord] = []
             var fetchedInPage = 0
             for chunk in JMAPRequestChunker.chunkIDs(fetchIds, maxObjectsInGet: effectiveChunkSize) where !chunk.isEmpty {
                 let getResponse = try await client.getEmails(
@@ -693,7 +694,7 @@ public actor DeltaSyncCoordinator {
                     } else if record.receivedAt >= windowCutoff || !record.parsedMailboxIds.isDisjoint(with: specialMailboxIds) {
                         recordsToUpsert.append(record)
                     } else {
-                        totalOutOfWindowIgnored += 1
+                        outOfWindow.append(record)
                     }
                 }
                 fetchedInPage = min(fetchIds.count, fetchedInPage + chunk.count)
@@ -713,14 +714,24 @@ public actor DeltaSyncCoordinator {
             let extraThreads = pendingExtraThreads
             pendingExtraThreads = []
             let immutableRecordsToUpsert = recordsToUpsert
+            let immutableOutOfWindow = outOfWindow
             let isFinalPage = !changes.hasMoreChanges || changes.newState == sinceState
 
             // Apply server changes, advance sync_states, prune caught-up acks, rebase pending mutations,
             // and recompute thread summaries ALL inside the SAME SQLite write transaction!
-            try await database.writer.write { db in
+            // `nil` if the page has to be asked for again, else how many out-of-window emails turned out cached.
+            let appliedCached = try await database.writer.write { db -> Int? in
+                // A fetch may have cached an ignored email meanwhile, with data from before this change.
+                guard try Self.filterCachedEmailIds(accountId: accountId, ids: ignoredUpdatedIds, in: db).isEmpty else {
+                    return nil
+                }
                 var affectedThreads = extraThreads
 
-                for record in immutableRecordsToUpsert {
+                // A `created` email outside the window can already be cached (opened from search, say).
+                let cachedOld = try Set(Self.filterCachedEmailIds(accountId: accountId, ids: immutableOutOfWindow.map(\.id), in: db))
+                let cachedOldRecords = immutableOutOfWindow.filter { cachedOld.contains($0.id) }
+
+                for record in immutableRecordsToUpsert + cachedOldRecords {
                     // Capture previous threadId if email moved threads (rare) + new threadId.
                     if let existing = try EmailRecord.fetchOne(accountId: accountId, id: record.id, in: db) {
                         affectedThreads.insert(existing.threadId)
@@ -763,9 +774,16 @@ public actor DeltaSyncCoordinator {
                 if !affectedThreads.isEmpty {
                     try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
                 }
+                return cachedOldRecords.count
+            }
+            guard let appliedCached else {
+                // Ask for the same page again, now applying the update to that row.
+                pendingExtraThreads = extraThreads
+                continue
             }
 
-            totalCreatedOrUpdated += recordsToUpsert.count
+            totalCreatedOrUpdated += recordsToUpsert.count + appliedCached
+            totalOutOfWindowIgnored += ignoredUpdatedIds.count + outOfWindow.count - appliedCached
             totalDestroyed += changes.destroyed.count
 
             if isFinalPage {
@@ -1386,29 +1404,38 @@ public actor DeltaSyncCoordinator {
 
         let session = try? await client.discoverSession()
         let maxObjectsInGet = max(1, session?.maxObjectsInGet ?? 100)
-        var fetchedEmails: [Email] = []
-        for chunk in JMAPRequestChunker.chunkIDs(pageIds, maxObjectsInGet: maxObjectsInGet) where !chunk.isEmpty {
-            let getResp = try await client.getEmails(
-                accountId: accountId,
-                ids: chunk,
-                properties: SyncEmailProperties.metadata
-            )
-            fetchedEmails.append(contentsOf: getResp.list)
-        }
-        let records = fetchedEmails.map {
-            SyncRecordMapper.emailRecord(from: $0, accountId: accountId, bodyFetched: false, validator: dkimValidator)
-        }
-
-        try await database.writer.write { db in
-            var affectedThreads = Set<String>()
-            for record in records {
-                try record.upsert(in: db, preserveFetchedBody: true, syncMailboxIndex: true)
-                affectedThreads.insert(record.threadId)
+        var records: [EmailRecord] = []
+        try await FetchGuard.retryingWhileOvertaken(accountId: accountId, database: database) { isCurrent in
+            var fetchedEmails: [Email] = []
+            var oldestState: String?
+            for chunk in JMAPRequestChunker.chunkIDs(pageIds, maxObjectsInGet: maxObjectsInGet) where !chunk.isEmpty {
+                let getResp = try await client.getEmails(
+                    accountId: accountId,
+                    ids: chunk,
+                    properties: SyncEmailProperties.metadata
+                )
+                fetchedEmails.append(contentsOf: getResp.list)
+                oldestState = oldestState ?? getResp.state
             }
-            let rebasedThreads = try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db)
-            affectedThreads.formUnion(rebasedThreads)
-            if !affectedThreads.isEmpty {
-                try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
+            let responseState = oldestState
+            let fetched = fetchedEmails.map {
+                SyncRecordMapper.emailRecord(from: $0, accountId: accountId, bodyFetched: false, validator: dkimValidator)
+            }
+            records = fetched
+
+            return try await database.writer.write { [accountId, projector] db in
+                guard try isCurrent(db, responseState) else { return false }
+                var affectedThreads = Set<String>()
+                for record in fetched {
+                    try record.upsert(in: db, preserveFetchedBody: true, syncMailboxIndex: true)
+                    affectedThreads.insert(record.threadId)
+                }
+                let rebasedThreads = try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db)
+                affectedThreads.formUnion(rebasedThreads)
+                if !affectedThreads.isEmpty {
+                    try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
+                }
+                return true
             }
         }
 

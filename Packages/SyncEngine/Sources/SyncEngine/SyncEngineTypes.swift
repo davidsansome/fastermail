@@ -254,23 +254,9 @@ public enum SyncEmailProperties: Sendable {
         EmailProperty.attachments,
     ]
 
-    /// Lightweight properties used by the Notification Service Extension.
-    public static let nse: [String] = [
-        EmailProperty.id,
-        EmailProperty.blobId,
-        EmailProperty.threadId,
-        EmailProperty.mailboxIds,
-        EmailProperty.keywords,
-        EmailProperty.size,
-        EmailProperty.receivedAt,
-        EmailProperty.messageId,
-        EmailProperty.from,
-        EmailProperty.to,
-        EmailProperty.cc,
-        EmailProperty.subject,
-        EmailProperty.sentAt,
-        EmailProperty.hasAttachment,
-        EmailProperty.preview,
+    /// Used by the Notification Service Extension: all the metadata, since opening a row it inserted only
+    /// downloads the body, plus the capped text body.
+    public static let nse: [String] = metadata + [
         EmailProperty.bodyValues,
         EmailProperty.textBody,
     ]

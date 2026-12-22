@@ -433,6 +433,10 @@ public actor ComposeSubmissionManager {
             now: now
         )
 
+        let stateBeforeSend = try await database.reader.read { db in
+            try FetchGuard.stateToken(accountId: accountId, in: db)
+        }
+
         // From this point on, `client.execute` may have committed on the server.
         // Only definite pre-send server rejections (`Email/set notCreated` or `EmailSubmission/set notCreated`)
         // may throw; EVERY other error (URLError, CancellationError, decode, 5xx, DB write error) MUST transition
@@ -497,6 +501,7 @@ public actor ComposeSubmissionManager {
             outboxPayload.serverSubmissionId = resolvedSub.id
             let ackedPayload = outboxPayload
             let ackedNewState = subResp.newState
+            let emailNewState = emailResp.newState
 
             // Persist EmailSubmission, optimistic local Email copy, clean up LocalDraftRecord, AND mark
             // the `pending_mutations` row `.acked` atomically, shielded from task cancellation.
@@ -545,7 +550,15 @@ public actor ComposeSubmissionManager {
                             inReplyToJson: resolvedThreading.inReplyTo.isEmpty ? nil : StorageJSON.encode(resolvedThreading.inReplyTo),
                             referencesJson: resolvedThreading.references.isEmpty ? nil : StorageJSON.encode(resolvedThreading.references)
                         )
-                        try localEmail.upsert(in: db, preserveFetchedBody: false, syncMailboxIndex: true)
+                        // A sync during the send may have this email already, or have seen it deleted.
+                        _ = try FetchGuard.storeBodies(
+                            of: [localEmail],
+                            accountId: accountId,
+                            isCurrent: FetchGuard.isCurrent(
+                                since: stateBeforeSend, responseState: emailNewState, accountId: accountId, in: db
+                            ),
+                            in: db
+                        )
 
                         var localDraftIdsToDelete: [String] = []
                         if let oldDraftId = effectivePreviousDraftServerEmailId, !oldDraftId.isEmpty, oldDraftId != createdEmail.id {

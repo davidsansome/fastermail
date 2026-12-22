@@ -529,21 +529,20 @@ public actor SyncEngine {
 
         // Filter out emails already cached with `bodyFetched == 1` in local SQLite.
         let tCacheCheck = SyncPerfLogger.now()
-        let uncachedIds = try await database.reader.read { db -> [String] in
+        let (uncachedIds, storedIds) = try await database.reader.read { db -> ([String], Set<String>) in
             let placeholders = Array(repeating: "?", count: immutableIds.count).joined(separator: ",")
             var arguments: [DatabaseValueConvertible] = [accountId]
             arguments.append(contentsOf: immutableIds)
-            let alreadyFetched = Set(
-                try String.fetchAll(
-                    db,
-                    sql: """
-                        SELECT id FROM emails
-                        WHERE accountId = ? AND bodyFetched = 1 AND id IN (\(placeholders))
-                    """,
-                    arguments: StatementArguments(arguments)
-                )
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT id, bodyFetched FROM emails
+                    WHERE accountId = ? AND id IN (\(placeholders))
+                """,
+                arguments: StatementArguments(arguments)
             )
-            return immutableIds.filter { !alreadyFetched.contains($0) }
+            let alreadyFetched = Set(rows.filter { $0["bodyFetched"] as Bool }.map { $0["id"] as String })
+            return (immutableIds.filter { !alreadyFetched.contains($0) }, Set(rows.map { $0["id"] as String }))
         }
         let cacheCheckMs = SyncPerfLogger.elapsedMs(since: tCacheCheck)
         guard !uncachedIds.isEmpty else {
@@ -592,141 +591,130 @@ public actor SyncEngine {
         }
 
         let joinedCount = uncachedIds.count - idsToFetchNow.count
-        let plannedChunks = idsToFetchNow.isEmpty ? 0 : (idsToFetchNow.count + chunkSize - 1) / chunkSize
+        // Stored rows (and all prefetches) only need the body, which can't go stale. The rest are inserted
+        // whole, so they are fetched whole and guarded against a sync overtaking the request.
+        let isBodyOnly = { (id: String) in !isUncappedRequest || storedIds.contains(id) }
+        let chunks = [true, false].flatMap { bodyOnly in
+            JMAPRequestChunker.chunkIDs(idsToFetchNow.filter { isBodyOnly($0) == bodyOnly }, maxObjectsInGet: chunkSize)
+                .filter { !$0.isEmpty }
+                .map { (ids: $0, bodyOnly: bodyOnly) }
+        }
+        let plannedChunks = chunks.count
         SyncPerfLogger.log(
             "[ThreadPerf] SyncEngine.fetchEmailBodies.start requested=\(immutableIds.count) uncached=\(uncachedIds.count) joinedInFlight=\(joinedCount) toFetch=\(idsToFetchNow.count) chunks=\(plannedChunks) capped=\(!isUncappedRequest) cacheCheckMs=\(SyncPerfLogger.formatMs(cacheCheckMs))"
         )
 
         if !idsToFetchNow.isEmpty {
-            var chunkStart = 0
-            var chunkIndex = 0
-            while chunkStart < idsToFetchNow.count {
-                let chunkEnd = min(chunkStart + chunkSize, idsToFetchNow.count)
-                let chunk = Array(idsToFetchNow[chunkStart..<chunkEnd])
-                chunkStart = chunkEnd
-                chunkIndex += 1
-                let currentChunkIndex = chunkIndex
+            for (chunkOffset, (chunk, bodyOnly)) in chunks.enumerated() {
+                let currentChunkIndex = chunkOffset + 1
                 let fetchToken = UUID()
 
                 let chunkTask = Task<Set<String>, Error> { [weak self, client, database, accountId, dkimValidator] in
                     let tChunk = SyncPerfLogger.now()
                     do {
-                        let tJmap = SyncPerfLogger.now()
-                        let response = try await client.getEmails(
-                            accountId: accountId,
-                            ids: chunk,
-                            properties: isUncappedRequest ? SyncEmailProperties.fullBody : SyncEmailProperties.bodyOnly,
-                            fetchTextBodyValues: true,
-                            fetchHTMLBodyValues: true,
-                            maxBodyValueBytes: maxBodyValueBytes
-                        )
-                        let jmapRttMs = SyncPerfLogger.elapsedMs(since: tJmap)
-                        let notFound = Set(response.notFound)
-
+                        var notFound = Set<String>()
+                        var jmapRttMs = 0.0
                         var mapMs = 0.0
                         var dbWriteMs = 0.0
                         var upsertMs = 0.0
-                        var rebaseMs = 0.0
-                        var projectorMs = 0.0
                         var completeCount = 0
                         var truncatedCount = 0
                         var totalHtmlBytes = 0
                         var totalTextBytes = 0
 
-                        if !response.list.isEmpty {
-                            let tMap = SyncPerfLogger.now()
-                            var completeRecords: [EmailRecord] = []
-                            var truncatedRecords: [EmailRecord] = []
+                        try await FetchGuard.retryingWhileOvertaken(guarded: !bodyOnly, accountId: accountId, database: database) { isCurrent in
+                            let tJmap = SyncPerfLogger.now()
+                            let response = try await client.getEmails(
+                                accountId: accountId,
+                                ids: chunk,
+                                properties: bodyOnly ? SyncEmailProperties.bodyOnly : SyncEmailProperties.fullBody,
+                                fetchTextBodyValues: true,
+                                fetchHTMLBodyValues: true,
+                                maxBodyValueBytes: maxBodyValueBytes
+                            )
+                            jmapRttMs = SyncPerfLogger.elapsedMs(since: tJmap)
+                            notFound = Set(response.notFound)
 
-                            for email in response.list {
-                                let isTruncated = email.bodyValues?.values.contains(where: { $0.isTruncated == true }) == true
-                                if isTruncated {
-                                    // Never permanently persist truncated HTML/text as `bodyFetched = true`:
-                                    // keep `bodyFetched = false` so opening the message fetches the full body.
-                                    var record = SyncRecordMapper.emailRecord(
-                                        from: email,
-                                        accountId: accountId,
-                                        bodyFetched: false,
-                                        validator: dkimValidator
-                                    )
-                                    record.bodyFetched = false
-                                    record.plainTextExtracted = nil
-                                    record.textBody = nil
-                                    record.htmlBody = nil
-                                    truncatedRecords.append(record)
-                                } else {
-                                    let record = SyncRecordMapper.emailRecord(
-                                        from: email,
-                                        accountId: accountId,
-                                        bodyFetched: true,
-                                        validator: dkimValidator
-                                    )
-                                    totalHtmlBytes += record.htmlBody?.utf8.count ?? 0
-                                    totalTextBytes += record.textBody?.utf8.count ?? 0
-                                    completeRecords.append(record)
-                                }
-                            }
-                            mapMs = SyncPerfLogger.elapsedMs(since: tMap)
-                            completeCount = completeRecords.count
-                            truncatedCount = truncatedRecords.count
+                            completeCount = 0
+                            truncatedCount = 0
+                            totalHtmlBytes = 0
+                            totalTextBytes = 0
+                            var storedAll = true
 
-                            let immutableComplete = completeRecords
-                            let immutableTruncated = truncatedRecords
-                            let tDbWrite = SyncPerfLogger.now()
-                            let writeBreakdown = try await database.writer.write { db -> (upsertMs: Double, rebaseMs: Double, projectorMs: Double) in
-                                var affectedThreads = Set<String>()
-                                let tUpsert = SyncPerfLogger.now()
-                                if let maxBodyValueBytes {
-                                    // Prefetch: metadata is already stored, so save just the bodies.
-                                    for record in immutableComplete {
-                                        try BodyCacheQueries.storeBody(of: record, in: db)
+                            if !response.list.isEmpty {
+                                let tMap = SyncPerfLogger.now()
+                                var completeRecords: [EmailRecord] = []
+                                var truncatedRecords: [EmailRecord] = []
+
+                                for email in response.list {
+                                    let isTruncated = email.bodyValues?.values.contains(where: { $0.isTruncated == true }) == true
+                                    if isTruncated {
+                                        // Never permanently persist truncated HTML/text as `bodyFetched = true`:
+                                        // keep `bodyFetched = false` so opening the message fetches the full body.
+                                        var record = SyncRecordMapper.emailRecord(
+                                            from: email,
+                                            accountId: accountId,
+                                            bodyFetched: false,
+                                            validator: dkimValidator
+                                        )
+                                        record.bodyFetched = false
+                                        record.plainTextExtracted = nil
+                                        record.textBody = nil
+                                        record.htmlBody = nil
+                                        truncatedRecords.append(record)
+                                    } else {
+                                        let record = SyncRecordMapper.emailRecord(
+                                            from: email,
+                                            accountId: accountId,
+                                            bodyFetched: true,
+                                            validator: dkimValidator
+                                        )
+                                        totalHtmlBytes += record.htmlBody?.utf8.count ?? 0
+                                        totalTextBytes += record.textBody?.utf8.count ?? 0
+                                        completeRecords.append(record)
                                     }
-                                    try BodyCacheQueries.markTruncated(
+                                }
+                                mapMs = SyncPerfLogger.elapsedMs(since: tMap)
+                                completeCount = completeRecords.count
+                                truncatedCount = truncatedRecords.count
+
+                                let immutableComplete = completeRecords
+                                let immutableTruncated = truncatedRecords
+                                let tDbWrite = SyncPerfLogger.now()
+                                let write = try await database.writer.write { db -> (storedAll: Bool, upsertMs: Double) in
+                                    let tUpsert = SyncPerfLogger.now()
+                                    if bodyOnly {
+                                        // Metadata is already stored, so save just the bodies.
+                                        for record in immutableComplete {
+                                            try BodyCacheQueries.storeBody(of: record, in: db)
+                                        }
+                                        if let maxBodyValueBytes {
+                                            try BodyCacheQueries.markTruncated(
+                                                accountId: accountId,
+                                                ids: immutableTruncated.map(\.id),
+                                                maxBodyBytes: maxBodyValueBytes,
+                                                in: db
+                                            )
+                                        }
+                                        return (true, SyncPerfLogger.elapsedMs(since: tUpsert))
+                                    }
+                                    let storedAll = try FetchGuard.storeBodies(
+                                        of: immutableComplete + immutableTruncated,
                                         accountId: accountId,
-                                        ids: immutableTruncated.map(\.id),
-                                        maxBodyBytes: maxBodyValueBytes,
+                                        isCurrent: try isCurrent(db, response.state),
                                         in: db
                                     )
-                                    return (SyncPerfLogger.elapsedMs(since: tUpsert), 0, 0)
+                                    return (storedAll, SyncPerfLogger.elapsedMs(since: tUpsert))
                                 }
-                                for record in immutableComplete {
-                                    try record.upsert(
-                                        in: db,
-                                        preserveFetchedBody: false,
-                                        syncMailboxIndex: true,
-                                        forceReindex: true
-                                    )
-                                    affectedThreads.insert(record.threadId)
-                                }
-                                for record in immutableTruncated {
-                                    try record.upsert(
-                                        in: db,
-                                        preserveFetchedBody: true,
-                                        syncMailboxIndex: true,
-                                        forceReindex: false
-                                    )
-                                    affectedThreads.insert(record.threadId)
-                                }
-                                let uMs = SyncPerfLogger.elapsedMs(since: tUpsert)
-                                let tRebase = SyncPerfLogger.now()
-                                let rebasedThreads = try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db)
-                                let rMs = SyncPerfLogger.elapsedMs(since: tRebase)
-                                affectedThreads.formUnion(rebasedThreads)
-                                let tProj = SyncPerfLogger.now()
-                                if !affectedThreads.isEmpty {
-                                    try ThreadSummaryProjector().recompute(accountId: accountId, threadIds: affectedThreads, in: db)
-                                }
-                                let pMs = SyncPerfLogger.elapsedMs(since: tProj)
-                                return (uMs, rMs, pMs)
+                                dbWriteMs = SyncPerfLogger.elapsedMs(since: tDbWrite)
+                                upsertMs = write.upsertMs
+                                storedAll = write.storedAll
                             }
-                            dbWriteMs = SyncPerfLogger.elapsedMs(since: tDbWrite)
-                            upsertMs = writeBreakdown.upsertMs
-                            rebaseMs = writeBreakdown.rebaseMs
-                            projectorMs = writeBreakdown.projectorMs
+                            return storedAll
                         }
                         let chunkTotalMs = SyncPerfLogger.elapsedMs(since: tChunk)
                         SyncPerfLogger.log(
-                            "[ThreadPerf] SyncEngine.fetchEmailBodies.chunk idx=\(currentChunkIndex)/\(plannedChunks) reqIds=\(chunk.count) complete=\(completeCount) truncated=\(truncatedCount) notFound=\(notFound.count) htmlBytes=\(totalHtmlBytes) textBytes=\(totalTextBytes) jmapRttMs=\(SyncPerfLogger.formatMs(jmapRttMs)) mapMs=\(SyncPerfLogger.formatMs(mapMs)) dbWriteMs=\(SyncPerfLogger.formatMs(dbWriteMs)) (upsertMs=\(SyncPerfLogger.formatMs(upsertMs)) rebaseMs=\(SyncPerfLogger.formatMs(rebaseMs)) projectorMs=\(SyncPerfLogger.formatMs(projectorMs))) chunkTotalMs=\(SyncPerfLogger.formatMs(chunkTotalMs))"
+                            "[ThreadPerf] SyncEngine.fetchEmailBodies.chunk idx=\(currentChunkIndex)/\(plannedChunks) reqIds=\(chunk.count) complete=\(completeCount) truncated=\(truncatedCount) notFound=\(notFound.count) htmlBytes=\(totalHtmlBytes) textBytes=\(totalTextBytes) jmapRttMs=\(SyncPerfLogger.formatMs(jmapRttMs)) mapMs=\(SyncPerfLogger.formatMs(mapMs)) dbWriteMs=\(SyncPerfLogger.formatMs(dbWriteMs)) upsertMs=\(SyncPerfLogger.formatMs(upsertMs)) chunkTotalMs=\(SyncPerfLogger.formatMs(chunkTotalMs))"
                         )
                         await self?.clearInFlightBodyFetches(ids: chunk, token: fetchToken)
                         return notFound
@@ -982,13 +970,11 @@ public actor SyncEngine {
         prefetchEnvironmentOverride = override
     }
 
-    /// Fetches all emails belonging to `threadId` from the JMAP server (`Thread/get` + chunked `Email/get`),
-    /// caches them in local SQLite (`emails`, `email_mailboxes`), rebases pending mutations, and recomputes
-    /// `thread_mailbox_summaries` so remote-only search results open seamlessly in `ThreadDetailView`.
+    /// Fetches `threadId`'s emails from the server (`Thread/get` + `Email/get`) and caches whatever is
+    /// missing, so remote-only search results open seamlessly in `ThreadDetailView`.
     public func fetchAndCacheThread(threadId: String) async throws {
         let tStart = SyncPerfLogger.now()
-        let session = try await client.discoverSession()
-        let maxObjectsInGet = max(1, session.maxObjectsInGet)
+        _ = try await client.discoverSession()
 
         let tThread = SyncPerfLogger.now()
         let threadResp = try await client.getThreads(accountId: accountId, ids: [threadId])
@@ -998,52 +984,17 @@ public actor SyncEngine {
             throw SyncEngineError.invalidOperation("Thread '\(threadId)' not found on server.")
         }
 
-        let tEmails = SyncPerfLogger.now()
-        var fetchedRecords: [EmailRecord] = []
-        var totalHtmlBytes = 0
-        var totalTextBytes = 0
-        for chunk in JMAPRequestChunker.chunkIDs(emailIds, maxObjectsInGet: maxObjectsInGet) where !chunk.isEmpty {
-            let resp = try await client.getEmails(
-                accountId: accountId,
-                ids: chunk,
-                properties: SyncEmailProperties.fullBody,
-                fetchTextBodyValues: true,
-                fetchHTMLBodyValues: true
-            )
-            fetchedRecords.append(contentsOf: resp.list.map {
-                let record = SyncRecordMapper.emailRecord(
-                    from: $0,
-                    accountId: accountId,
-                    bodyFetched: true,
-                    validator: dkimValidator
-                )
-                totalHtmlBytes += record.htmlBody?.utf8.count ?? 0
-                totalTextBytes += record.textBody?.utf8.count ?? 0
-                return record
-            })
-        }
-        let emailsGetMs = SyncPerfLogger.elapsedMs(since: tEmails)
+        try await fetchEmailBodies(emailIds: emailIds)
 
-        guard !fetchedRecords.isEmpty else {
+        let cachedCount = try await database.reader.read { [accountId] db in
+            try emailIds.filter { try EmailRecord.fetchOne(accountId: accountId, id: $0, in: db) != nil }.count
+        }
+        guard cachedCount > 0 else {
             throw SyncEngineError.invalidOperation("No emails returned for thread '\(threadId)'.")
         }
-
-        let recordsToPersist = fetchedRecords
-        let tDbWrite = SyncPerfLogger.now()
-        try await database.writer.write { db in
-            var affectedThreads = Set<String>([threadId])
-            for record in recordsToPersist {
-                try record.upsert(in: db, preserveFetchedBody: false, syncMailboxIndex: true, forceReindex: true)
-                affectedThreads.insert(record.threadId)
-            }
-            let rebasedThreads = try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db)
-            affectedThreads.formUnion(rebasedThreads)
-            try ThreadSummaryProjector().recompute(accountId: accountId, threadIds: affectedThreads, in: db)
-        }
-        let dbWriteMs = SyncPerfLogger.elapsedMs(since: tDbWrite)
         let totalMs = SyncPerfLogger.elapsedMs(since: tStart)
         SyncPerfLogger.log(
-            "[ThreadPerf] SyncEngine.fetchAndCacheThread emails=\(recordsToPersist.count) htmlBytes=\(totalHtmlBytes) textBytes=\(totalTextBytes) threadGetMs=\(SyncPerfLogger.formatMs(threadGetMs)) emailsGetMs=\(SyncPerfLogger.formatMs(emailsGetMs)) dbWriteMs=\(SyncPerfLogger.formatMs(dbWriteMs)) totalMs=\(SyncPerfLogger.formatMs(totalMs))"
+            "[ThreadPerf] SyncEngine.fetchAndCacheThread emails=\(cachedCount) threadGetMs=\(SyncPerfLogger.formatMs(threadGetMs)) totalMs=\(SyncPerfLogger.formatMs(totalMs))"
         )
     }
 

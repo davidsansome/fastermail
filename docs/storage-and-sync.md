@@ -62,7 +62,8 @@ Why maintain `thread_mailbox_summaries` instead of running `GROUP BY threadId` q
    - **Pre-rendering** (`VisibleThreadPreloader`): visible threads with all bodies cached are rendered off the main thread into `ThreadDocumentRenderCache`.
 
    Opening any thread whose bodies aren't yet cached triggers `fetchEmailBody(emailId:)` prioritizing expanded messages first.
-4. **Realtime SSE:** `JMAPEventSource` listens for Fastmail `StateChange` events while foregrounded and triggers debounced delta syncs.
+4. **Slow responses (`FetchGuard.swift`):** a response must not overwrite or resurrect newer mail. An email row that is already stored only gains a body (only the body is requested, so it can never be stale; every insert path, including the notification extension, stores full metadata). Anything else that writes a fetched or just-sent email, or restores a refused change (email or mailbox), does so only if the state token is unchanged since before the request or equals the response's `state`; loads ask again, while the notification extension and send leave the row to delta sync. Delta sync repeats a `/changes` page if an update it was ignoring as uncached got cached meanwhile. Outbox changes need no check, being rebased onto every write until a sync catches up.
+5. **Realtime SSE:** `JMAPEventSource` listens for Fastmail `StateChange` events while foregrounded and triggers debounced delta syncs.
 
 ### Offline Mutation Outbox & Crash-Safe Send (`MutationOutbox.swift`, `ComposeSubmissionManager.swift`, `DraftSyncManager.swift`)
 Every user action (archive, delete, mark read/unread, pin, add/remove label, move, report spam, label CRUD, draft save, send, undo send, reschedule) writes **optimistically to SQLite first** and enqueues a row in `pending_mutations`.

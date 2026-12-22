@@ -157,6 +157,7 @@ actor MockJMAPBackend {
         scriptedChanges[method, default: [:]][sinceState] = response
     }
     func putEmail(_ email: Email) { emails[email.id] = email }
+    func destroyEmail(_ id: String) { emails.removeValue(forKey: id) }
     func putMailbox(_ mb: Mailbox) { mailboxes[mb.id] = mb }
     func removeMailbox(_ id: String) { mailboxes.removeValue(forKey: id) }
     func putIdentity(_ identity: Identity) { identities[identity.id] = identity }

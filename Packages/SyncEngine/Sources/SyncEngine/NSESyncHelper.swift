@@ -252,10 +252,10 @@ public final class NSESyncHelper: Sendable {
         // 1. Read inboxId, maxLocalReceivedAt, and lastNotifiedReceivedAt inside a guarded extension access scope
         //    (posts Database.resumeNotification on entry, Database.suspendNotification on exit
         //    so SQLite is suspended while waiting on the network!).
-        let (inboxId, maxLocalReceivedAt, lastNotifiedReceivedAt) = try withGuardedExtensionAccess(
+        let (inboxId, maxLocalReceivedAt, lastNotifiedReceivedAt, stateBeforeFetch) = try withGuardedExtensionAccess(
             database: database,
             postDarwinNotificationOnSuccess: false
-        ) { writer -> (String, Double?, Double?) in
+        ) { writer -> (String, Double?, Double?, String?) in
             try writer.read { db in
                 guard let inbox = try MutationOutbox.mailboxId(
                     accountId: accountId,
@@ -278,7 +278,8 @@ public final class NSESyncHelper: Sendable {
                     sql: "SELECT lastNotifiedReceivedAt FROM accounts WHERE accountId = ?",
                     arguments: [accountId]
                 )
-                return (inbox, maxReceived, lastNotified)
+                let state = try FetchGuard.stateToken(accountId: accountId, in: db)
+                return (inbox, maxReceived, lastNotified, state)
             }
         }
 
@@ -417,6 +418,11 @@ public final class NSESyncHelper: Sendable {
                 var affectedThreads = Set<String>()
                 var storedMissingBody = false
 
+                // If a sync ran during the fetch, a missing row may have been deleted by it. Leave those to sync.
+                let canInsert = try FetchGuard.isCurrent(
+                    since: stateBeforeFetch, responseState: getResp.state, accountId: accountId, in: db
+                )
+
                 for record in mappedRecords {
                     let cachedBodyFetched = try Bool.fetchOne(
                         db,
@@ -431,7 +437,7 @@ public final class NSESyncHelper: Sendable {
                         storedMissingBody = true
                     }
 
-                    if !alreadyCached {
+                    if !alreadyCached, canInsert {
                         try record.upsert(in: db, preserveFetchedBody: true, syncMailboxIndex: true)
                         affectedThreads.insert(record.threadId)
                         written.append(record)
