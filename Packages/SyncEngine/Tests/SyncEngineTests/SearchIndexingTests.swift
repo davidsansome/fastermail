@@ -221,7 +221,9 @@ struct SearchIndexingTests {
             .appendingPathComponent(UUID().uuidString)
             .appendingPathComponent("test.sqlite")
         defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-        let db = try AppGroupDatabase.openMainApp(at: url, observesDarwinChanges: false)
+        let db = try AppGroupDatabase.openMainApp(
+            at: url, observesSuspensionNotifications: false, observesDarwinChanges: false
+        )
         let backend = MockJMAPBackend()
         let engine = SyncEngine(accountId: "acc-test", client: await backend.makeClient(), database: db)
         await engine.setNetworkAvailable(false)
@@ -230,10 +232,13 @@ struct SearchIndexingTests {
 
         // As the Notification Service Extension writes: on a connection of its own.
         let other = try AppGroupDatabase.openForExtension(at: url)
-        try await other.writer.write { db in
-            _ = try EmailRecord(
-                accountId: "acc-test", id: "pushed", threadId: "t", receivedAt: 1, subject: "Subject okapi"
-            ).upsert(in: db)
+        // Inside an access, so that no other test's extension suspends it.
+        try other.withExtensionAccess(postDarwinNotificationOnSuccess: false) { writer in
+            try writer.write { db in
+                _ = try EmailRecord(
+                    accountId: "acc-test", id: "pushed", threadId: "t", receivedAt: 1, subject: "Subject okapi"
+                ).upsert(in: db)
+            }
         }
         try db.notifyExternalChanges()
 

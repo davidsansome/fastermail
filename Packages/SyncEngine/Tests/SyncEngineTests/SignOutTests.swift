@@ -27,7 +27,9 @@ struct SignOutTests {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("signout-\(UUID().uuidString)")
         let url = directory.appendingPathComponent("test.sqlite")
         let database = onDisk
-            ? try AppGroupDatabase.openMainApp(at: url, observesDarwinChanges: false)
+            ? try AppGroupDatabase.openMainApp(
+                at: url, observesSuspensionNotifications: false, observesDarwinChanges: false
+            )
             : try AppGroupDatabase.openInMemory()
         let client = await backend.makeClient()
         let engine = SyncEngine(accountId: "acc-test", client: client, database: database)
@@ -96,25 +98,12 @@ struct SignOutTests {
 
     @Test("A notification extension that was already fetching stores nothing after sign-out")
     func lateExtensionWrite() async throws {
-        // Other suites' extension tests suspend every extension connection in the process, this one too.
-        for _ in 0..<20 {
-            do {
-                return try await runLateExtensionWrite()
-            } catch is CancellationError {
-                try await Task.sleep(for: .milliseconds(100))
-            }
-        }
-        Issue.record("The extension's sync was interrupted every time")
-    }
-
-    private func runLateExtensionWrite() async throws {
         let fixture = try await makeFixture(onDisk: true)
         await fixture.backend.putEmail(Email(
             id: "em-new", threadId: "th-new", mailboxIds: ["mb-inbox": true], keywords: [:],
             receivedAt: Date(), subject: "Late"
         ))
-        // The app erasing while the extension waits for the server, over a connection of its own, which
-        // other tests' suspensions don't reach.
+        // The app erasing while the extension waits for the server, over a connection of its own.
         let app = try DatabaseQueue(path: fixture.databaseURL.path)
         await fixture.backend.setCustomMethodHandler { call, _ in
             if call.name == "Email/query" {

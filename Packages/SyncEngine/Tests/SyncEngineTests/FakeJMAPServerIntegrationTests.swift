@@ -162,6 +162,9 @@ struct FakeJMAPServerIntegrationTests {
         // 1. Initial 90-day bootstrap against FakeJMAPServer!
         let bootstrap = try await engine.bootstrap()
         await engine.waitForOlderMail()
+        // Every flush below is the test's own: the engine's retries would otherwise take a change first
+        // whenever setting up a fault took longer than the retry delay.
+        await engine.setNetworkAvailable(false)
         #expect((bootstrap?.mailboxCount ?? 0) >= 7)
         #expect((bootstrap?.emailCount ?? 0) >= 1)
         #expect((bootstrap?.identityCount ?? 0) >= 1)

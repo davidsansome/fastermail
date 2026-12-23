@@ -126,8 +126,12 @@ public final class AppGroupDatabase: Sendable {
     ///
     /// Configures `DatabasePool` (WAL mode), `observesSuspensionNotifications = true`,
     /// persistent WAL (`SQLITE_FCNTL_PERSIST_WAL`), iOS file protection, and runs migrations.
+    ///
+    /// Tests pass `observesSuspensionNotifications: false`: the extension is another process, so its
+    /// suspensions never reach the app, but in one test process they would.
     public static func openMainApp(
         at databaseURL: URL,
+        observesSuspensionNotifications: Bool = true,
         observesDarwinChanges: Bool = true,
         darwinNotificationName: String = StorageConstants.dbDidChangeNotificationName,
         configuration baseConfiguration: Configuration? = nil,
@@ -142,7 +146,7 @@ public final class AppGroupDatabase: Sendable {
         try applyFileProtection(toDirectory: directoryURL)
 
         var configuration = baseConfiguration ?? Configuration()
-        configuration.observesSuspensionNotifications = true
+        configuration.observesSuspensionNotifications = observesSuspensionNotifications
         configuration.foreignKeysEnabled = true
         if case .immediateError = configuration.busyMode {
             configuration.busyMode = .timeout(5.0)
