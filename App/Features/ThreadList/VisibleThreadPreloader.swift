@@ -87,10 +87,13 @@ final class VisibleThreadPreloader {
             guard !Task.isCancelled else { return }
             let prepared = await Task.detached(priority: .utility) {
                 () -> (LoadedThread, (ThreadRenderState, ThreadRenderState.CacheKey)?)? in
-                guard let content = try? await reader.read({ db in
-                    try ThreadContent.fetch(accountId: accountId, threadId: threadId, in: db)
+                guard let (content, stamp) = try? await reader.read({ db in
+                    (
+                        try ThreadContent.fetch(accountId: accountId, threadId: threadId, in: db),
+                        try ThreadStamp(accountId: accountId, threadId: threadId, in: db)
+                    )
                 }) else { return nil }
-                let thread = LoadedThread(content)
+                let thread = LoadedThread(content, stamp: stamp)
                 let state = ThreadRenderState.initial(
                     threadId: threadId, content: content, settings: settings, digests: thread.digests
                 )

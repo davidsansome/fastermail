@@ -23,6 +23,10 @@ public struct ThreadDetailView: View {
     @State private var priorMessagesByEmailId: [String: [PriorThreadMessage]] = [:]
     @State private var mailboxes: [MailboxRecord] = []
     @State private var digests: [String: EmailDigest] = [:]
+    @State private var stamp: ThreadStamp?
+    /// Derived from `emails` and `mailboxes`, and replaced with them.
+    @State private var facts = ThreadFacts(emails: [], mailboxes: [])
+    @State private var settingsCache = ThreadRenderSettingsCache()
     @State private var shownAccountId: String?
     @State private var shownThreadId: String?
     /// The header stands in for the document until it is on screen.
@@ -107,34 +111,21 @@ public struct ThreadDetailView: View {
 
     // MARK: - Derived Thread State
 
-    private var mailboxesById: [String: MailboxRecord] {
-        Dictionary(uniqueKeysWithValues: mailboxes.map { ($0.id, $0) })
-    }
-
-    private var isThreadUnread: Bool {
-        emails.contains(where: \.isUnread)
-    }
-
-    private var isThreadPinned: Bool {
-        emails.contains(where: \.isPinned)
-    }
-
-    private var isThreadInJunk: Bool {
-        let lookup = mailboxesById
-        return emails.contains { $0.isMarkedSpam(mailboxesById: lookup) }
-    }
-
     private var deletePlan: ThreadDeletePlan {
-        ThreadDeletePlan.resolve(destination: router.threadSourceDestination, emails: emails, mailboxes: mailboxes)
+        facts.deletePlan(for: router.threadSourceDestination)
+    }
+
+    private var renderSettings: ThreadRenderSettings {
+        settingsCache.settings(
+            environment: environment,
+            isDarkMode: colorScheme == .dark,
+            isCompactWidth: isFullWidthCompact
+        )
     }
 
     private var renderState: ThreadRenderState {
         ThreadRenderState(
-            settings: ThreadRenderSettings(
-                environment: environment,
-                isDarkMode: colorScheme == .dark,
-                isCompactWidth: isFullWidthCompact
-            ),
+            settings: renderSettings,
             threadId: threadId,
             emails: emails,
             mailboxes: mailboxes,
@@ -188,9 +179,9 @@ public struct ThreadDetailView: View {
             loadRemoteImages: loadRemoteImages,
             trackerBlockingEnabled: environment.settings.trackerBlockingEnabled,
             isCompactWidth: isFullWidthCompact,
-            imageProxy: ThreadProxyFactory.imageProxy(environment: environment).mode,
-            workerBaseURL: environment.settings.workerBaseURLString,
-            proxyKeyFingerprint: ThreadProxyFactory.proxyKeyFingerprint(environment: environment)
+            imageProxy: renderSettings.imageProxy.mode,
+            workerBaseURL: renderSettings.workerBaseURL,
+            proxyKeyFingerprint: renderSettings.proxyKeyFingerprint
         )
     }
 
@@ -204,45 +195,24 @@ public struct ThreadDetailView: View {
         if let id = activeUnsubscribeEmailId, let match = emails.first(where: { $0.id == id }) {
             return match
         }
-        return emails.last(where: { evaluateUnsubscribeDecision(for: $0) != .unavailable })
-    }
-
-    private var mergedInlineCIDParts: [EmailAttachmentValue] {
-        var seen = Set<String>()
-        var merged: [EmailAttachmentValue] = []
-        for email in emails {
-            for part in email.allInlineCIDParts {
-                guard let rawCID = part.cid?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !rawCID.isEmpty else { continue }
-                let normalized = CIDURLUtility.normalizeContentID(rawCID).lowercased()
-                if seen.insert(normalized).inserted {
-                    merged.append(part)
-                }
-            }
-        }
-        return merged
+        return emails.last { $0.id == facts.latestUnsubscribableId }
     }
 
     private var documentBuildKey: ThreadRenderState.BuildKey {
-        renderState.buildKey
+        ThreadRenderState.BuildKey(
+            threadId: threadId,
+            heading: facts.heading,
+            settings: renderSettings,
+            askedRemoteImages: !loadRemoteImagesEmailIds.isEmpty,
+            askedDirectImages: !directImagesEmailIds.isEmpty,
+            reloadGeneration: webViewReloadGeneration
+        )
     }
 
     /// Follows the document on screen, which lags behind the settings while it is rebuilt.
     private var loadsImagesDirectly: Bool {
         let shown = renderedDocumentKey ?? documentBuildKey
         return shown.imageProxy == .unavailable && shown.needsRemoteProxyCSP
-    }
-
-    private func evaluateUnsubscribeDecision(for email: EmailRecord) -> UnsubscribeDecision {
-        #if DEBUG
-        let debugSessionURL = environment.launchConfiguration.jmapSessionURL
-        #else
-        let debugSessionURL: URL? = nil
-        #endif
-        return ThreadUnsubscribeEvaluator.evaluate(
-            email: email,
-            debugLoopbackSessionURL: debugSessionURL
-        )
     }
 
     // MARK: - Body
@@ -418,7 +388,7 @@ public struct ThreadDetailView: View {
         .modifier(OptionalUnsubscribeAlertsModifier(
             coordinator: unsubscribeCoordinator,
             email: activeUnsubscribeEmail,
-            decision: activeUnsubscribeEmail.map { evaluateUnsubscribeDecision(for: $0) } ?? .unavailable,
+            decision: activeUnsubscribeEmail.map { facts.unsubscribeDecision(for: $0.id) } ?? .unavailable,
             onMarkUnsubscribed: { emailId in
                 unsubscribedEmailIds.insert(emailId)
             }
@@ -448,7 +418,9 @@ public struct ThreadDetailView: View {
         }
         // Loading gives up after a few failed reads, so returning to the app tries again.
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active, !loader.isOpen {
+            guard phase == .active else { return }
+            settingsCache.retryIfProxyUnavailable()
+            if !loader.isOpen {
                 startObservingThread(source: "foreground")
             }
         }
@@ -552,7 +524,7 @@ public struct ThreadDetailView: View {
                     documentKey: renderedDocumentKey ?? documentBuildKey,
                     actionNonce: document.actionNonce,
                     html: document.html,
-                    inlineParts: mergedInlineCIDParts,
+                    inlineParts: facts.inlineCIDParts,
                     webViewPool: environment.webViewPool,
                     loadsImagesDirectly: loadsImagesDirectly,
                     attachmentCache: environment.attachmentCache,
@@ -883,7 +855,7 @@ public struct ThreadDetailView: View {
                 actionNonce: existing.actionNonce,
                 meta: entry.meta,
                 loadRemoteImages: item.loadRemoteImages,
-                imageProxy: ThreadProxyFactory.imageProxy(environment: environment),
+                imageProxy: renderSettings.imageProxy,
                 isDarkMode: isDarkMode,
                 forceLightMode: forceLightModeEmailIds.contains(emailId)
             )
@@ -923,7 +895,7 @@ public struct ThreadDetailView: View {
         let item = renderState.renderItem(for: email)
         let priors = priorMessagesByEmailId[email.id] ?? []
         let trackerBlocking = environment.settings.trackerBlockingEnabled
-        let proxy = ThreadProxyFactory.imageProxy(environment: environment)
+        let proxy = renderSettings.imageProxy
         let emailId = email.id
         let expectedThreadId = threadId
         let shouldUseBodyCache = !ThreadHTMLDocumentBuilder.isAwaitingFullBody(item) && email.bodyFetched
@@ -1042,7 +1014,7 @@ public struct ThreadDetailView: View {
                 let item = self.renderState.renderItem(for: email)
                 let priors = self.priorMessagesByEmailId[emailId] ?? []
                 let trackerBlocking = self.environment.settings.trackerBlockingEnabled
-                let proxy = ThreadProxyFactory.imageProxy(environment: self.environment)
+                let proxy = self.renderSettings.imageProxy
                 let cacheKey = self.messageBodyCacheKey(
                     for: email,
                     priors: priors,
@@ -1164,7 +1136,7 @@ public struct ThreadDetailView: View {
 
         case .loadImages(let emailId):
             guard let email = emails.first(where: { $0.id == emailId }) else { return }
-            if ThreadProxyFactory.imageProxy(environment: environment) == .unavailable {
+            if renderSettings.imageProxy == .unavailable {
                 let expectedThreadId = threadId
                 Task {
                     // Ready before the document that needs it loads.
@@ -1221,7 +1193,7 @@ public struct ThreadDetailView: View {
 
         case .unsubscribe:
             if let email = emails.last(where: {
-                !unsubscribedEmailIds.contains($0.id) && evaluateUnsubscribeDecision(for: $0) != .unavailable
+                !unsubscribedEmailIds.contains($0.id) && facts.unsubscribeDecision(for: $0.id) != .unavailable
             }) {
                 triggerUnsubscribe(for: email)
             }
@@ -1332,7 +1304,7 @@ public struct ThreadDetailView: View {
     }
 
     private func triggerUnsubscribe(for email: EmailRecord) {
-        let decision = evaluateUnsubscribeDecision(for: email)
+        let decision = facts.unsubscribeDecision(for: email.id)
         guard decision != .unavailable else { return }
         activeUnsubscribeEmailId = email.id
         unsubscribeCoordinator.triggerUnsubscribe(decision: decision, router: router)
@@ -1369,7 +1341,7 @@ public struct ThreadDetailView: View {
     private func buildNativeMessageMenu(for emailId: String) -> UIMenu? {
         guard let email = emails.first(where: { $0.id == emailId }) else { return nil }
         let hasMultipleRecipients = (email.parsedTo.count + email.parsedCc.count) > 1
-        let unsubscribeDecision = evaluateUnsubscribeDecision(for: email)
+        let unsubscribeDecision = facts.unsubscribeDecision(for: email.id)
         let isUnsubscribed = unsubscribedEmailIds.contains(email.id)
         let isForceLight = forceLightModeEmailIds.contains(email.id)
 
@@ -1393,16 +1365,16 @@ public struct ThreadDetailView: View {
 
         var statusGroup: [UIMenuElement] = [
             UIAction(
-                title: isThreadPinned ? "Unpin" : "Pin",
-                image: UIImage(systemName: isThreadPinned ? "pin.slash" : "pin")
+                title: facts.isPinned ? "Unpin" : "Pin",
+                image: UIImage(systemName: facts.isPinned ? "pin.slash" : "pin")
             ) { _ in
                 performTogglePin()
             },
             UIAction(
-                title: isThreadUnread ? "Mark Read" : "Mark Unread",
-                image: UIImage(systemName: isThreadUnread ? "envelope.open" : "envelope.badge")
+                title: facts.isUnread ? "Mark Read" : "Mark Unread",
+                image: UIImage(systemName: facts.isUnread ? "envelope.open" : "envelope.badge")
             ) { _ in
-                if isThreadUnread {
+                if facts.isUnread {
                     performSetRead(true)
                 } else {
                     performSetRead(false)
@@ -1472,7 +1444,7 @@ public struct ThreadDetailView: View {
     private func presentFallbackMenu(for emailId: String) {
         guard let email = emails.first(where: { $0.id == emailId }) else { return }
         let hasMultipleRecipients = (email.parsedTo.count + email.parsedCc.count) > 1
-        let unsubscribeDecision = evaluateUnsubscribeDecision(for: email)
+        let unsubscribeDecision = facts.unsubscribeDecision(for: email.id)
         let isUnsubscribed = unsubscribedEmailIds.contains(email.id)
         let isForceLight = forceLightModeEmailIds.contains(email.id)
 
@@ -1507,13 +1479,13 @@ public struct ThreadDetailView: View {
             }
         )
         actions.append(
-            UIAlertAction(title: isThreadPinned ? "Unpin" : "Pin", style: .default) { _ in
+            UIAlertAction(title: facts.isPinned ? "Unpin" : "Pin", style: .default) { _ in
                 performTogglePin()
             }
         )
         actions.append(
-            UIAlertAction(title: isThreadUnread ? "Mark Read" : "Mark Unread", style: .default) { _ in
-                performSetRead(isThreadUnread)
+            UIAlertAction(title: facts.isUnread ? "Mark Read" : "Mark Unread", style: .default) { _ in
+                performSetRead(facts.isUnread)
             }
         )
         if colorScheme == .dark {
@@ -1598,7 +1570,7 @@ public struct ThreadDetailView: View {
             }
             .accessibilityIdentifier("threadDetail.more.moveTo")
 
-            if isThreadUnread {
+            if facts.isUnread {
                 Button {
                     performSetRead(true)
                 } label: {
@@ -1618,22 +1590,22 @@ public struct ThreadDetailView: View {
                 performTogglePin()
             } label: {
                 Label(
-                    isThreadPinned ? "Unpin" : "Pin",
-                    systemImage: isThreadPinned ? "pin.slash" : "pin"
+                    facts.isPinned ? "Unpin" : "Pin",
+                    systemImage: facts.isPinned ? "pin.slash" : "pin"
                 )
             }
             .accessibilityIdentifier("threadDetail.more.pin")
 
             Divider()
 
-            if isThreadInJunk {
+            if facts.isInJunk {
                 Button {
                     performMarkNotSpam()
                 } label: {
                     Label("Mark Not Spam", systemImage: "checkmark.shield")
                 }
                 .accessibilityIdentifier("threadDetail.more.markNotSpam")
-            } else if !SpamActionScope.reportable(emails, mailboxes: mailboxes).isEmpty {
+            } else if facts.canReportSpam {
                 Button(role: .destructive) {
                     performReportSpam()
                 } label: {
@@ -1725,6 +1697,8 @@ public struct ThreadDetailView: View {
             emails = []
             mailboxes = []
             digests = [:]
+            stamp = nil
+            facts = ThreadFacts(emails: [], mailboxes: [])
             shownAccountId = nil
             shownThreadId = nil
             showsOpeningHeader = false
@@ -1771,6 +1745,8 @@ public struct ThreadDetailView: View {
             emails = []
             mailboxes = []
             digests = [:]
+            stamp = nil
+            facts = ThreadFacts(emails: [], mailboxes: [])
             priorMessagesByEmailId = [:]
             showsOpeningHeader = false
             expandedEmailIds = []
@@ -1822,7 +1798,7 @@ public struct ThreadDetailView: View {
         let prepared = loader.open(
             accountId: accountId,
             threadId: threadId,
-            showing: emails.isEmpty ? nil : ThreadContent(emails: emails, mailboxes: mailboxes),
+            showing: emails.isEmpty ? nil : stamp,
             reader: environment.database.reader,
             onFailure: {
                 // Nothing stored could be read. What is already shown stays.
@@ -1888,6 +1864,15 @@ public struct ThreadDetailView: View {
         }
         self.priorMessagesByEmailId = priorsMap
         self.mailboxes = loadedMailboxes
+        self.stamp = thread.stamp
+        #if DEBUG
+        let debugSessionURL = environment.launchConfiguration.jmapSessionURL
+        #else
+        let debugSessionURL: URL? = nil
+        #endif
+        self.facts = ThreadFacts(
+            emails: loadedEmails, mailboxes: loadedMailboxes, debugLoopbackSessionURL: debugSessionURL
+        )
         self.hasLoadedOnce = true
 
         guard !loadedEmails.isEmpty else { return }
@@ -2242,7 +2227,7 @@ public struct ThreadDetailView: View {
 
     private func performTogglePin() {
         guard let threadId else { return }
-        let pin = !isThreadPinned
+        let pin = !facts.isPinned
         let action = pin ? "pin the conversation" : "unpin the conversation"
 
         record(action, write: { [try await $0.setThreadPinned(threadId: threadId, isPinned: pin)] }) {

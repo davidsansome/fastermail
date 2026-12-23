@@ -9,11 +9,11 @@ Fastermail's core performance invariant is that **the UI reads exclusively from 
 - **Location:** App Group container `group.com.davidsansome.fastermail` → `fastermail.sqlite` (configured in `AppGroupDatabase.swift` + `StorageConstants.swift`).
 - **Concurrency Mode:** GRDB `DatabasePool` with SQLite **WAL mode** (`journal_mode = WAL`) so the main app and Notification Service Extension (NSE) can read concurrently and write safely without blocking UI reads.
 - **Multi-Account Scoping:** Every table is strictly partitioned by `accountId` in its primary/unique keys so multiple accounts never collide and sign-out cleanup is exact. A new table that holds mail needs an `accountId` column: erasure finds its tables by it, and a test fails for a table without one (see *Signing out*).
-- **Schema Versioning (`Migrations.currentSchemaVersion = 10`):**
+- **Schema Versioning (`Migrations.currentSchemaVersion = 12`):**
   - Every migration explicitly sets `PRAGMA user_version`.
   - **Why:** The NSE opens the shared database **without** running migrations (preventing migration lock contention and `0xdead10cc` watchdog crashes). Before writing, the NSE checks `PRAGMA user_version == Migrations.currentSchemaVersion`; on mismatch it skips DB writes and falls back to its DB-free notification fetch path.
 
-### Schema Tables (v11 — 18 Tables)
+### Schema Tables (v12 — 19 Tables)
 
 | # | Table | Purpose & Key Invariants |
 | --- | --- | --- |
@@ -35,6 +35,7 @@ Fastermail's core performance invariant is that **the UI reads exclusively from 
 | 16 | `mailbox_history` | (v6) `(accountId, mailboxId, fetchedBackTo, lastEmailId)`: how far back each mailbox is stored without gaps (`MailboxHistory`). No row means the start of the window (`oldestEagerSyncDate` of the `Email` state); a `NULL` `fetchedBackTo` means all of it |
 | 17 | `stale_emails` | (v7) `(accountId, priority, emailId)`: stored emails still to be checked against the server after changes were missed (`StaleEmails`); priority 0 is mail on show (in the window, Inbox or pinned) |
 | 18 | `notification_ledger` | (v11) `(accountId, emailId, receivedAt, isAnnounced, claimedBy, claimedAt, coversOlder)`: which new mail notifications have announced or are announcing (`NotificationLedger`, see [push-and-worker.md](push-and-worker.md#announcing-new-mail)) |
+| 19 | `email_body_versions` | (v12) `(accountId, emailRowid, version)`: counts changes to a stored email's `textBody`, `htmlBody`, `plainTextExtracted`, `attachmentsJson`, `inlinePartsJson`, `inReplyToJson` and `referencesJson`; no row means none. Kept by `AFTER UPDATE` and `AFTER DELETE` triggers, so every writer in either process is counted. The threading headers have their own trigger, and an `upsert` that keeps a cached body leaves the body columns out of its `SET`: a column named there is compared even if unchanged. An open thread compares it instead of reading bodies (see [rendering-and-security.md](rendering-and-security.md#opening-a-thread)). Not `WITHOUT ROWID`: observations don't see writes to such a table |
 
 ### Keychain, Cache & Cross-Process Signals
 - **`SharedKeychain.swift`**: Stores API tokens, RFC 8291 private/auth keys, App Attest key IDs, and per-device proxy `deviceKey` in the App Group Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` so the NSE and background tasks can access credentials while the device is locked after first unlock).

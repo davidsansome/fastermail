@@ -2,7 +2,6 @@ import Foundation
 import GRDB
 import Storage
 import UIKit
-import os
 
 /// What rendering needs to know about an email that costs a pass over its body to find out, worked out
 /// once per load, off the main thread.
@@ -26,12 +25,14 @@ struct EmailDigest: Equatable, Sendable {
 /// A thread's stored content with a digest of each email.
 struct LoadedThread: Sendable {
     let content: ThreadContent
+    let stamp: ThreadStamp
     let digests: [String: EmailDigest]
     let byteCount: Int
 
-    /// Hashes every body, so call it off the main thread.
-    init(_ content: ThreadContent) {
+    /// Hashes every body, so call it off the main thread. `stamp` is from the same read as `content`.
+    init(_ content: ThreadContent, stamp: ThreadStamp) {
         self.content = content
+        self.stamp = stamp
         digests = Dictionary(content.emails.map { ($0.id, EmailDigest($0)) }, uniquingKeysWith: { first, _ in first })
         byteCount = content.emails.reduce(0) { total, email in
             let strings = [
@@ -44,106 +45,51 @@ struct LoadedThread: Sendable {
     }
 }
 
-/// Everything about a stored thread that can be read without reading its bodies, to tell whether content
-/// loaded earlier is still what the database holds. `octet_length` takes a body's size from the row's
-/// header without loading it.
+/// Tells whether a thread loaded earlier is still what the database holds, without reading its bodies:
+/// each email's columns ahead of them, the trigger-kept count of changes to the rest, and the mailboxes.
+/// Search indexing's bookkeeping and the mailboxes' counts are left out, as nothing in a thread shows them.
 struct ThreadStamp: Equatable, Sendable {
-    struct Email: Equatable, Sendable {
-        let id: String
-        let subject: String
-        let receivedAt: Double
-        let fromJson: String
-        let toJson: String
-        let ccJson: String
-        let preview: String
-        let keywordsJson: String
-        let mailboxIdsJson: String
-        let listUnsubscribeJson: String?
-        let listUnsubscribePost: String?
-        let hasAttachment: Bool
-        /// Attachments and inline parts, unless the bodies are large: these columns follow the bodies in
-        /// the row, so reading them would walk every page of those.
-        let attachmentsJson: String?
-        let inlinePartsJson: String?
-        let dkimPass: Bool?
-        let bodyFetched: Bool
-        let textBytes: Int?
-        let htmlBytes: Int?
-    }
-
-    /// Body bytes up to which the columns after them are worth reading.
-    static let smallBodyBytes = 64 * 1024
-
-    let emails: [Email]
+    /// Without bodies or anything stored after them.
+    let emails: [EmailRecord]
+    let bodyVersions: [Int]
+    /// Without counts.
     let mailboxes: [MailboxRecord]
 
-    init(_ content: ThreadContent) {
-        emails = content.emails.map { email in
-            let textBytes = email.textBody?.utf8.count
-            let htmlBytes = email.htmlBody?.utf8.count
-            let isSmall = (textBytes ?? 0) + (htmlBytes ?? 0) <= Self.smallBodyBytes
-            return Email(
-                id: email.id,
-                subject: email.subject,
-                receivedAt: email.receivedAt,
-                fromJson: email.fromJson,
-                toJson: email.toJson,
-                ccJson: email.ccJson,
-                preview: email.preview,
-                keywordsJson: email.keywordsJson,
-                mailboxIdsJson: email.mailboxIdsJson,
-                listUnsubscribeJson: email.listUnsubscribeJson,
-                listUnsubscribePost: email.listUnsubscribePost,
-                hasAttachment: email.hasAttachment,
-                attachmentsJson: isSmall ? email.attachmentsJson : nil,
-                inlinePartsJson: isSmall ? email.inlinePartsJson : nil,
-                dkimPass: email.dkimPass,
-                bodyFetched: email.bodyFetched,
-                textBytes: textBytes,
-                htmlBytes: htmlBytes
-            )
-        }
-        mailboxes = content.mailboxes
+    /// A column of `emails` or `mailboxes` belongs here unless it is behind the version or never shown;
+    /// a test goes through the schema.
+    private static let emailsSQL = """
+        SELECT e.rowid, e.accountId, e.id, e.threadId, e.blobId, e.messageIdHeader, e.receivedAt, e.sentAt,
+               e.subject, e.fromJson, e.toJson, e.ccJson, e.bccJson, e.replyToJson, e.preview, e.size,
+               e.hasAttachment, e.keywordsJson, e.mailboxIdsJson, e.listUnsubscribeJson,
+               e.listUnsubscribePost, e.dkimPass, e.bodyFetched, 0 AS needsFtsIndex, NULL AS ftsIndexedAt,
+               NULL AS plainTextExtracted, NULL AS textBody, NULL AS htmlBody, '[]' AS attachmentsJson,
+               '[]' AS inlinePartsJson, NULL AS inReplyToJson, NULL AS referencesJson,
+               ifnull(v.version, 0) AS bodyVersion
+        FROM emails AS e LEFT JOIN email_body_versions AS v
+            ON v.accountId = e.accountId AND v.emailRowid = e.rowid
+        WHERE e.accountId = ? AND e.threadId = ? ORDER BY e.receivedAt ASC, e.rowid ASC
+        """
+
+    private static let mailboxesSQL = """
+        SELECT accountId, id, name, parentId, role, sortOrder, 0 AS totalEmails, 0 AS unreadEmails,
+               0 AS totalThreads, 0 AS unreadThreads, localColor, isSubscribed, sidebarVisibility
+        FROM mailboxes WHERE accountId = ? ORDER BY sortOrder ASC, name ASC, id ASC
+        """
+
+    /// What to watch: only writes to the columns read can change a stamp, so indexing mail doesn't
+    /// so much as cause one to be read.
+    static func regions(accountId: String, threadId: String) -> [any DatabaseRegionConvertible] {
+        [
+            SQLRequest<Row>(sql: emailsSQL, arguments: [accountId, threadId]),
+            SQLRequest<Row>(sql: mailboxesSQL, arguments: [accountId]),
+        ]
     }
 
     init(accountId: String, threadId: String, in db: Database) throws {
-        let rows = try Row.fetchAll(
-            db,
-            sql: """
-                SELECT id, subject, receivedAt, fromJson, toJson, ccJson, preview, keywordsJson,
-                       mailboxIdsJson, listUnsubscribeJson, listUnsubscribePost, hasAttachment, dkimPass,
-                       bodyFetched, octet_length(textBody) AS textBytes, octet_length(htmlBody) AS htmlBytes,
-                       CASE WHEN ifnull(octet_length(textBody), 0) + ifnull(octet_length(htmlBody), 0) <= ?
-                            THEN attachmentsJson END AS attachmentsJson,
-                       CASE WHEN ifnull(octet_length(textBody), 0) + ifnull(octet_length(htmlBody), 0) <= ?
-                            THEN inlinePartsJson END AS inlinePartsJson
-                FROM emails WHERE accountId = ? AND threadId = ? ORDER BY receivedAt ASC
-                """,
-            arguments: [Self.smallBodyBytes, Self.smallBodyBytes, accountId, threadId]
-        )
-        emails = rows.map { row in
-            Email(
-                id: row["id"],
-                subject: row["subject"],
-                receivedAt: row["receivedAt"],
-                fromJson: row["fromJson"],
-                toJson: row["toJson"],
-                ccJson: row["ccJson"],
-                preview: row["preview"],
-                keywordsJson: row["keywordsJson"],
-                mailboxIdsJson: row["mailboxIdsJson"],
-                listUnsubscribeJson: row["listUnsubscribeJson"],
-                listUnsubscribePost: row["listUnsubscribePost"],
-                hasAttachment: row["hasAttachment"],
-                attachmentsJson: row["attachmentsJson"],
-                inlinePartsJson: row["inlinePartsJson"],
-                dkimPass: row["dkimPass"],
-                bodyFetched: row["bodyFetched"],
-                textBytes: row["textBytes"],
-                htmlBytes: row["htmlBytes"]
-            )
-        }
-        mailboxes = try ThreadContent.fetchMailboxes(accountId: accountId, in: db)
+        let rows = try Row.fetchAll(db, sql: Self.emailsSQL, arguments: [accountId, threadId])
+        emails = try rows.map { try EmailRecord(row: $0) }
+        bodyVersions = rows.map { $0["bodyVersion"] }
+        mailboxes = try MailboxRecord.fetchAll(db, sql: Self.mailboxesSQL, arguments: [accountId])
     }
 }
 
@@ -202,7 +148,7 @@ final class PreparedThreadCache {
         let stored = try? reader.read { db in
             try ThreadStamp(accountId: accountId, threadId: threadId, in: db)
         }
-        guard stored == ThreadStamp(thread.content) else {
+        guard stored == thread.stamp else {
             remove(key)
             return nil
         }
@@ -248,9 +194,10 @@ final class ThreadLoader {
     private let retryDelays: [Duration]
     private let fetch: Fetch
     private var observation: AnyDatabaseCancellable?
+    private var load: Task<Void, Never>?
     private var retry: Task<Void, Never>?
-    /// What the caller has, and how many reads in a row have failed, since `open`.
-    private var shown: ThreadContent?
+    /// The stamp of what the caller has, and how many reads in a row have failed, since `open`.
+    private var shown: ThreadStamp?
     private var failures = 0
 
     /// Whether changes are still being followed, or about to be.
@@ -269,20 +216,20 @@ final class ThreadLoader {
     }
 
     /// Returns the thread at once if it was prepared and is current. Otherwise, and on each later change,
-    /// it is read and hashed off the main thread and passed to `onLoad`. `showing` is what the caller
-    /// already displays; `onLoad` is not called just to repeat that, or what was returned. `onFailure`
+    /// it is read and hashed off the main thread and passed to `onLoad`. `showing` is the stamp of what
+    /// the caller already displays; bodies are not read again while it, or what was returned, stays current. `onFailure`
     /// means reading has been given up on; `open` may be called again.
     func open(
         accountId: String,
         threadId: String,
-        showing: ThreadContent?,
+        showing: ThreadStamp?,
         reader: any DatabaseReader,
         onFailure: @escaping @MainActor () -> Void = {},
         onLoad: @escaping @MainActor (LoadedThread) -> Void
     ) -> LoadedThread? {
         close()
         let prepared = cache.current(accountId: accountId, threadId: threadId, reader: reader)
-        shown = prepared?.content ?? showing
+        shown = prepared?.stamp ?? showing
         failures = 0
         observe(
             accountId: accountId, threadId: threadId, reader: reader, onFailure: onFailure, onLoad: onLoad
@@ -293,10 +240,13 @@ final class ThreadLoader {
     func close() {
         observation?.cancel()
         observation = nil
+        load?.cancel()
+        load = nil
         retry?.cancel()
         retry = nil
     }
 
+    /// Watches the stamp alone, and reads the thread when that differs from what the caller has.
     private func observe(
         accountId: String,
         threadId: String,
@@ -304,56 +254,84 @@ final class ThreadLoader {
         onFailure: @escaping @MainActor () -> Void,
         onLoad: @escaping @MainActor (LoadedThread) -> Void
     ) {
-        let firstSeen = OSAllocatedUnfairLock(initialState: shown)
-
-        // Any write to any email reads again, and search indexing makes many.
-        observation = ValueObservation
-            .tracking { [fetch] db in try fetch(db, accountId, threadId) }
-            .removeDuplicates()
-            .map { content -> LoadedThread? in
-                // Only the first read is compared: a later change back to it is still a change.
-                let seen = firstSeen.withLock { seen in
-                    defer { seen = nil }
-                    return seen
-                }
-                return content == seen ? nil : LoadedThread(content)
+        // A failed read ends the observation too, so that the retry's first stamp starts over.
+        let failed: @MainActor () -> Void = { [weak self] in
+            guard let self else { return }
+            self.close()
+            guard self.failures < self.retryDelays.count else {
+                onFailure()
+                return
             }
+            let delay = self.retryDelays[self.failures]
+            self.failures += 1
+            self.retry = Task { [weak self] in
+                try? await Task.sleep(for: delay)
+                guard !Task.isCancelled, let self else { return }
+                self.retry = nil
+                self.observe(
+                    accountId: accountId, threadId: threadId, reader: reader,
+                    onFailure: onFailure, onLoad: onLoad
+                )
+            }
+        }
+
+        // Stamps are compared and delivered in the order of the commits they were read after.
+        observation = ValueObservation
+            .tracking(regions: ThreadStamp.regions(accountId: accountId, threadId: threadId)) { db in
+                try ThreadStamp(accountId: accountId, threadId: threadId, in: db)
+            }
+            .removeDuplicates()
             .start(
                 in: reader,
                 scheduling: .async(onQueue: .main),
                 // Delivered on the main queue, where `close` also runs, so nothing follows a `close`.
                 // An error ends the observation.
-                onError: { [weak self] _ in
+                onError: { _ in MainActor.assumeIsolated { failed() } },
+                onChange: { [weak self, cache, fetch] stamp in
                     MainActor.assumeIsolated {
                         guard let self else { return }
-                        self.observation = nil
-                        guard self.failures < self.retryDelays.count else {
-                            onFailure()
+                        // A load still under way is for an older stamp.
+                        self.load?.cancel()
+                        self.load = nil
+                        guard stamp != self.shown else {
+                            self.failures = 0
                             return
                         }
-                        let delay = self.retryDelays[self.failures]
-                        self.failures += 1
-                        self.retry = Task { [weak self] in
-                            try? await Task.sleep(for: delay)
-                            guard !Task.isCancelled, let self else { return }
-                            self.retry = nil
-                            self.observe(
-                                accountId: accountId, threadId: threadId, reader: reader,
-                                onFailure: onFailure, onLoad: onLoad
-                            )
+                        self.load = Task { [weak self] in
+                            do {
+                                let thread = try await Self.read(
+                                    accountId: accountId, threadId: threadId, reader: reader, fetch: fetch
+                                )
+                                // A superseded load is cancelled here, on the main actor, so none delivers late.
+                                guard !Task.isCancelled, let self else { return }
+                                self.load = nil
+                                // The limit is on failures in a row.
+                                self.failures = 0
+                                guard thread.stamp != self.shown else { return }
+                                self.shown = thread.stamp
+                                cache.store(thread, accountId: accountId, threadId: threadId)
+                                onLoad(thread)
+                            } catch {
+                                guard !Task.isCancelled else { return }
+                                failed()
+                            }
                         }
-                    }
-                },
-                onChange: { [weak self, cache] thread in
-                    MainActor.assumeIsolated {
-                        // The limit is on failures in a row.
-                        self?.failures = 0
-                        guard let thread else { return }
-                        self?.shown = thread.content
-                        cache.store(thread, accountId: accountId, threadId: threadId)
-                        onLoad(thread)
                     }
                 }
             )
+    }
+
+    /// The content and its stamp from one read, hashed off the main thread.
+    @concurrent
+    private nonisolated static func read(
+        accountId: String,
+        threadId: String,
+        reader: any DatabaseReader,
+        fetch: @escaping Fetch
+    ) async throws -> LoadedThread {
+        let (content, stamp) = try await reader.read { db in
+            (try fetch(db, accountId, threadId), try ThreadStamp(accountId: accountId, threadId: threadId, in: db))
+        }
+        return LoadedThread(content, stamp: stamp)
     }
 }

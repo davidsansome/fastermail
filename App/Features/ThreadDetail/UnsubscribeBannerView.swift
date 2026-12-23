@@ -245,7 +245,10 @@ private struct MessageUnsubscribeAlertsModifier: ViewModifier {
 
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text(coordinator.oneClickConfirmationMessage(decision: decision, environment: environment))
+                // Reads the Keychain, and this closure also runs while the dialog is closed.
+                if coordinator.showOneClickConfirm {
+                    Text(coordinator.oneClickConfirmationMessage(decision: decision, environment: environment))
+                }
             }
             .alert(
                 "Open Unsubscribe Page?",

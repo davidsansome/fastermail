@@ -57,9 +57,13 @@ struct ThreadLoadingTests {
     }
 
     private func load(_ threadId: String = "t1") async throws -> LoadedThread {
-        LoadedThread(try await database.reader.read {
-            try ThreadContent.fetch(accountId: "acc", threadId: threadId, in: $0)
-        })
+        let (content, stamp) = try await database.reader.read {
+            (
+                try ThreadContent.fetch(accountId: "acc", threadId: threadId, in: $0),
+                try ThreadStamp(accountId: "acc", threadId: threadId, in: $0)
+            )
+        }
+        return LoadedThread(content, stamp: stamp)
     }
 
     private func current(_ cache: PreparedThreadCache, _ threadId: String = "t1") -> LoadedThread? {
@@ -160,12 +164,12 @@ struct ThreadLoadingTests {
         try await settle()
         #expect(loads.isEmpty)
 
-        // The main thread may only take a body's length.
+        // The main thread only checks the stamp, which reads no body.
         let statements = trace.mainThreadSQL.withLock { $0 }
-        #expect(statements.contains { $0.contains("octet_length(htmlBody)") })
+        #expect(statements.contains { $0.contains("email_body_versions") })
         for sql in statements where sql.contains("emails") {
             #expect(!sql.contains("SELECT *"))
-            #expect(!sql.replacingOccurrences(of: "octet_length(htmlBody)", with: "").contains("htmlBody"))
+            #expect(!sql.replacingOccurrences(of: "NULL AS htmlBody", with: "").contains("htmlBody"))
         }
 
         try await write(email("e2"))
@@ -178,7 +182,7 @@ struct ThreadLoadingTests {
         let loader = ThreadLoader(cache: PreparedThreadCache(byteLimit: 1 << 20))
         defer { loader.close() }
         try await write(email("e1"))
-        let shown = try await load().content
+        let shown = try await load().stamp
         try await write(email("e1", body: "<p>Arrived since</p>"))
 
         var loads: [LoadedThread] = []
@@ -265,6 +269,261 @@ struct ThreadLoadingTests {
             for: AnyHashable(key)
         )
         #expect(ThreadDocumentRenderCache.shared.document(for: AnyHashable(key)) == nil)
+    }
+
+    @Test("Every column that can show is in the stamp or counted by the version")
+    func stampCoversTheSchema() async throws {
+        try await write(email("e1"))
+        try await database.writer.write {
+            try $0.execute(sql: "INSERT INTO mailboxes (accountId, id, name) VALUES ('acc', 'm', 'Label')")
+        }
+        func stamp() async throws -> ThreadStamp {
+            try await database.reader.read { try ThreadStamp(accountId: "acc", threadId: "t1", in: $0) }
+        }
+        // Not shown: indexing's and the body cache's bookkeeping, and the mailboxes' counts.
+        let ignored: Set<String> = [
+            "needsFtsIndex", "ftsIndexedAt", "bodyFetchedAt", "bodyTruncatedAtBytes",
+            "totalEmails", "unreadEmails", "totalThreads", "unreadThreads",
+        ]
+        // Which rows are stamped, tried elsewhere.
+        let keys: Set<String> = ["rowid", "accountId", "threadId"]
+        for table in ["emails", "mailboxes"] {
+            let columns = try await database.reader.read { try $0.columns(in: table).map(\.name) }
+            for column in columns where !keys.contains(column) {
+                let value = switch column {
+                case "sidebarVisibility": "'alwaysHide'"
+                case "receivedAt", "sentAt", "size", "sortOrder": "12345"
+                case "hasAttachment", "dkimPass", "isSubscribed": "1 - ifnull(\(column), 0)"
+                case "bodyFetched": "0"
+                case _ where ignored.contains(column): "7"
+                default: "'changed'"
+                }
+                let before = try await stamp()
+                try await database.writer.write { try $0.execute(sql: "UPDATE \(table) SET \(column) = \(value)") }
+                let after = try await stamp()
+                #expect((before != after) != ignored.contains(column), "\(table).\(column)")
+                if column == "id" {
+                    try await database.writer.write { try $0.execute(sql: "UPDATE \(table) SET id = '\(table)'") }
+                }
+            }
+        }
+    }
+
+    /// Counts the reads of the thread's bodies.
+    private func countingFetch(_ count: OSAllocatedUnfairLock<Int>) -> ThreadLoader.Fetch {
+        { db, accountId, threadId in
+            count.withLock { $0 += 1 }
+            return try ThreadContent.fetch(accountId: accountId, threadId: threadId, in: db)
+        }
+    }
+
+    @Test("Other mail changing, being indexed or counted reads no bodies, and nor does reopening")
+    func unrelatedWritesReadNothing() async throws {
+        let reads = OSAllocatedUnfairLock(initialState: 0)
+        let loader = ThreadLoader(cache: PreparedThreadCache(byteLimit: 1 << 20), fetch: countingFetch(reads))
+        defer { loader.close() }
+        try await write(email("e1"), email("other", thread: "t2"))
+        try await database.writer.write {
+            try $0.execute(sql: "INSERT INTO mailboxes (accountId, id, name) VALUES ('acc', 'm', 'Label')")
+        }
+        var loads: [LoadedThread] = []
+        _ = loader.open(accountId: "acc", threadId: "t1", showing: nil, reader: database.reader) { loads.append($0) }
+        try await wait { !loads.isEmpty }
+        #expect(reads.withLock { $0 } == 1)
+
+        try await write(email("other", thread: "t2", body: "<p>Changed</p>"), email("new", thread: "t3"))
+        try await database.writer.write { db in
+            var unindexable: Set<Int64> = []
+            let indexed = try FTS5Indexer().indexPending(unindexable: &unindexable, in: db)
+            #expect(indexed == 3)
+            try db.execute(sql: #"UPDATE emails SET keywordsJson = '{"$seen":true}' WHERE id = 'other'"#)
+            try db.execute(sql: "UPDATE mailboxes SET unreadEmails = 3, totalEmails = 9")
+        }
+        try await settle()
+        #expect(reads.withLock { $0 } == 1)
+        #expect(loads.count == 1)
+
+        _ = loader.open(
+            accountId: "acc", threadId: "t1", showing: loads[0].stamp, reader: database.reader
+        ) { loads.append($0) }
+        try await settle()
+        #expect(reads.withLock { $0 } == 1)
+    }
+
+    @Test("Each kind of change to the open thread arrives")
+    func changesArrive() async throws {
+        let loader = ThreadLoader(cache: PreparedThreadCache(byteLimit: 1 << 20))
+        defer { loader.close() }
+        try await write(email("e1"))
+        try await database.writer.write {
+            try $0.execute(sql: "INSERT INTO mailboxes (accountId, id, name) VALUES ('acc', 'm', 'Label')")
+        }
+        var latest: LoadedThread?
+        var count = 0
+        _ = loader.open(accountId: "acc", threadId: "t1", showing: nil, reader: database.reader) {
+            latest = $0
+            count += 1
+        }
+        try await wait { count == 1 }
+
+        let changes: [(String, String)] = [
+            // Same sizes throughout: only the version can tell.
+            ("body", "UPDATE emails SET htmlBody = '<p>Jello</p>'"),
+            ("attachments", "UPDATE emails SET attachmentsJson = '{}'"),
+            ("read", #"UPDATE emails SET keywordsJson = '{"$seen":true}'"#),
+            ("pin", #"UPDATE emails SET keywordsJson = '{"$seen":true,"$flagged":true}'"#),
+            ("label, archive", #"UPDATE emails SET mailboxIdsJson = '{"m":true}'"#),
+            ("mailbox renamed", "UPDATE mailboxes SET name = 'Lobel'"),
+            ("mailbox recoloured", "UPDATE mailboxes SET localColor = 'red'"),
+        ]
+        for (index, change) in changes.enumerated() {
+            try await database.writer.write { try $0.execute(sql: change.1) }
+            try await wait { count == index + 2 }
+            #expect(count == index + 2, "\(change.0) count=\(count)")
+        }
+        #expect(latest?.content.emails.first?.htmlBody == "<p>Jello</p>")
+        #expect(latest?.content.mailboxes.first?.name == "Lobel")
+
+        try await write(email("e2"))
+        try await wait { latest?.content.emails.count == 2 }
+        #expect(latest?.content.emails.count == 2)
+        try await database.writer.write { try $0.execute(sql: "DELETE FROM emails WHERE id = 'e2'") }
+        try await wait { latest?.content.emails.count == 1 }
+        #expect(latest?.content.emails.count == 1)
+    }
+
+    /// Counts what is asked of the Keychain.
+    private final class CountingKeychain: KeychainStoring, Sendable {
+        let reads = Mutex(0)
+        let stored = InMemoryKeychain()
+
+        func data(forKey key: String) throws -> Data? {
+            reads.withLock { $0 += 1 }
+            return try stored.data(forKey: key)
+        }
+
+        func setData(_ data: Data, forKey key: String) throws { try stored.setData(data, forKey: key) }
+        func delete(forKey key: String) throws { try stored.delete(forKey: key) }
+        func deleteAll() throws { try stored.deleteAll() }
+    }
+
+    @Test("Render settings are made again only when what they come from changes")
+    func settingsCache() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("settings-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let keychain = CountingKeychain()
+        let environment = AppEnvironment(
+            database: database,
+            keychain: keychain,
+            attachmentCache: try AttachmentDiskCache(rootDirectory: directory),
+            settings: AppSettings(defaults: UserDefaults(suiteName: "settings-\(UUID().uuidString)")!),
+            router: AppRouter(),
+            temporaryDirectory: directory
+        )
+        environment.settings.imageProxyEnabled = true
+        environment.settings.workerBaseURLString = "https://proxy.example.com"
+        let cache = ThreadRenderSettingsCache()
+        func settings(dark: Bool = false) -> ThreadRenderSettings {
+            cache.settings(environment: environment, isDarkMode: dark, isCompactWidth: true)
+        }
+        #expect(settings().imageProxy.mode == .unavailable)
+        var reads = keychain.reads.withLock { $0 }
+        #expect(reads > 0)
+        _ = settings()
+        #expect(keychain.reads.withLock { $0 } == reads)
+
+        // Back in the app: a read that found nothing is made again.
+        cache.retryIfProxyUnavailable()
+        _ = settings()
+        #expect(keychain.reads.withLock { $0 } > reads)
+
+        #expect(settings(dark: true).isDarkMode)
+        environment.settings.loadRemoteImagesAutomatically.toggle()
+        #expect(settings().loadRemoteImagesAutomatically == environment.settings.loadRemoteImagesAutomatically)
+
+        // The key arriving.
+        let key = Data(repeating: 7, count: 32).base64EncodedString()
+        try WorkerProxyKey(deviceId: "att_device", deviceKey: key).store(in: keychain)
+        environment.settings.deviceProxyKey = key
+        #expect(settings().imageProxy.mode == .ready)
+        reads = keychain.reads.withLock { $0 }
+        cache.retryIfProxyUnavailable()
+        _ = settings()
+        #expect(keychain.reads.withLock { $0 } == reads)
+    }
+
+    private static let unread = "{}"
+    private static let read = #"{"$seen":true}"#
+    private static let pinned = #"{"$seen":true,"$flagged":true}"#
+
+    /// Opens a thread on a `DatabasePool`, as in the app, where reads run beside each other. `write` commits
+    /// each state of its message's keywords in turn, `holdNext` holds up the next read of the thread after
+    /// it has taken its snapshot, and `shown` is the keywords of each delivery.
+    private func onPool(
+        _ body: @MainActor (
+            _ write: @MainActor (String...) async throws -> Void, _ holdNext: () -> Void, _ shown: () -> [String]
+        ) async throws -> Void
+    ) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("pool-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let pool = try AppGroupDatabase.openMainApp(
+            at: directory.appendingPathComponent("db.sqlite"), observesDarwinChanges: false
+        )
+        let hold = OSAllocatedUnfairLock(initialState: false)
+        let loader = ThreadLoader(cache: PreparedThreadCache(byteLimit: 1 << 20)) { db, accountId, threadId in
+            let content = try ThreadContent.fetch(accountId: accountId, threadId: threadId, in: db)
+            let isHeld = hold.withLock { held in
+                defer { held = false }
+                return held
+            }
+            if isHeld {
+                Thread.sleep(forTimeInterval: 0.6)
+            }
+            return content
+        }
+        defer { loader.close() }
+        let first = email("e1")
+        try await pool.writer.write { db in _ = try first.upsert(in: db) }
+        var shown: [String] = []
+        _ = loader.open(accountId: "acc", threadId: "t1", showing: nil, reader: pool.reader) { thread in
+            shown.append(thread.content.emails.first?.keywordsJson ?? "")
+        }
+        try await wait { !shown.isEmpty }
+        @MainActor func write(_ states: String...) async throws {
+            for state in states {
+                try await pool.writer.write {
+                    try $0.execute(sql: "UPDATE emails SET keywordsJson = ?", arguments: [state])
+                }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+        }
+        try await body(write, { hold.withLock { $0 = true } }, { shown })
+    }
+
+    @Test("A change undone while it is being read is not left on screen")
+    func revertDuringSlowLoad() async throws {
+        try await onPool { write, holdNext, shown in
+            holdNext()
+            try await write(Self.read, Self.unread)
+            try await Task.sleep(for: .seconds(1))
+            #expect(shown() == [Self.unread])
+            try await write(Self.read)
+            try await wait { shown().count > 1 }
+            #expect(shown() == [Self.unread, Self.read])
+        }
+    }
+
+    @Test("A slow read of an older change neither follows a newer one nor hides a later return to it")
+    func newerChangeDuringSlowLoad() async throws {
+        try await onPool { write, holdNext, shown in
+            holdNext()
+            try await write(Self.read, Self.pinned)
+            try await Task.sleep(for: .seconds(1))
+            #expect(shown() == [Self.unread, Self.pinned])
+            try await write(Self.read)
+            try await wait { shown().count > 2 }
+            #expect(shown() == [Self.unread, Self.pinned, Self.read])
+        }
     }
 
     /// Fails the first `count` reads as one cut off by the database closing would.

@@ -10,7 +10,7 @@ import GRDB
 public enum Migrations: Sendable {
     /// Current `PRAGMA user_version` expected by both the main app and the NSE.
     /// Increment this whenever a new migration is registered.
-    public static let currentSchemaVersion: Int = 11
+    public static let currentSchemaVersion: Int = 12
 
     public static var migrator: DatabaseMigrator {
         var migrator = DatabaseMigrator()
@@ -534,6 +534,44 @@ public enum Migrations: Sendable {
                 WHERE e.receivedAt BETWEEN a.lastNotifiedReceivedAt - 600 AND a.lastNotifiedReceivedAt
             """)
             try db.execute(sql: "PRAGMA user_version = 11")
+        }
+
+        // Counts the changes to what is stored after the columns an open thread watches: the bodies and
+        // everything behind them, which can't be compared without reading every page of them. Triggers,
+        // so that no writer, in either process, can leave the count behind. A table of its own, as a
+        // column on `emails` would follow the bodies too. With a rowid, as observations don't see writes
+        // to a table without one.
+        migrator.registerMigration("v12_body_versions") { db in
+            try db.execute(sql: """
+                CREATE TABLE email_body_versions (
+                    accountId TEXT NOT NULL,
+                    emailRowid INTEGER NOT NULL,
+                    version INTEGER NOT NULL,
+                    PRIMARY KEY (accountId, emailRowid)
+                )
+            """)
+            // `UPDATE OF` also fires for a column set to what it was, and comparing bodies means reading them
+            // both: so the headers, which every metadata upsert sets, have a trigger of their own.
+            for (name, columns) in [
+                ("body", ["plainTextExtracted", "textBody", "htmlBody", "attachmentsJson", "inlinePartsJson"]),
+                ("headers", ["inReplyToJson", "referencesJson"]),
+            ] {
+                try db.execute(sql: """
+                    CREATE TRIGGER emails_\(name)_version_au AFTER UPDATE OF \(columns.joined(separator: ", ")) ON emails
+                    WHEN \(columns.map { "old.\($0) IS NOT new.\($0)" }.joined(separator: " OR "))
+                    BEGIN
+                        INSERT INTO email_body_versions (accountId, emailRowid, version)
+                        VALUES (new.accountId, new.rowid, 1)
+                        ON CONFLICT(accountId, emailRowid) DO UPDATE SET version = version + 1;
+                    END
+                """)
+            }
+            try db.execute(sql: """
+                CREATE TRIGGER emails_version_ad AFTER DELETE ON emails BEGIN
+                    DELETE FROM email_body_versions WHERE accountId = old.accountId AND emailRowid = old.rowid;
+                END
+            """)
+            try db.execute(sql: "PRAGMA user_version = 12")
         }
 
         return migrator

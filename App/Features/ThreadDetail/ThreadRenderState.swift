@@ -2,6 +2,7 @@ import DesignSystem
 import Foundation
 import GRDB
 import HTMLRendering
+import Observation
 import Storage
 
 /// App-level settings that affect how every thread renders.
@@ -44,16 +45,212 @@ struct ThreadContent: Equatable, Sendable {
                 sql: "SELECT * FROM emails WHERE accountId = ? AND threadId = ? ORDER BY receivedAt ASC",
                 arguments: [accountId, threadId]
             ),
-            mailboxes: try fetchMailboxes(accountId: accountId, in: db)
+            mailboxes: try MailboxRecord.fetchAll(
+                db,
+                sql: "SELECT * FROM mailboxes WHERE accountId = ? ORDER BY sortOrder ASC, name ASC, id ASC",
+                arguments: [accountId]
+            )
+        )
+    }
+}
+
+/// What a thread's heading and build key take from its stored content. Parsing every email and building
+/// the mailbox tree, so the open thread works it out once per load.
+struct ThreadHeading: Sendable {
+    let emailIds: [String]
+    let subject: String
+    /// Label/folder pills displayed under the thread subject.
+    let labels: [DisplayMailboxItem]
+    let labelSignature: String
+    let draftSignature: String
+
+    init(emails: [EmailRecord], mailboxes: [MailboxRecord]) {
+        emailIds = emails.map(\.id)
+        let raw = emails.first?.subject.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        subject = raw.isEmpty ? "(No Subject)" : raw
+
+        var appliedIds = Set<String>()
+        for email in emails {
+            appliedIds.formUnion(email.parsedMailboxIds)
+        }
+        let matching = DisplayMailboxItem.buildHierarchy(from: mailboxes).filter { item in
+            guard appliedIds.contains(item.mailbox.id) else { return false }
+            let role = item.mailbox.role?.lowercased()
+            // Always show custom labels, plus Inbox / Junk / Trash / Scheduled so location is clear.
+            return role == nil
+                || role == StorageConstants.MailboxRole.inbox
+                || role == StorageConstants.MailboxRole.junk
+                || role == StorageConstants.MailboxRole.trash
+                || role == StorageConstants.MailboxRole.scheduled
+        }
+        // Order custom labels before Inbox so semantic labels stand out.
+        labels = matching.sorted { lhs, rhs in
+            if lhs.isSystemMailbox != rhs.isSystemMailbox {
+                return !lhs.isSystemMailbox
+            }
+            return lhs.mailbox.sortOrder < rhs.mailbox.sortOrder
+        }
+        labelSignature = labels
+            .map { "\($0.mailbox.id):\($0.mailbox.name):\($0.mailbox.localColor ?? "")" }
+            .joined(separator: "|")
+        draftSignature = emails.map { "\($0.id):\($0.isDraft ? 1 : 0)" }.joined(separator: ",")
+    }
+}
+
+extension ThreadRenderState.BuildKey {
+    /// Costs nothing to speak of: the parsing is in `heading`, and the Keychain reads in `settings`.
+    init(
+        threadId: String?,
+        heading: ThreadHeading,
+        settings: ThreadRenderSettings,
+        askedRemoteImages: Bool,
+        askedDirectImages: Bool,
+        reloadGeneration: Int
+    ) {
+        self.init(
+            threadId: threadId,
+            emailIds: heading.emailIds,
+            subject: heading.subject,
+            labelSignature: heading.labelSignature,
+            draftSignature: heading.draftSignature,
+            isDarkMode: settings.isDarkMode,
+            isCompactWidth: settings.isCompactWidth,
+            trackerBlockingEnabled: settings.trackerBlockingEnabled,
+            loadRemoteImagesAutomatically: settings.loadRemoteImagesAutomatically,
+            needsRemoteProxyCSP: settings.imageProxy.loads(
+                automatically: settings.loadRemoteImagesAutomatically,
+                asked: askedRemoteImages,
+                askedDirectly: askedDirectImages
+            ),
+            imageProxy: settings.imageProxy.mode,
+            workerBaseURL: settings.workerBaseURL,
+            proxyKeyFingerprint: settings.proxyKeyFingerprint,
+            reloadGeneration: reloadGeneration
+        )
+    }
+}
+
+/// The open thread's `ThreadRenderSettings`, made again only when something they come from changes, so
+/// that the view's body doesn't read the Keychain each time it is evaluated.
+@MainActor
+@Observable
+final class ThreadRenderSettingsCache {
+    /// All observable, so the view that asks is still redrawn when one changes.
+    private struct Inputs: Equatable {
+        let accountId: String?
+        let accountEmail: String?
+        let isDarkMode: Bool
+        let isCompactWidth: Bool
+        let trackerBlockingEnabled: Bool
+        let loadRemoteImagesAutomatically: Bool
+        let imageProxyEnabled: Bool
+        let workerBaseURL: String
+        /// The app's copy of the Keychain's key, set whenever one is stored.
+        let deviceProxyKey: String
+        let retries: Int
+    }
+
+    /// Observed, so that asking for a retry redraws the view.
+    private var retries = 0
+    @ObservationIgnored private var cached: (inputs: Inputs, settings: ThreadRenderSettings)?
+
+    /// For returning to the app: a Keychain that couldn't be read may be readable now.
+    func retryIfProxyUnavailable() {
+        if cached?.settings.imageProxy.mode == .unavailable {
+            retries += 1
+        }
+    }
+
+    func settings(
+        environment: AppEnvironment,
+        isDarkMode: Bool,
+        isCompactWidth: Bool
+    ) -> ThreadRenderSettings {
+        let inputs = Inputs(
+            accountId: environment.accountId,
+            accountEmail: environment.accountEmail,
+            isDarkMode: isDarkMode,
+            isCompactWidth: isCompactWidth,
+            trackerBlockingEnabled: environment.settings.trackerBlockingEnabled,
+            loadRemoteImagesAutomatically: environment.settings.loadRemoteImagesAutomatically,
+            imageProxyEnabled: environment.settings.imageProxyEnabled,
+            workerBaseURL: environment.settings.workerBaseURLString,
+            deviceProxyKey: environment.settings.deviceProxyKey,
+            retries: retries
+        )
+        if let cached, cached.inputs == inputs {
+            return cached.settings
+        }
+        let settings = ThreadRenderSettings(
+            environment: environment, isDarkMode: isDarkMode, isCompactWidth: isCompactWidth
+        )
+        cached = (inputs, settings)
+        return settings
+    }
+}
+
+/// What the open thread's controls take from its stored content, worked out once per load rather than
+/// each time the view's body is evaluated.
+struct ThreadFacts: Sendable {
+    let heading: ThreadHeading
+    let isUnread: Bool
+    let isPinned: Bool
+    let isInJunk: Bool
+    let canReportSpam: Bool
+    let inlineCIDParts: [EmailAttachmentValue]
+    /// Only the messages that offer a way to unsubscribe.
+    private let unsubscribeDecisions: [String: UnsubscribeDecision]
+    let latestUnsubscribableId: String?
+    private let deletePlanElsewhere: ThreadDeletePlan
+    /// By the Trash or Spam mailbox being viewed.
+    private let deletePlans: [String: ThreadDeletePlan]
+
+    init(emails: [EmailRecord], mailboxes: [MailboxRecord], debugLoopbackSessionURL: URL? = nil) {
+        heading = ThreadHeading(emails: emails, mailboxes: mailboxes)
+        isUnread = emails.contains(where: \.isUnread)
+        isPinned = emails.contains(where: \.isPinned)
+        let mailboxesById = Dictionary(mailboxes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        isInJunk = emails.contains { $0.isMarkedSpam(mailboxesById: mailboxesById) }
+        canReportSpam = !SpamActionScope.reportable(emails, mailboxes: mailboxes).isEmpty
+
+        var seen = Set<String>()
+        inlineCIDParts = emails.flatMap(\.allInlineCIDParts).filter { part in
+            let id = CIDURLUtility.normalizeContentID(
+                part.cid?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            ).lowercased()
+            return seen.insert(id).inserted
+        }
+
+        var decisions: [String: UnsubscribeDecision] = [:]
+        for email in emails {
+            let decision = ThreadUnsubscribeEvaluator.evaluate(
+                email: email, debugLoopbackSessionURL: debugLoopbackSessionURL
+            )
+            if decision != .unavailable {
+                decisions[email.id] = decision
+            }
+        }
+        unsubscribeDecisions = decisions
+        latestUnsubscribableId = emails.last { decisions[$0.id] != nil }?.id
+
+        deletePlanElsewhere = ThreadDeletePlan.resolve(destination: nil, emails: emails, mailboxes: mailboxes)
+        deletePlans = Dictionary(
+            mailboxes.filter(\.isTrashOrJunk).map {
+                ($0.id, ThreadDeletePlan.resolve(destination: .mailbox(id: $0.id), emails: emails, mailboxes: mailboxes))
+            },
+            uniquingKeysWith: { first, _ in first }
         )
     }
 
-    static func fetchMailboxes(accountId: String, in db: Database) throws -> [MailboxRecord] {
-        try MailboxRecord.fetchAll(
-            db,
-            sql: "SELECT * FROM mailboxes WHERE accountId = ? ORDER BY sortOrder ASC, name ASC",
-            arguments: [accountId]
-        )
+    func unsubscribeDecision(for emailId: String) -> UnsubscribeDecision {
+        unsubscribeDecisions[emailId] ?? .unavailable
+    }
+
+    func deletePlan(for destination: SidebarDestination?) -> ThreadDeletePlan {
+        if case .mailbox(let id) = destination, let plan = deletePlans[id] {
+            return plan
+        }
+        return deletePlanElsewhere
     }
 }
 
@@ -135,39 +332,6 @@ struct ThreadRenderState: Sendable {
         digests[email.id] ?? EmailDigest(email)
     }
 
-    var subject: String {
-        let raw = emails.first?.subject.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return raw.isEmpty ? "(No Subject)" : raw
-    }
-
-    /// Label/folder pills displayed under the thread subject.
-    var displayedLabels: [DisplayMailboxItem] {
-        var appliedIds = Set<String>()
-        for email in emails {
-            appliedIds.formUnion(email.parsedMailboxIds)
-        }
-
-        let allItems = DisplayMailboxItem.buildHierarchy(from: mailboxes)
-        let matching = allItems.filter { item in
-            guard appliedIds.contains(item.mailbox.id) else { return false }
-            let role = item.mailbox.role?.lowercased()
-            // Always show custom labels, plus Inbox / Junk / Trash / Scheduled so location is clear.
-            return role == nil
-                || role == StorageConstants.MailboxRole.inbox
-                || role == StorageConstants.MailboxRole.junk
-                || role == StorageConstants.MailboxRole.trash
-                || role == StorageConstants.MailboxRole.scheduled
-        }
-
-        // Order custom labels before Inbox so semantic labels stand out.
-        return matching.sorted { lhs, rhs in
-            if lhs.isSystemMailbox != rhs.isSystemMailbox {
-                return !lhs.isSystemMailbox
-            }
-            return lhs.mailbox.sortOrder < rhs.mailbox.sortOrder
-        }
-    }
-
     static func attachmentKey(for digest: EmailDigest, attachmentCache: AttachmentDiskCache) -> String {
         guard !digest.visibleBlobIds.isEmpty else { return "\(digest.attachmentsHash)" }
         let cachedFlags = digest.visibleBlobIds
@@ -176,27 +340,17 @@ struct ThreadRenderState: Sendable {
         return "\(digest.attachmentsHash)|\(cachedFlags)"
     }
 
+    var heading: ThreadHeading {
+        ThreadHeading(emails: emails, mailboxes: mailboxes)
+    }
+
     var buildKey: BuildKey {
         BuildKey(
             threadId: threadId,
-            emailIds: emails.map(\.id),
-            subject: subject,
-            labelSignature: displayedLabels
-                .map { "\($0.mailbox.id):\($0.mailbox.name):\($0.mailbox.localColor ?? "")" }
-                .joined(separator: "|"),
-            draftSignature: emails.map { "\($0.id):\($0.isDraft ? 1 : 0)" }.joined(separator: ","),
-            isDarkMode: settings.isDarkMode,
-            isCompactWidth: settings.isCompactWidth,
-            trackerBlockingEnabled: settings.trackerBlockingEnabled,
-            loadRemoteImagesAutomatically: settings.loadRemoteImagesAutomatically,
-            needsRemoteProxyCSP: settings.imageProxy.loads(
-                automatically: settings.loadRemoteImagesAutomatically,
-                asked: !loadRemoteImagesIds.isEmpty,
-                askedDirectly: !directImagesIds.isEmpty
-            ),
-            imageProxy: settings.imageProxy.mode,
-            workerBaseURL: settings.workerBaseURL,
-            proxyKeyFingerprint: settings.proxyKeyFingerprint,
+            heading: heading,
+            settings: settings,
+            askedRemoteImages: !loadRemoteImagesIds.isEmpty,
+            askedDirectImages: !directImagesIds.isEmpty,
             reloadGeneration: reloadGeneration
         )
     }
@@ -278,9 +432,10 @@ struct ThreadRenderState: Sendable {
 
     func renderInput() -> ThreadDocumentRenderInput {
         let isDark = settings.isDarkMode
+        let heading = heading
         return ThreadDocumentRenderInput(
-            subject: subject,
-            labels: displayedLabels.map { item in
+            subject: heading.subject,
+            labels: heading.labels.map { item in
                 let token = item.pillColor
                 return ThreadHTMLBadge(
                     name: item.mailbox.name,

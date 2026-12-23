@@ -495,15 +495,20 @@ public struct EmailRecord: Codable, Equatable, Sendable, FetchableRecord, Persis
         syncMailboxIndex: Bool = true,
         forceReindex: Bool = false
     ) throws -> Int64 {
+        // Keeping a cached body means not naming its columns: named, they are compared by the body version's
+        // trigger even when set to what they were.
+        let keepsBody = preserveFetchedBody && !bodyFetched
         let bodyUpdateClause: String
-        if preserveFetchedBody {
+        if keepsBody {
+            bodyUpdateClause = ""
+        } else if preserveFetchedBody {
             bodyUpdateClause = """
                 bodyFetched = MAX(emails.bodyFetched, excluded.bodyFetched),
                 plainTextExtracted = CASE WHEN excluded.bodyFetched = 1 THEN excluded.plainTextExtracted ELSE emails.plainTextExtracted END,
                 textBody = CASE WHEN excluded.bodyFetched = 1 THEN excluded.textBody ELSE emails.textBody END,
                 htmlBody = CASE WHEN excluded.bodyFetched = 1 THEN excluded.htmlBody ELSE emails.htmlBody END,
                 attachmentsJson = CASE WHEN excluded.bodyFetched = 1 THEN excluded.attachmentsJson ELSE emails.attachmentsJson END,
-                inlinePartsJson = CASE WHEN excluded.bodyFetched = 1 THEN excluded.inlinePartsJson ELSE emails.inlinePartsJson END
+                inlinePartsJson = CASE WHEN excluded.bodyFetched = 1 THEN excluded.inlinePartsJson ELSE emails.inlinePartsJson END,
             """
         } else {
             bodyUpdateClause = """
@@ -512,12 +517,14 @@ public struct EmailRecord: Codable, Equatable, Sendable, FetchableRecord, Persis
                 textBody = excluded.textBody,
                 htmlBody = excluded.htmlBody,
                 attachmentsJson = excluded.attachmentsJson,
-                inlinePartsJson = excluded.inlinePartsJson
+                inlinePartsJson = excluded.inlinePartsJson,
             """
         }
 
         let bodyDiffCondition: String
-        if preserveFetchedBody {
+        if keepsBody {
+            bodyDiffCondition = "0"
+        } else if preserveFetchedBody {
             bodyDiffCondition = """
                 (excluded.bodyFetched = 1 AND (
                     COALESCE(excluded.plainTextExtracted, '') != COALESCE(emails.plainTextExtracted, '')
@@ -584,7 +591,7 @@ public struct EmailRecord: Codable, Equatable, Sendable, FetchableRecord, Persis
                 dkimPass = COALESCE(excluded.dkimPass, emails.dkimPass),
                 inReplyToJson = COALESCE(excluded.inReplyToJson, emails.inReplyToJson),
                 referencesJson = COALESCE(excluded.referencesJson, emails.referencesJson),
-                \(bodyUpdateClause),
+                \(bodyUpdateClause)
                 needsFtsIndex = CASE
                     WHEN \(forceFlag) = 1
                       OR excluded.subject != emails.subject
