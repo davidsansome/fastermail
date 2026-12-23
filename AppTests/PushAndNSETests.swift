@@ -2269,3 +2269,27 @@ struct PushAndNSETests {
         #expect(truncRec?.preview == "Truncated")
     }
 }
+
+@Suite("Image Proxy Signing Tests")
+@MainActor
+struct ImageProxySigningTests {
+    @Test("Proxy URLs name the device ID the Worker assigned, not the push client ID")
+    func usesWorkerDeviceId() throws {
+        let keychain = InMemoryKeychain()
+        try keychain.setString("client-id", forKey: PushKeychainKey.deviceClientId)
+        try keychain.setString("att-worker-id", forKey: PushKeychainKey.workerDeviceId)
+        try keychain.setString(String(repeating: "ab", count: 32), forKey: PushKeychainKey.workerDeviceKey)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("proxy-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let environment = AppEnvironment(
+            database: try AppGroupDatabase.openInMemory(),
+            keychain: keychain,
+            attachmentCache: try AttachmentDiskCache(rootDirectory: directory, maxBytes: 1024),
+            settings: AppSettings(defaults: UserDefaults(suiteName: "proxy-\(UUID().uuidString)")!)
+        )
+        let rewriter = try #require(ThreadProxyFactory.makeRewriter(environment: environment))
+        let url = try #require(rewriter.siteIconURL(forDomain: "example.com"))
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+        #expect(items?.first { $0.name == "did" }?.value == "att-worker-id")
+    }
+}

@@ -466,6 +466,11 @@ enum ThreadProxyFactory {
 
     @MainActor
     static func resolveDeviceId(environment: AppEnvironment) -> String {
+        // The Worker derived our signing key from the ID it gave us, so it refuses requests with any other.
+        if let assigned = try? environment.keychain.string(forKey: PushKeychainKey.workerDeviceId),
+           !assigned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return assigned.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         if let stored = try? environment.keychain.string(forKey: PushKeychainKey.deviceClientId),
            !stored.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return stored.trimmingCharacters(in: .whitespacesAndNewlines)
