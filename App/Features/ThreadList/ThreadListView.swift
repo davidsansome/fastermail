@@ -389,6 +389,7 @@ public struct ThreadListView: View {
                             && environment.syncEngine != nil,
                         destinationKey: destinationKey,
                         swipeConfig: swipeConfig,
+                        footer: displayInfo.coverageNote,
                         callbacks: ThreadListCollectionCallbacks(
                             onSelectThread: { threadId in
                                 ThreadPerfLogger.markTap(threadId: threadId, source: "threadList")
@@ -829,21 +830,21 @@ public struct ThreadListView: View {
                 EmptyMailboxView(
                     systemImage: "envelope.open",
                     title: "No unread messages",
-                    message: "You’ve read everything across your mailboxes.",
+                    message: displayInfo.coverageNote ?? "You’ve read everything across your mailboxes.",
                     accessibilityIdentifier: "threadList.empty.unread"
                 )
             case .pinned:
                 EmptyMailboxView(
                     systemImage: "pin",
                     title: "No pinned conversations",
-                    message: "Pin important threads to keep them at the top of your inbox.",
+                    message: displayInfo.coverageNote ?? "Pin important threads to keep them at the top of your inbox.",
                     accessibilityIdentifier: "threadList.empty.pinned"
                 )
             case .attachments:
                 EmptyMailboxView(
                     systemImage: "paperclip",
                     title: "No attachments found",
-                    message: "Conversations with files or documents will appear here.",
+                    message: displayInfo.coverageNote ?? "Conversations with files or documents will appear here.",
                     accessibilityIdentifier: "threadList.empty.attachments"
                 )
             }

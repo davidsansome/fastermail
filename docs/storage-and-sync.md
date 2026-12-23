@@ -9,11 +9,11 @@ Fastermail's core performance invariant is that **the UI reads exclusively from 
 - **Location:** App Group container `group.com.davidsansome.fastermail` → `fastermail.sqlite` (configured in `AppGroupDatabase.swift` + `StorageConstants.swift`).
 - **Concurrency Mode:** GRDB `DatabasePool` with SQLite **WAL mode** (`journal_mode = WAL`) so the main app and Notification Service Extension (NSE) can read concurrently and write safely without blocking UI reads.
 - **Multi-Account Scoping:** Every table is strictly partitioned by `accountId` in its primary/unique keys so multiple accounts never collide and sign-out cleanup is exact. A new table that holds mail needs an `accountId` column: erasure finds its tables by it, and a test fails for a table without one (see *Signing out*).
-- **Schema Versioning (`Migrations.currentSchemaVersion = 12`):**
+- **Schema Versioning (`Migrations.currentSchemaVersion = 13`):**
   - Every migration explicitly sets `PRAGMA user_version`.
   - **Why:** The NSE opens the shared database **without** running migrations (preventing migration lock contention and `0xdead10cc` watchdog crashes). Before writing, the NSE checks `PRAGMA user_version == Migrations.currentSchemaVersion`; on mismatch it skips DB writes and falls back to its DB-free notification fetch path.
 
-### Schema Tables (v12 — 19 Tables)
+### Schema Tables (v13 — 20 Tables)
 
 | # | Table | Purpose & Key Invariants |
 | --- | --- | --- |
@@ -36,6 +36,7 @@ Fastermail's core performance invariant is that **the UI reads exclusively from 
 | 17 | `stale_emails` | (v7) `(accountId, priority, emailId)`: stored emails still to be checked against the server after changes were missed (`StaleEmails`); priority 0 is mail on show (in the window, Inbox or pinned) |
 | 18 | `notification_ledger` | (v11) `(accountId, emailId, receivedAt, isAnnounced, claimedBy, claimedAt, coversOlder)`: which new mail notifications have announced or are announcing (`NotificationLedger`, see [push-and-worker.md](push-and-worker.md#announcing-new-mail)) |
 | 19 | `email_body_versions` | (v12) `(accountId, emailRowid, version)`: counts changes to a stored email's `textBody`, `htmlBody`, `plainTextExtracted`, `attachmentsJson`, `inlinePartsJson`, `inReplyToJson` and `referencesJson`; no row means none. Kept by `AFTER UPDATE` and `AFTER DELETE` triggers, so every writer in either process is counted. The threading headers have their own trigger, and an `upsert` that keeps a cached body leaves the body columns out of its `SET`: a column named there is compared even if unchanged. An open thread compares it instead of reading bodies (see [rendering-and-security.md](rendering-and-security.md#opening-a-thread)). Not `WITHOUT ROWID`: observations don't see writes to such a table |
+| 20 | `mutation_email_bases` | (v13) `(accountId, mutationId, emailId)`: a pending change's emails as the server last had them, for the mailbox figures (see *Mailbox Counts*) |
 
 ### Keychain, Cache & Cross-Process Signals
 - **`SharedKeychain.swift`**: Stores API tokens, RFC 8291 private/auth keys, App Attest key IDs, and per-device proxy `deviceKey` in the App Group Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` so the NSE and background tasks can access credentials while the device is locked after first unlock).
@@ -51,6 +52,20 @@ Why maintain `thread_mailbox_summaries` instead of running `GROUP BY threadId` q
 - Running aggregate SQL joins across thousands of emails on every `ValueObservation` update causes main-thread frame drops during 120 Hz scrolling.
 - `ThreadSummaryProjector` incrementally recomputes affected `(accountId, mailboxId, threadId)` rows (including `smart:unread`, `smart:pinned`, and `smart:attachments`) inside the **same SQLite write transaction** as any sync write or optimistic mutation.
 - Result: `ThreadListCollectionViewController` executes a single covering-index query with zero joins.
+
+---
+
+## Mailbox Counts (`MailboxCounts.swift`)
+
+The phone stores only part of the mail, so stored mail is never counted to say how much a mailbox holds. Sidebar badges, label visibility rules ("hide if empty / no unread"), the list's total, the app's unread count, the icon badge and the extension's notification badge all read `MailboxCounts.load`:
+
+- **The server's figures** (`mailboxes.unreadThreads` / `totalThreads`, RFC 8621: a thread is unread if any of its emails is, wherever it is, except that Trash and the rest don't count each other's), as stored by `Mailbox/get` and `Mailbox/changes`, and by the notification extension, which adds a `Mailbox/get` of the figures to its request.
+- **Plus what pending changes do to them**, derived each time and never kept as a number. `mutation_email_bases` holds, for every email a pending change touches, the server's state of it as last known (noted before the change is first applied). The stored threads concerned are counted as they are and again with those emails as the server has them, both by the rules above, and the difference is added. So two emails of a conversation count it once, a reply arriving while it is being marked read keeps it unread, and a change the server turns out to have (a lost response, another client) comes to nothing by itself. It is an estimate only where a thread isn't all stored.
+- **The server's state is replaced** when it arrives with the figures that go with it: by a delta sync, a reconcile, the extension, or the refetch of refused or spared mail. Destroyed emails are dropped.
+- **A row's bases go** with the row (a trigger), or once figures asked for after its acknowledgement are stored. A refused (`failed`) row is ignored at once.
+- **Emptying Trash or Spam:** once the server has listed it all, its rows mark the mailbox, and until they are all done it has exactly what is stored in it, which is what arrived since, whichever chunk finishes first.
+- **Drafts and Scheduled** are stored whole (see `EagerSyncPolicy`), and once `mailbox_history` says so they are counted from the summaries, which covers drafts uploaded since the last sync.
+- **Smart Views** have no server figure (counting them would take another request) and list only stored mail, which can't be extended with older mail. So Unread and With Attachments show no number, Pinned shows one only if the query for older pinned mail wasn't cut short at its limit (recorded in `mailbox_history` as `smart:pinned`, and taken back if a sync leaves a pinned email out), and a list that may not be all of it ends by saying so and naming the search (`is:unread`, ...) that finds the rest.
 
 ---
 

@@ -302,6 +302,7 @@ public actor DeltaSyncCoordinator {
                 try record.upsert(in: db, preserveFetchedBody: true, syncMailboxIndex: true)
                 affectedThreads.insert(record.threadId)
             }
+            try MailboxCounts.serverHas(records, in: db)
             let rebasedThreads = try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db)
             affectedThreads.formUnion(rebasedThreads)
             if !affectedThreads.isEmpty {
@@ -974,6 +975,9 @@ public actor DeltaSyncCoordinator {
                     in: db
                 )
 
+                if isFinalPage {
+                    try MailboxCounts.serverCounted(accountId: accountId, requestedAt: syncStartedAt, in: db)
+                }
                 try MutationOutbox.pruneCaughtUpAckedMutations(
                     accountId: accountId,
                     dataType: .mailbox,
@@ -1040,6 +1044,7 @@ public actor DeltaSyncCoordinator {
                 now: now,
                 in: db
             )
+            try MailboxCounts.serverCounted(accountId: accountId, requestedAt: syncStartedAt, in: db)
             try MutationOutbox.pruneCaughtUpAckedMutations(
                 accountId: accountId,
                 dataType: .mailbox,
@@ -1211,7 +1216,7 @@ public actor DeltaSyncCoordinator {
             var wantedIds = createdSet.union(cachedUpdatedSet)
             var olderLeft = olderBudget
             // Wanted, but over the budget.
-            var skipped: [(mailboxIds: Set<String>, receivedAt: Double)] = []
+            var skipped: [(mailboxIds: Set<String>, isPinned: Bool, receivedAt: Double)] = []
             if !uncachedUpdatedIds.isEmpty {
                 // Many pages of these can take a while, with nothing to fetch in full.
                 if changes.hasMoreChanges {
@@ -1234,7 +1239,11 @@ public actor DeltaSyncCoordinator {
                     let receivedAt = email.receivedAt?.timeIntervalSince1970 ?? 0
                     if receivedAt < windowCutoff {
                         guard olderLeft > 0 else {
-                            skipped.append((Set((email.mailboxIds ?? [:]).filter(\.value).keys), receivedAt))
+                            skipped.append((
+                                Set((email.mailboxIds ?? [:]).filter(\.value).keys),
+                                email.keywords?[EmailKeyword.flagged] == true,
+                                receivedAt
+                            ))
                             continue
                         }
                         olderLeft -= 1
@@ -1306,7 +1315,9 @@ public actor DeltaSyncCoordinator {
             createdOld.sort { $0.receivedAt > $1.receivedAt }
             recordsToUpsert += createdOld.prefix(olderLeft)
             outOfWindow += createdOld.dropFirst(olderLeft)
-            skipped += createdOld.dropFirst(olderLeft).map { ($0.parsedMailboxIds, $0.receivedAt) }
+            skipped += createdOld.dropFirst(olderLeft).map {
+                ($0.parsedMailboxIds, $0.parsedKeywords[EmailKeyword.flagged] == true, $0.receivedAt)
+            }
             olderLeft = max(0, olderLeft - createdOld.count)
 
             let previousState = sinceState
@@ -1334,6 +1345,11 @@ public actor DeltaSyncCoordinator {
                 }
                 for email in immutableSkipped {
                     try MailboxHistory.rewind(accountId: accountId, mailboxIds: email.mailboxIds, to: email.receivedAt, in: db)
+                    if email.isPinned {
+                        try MailboxHistory.rewind(
+                            accountId: accountId, mailboxIds: [StorageConstants.SmartView.pinned], to: email.receivedAt, in: db
+                        )
+                    }
                 }
                 var affectedThreads = extraThreads
                 var newToThread = Set<String>()
@@ -1377,6 +1393,9 @@ public actor DeltaSyncCoordinator {
                     now: applyNow,
                     in: db
                 )
+
+                try MailboxCounts.serverHas(immutableRecordsToUpsert + cachedOldRecords, in: db)
+                try MailboxCounts.serverDestroyed(accountId: accountId, emailIds: changes.destroyed, in: db)
 
                 try MutationOutbox.pruneCaughtUpAckedMutations(
                     accountId: accountId,
@@ -1478,6 +1497,8 @@ public actor DeltaSyncCoordinator {
                 try record.upsert(in: db, preserveFetchedBody: true, syncMailboxIndex: true)
                 affectedThreads.insert(record.threadId)
             }
+
+            try MailboxCounts.serverHas(immutableFetchedRecords, in: db)
 
             // Other stored mail may have changed or gone, and `/changes` will never say. Not being listed
             // above doesn't show which (it may have arrived since), so `refreshStaleEmails` asks about each.
@@ -2153,9 +2174,16 @@ public actor DeltaSyncCoordinator {
         var ids: [String] = []
         /// What was asked for of whole mailboxes, and whether that was all there is.
         var mailboxes: [(mailboxId: String, ids: [String], isAll: Bool)] = []
+        /// Whether no older pinned mail was left out.
+        var isAllPinned = false
     }
 
     private static func recordHistory(_ older: OlderEmails, accountId: String, in db: Database) throws {
+        if older.isAllPinned {
+            try MailboxHistory.extend(
+                accountId: accountId, mailboxId: StorageConstants.SmartView.pinned, to: .everything, lastEmailId: nil, in: db
+            )
+        }
         for mailbox in older.mailboxes {
             var reached: MailboxHistory.Reach? = .everything
             if !mailbox.isAll {
@@ -2195,6 +2223,9 @@ public actor DeltaSyncCoordinator {
         for (condition, maxCount) in queries {
             let ids = try await queryEmailIds(filter: .condition(condition), maxCount: maxCount)
             older.ids += ids.filter { seen.insert($0).inserted }
+            if condition.hasKeyword == EmailKeyword.flagged {
+                older.isAllPinned = ids.count < maxCount
+            }
             if let mailboxId = condition.inMailbox {
                 older.mailboxes.append((mailboxId, ids, ids.count < maxCount))
             }

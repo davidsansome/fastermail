@@ -2,6 +2,7 @@ import DesignSystem
 import Foundation
 import GRDB
 import Storage
+import SyncEngine
 
 /// Resolves a deterministic or user-selected `LabelColorToken` for any `MailboxRecord`.
 /// Uses exclusively `ThemePalette` tokens with zero hardcoded color values.
@@ -172,12 +173,6 @@ struct SidebarSnapshot: Equatable, Sendable {
 
 /// Fast local SQLite reader producing a `SidebarSnapshot` in a single read transaction.
 enum SidebarDataLoader {
-    private struct SummaryCounts: FetchableRecord, Decodable {
-        let mailboxId: String
-        let totalCount: Int
-        let unreadCount: Int
-    }
-
     static func load(accountId: String, in db: Database) throws -> SidebarSnapshot {
         let allMailboxes = try MailboxRecord.fetchAll(
             db,
@@ -189,19 +184,7 @@ enum SidebarDataLoader {
             arguments: [accountId]
         )
 
-        let summaryRows = try SummaryCounts.fetchAll(
-            db,
-            sql: """
-                SELECT mailboxId,
-                       COUNT(*) AS totalCount,
-                       COALESCE(SUM(CASE WHEN isUnread = 1 THEN 1 ELSE 0 END), 0) AS unreadCount
-                FROM thread_mailbox_summaries
-                WHERE accountId = ?
-                GROUP BY mailboxId
-            """,
-            arguments: [accountId]
-        )
-        let countsByMailbox = Dictionary(uniqueKeysWithValues: summaryRows.map { ($0.mailboxId, $0) })
+        let counts = try MailboxCounts.load(accountId: accountId, of: allMailboxes, in: db)
 
         let pendingScheduledCount = try EmailSubmissionRecord.fetchScheduled(accountId: accountId, in: db).count
 
@@ -250,8 +233,8 @@ enum SidebarDataLoader {
             switch role {
             case .scheduled:
                 if record != nil || pendingScheduledCount > 0 {
-                    let summaryTotal = record.flatMap { countsByMailbox[$0.id]?.totalCount } ?? 0
-                    let badge = max(pendingScheduledCount, summaryTotal)
+                    let total = record.flatMap { counts[$0.id]?.totalCount } ?? 0
+                    let badge = max(pendingScheduledCount, total)
                     systemItems.append(
                         SystemMailboxRowItem(
                             id: record?.id ?? "system.scheduled",
@@ -267,7 +250,7 @@ enum SidebarDataLoader {
                 }
             case .drafts:
                 if let record {
-                    let summaryTotal = countsByMailbox[record.id]?.totalCount ?? record.totalThreads
+                    let total = counts[record.id]?.totalCount ?? 0
                     systemItems.append(
                         SystemMailboxRowItem(
                             id: record.id,
@@ -276,21 +259,13 @@ enum SidebarDataLoader {
                             title: role.displayTitle(for: record),
                             systemImage: role.systemImage,
                             destination: .mailbox(id: record.id),
-                            badgeCount: summaryTotal + localOnlyDraftCount,
+                            badgeCount: total + localOnlyDraftCount,
                             accessibilityID: "sidebar.mailbox.\(record.id)"
                         )
                     )
                 }
             case .junk:
                 if let record, record.isSubscribed {
-                    let liveUnread: Int
-                    if let stats = countsByMailbox[record.id] {
-                        liveUnread = stats.unreadCount
-                    } else if summaryRows.isEmpty {
-                        liveUnread = record.unreadThreads
-                    } else {
-                        liveUnread = 0
-                    }
                     systemItems.append(
                         SystemMailboxRowItem(
                             id: record.id,
@@ -299,21 +274,13 @@ enum SidebarDataLoader {
                             title: role.displayTitle(for: record),
                             systemImage: role.systemImage,
                             destination: .mailbox(id: record.id),
-                            badgeCount: liveUnread,
+                            badgeCount: counts[record.id]?.unreadCount ?? 0,
                             accessibilityID: "sidebar.mailbox.\(record.id)"
                         )
                     )
                 }
             default:
                 if let record {
-                    let liveUnread: Int
-                    if let stats = countsByMailbox[record.id] {
-                        liveUnread = stats.unreadCount
-                    } else if summaryRows.isEmpty {
-                        liveUnread = record.unreadThreads
-                    } else {
-                        liveUnread = 0
-                    }
                     systemItems.append(
                         SystemMailboxRowItem(
                             id: record.id,
@@ -322,7 +289,7 @@ enum SidebarDataLoader {
                             title: role.displayTitle(for: record),
                             systemImage: role.systemImage,
                             destination: .mailbox(id: record.id),
-                            badgeCount: liveUnread,
+                            badgeCount: counts[record.id]?.unreadCount ?? 0,
                             accessibilityID: "sidebar.mailbox.\(record.id)"
                         )
                     )
@@ -330,39 +297,28 @@ enum SidebarDataLoader {
             }
         }
 
-        // Build nested visible & hidden user Labels / Folders trees using live counts.
-        let hasSummaryData = !summaryRows.isEmpty
-        let visibilityCountsById: [String: MailboxHierarchy.MailboxCounts] = Dictionary(
-            uniqueKeysWithValues: userMailboxes.map { mb in
-                let stats = countsByMailbox[mb.id]
-                let unread = stats?.unreadCount ?? (hasSummaryData ? 0 : mb.unreadThreads)
-                let total = stats?.totalCount ?? (hasSummaryData ? 0 : mb.totalThreads)
-                return (mb.id, MailboxHierarchy.MailboxCounts(unreadCount: unread, totalCount: total))
-            }
-        )
+        // Build nested visible & hidden user Labels / Folders trees.
         let visibilitySplit = MailboxHierarchy.splitByVisibility(
             userMailboxes: userMailboxes,
-            countsByMailboxId: visibilityCountsById
+            countsByMailboxId: counts
         )
-        let userTree = mapTreeNodes(
-            visibilitySplit.visibleTree,
-            countsByMailbox: countsByMailbox,
-            hasSummaryData: hasSummaryData
-        )
-        let hiddenUserTree = mapTreeNodes(
-            visibilitySplit.hiddenTree,
-            countsByMailbox: countsByMailbox,
-            hasSummaryData: hasSummaryData
-        )
+        let userTree = mapTreeNodes(visibilitySplit.visibleTree, counts: counts)
+        let hiddenUserTree = mapTreeNodes(visibilitySplit.hiddenTree, counts: counts)
 
-        // Build Smart Views with live counts.
+        // Smart Views list only stored mail, so only Pinned, which is stored whole, has a figure.
+        let pinnedCount = try SmartViewCoverage.of(.pinned, accountId: accountId, in: db) == .everything
+            ? try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM thread_mailbox_summaries WHERE accountId = ? AND mailboxId = ?",
+                arguments: [accountId, SmartView.pinned.mailboxId]
+            ) ?? 0
+            : 0
         let smartViews = SmartView.allCases.map { smart in
-            let count = countsByMailbox[smart.mailboxId]?.totalCount ?? 0
             return SmartViewRowItem(
                 smartView: smart,
                 title: SidebarSnapshot.smartViewDisplayTitle(smart),
                 systemImage: smart.systemImage,
-                count: count
+                count: smart == .pinned ? pinnedCount : 0
             )
         }
 
@@ -417,26 +373,42 @@ enum SidebarDataLoader {
 
     private static func mapTreeNodes(
         _ nodes: [MailboxHierarchy.TreeNode],
-        countsByMailbox: [String: SummaryCounts],
-        hasSummaryData: Bool
+        counts: [String: MailboxCounts.Counts]
     ) -> [MailboxTreeNode] {
         nodes.map { node in
             let mb = node.mailbox
-            let stats = countsByMailbox[mb.id]
-            let unread = stats?.unreadCount ?? (hasSummaryData ? 0 : mb.unreadThreads)
-            let total = stats?.totalCount ?? (hasSummaryData ? 0 : mb.totalThreads)
             return MailboxTreeNode(
                 id: mb.id,
                 mailbox: mb,
-                unreadCount: unread,
-                totalCount: total,
+                unreadCount: counts[mb.id]?.unreadCount ?? 0,
+                totalCount: counts[mb.id]?.totalCount ?? 0,
                 colorToken: MailboxColorResolver.labelColor(for: mb),
-                children: mapTreeNodes(
-                    node.children,
-                    countsByMailbox: countsByMailbox,
-                    hasSummaryData: hasSummaryData
-                )
+                children: mapTreeNodes(node.children, counts: counts)
             )
         }
+    }
+}
+
+/// How much of what a Smart View matches is stored, and so listed. The lists can't load more.
+enum SmartViewCoverage: Equatable {
+    case everything
+    case storedOnly
+
+    /// Pinned mail is fetched whatever its age (`EagerSyncPolicy`), but only so much of the older part.
+    static func of(_ smartView: SmartView, accountId: String, in db: Database) throws -> SmartViewCoverage {
+        guard smartView == .pinned,
+              try MailboxHistory.reach(accountId: accountId, mailboxId: smartView.mailboxId, in: db) == .everything
+        else { return .storedOnly }
+        return .everything
+    }
+
+    /// What to say at the end of a list that may not have all it matches.
+    static func footer(for smartView: SmartView) -> String {
+        let (kind, query) = switch smartView {
+        case .unread: ("unread mail", "is:unread")
+        case .pinned: ("pinned mail", "is:pinned")
+        case .attachments: ("mail with attachments", "has:attachment")
+        }
+        return "Only \(kind) stored on this device. Search \(query) to find older mail."
     }
 }

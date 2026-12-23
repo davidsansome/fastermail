@@ -10,7 +10,7 @@ import GRDB
 public enum Migrations: Sendable {
     /// Current `PRAGMA user_version` expected by both the main app and the NSE.
     /// Increment this whenever a new migration is registered.
-    public static let currentSchemaVersion: Int = 12
+    public static let currentSchemaVersion: Int = 13
 
     public static var migrator: DatabaseMigrator {
         var migrator = DatabaseMigrator()
@@ -572,6 +572,37 @@ public enum Migrations: Sendable {
                 END
             """)
             try db.execute(sql: "PRAGMA user_version = 12")
+        }
+
+        // Mail with pending changes, as the server has it, for the mailbox figures (`MailboxCounts`).
+        migrator.registerMigration("v13_mutation_email_bases") { db in
+            try db.execute(sql: """
+                CREATE TABLE mutation_email_bases (
+                    accountId TEXT NOT NULL,
+                    mutationId TEXT NOT NULL,
+                    emailId TEXT NOT NULL,
+                    threadId TEXT NOT NULL,
+                    keywordsJson TEXT NOT NULL,
+                    mailboxIdsJson TEXT NOT NULL,
+                    PRIMARY KEY (accountId, mutationId, emailId)
+                )
+                """)
+            try db.execute(sql: "CREATE INDEX idx_mutation_email_bases_email ON mutation_email_bases (accountId, emailId)")
+            try db.execute(sql: """
+                CREATE TRIGGER mutation_email_bases_end AFTER DELETE ON pending_mutations BEGIN
+                    DELETE FROM mutation_email_bases WHERE accountId = OLD.accountId AND mutationId = OLD.id;
+                END
+                """)
+            // A refused change is kept to be reported, and is never sent again.
+            try db.execute(sql: """
+                CREATE TRIGGER mutation_email_bases_refused AFTER UPDATE OF state ON pending_mutations
+                WHEN NEW.state = 'failed' BEGIN
+                    DELETE FROM mutation_email_bases WHERE accountId = OLD.accountId AND mutationId = OLD.id;
+                END
+                """)
+            // Older pinned mail is asked about once more, to record whether all of it could be fetched.
+            try db.execute(sql: "DELETE FROM sync_states WHERE dataType = 'OlderEmail'")
+            try db.execute(sql: "PRAGMA user_version = 13")
         }
 
         return migrator

@@ -211,6 +211,8 @@ struct ResolvedDestinationInfo: Equatable, Sendable {
     let isScheduled: Bool
     let isRealMailbox: Bool
     let totalThreads: Int?
+    /// What a list that may not have all it matches says at its end.
+    let coverageNote: String?
 
     init(
         title: String,
@@ -219,7 +221,8 @@ struct ResolvedDestinationInfo: Equatable, Sendable {
         savedSearch: SavedSearchRecord?,
         isScheduled: Bool,
         isRealMailbox: Bool,
-        totalThreads: Int? = nil
+        totalThreads: Int? = nil,
+        coverageNote: String? = nil
     ) {
         self.title = title
         self.mailboxId = mailboxId
@@ -228,6 +231,7 @@ struct ResolvedDestinationInfo: Equatable, Sendable {
         self.isScheduled = isScheduled
         self.isRealMailbox = isRealMailbox
         self.totalThreads = totalThreads
+        self.coverageNote = coverageNote
     }
 
     var isInbox: Bool {
@@ -472,7 +476,7 @@ enum ThreadListDataLoader {
                 savedSearch: nil,
                 isScheduled: isSched,
                 isRealMailbox: !isSched,
-                totalThreads: (record?.totalThreads ?? 0) > 0 ? record?.totalThreads : nil
+                totalThreads: try totalThreads(of: record, accountId: accountId, in: db)
             )
 
         case .smartView(let smart):
@@ -488,7 +492,9 @@ enum ThreadListDataLoader {
                 mailboxRole: nil,
                 savedSearch: nil,
                 isScheduled: false,
-                isRealMailbox: false
+                isRealMailbox: false,
+                coverageNote: try SmartViewCoverage.of(smart, accountId: accountId, in: db) == .storedOnly
+                    ? SmartViewCoverage.footer(for: smart) : nil
             )
 
         case .savedSearch(let id):
@@ -534,9 +540,18 @@ enum ThreadListDataLoader {
                 savedSearch: nil,
                 isScheduled: false,
                 isRealMailbox: inbox != nil,
-                totalThreads: (inbox?.totalThreads ?? 0) > 0 ? inbox?.totalThreads : nil
+                totalThreads: try totalThreads(of: inbox, accountId: accountId, in: db)
             )
         }
+    }
+
+    /// The sidebar's figure, `nil` if there is none to speak of.
+    private static func totalThreads(of mailbox: MailboxRecord?, accountId: String, in db: Database) throws -> Int? {
+        guard let mailbox,
+              let total = try MailboxCounts.load(accountId: accountId, of: [mailbox], in: db)[mailbox.id]?.totalCount,
+              total > 0
+        else { return nil }
+        return total
     }
 
     /// Reads what `destination`'s list shows, with up to `limit` threads.

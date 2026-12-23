@@ -318,6 +318,26 @@ public final class NSESyncHelper: Sendable {
         return selected
     }
 
+    /// Returns whether any figure differed. Only figures: names and the rest are the app's to sync.
+    private static func storeCounts(of mailboxes: [Mailbox], accountId: String, in db: Database) throws -> Bool {
+        var changed = false
+        for mailbox in mailboxes {
+            guard let unreadEmails = mailbox.unreadEmails, let totalEmails = mailbox.totalEmails,
+                  let unreadThreads = mailbox.unreadThreads, let totalThreads = mailbox.totalThreads
+            else { continue }
+            try db.execute(
+                sql: """
+                    UPDATE mailboxes SET unreadEmails = ?1, totalEmails = ?2, unreadThreads = ?3, totalThreads = ?4
+                    WHERE accountId = ?5 AND id = ?6
+                      AND (unreadEmails, totalEmails, unreadThreads, totalThreads) <> (?1, ?2, ?3, ?4)
+                """,
+                arguments: [unreadEmails, totalEmails, unreadThreads, totalThreads, accountId, mailbox.id]
+            )
+            changed = changed || db.changesCount > 0
+        }
+        return changed
+    }
+
     /// `nil` if the request fails or takes longer than `limit`.
     private func execute(_ request: JMAPRequest, within limit: Duration) async -> JMAPResponse? {
         await withTaskGroup(of: JMAPResponse?.self) { group in
@@ -336,10 +356,11 @@ public final class NSESyncHelper: Sendable {
         // 1. Read inboxId, maxLocalReceivedAt, and lastNotifiedReceivedAt inside a guarded extension access scope
         //    (posts Database.resumeNotification on entry, Database.suspendNotification on exit
         //    so SQLite is suspended while waiting on the network!).
-        let (inboxId, maxLocalReceivedAt, searchStart, stateBeforeFetch, bodyNotNeeded, owedIds) = try withGuardedExtensionAccess(
+        let requestedAt = configuration.now().timeIntervalSince1970
+        let (inboxId, maxLocalReceivedAt, searchStart, stateBeforeFetch, mailboxStateBeforeFetch, bodyNotNeeded, owedIds) = try withGuardedExtensionAccess(
             database: database,
             postDarwinNotificationOnSuccess: false
-        ) { writer -> (String, Double?, Double?, String?, Set<String>, [String]) in
+        ) { writer -> (String, Double?, Double?, String?, String?, Set<String>, [String]) in
             try writer.read { db in
                 guard let inbox = try MutationOutbox.mailboxId(
                     accountId: accountId,
@@ -369,12 +390,13 @@ public final class NSESyncHelper: Sendable {
                     arguments: [accountId, accountId, searchStart ?? maxReceived ?? 0]
                 )
                 let state = try FetchGuard.stateToken(accountId: accountId, in: db)
+                let mailboxState = try FetchGuard.stateToken(.mailbox, accountId: accountId, in: db)
                 let owedIds = try String.fetchAll(
                     db,
                     sql: "SELECT emailId FROM notification_ledger WHERE accountId = ? AND isAnnounced = 0",
                     arguments: [accountId]
                 )
-                return (inbox, maxReceived, searchStart, state, bodyNotNeeded, owedIds)
+                return (inbox, maxReceived, searchStart, state, mailboxState, bodyNotNeeded, owedIds)
             }
         }
 
@@ -414,6 +436,15 @@ public final class NSESyncHelper: Sendable {
         var owedArgs = getArgs
         owedArgs["ids"] = .array(owedIds.map { .string($0) })
         let owedCallId = owedIds.isEmpty ? nil : builder.addRaw(method: "Email/get", arguments: owedArgs)
+
+        // The mailbox figures that go with that mail, for the badge and the app's sidebar.
+        let countsCallId = builder.addRaw(
+            method: "Mailbox/get",
+            arguments: [
+                "accountId": .string(accountId),
+                "properties": .array(["id", "unreadEmails", "totalEmails", "unreadThreads", "totalThreads"].map { .string($0) }),
+            ]
+        )
 
         let response = try await client.execute(builder.build())
         try checkNotExpiredOrCancelled(database: database)
@@ -552,6 +583,17 @@ public final class NSESyncHelper: Sendable {
                     }
                 }
 
+                var storedCounts = false
+                if let counts = try? response.decodeResponse(
+                    GetResponse<Mailbox>.self, forCallId: countsCallId, expectedMethod: "Mailbox/get"
+                ), try FetchGuard.isCurrent(
+                    .mailbox, since: mailboxStateBeforeFetch, responseState: counts.state, accountId: accountId, in: db
+                ) {
+                    storedCounts = try Self.storeCounts(of: counts.list, accountId: accountId, in: db)
+                    try MailboxCounts.serverCounted(accountId: accountId, requestedAt: requestedAt, in: db)
+                    try MailboxCounts.serverHas(written, in: db)
+                }
+
                 if !written.isEmpty {
                     // Rebase any local pending mutations so NSE writes never overwrite optimistic main-app edits.
                     let rebasedThreads = try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db)
@@ -578,15 +620,15 @@ public final class NSESyncHelper: Sendable {
                     now: now,
                     in: db
                 )
-                let unreadCount = try Int.fetchOne(
+                let inbox = try MailboxRecord.fetchOne(
                     db,
-                    sql: """
-                        SELECT COUNT(*) FROM thread_mailbox_summaries
-                        WHERE accountId = ? AND mailboxId = ? AND isUnread = 1
-                    """,
+                    sql: "SELECT * FROM mailboxes WHERE accountId = ? AND id = ?",
                     arguments: [accountId, inboxId]
                 )
-                return (plan, !written.isEmpty || storedMissingBody, unreadCount)
+                let unreadCount = try inbox.flatMap {
+                    try MailboxCounts.load(accountId: accountId, of: [$0], in: db)[$0.id]?.unreadCount
+                }
+                return (plan, !written.isEmpty || storedMissingBody || storedCounts, unreadCount)
             }
         }
 

@@ -160,7 +160,11 @@ struct ListReloadTests {
         try await Task.sleep(for: .milliseconds(300))
         #expect(seen.withLock { $0.count } == 1)
 
-        try await database.writer.write { try insertThread("t4", mailboxes: ["mb-label"], in: $0) }
+        // As a sync stores it: the mail, and the server's figure for the label.
+        try await database.writer.write {
+            try insertThread("t4", mailboxes: ["mb-label"], in: $0)
+            try $0.execute(sql: "UPDATE mailboxes SET totalThreads = 1 WHERE id = 'mb-label'")
+        }
         try await wait { seen.withLock { $0.count } == 2 }
         #expect(seen.withLock { $0.last?.userMailboxTree.first?.totalCount } == 1)
     }
@@ -224,6 +228,55 @@ struct ListReloadTests {
         #expect(apply([row.withPreview("changed")]) == 2)
         #expect(apply([row.withPreview("changed")], selected: ["t1"]) == 3)
         #expect(apply([]) == 4)
+    }
+
+    @Test("The footer says what the list on screen says, and goes and comes with its section")
+    func footer() async throws {
+        let controller = ThreadListCollectionViewController()
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = controller
+        window.isHidden = false
+        defer { window.isHidden = true }
+        let row = ThreadRowModel(
+            threadId: "t1", latestEmailId: "t1", senderText: "Sender", avatarInitials: "S",
+            avatarColorToken: ThemePalette.labelColor(at: 0), subject: "Subject", preview: "", timestampText: "",
+            latestReceivedAt: 0, messageCount: 1, unreadCount: 0, isUnread: false, isPinned: false,
+            hasAttachment: false, labels: [], allMailboxIds: []
+        )
+        func apply(pinned: [ThreadRowModel] = [], regular: [ThreadRowModel] = [], footer: String, key: String) {
+            controller.applyState(
+                pinned: pinned, regular: regular, activeThreadId: nil, isMultiSelectMode: false,
+                selectedThreadIds: [], isLoadingOlderRemote: false, hasMoreLocalPages: false,
+                canLoadOlder: false, destinationKey: key,
+                swipeConfig: ThreadListSwipeConfig(
+                    leading: .none, trailingPrimary: .none, trailingSecondary: .none, isTrashOrJunk: false, canArchive: false
+                ),
+                footer: footer,
+                callbacks: ThreadListCollectionCallbacks(
+                    onSelectThread: { _ in }, onToggleMultiSelect: { _ in }, onSwipeAction: { _, _ in false },
+                    onPullToRefresh: { $0() }, onReachBottom: {}, onVisibleThreadsChanged: { _ in }
+                )
+            )
+        }
+        func footers() -> [String] { texts(window).filter { $0.hasPrefix("Footer") } }
+        func shows(_ text: String) async throws {
+            try await wait { footers().contains(text) && footers().allSatisfy { $0 == text } }
+        }
+
+        apply(regular: [row], footer: "Footer unread", key: "unread")
+        try await shows("Footer unread")
+        // The same rows, so nothing is applied, and another list.
+        apply(regular: [row], footer: "Footer attachments", key: "attachments")
+        try await shows("Footer attachments")
+
+        // It moves to the pinned section when that is all there is, and back.
+        apply(pinned: [row], regular: [row.withThreadId("t2")], footer: "Footer pinned", key: "pinned")
+        try await shows("Footer pinned")
+        apply(pinned: [row], footer: "Footer pinned", key: "pinned")
+        try await shows("Footer pinned")
+        apply(pinned: [row], regular: [row.withThreadId("t2")], footer: "Footer pinned", key: "pinned")
+        try await shows("Footer pinned")
     }
 
     @Test("The list on screen follows the database, and nothing else makes it apply again")
@@ -585,6 +638,16 @@ private final class Statements: Sendable {
 
 private extension ThreadRowModel {
     func withPreview(_ preview: String) -> ThreadRowModel {
+        ThreadRowModel(
+            threadId: threadId, latestEmailId: latestEmailId, senderText: senderText, avatarInitials: avatarInitials,
+            avatarColorToken: avatarColorToken, subject: subject, preview: preview, timestampText: timestampText,
+            latestReceivedAt: latestReceivedAt, messageCount: messageCount, unreadCount: unreadCount,
+            isUnread: isUnread, isPinned: isPinned, hasAttachment: hasAttachment, labels: labels,
+            allMailboxIds: allMailboxIds
+        )
+    }
+
+    func withThreadId(_ threadId: String) -> ThreadRowModel {
         ThreadRowModel(
             threadId: threadId, latestEmailId: latestEmailId, senderText: senderText, avatarInitials: avatarInitials,
             avatarColorToken: avatarColorToken, subject: subject, preview: preview, timestampText: timestampText,

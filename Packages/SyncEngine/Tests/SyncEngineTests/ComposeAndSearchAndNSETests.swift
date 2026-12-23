@@ -452,10 +452,11 @@ struct ComposeAndSearchAndNSETests {
         let dbURL = tempDir.appendingPathComponent("fastermail.sqlite")
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let mainDB = try AppGroupDatabase.openMainApp(at: dbURL, observesDarwinChanges: false)
+        let mainDB = try AppGroupDatabase.openMainApp(
+            at: dbURL, observesSuspensionNotifications: false, observesDarwinChanges: false
+        )
         let client = await backend.makeClient()
         defer {
-            mainDB.resume()
             try? mainDB.close()
             Task { await backend.teardown() }
         }
@@ -485,6 +486,8 @@ struct ComposeAndSearchAndNSETests {
             textBody: [EmailBodyPart(partId: "t1", type: "text/plain")]
         ))
         await backend.setEmailState("e2")
+        // Far more unread mail than is stored here.
+        await backend.setFigures(of: "mb-inbox", unread: 41, total: 90)
         await backend.clearRecordedRequests()
 
         // Observe resumeNotification & suspendNotification during NSE run.
@@ -510,6 +513,7 @@ struct ComposeAndSearchAndNSETests {
         #expect(nseResult.wroteToDatabase == true)
         #expect(nseResult.postedDarwinNotification == true)
         #expect(nseResult.fetchedEmails.map(\.id) == ["em-push-1"])
+        #expect(nseResult.inboxUnreadCount == 41)
 
         // Verify resumeNotification & suspendNotification were balanced!
         let counts = notifState.withLock { $0 }
@@ -522,7 +526,7 @@ struct ComposeAndSearchAndNSETests {
         try #require(reqs.count == 2)
         #expect(reqs[1].methodCalls.map(\.name) == ["Email/get"])
         #expect(reqs[1].methodCalls[0].arguments["ids"]?.arrayValue?.compactMap(\.stringValue) == ["em-push-1"])
-        #expect(reqs[0].methodCalls.count == 2)
+        #expect(reqs[0].methodCalls.count == 3)
         #expect(reqs[0].methodCalls[0].name == "Email/query")
         #expect(reqs[0].methodCalls[0].arguments["limit"]?.intValue == 5)
         #expect(reqs[0].methodCalls[1].name == "Email/get")
@@ -829,10 +833,11 @@ struct ComposeAndSearchAndNSETests {
         let dbURL = tempDir.appendingPathComponent("fastermail.sqlite")
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let mainDB = try AppGroupDatabase.openMainApp(at: dbURL, observesDarwinChanges: false)
+        let mainDB = try AppGroupDatabase.openMainApp(
+            at: dbURL, observesSuspensionNotifications: false, observesDarwinChanges: false
+        )
         let client = await backend.makeClient()
         defer {
-            mainDB.resume()
             try? mainDB.close()
             Task { await backend.teardown() }
         }
@@ -871,7 +876,9 @@ struct ComposeAndSearchAndNSETests {
         #expect(res2.fetchedEmails.isEmpty)
 
         // Terminal expiration guard: calling handleExpiration() before sync prevents reopening DB!
-        let nseDB = try AppGroupDatabase.openForExtension(at: dbURL)
+        // On a notification centre of its own: expiring suspends every database on the default one, other
+        // tests' too.
+        let nseDB = try AppGroupDatabase.openInMemory(notificationCenter: NotificationCenter())
         defer { try? nseDB.close() }
         let expiringHelper = NSESyncHelper(accountId: "acc-test", client: client, configuration: config)
         expiringHelper.handleExpiration()
@@ -898,10 +905,11 @@ struct ComposeAndSearchAndNSETests {
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("nse-body-\(UUID().uuidString)")
         let dbURL = tempDir.appendingPathComponent("fastermail.sqlite")
         defer { try? FileManager.default.removeItem(at: tempDir) }
-        let mainDB = try AppGroupDatabase.openMainApp(at: dbURL, observesDarwinChanges: false)
+        let mainDB = try AppGroupDatabase.openMainApp(
+            at: dbURL, observesSuspensionNotifications: false, observesDarwinChanges: false
+        )
         let client = await backend.makeClient()
         defer {
-            mainDB.resume()
             try? mainDB.close()
             Task { await backend.teardown() }
         }

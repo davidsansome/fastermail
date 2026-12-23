@@ -98,6 +98,10 @@ public final class AppEnvironment {
     /// otherwise be drawn again at every step of every sync.
     public private(set) var syncFailure: String?
     public private(set) var unreadCount: Int = 0
+    private var badgedCount: Int?
+    /// The count the icon is still to be given; one update at a time, so that the latest wins.
+    private var nextBadge: Int?
+    private var badgeTask: Task<Void, Never>?
     public private(set) var lastSuccessfulNSEWriteAt: Date?
 
     private static let logger = Logger(subsystem: "com.davidsansome.fastermail", category: "AppEnvironment")
@@ -106,6 +110,7 @@ public final class AppEnvironment {
     /// A notification tapped before the stored session was restored, opened once the account is active.
     private var pendingNotificationThread: (threadId: String, accountId: String)?
     private let jmapURLSession: URLSession
+    private let writeBadge: @MainActor (Int) async throws -> Void
     private var isInBackground: Bool { lifecycle.isSceneAway }
     /// Says when the database may be open in the background, and winds the app down.
     @ObservationIgnored private(set) lazy var lifecycle = BackgroundLifecycle(host: makeLifecycleHost())
@@ -149,8 +154,12 @@ public final class AppEnvironment {
         fatalStorageErrorMessage: String? = nil,
         jmapURLSession: URLSession = .shared,
         temporaryDirectory: URL? = nil,
-        isProtectedDataAvailable: (@MainActor () -> Bool)? = nil
+        isProtectedDataAvailable: (@MainActor () -> Bool)? = nil,
+        writeBadge: @escaping @MainActor (Int) async throws -> Void = {
+            try await UNUserNotificationCenter.current().setBadgeCount($0)
+        }
     ) {
+        self.writeBadge = writeBadge
         self.isProtectedDataAvailable = isProtectedDataAvailable ?? {
             #if canImport(UIKit)
             UIApplication.shared.isProtectedDataAvailable
@@ -413,6 +422,8 @@ public final class AppEnvironment {
         initialSyncStatusText = "Syncing messages…"
         syncStatus = .idle
         unreadCount = 0
+        badgedCount = nil
+        nextBadge = nil
         queuedOutboxCount = 0
         offeredFailureIds = []
         seenFailureIds = []
@@ -556,6 +567,9 @@ public final class AppEnvironment {
         case .active:
             // Nothing is waited for: a change still being sent finishes behind the UI.
             lifecycle.sceneDidBecomeActive()
+            // A notification may have set the icon meanwhile, so it is set again even to the same count.
+            badgedCount = nil
+            refreshLocalMetrics()
             resumeLaunchWork()
             if isAuthenticated {
                 refreshLocalMetrics()
@@ -730,7 +744,9 @@ public final class AppEnvironment {
             ) != nil
         }
         return LocalMetricsSnapshot(
-            unread: inbox?.unreadThreads ?? 0,
+            unread: try inbox.flatMap {
+                try MailboxCounts.load(accountId: accountId, of: [$0], in: db)[$0.id]?.unreadCount
+            } ?? 0,
             queued: queued,
             nseAt: nseAt,
             inboxId: inbox?.id,
@@ -866,6 +882,18 @@ public final class AppEnvironment {
         }
     }
 
+    private func setIconBadge(_ count: Int) {
+        nextBadge = count
+        guard badgeTask == nil else { return }
+        badgeTask = Task {
+            while let count = nextBadge {
+                nextBadge = nil
+                try? await writeBadge(count)
+            }
+            badgeTask = nil
+        }
+    }
+
     private func applyLocalMetrics(_ snapshot: LocalMetricsSnapshot) {
         // Recorded only once it can be asked about, or it would never be.
         if snapshot.unreportedFailures != seenFailureIds, isActive, !isReportingFailures, syncEngine != nil {
@@ -877,6 +905,11 @@ public final class AppEnvironment {
         // This runs after every write, so only what differs is assigned.
         if unreadCount != snapshot.unread {
             unreadCount = snapshot.unread
+        }
+        // The icon's badge says what the app says; a notification sets it while the app is not running.
+        if snapshot.inboxId != nil, badgedCount != snapshot.unread {
+            badgedCount = snapshot.unread
+            setIconBadge(snapshot.unread)
         }
         if queuedOutboxCount != snapshot.queued {
             queuedOutboxCount = snapshot.queued

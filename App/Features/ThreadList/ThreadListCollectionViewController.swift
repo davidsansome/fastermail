@@ -34,6 +34,7 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
         let canLoadOlder: Bool
         let destinationKey: String
         let swipeConfig: ThreadListSwipeConfig
+        let footer: String?
     }
 
     private var lastInput: Input?
@@ -47,6 +48,8 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
     private var activeThreadId: String?
     private var isMultiSelectMode: Bool = false
     private var selectedThreadIds: Set<String> = []
+    /// Shown after the last row.
+    private var footer: String?
     private var swipeConfig = ThreadListSwipeConfig(
         leading: .toggleRead,
         trailingPrimary: .archive,
@@ -105,6 +108,8 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
             listConfig.showsSeparators = true
             listConfig.headerMode = hasPinned ? .supplementary : .none
             listConfig.headerTopPadding = 0
+            let sectionCount = (self.pinnedIds.isEmpty ? 0 : 1) + (self.regularIds.isEmpty ? 0 : 1)
+            listConfig.footerMode = self.footer != nil && sectionIndex == sectionCount - 1 ? .supplementary : .none
             listConfig.itemSeparatorHandler = { _, separatorConfig in
                 var updated = separatorConfig
                 updated.color = ThemePalette.UIKit.separator
@@ -193,11 +198,16 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
             )
         }
 
-        dataSource.supplementaryViewProvider = { collectionView, _, indexPath in
-            collectionView.dequeueConfiguredReusableSupplementary(
-                using: headerRegistration,
-                for: indexPath
-            )
+        let footerRegistration = UICollectionView.SupplementaryRegistration<UICollectionViewListCell>(
+            elementKind: UICollectionView.elementKindSectionFooter
+        ) { [weak self] footerView, _, _ in
+            self?.configure(footer: footerView)
+        }
+
+        dataSource.supplementaryViewProvider = { collectionView, kind, indexPath in
+            kind == UICollectionView.elementKindSectionFooter
+                ? collectionView.dequeueConfiguredReusableSupplementary(using: footerRegistration, for: indexPath)
+                : collectionView.dequeueConfiguredReusableSupplementary(using: headerRegistration, for: indexPath)
         }
     }
 
@@ -214,18 +224,21 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
         canLoadOlder: Bool,
         destinationKey: String,
         swipeConfig: ThreadListSwipeConfig,
+        footer: String? = nil,
         callbacks: ThreadListCollectionCallbacks
     ) {
         self.callbacks = callbacks
         updateCount += 1
         // The data source exists from here on, so that no input is remembered without being applied.
         loadViewIfNeeded()
+        // Only once the last page is shown is this the end.
+        let footer = hasMoreLocalPages ? nil : footer
         // SwiftUI updates for much that the list doesn't show, such as each step of a sync.
         let input = Input(
             pinned: pinned, regular: regular, activeThreadId: activeThreadId, isMultiSelectMode: isMultiSelectMode,
             selectedThreadIds: selectedThreadIds, isLoadingOlderRemote: isLoadingOlderRemote,
             hasMoreLocalPages: hasMoreLocalPages, canLoadOlder: canLoadOlder, destinationKey: destinationKey,
-            swipeConfig: swipeConfig
+            swipeConfig: swipeConfig, footer: footer
         )
         guard input != lastInput else { return }
         lastInput = input
@@ -283,6 +296,13 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
         self.isMultiSelectMode = isMultiSelectMode
         self.selectedThreadIds = selectedThreadIds
         self.swipeConfig = swipeConfig
+        let previousFooterSection = Self.footerSection(self.footer, pinned: previousPinnedIds, regular: previousRegularIds)
+        let footerSection = Self.footerSection(footer, pinned: nextPinnedIds, regular: nextRegularIds)
+        let footerMoved = previousFooterSection != footerSection
+        if self.footer != footer {
+            self.footer = footer
+            reconfigureFooter()
+        }
 
         let oldSnapshot = dataSource.snapshot()
         let oldSet = Set(oldSnapshot.itemIdentifiers)
@@ -321,6 +341,9 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
         }
 
         if previousPinnedIds == nextPinnedIds, previousRegularIds == nextRegularIds, itemsToReconfigure.isEmpty {
+            if footerMoved {
+                collectionView.collectionViewLayout.invalidateLayout()
+            }
             if destinationChanged {
                 pendingScrollToTop = true
                 resetScrollPositionToTop()
@@ -339,7 +362,7 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
 
         // Invalidate layout BEFORE applying when pinned section presence toggles so the layout
         // provider's `headerMode` matches the new snapshot's supplementary items cleanly.
-        if previousHadPinned != nextHadPinned {
+        if previousHadPinned != nextHadPinned || footerMoved {
             collectionView.collectionViewLayout.invalidateLayout()
         }
 
@@ -347,6 +370,7 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
             && !oldSet.isEmpty
             && UIView.areAnimationsEnabled
             && previousHadPinned == nextHadPinned
+            && !footerMoved
         snapshotApplyCount += 1
         dataSource.apply(newSnapshot, animatingDifferences: animate) { [weak self] in
             Task { @MainActor in
@@ -374,6 +398,30 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
                 header.configure(section: section, count: count)
             }
         }
+    }
+
+    /// The section whose end the footer marks.
+    private static func footerSection(_ footer: String?, pinned: [String], regular: [String]) -> ThreadListSection? {
+        guard footer != nil else { return nil }
+        return !regular.isEmpty ? .messages : !pinned.isEmpty ? .pinned : nil
+    }
+
+    /// A footer on screen keeps its text until told otherwise.
+    private func reconfigureFooter() {
+        for view in collectionView.visibleSupplementaryViews(ofKind: UICollectionView.elementKindSectionFooter) {
+            if let view = view as? UICollectionViewListCell {
+                configure(footer: view)
+            }
+        }
+    }
+
+    private func configure(footer view: UICollectionViewListCell) {
+        var content = UIListContentConfiguration.plainFooter()
+        content.text = footer
+        content.textProperties.color = ThemePalette.UIKit.textSecondary
+        content.textProperties.alignment = .center
+        view.contentConfiguration = content
+        view.accessibilityIdentifier = "threadList.footer"
     }
 
     private func resetScrollPositionToTop() {
@@ -595,6 +643,7 @@ struct ThreadListCollectionViewRepresentable: UIViewControllerRepresentable {
     let canLoadOlder: Bool
     let destinationKey: String
     let swipeConfig: ThreadListSwipeConfig
+    let footer: String?
     let callbacks: ThreadListCollectionCallbacks
 
     func makeUIViewController(context: Context) -> ThreadListCollectionViewController {
@@ -613,6 +662,7 @@ struct ThreadListCollectionViewRepresentable: UIViewControllerRepresentable {
             canLoadOlder: canLoadOlder,
             destinationKey: destinationKey,
             swipeConfig: swipeConfig,
+            footer: footer,
             callbacks: callbacks
         )
     }

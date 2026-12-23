@@ -2078,7 +2078,7 @@ struct PushAndNSETests {
                 let calls = bodyObj["methodCalls"] as! [[Any]]
 
                 // Phase 1: Email/query + Email/get (metadata)
-                if calls.count == 2 {
+                if calls[0][0] as? String == "Email/query" {
                     let getCall = calls[1]
                     let getArgs = getCall[1] as! [String: Any]
                     let captured = CapturedGetCall(

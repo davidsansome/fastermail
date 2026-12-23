@@ -310,11 +310,6 @@ public actor MutationOutbox {
         }
         let resolvedIds = try resolveMappedIds(accountId: accountId, entityType: .email, ids: emailIds, in: db)
 
-        let affectedThreads = try applyDestroyLocally(accountId: accountId, ids: resolvedIds, from: sources, in: db)
-        if !affectedThreads.isEmpty {
-            try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
-        }
-
         let record = PendingMutationRecord(
             accountId: accountId,
             mutationType: MutationType.emailDestroy.rawValue,
@@ -326,6 +321,12 @@ public actor MutationOutbox {
             createdAt: now.timeIntervalSince1970,
             updatedAt: now.timeIntervalSince1970
         )
+        try MailboxCounts.remember(accountId: accountId, mutationId: record.id, emailIds: resolvedIds, in: db)
+        let affectedThreads = try applyDestroyLocally(accountId: accountId, ids: resolvedIds, from: sources, in: db)
+        if !affectedThreads.isEmpty {
+            try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
+        }
+
         try record.insert(db)
         return record
     }
@@ -693,9 +694,10 @@ public actor MutationOutbox {
             return (ids, records)
         }
 
-        let serverIds = (try? await queryAllServerEmailIds(inMailbox: mailboxId, before: now) {
+        let listed = try? await queryAllServerEmailIds(inMailbox: mailboxId, before: now) {
             await self.renewHold(of: held)
-        }) ?? []
+        }
+        let serverIds = listed ?? []
 
         return try await database.writer.write { db in
             let known = Set(localIds).union(try Self.idsBeingRemoved(from: mailboxId, accountId: accountId, in: db))
@@ -708,6 +710,12 @@ public actor MutationOutbox {
                     sql: "UPDATE pending_mutations SET nextAttemptAt = NULL WHERE accountId = ? AND id = ? AND state = ?",
                     arguments: [accountId, record.id, PendingMutationState.queued.rawValue]
                 )
+            }
+            // Only if all of it was listed is all of it to go.
+            if listed != nil {
+                for record in held + records {
+                    try MailboxCounts.markEmptying(accountId: accountId, mailboxId: mailboxId, mutationId: record.id, in: db)
+                }
             }
             return held + records
         }
@@ -724,11 +732,8 @@ public actor MutationOutbox {
         in db: Database
     ) throws -> [PendingMutationRecord] {
         guard !ids.isEmpty else { return [] }
-        let affectedThreads = try applyDestroyLocally(accountId: accountId, ids: ids, from: [mailboxId], in: db)
-        if !affectedThreads.isEmpty {
-            try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
-        }
-        return try JMAPRequestChunker.chunkIDs(ids, maxObjectsInGet: 250).map { chunk in
+        var affectedThreads = Set<String>()
+        let records = try JMAPRequestChunker.chunkIDs(ids, maxObjectsInGet: 250).map { chunk in
             var payload = EmailDestroyPayload(emailIds: chunk, fromMailboxIds: [mailboxId])
             payload.isServerOnly = isServerOnly ? true : nil
             let record = PendingMutationRecord(
@@ -742,8 +747,16 @@ public actor MutationOutbox {
                 updatedAt: now.timeIntervalSince1970
             )
             try record.insert(db)
+            try MailboxCounts.remember(accountId: accountId, mutationId: record.id, emailIds: chunk, in: db)
+            affectedThreads.formUnion(
+                try applyDestroyLocally(accountId: accountId, ids: chunk, from: [mailboxId], in: db)
+            )
             return record
         }
+        if !affectedThreads.isEmpty {
+            try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
+        }
+        return records
     }
 
     /// Longer than one request can take.
@@ -3132,6 +3145,7 @@ public actor MutationOutbox {
                         try record.upsert(in: db, preserveFetchedBody: true, syncMailboxIndex: true)
                         affectedThreads.insert(record.threadId)
                     }
+                    try MailboxCounts.serverHas(records, in: db)
                     if var current = try Self.current(row, in: db),
                        var payload = StorageJSON.decode(EmailDestroyPayload.self, from: current.payloadJson) {
                         let done = Set(chunk)
@@ -4222,6 +4236,7 @@ public actor MutationOutbox {
                     try record.upsert(in: db, preserveFetchedBody: true, syncMailboxIndex: true)
                     affectedThreads.insert(record.threadId)
                 }
+                try MailboxCounts.serverHas(records, in: db)
                 let rebased = try Self.rebasePendingMutations(accountId: accountId, in: db)
                 affectedThreads.formUnion(rebased)
                 if !affectedThreads.isEmpty {
@@ -4748,8 +4763,6 @@ public actor MutationOutbox {
             patches: patch.patches,
             in: db
         )
-        try applyPatchLocally(accountId: accountId, emailIds: emailIds, patch: resolvedPatch, in: db)
-
         let payload = EmailPatchPayload(emailIds: emailIds, patches: patch.patches)
         let record = PendingMutationRecord(
             accountId: accountId,
@@ -4762,6 +4775,8 @@ public actor MutationOutbox {
             updatedAt: now.timeIntervalSince1970
         )
         try record.insert(db)
+        try MailboxCounts.remember(accountId: accountId, mutationId: record.id, emailIds: emailIds, in: db)
+        try applyPatchLocally(accountId: accountId, emailIds: emailIds, patch: resolvedPatch, in: db)
         return record
     }
 

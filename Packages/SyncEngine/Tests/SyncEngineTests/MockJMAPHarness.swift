@@ -108,6 +108,10 @@ actor MockJMAPBackend {
     /// Scripted `/changes` pages: `methodName -> [sinceState: ChangesResponse]`
     var scriptedChanges: [String: [String: ChangesResponse]] = [:]
 
+    /// When set, `Mailbox/get` counts the emails held here, and `Email/changes` lists what changed.
+    private var history: [(version: Int, id: String, isNew: Bool)]?
+    private var version = 0
+
     /// The most `Email/query` returns, however many are asked for.
     var maxQueryLimit: Int?
 
@@ -188,6 +192,78 @@ actor MockJMAPBackend {
     func removeSubmission(_ id: String) { submissions.removeValue(forKey: id) }
     func putBlob(_ id: String, data: Data) { blobs[id] = data }
     func setEmailState(_ state: String) { emailState = state }
+    /// New mailbox figures: `/changes` names every mailbox to a client behind this state.
+    func setFigures(of mailboxId: String, unread: Int, total: Int) {
+        guard let old = mailboxes[mailboxId] else { return }
+        mailboxes[mailboxId] = Mailbox(
+            id: old.id, name: old.name, parentId: old.parentId, role: old.role, sortOrder: old.sortOrder,
+            totalEmails: total, unreadEmails: unread, totalThreads: total, unreadThreads: unread,
+            isSubscribed: old.isSubscribed
+        )
+        nextIdCounter += 1
+        mailboxState = "m\(nextIdCounter)"
+    }
+    func countsMail() {
+        history = []
+        emailState = "h0"
+    }
+
+    private func changed(_ ids: [String], isNew: Bool = false) {
+        guard history != nil, !ids.isEmpty else { return }
+        version += 1
+        history? += ids.map { (version, $0, isNew) }
+        emailState = "h\(version)"
+        mailboxState = "m-h\(version)"
+    }
+
+    /// Mail arriving, or changed by another client.
+    func deliver(_ email: Email) {
+        let isNew = emails[email.id] == nil
+        emails[email.id] = email
+        changed([email.id], isNew: isNew)
+    }
+
+    func patchElsewhere(_ id: String, _ patches: [String: JSONValue]) {
+        guard let email = emails[id] else { return }
+        emails[id] = applyPatch(to: email, patches: patches)
+        changed([id])
+    }
+
+    func destroyElsewhere(_ id: String) {
+        guard emails.removeValue(forKey: id) != nil else { return }
+        changed([id])
+    }
+
+    /// RFC 8621 §2: the figures of `mailboxId`.
+    func figures(of mailboxId: String) -> (unread: Int, total: Int) {
+        let threads = Dictionary(grouping: emails.values, by: { $0.threadId ?? $0.id })
+        var unread = 0
+        var total = 0
+        for thread in threads.values {
+            guard thread.contains(where: { $0.mailboxIds?[mailboxId] == true }) else { continue }
+            total += 1
+            let inTrash = mailboxId == "mb-trash"
+            if thread.contains(where: { email in
+                guard email.keywords?["$seen"] != true, email.keywords?["$draft"] != true else { return false }
+                let boxes = Set((email.mailboxIds ?? [:]).keys)
+                return inTrash ? boxes.contains("mb-trash") : boxes != ["mb-trash"]
+            }) {
+                unread += 1
+            }
+        }
+        return (unread, total)
+    }
+
+    private func counted(_ mailbox: Mailbox) -> Mailbox {
+        guard history != nil else { return mailbox }
+        let (unread, total) = figures(of: mailbox.id)
+        return Mailbox(
+            id: mailbox.id, name: mailbox.name, parentId: mailbox.parentId, role: mailbox.role,
+            sortOrder: mailbox.sortOrder, totalEmails: total, unreadEmails: unread, totalThreads: total,
+            unreadThreads: unread, isSubscribed: mailbox.isSubscribed
+        )
+    }
+
     /// A change by another client: the email moves to `mailboxIds` and the state moves on.
     func refile(_ id: String, to mailboxIds: [String]) {
         guard let email = emails[id] else { return }
@@ -405,7 +481,7 @@ actor MockJMAPBackend {
             return try makeResponse(call, payload: [
                 "accountId": .string(accountId),
                 "state": .string(mailboxState),
-                "list": try JSONValue.from(list),
+                "list": try JSONValue.from(list.map(counted)),
                 "notFound": .array((ids ?? []).filter { mailboxes[$0] == nil }.map { .string($0) }),
             ])
 
@@ -417,7 +493,7 @@ actor MockJMAPBackend {
                 "newState": .string(mailboxState),
                 "hasMoreChanges": .bool(false),
                 "created": .array([]),
-                "updated": .array([]),
+                "updated": .array(since == mailboxState ? [] : mailboxes.keys.map { .string($0) }),
                 "destroyed": .array([]),
             ])
 
@@ -563,6 +639,20 @@ actor MockJMAPBackend {
 
         case "Email/changes":
             let since = call.arguments["sinceState"]?.stringValue ?? emailState
+            if let history, let sinceVersion = Int(since.dropFirst()) {
+                let later = history.filter { $0.version > sinceVersion }
+                let created = Set(later.filter(\.isNew).map(\.id))
+                let all = Set(later.map(\.id))
+                return try makeResponse(call, payload: [
+                    "accountId": .string(accountId),
+                    "oldState": .string(since),
+                    "newState": .string(emailState),
+                    "hasMoreChanges": .bool(false),
+                    "created": .array(created.filter { emails[$0] != nil }.sorted().map { .string($0) }),
+                    "updated": .array(all.subtracting(created).filter { emails[$0] != nil }.sorted().map { .string($0) }),
+                    "destroyed": .array(all.filter { emails[$0] == nil }.sorted().map { .string($0) }),
+                ])
+            }
             return try makeResponse(call, payload: [
                 "accountId": .string(accountId),
                 "oldState": .string(since),
@@ -581,6 +671,7 @@ actor MockJMAPBackend {
             var created: [String: JSONValue] = [:]
             var updated: [String: JSONValue] = [:]
             var destroyed: [JSONValue] = []
+            var notUpdated: [String: JSONValue] = [:]
 
             if let createMap = call.arguments["create"]?.objectValue {
                 for (cid, val) in createMap {
@@ -627,6 +718,9 @@ actor MockJMAPBackend {
                 for (id, patchVal) in updateMap {
                     if let existing = emails[id], let patches = patchVal.objectValue {
                         emails[id] = applyPatch(to: existing, patches: patches)
+                    } else if history != nil {
+                        notUpdated[id] = .object(["type": .string("notFound")])
+                        continue
                     }
                     updated[id] = .null
                 }
@@ -639,14 +733,18 @@ actor MockJMAPBackend {
                     }
                 }
             }
-            nextIdCounter += 1
-            emailState = "e\(nextIdCounter)"
+            if history == nil {
+                nextIdCounter += 1
+                emailState = "e\(nextIdCounter)"
+            }
+            changed(Array(updated.keys) + destroyed.compactMap(\.stringValue))
             return try makeResponse(call, payload: [
                 "accountId": .string(accountId),
                 "oldState": .string(oldState),
                 "newState": .string(emailState),
                 "created": .object(created),
                 "updated": .object(updated),
+                "notUpdated": .object(notUpdated),
                 "destroyed": .array(destroyed),
             ])
 
