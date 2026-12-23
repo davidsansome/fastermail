@@ -188,7 +188,8 @@ public enum QuotedTextCollapser {
 
         // Compute normalized text, visibility, and document-order indices once for O(N) queries.
         var nextOrder = 0
-        bodyRoot.computeMetrics(nextOrder: &nextOrder)
+        bodyRoot.computeMetrics(nextOrder: &nextOrder, budget: context.budget)
+        context.budget.allow(size: nextOrder)
 
         // Run the 4-stage trailing-only detection pipeline (includes forward guard and safety valve).
         let cut: CutDecision? = findHTMLCut(bodyRoot: bodyRoot, context: context)
@@ -250,6 +251,7 @@ public enum QuotedTextCollapser {
             priorMessages: priorMessages
         )
 
+        context.budget.allow(size: lines.count)
         if let decision = findPlainTextCut(lines: lines, context: context) {
             var splitIdx = decision.lineIndex
             while splitIdx > 0 && lines[splitIdx - 1].trimmingCharacters(in: .whitespaces).isEmpty {
@@ -286,6 +288,43 @@ public enum QuotedTextCollapser {
     }
 }
 
+// MARK: - Work Budget
+
+/// Several searches look back or ahead over siblings or lines, and run once for every line that
+/// could start a quote. A sender can make all of them such lines, which is quadratic, so the
+/// searches share this allowance, which grows with the message. Real mail uses a small part of it.
+/// Past it, searching stops, and `search` gives up a cut not yet found.
+private final class WorkBudget {
+    private var remaining = 100_000
+    private(set) var isExhausted = false
+
+    /// Allows for a message of `size` elements or lines.
+    func allow(size: Int) {
+        remaining += 4 * size
+    }
+
+    /// Charges for looking at `text`, by its length: one long line can be read as often as many short ones.
+    /// Returns `false` when the search should stop. Its answer no longer matters then.
+    func spend(on text: String) -> Bool {
+        remaining -= 1 + text.utf8.count / 64
+        if remaining < 0 { isExhausted = true }
+        return !isExhausted
+    }
+}
+
+/// Runs `stages` in turn, each given the cut so far and returning the one to go on with. The one place
+/// that heeds the budget, for HTML and plain text alike: a search that ran out answers anything, and its
+/// cut could hide what was written, so the stage it ran out in counts for nothing and none follows.
+private func search<Cut>(_ budget: WorkBudget, _ stages: (Cut?) -> Cut?...) -> Cut? {
+    var cut: Cut?
+    for stage in stages {
+        let next = stage(cut)
+        if budget.isExhausted { return cut }
+        cut = next
+    }
+    return cut
+}
+
 // MARK: - Context & Prior Message Indexing
 
 private struct PriorAnchor {
@@ -308,6 +347,7 @@ private struct CollapseContext {
     let priorAnchors: [PriorAnchor]
     let priorAnchorSet: Set<String>
     let priorSenderEmails: Set<String>
+    let budget = WorkBudget()
 
     init(subject: String?, senderEmail: String?, hasReplyHeader: Bool, priorMessages: [PriorThreadMessage]) {
         let subj = (subject ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -478,6 +518,15 @@ private final class DOMNode {
     var blockDescendantCount: Int = 0
     var cachedContainerKind: ContainerKind? = nil
     var cachedIsFooterOrSignatureOnly: Bool? = nil
+    /// The message's, shared by its nodes so that the searches over them needn't pass it along.
+    var budget: WorkBudget?
+
+    /// Charges a search for looking at this node.
+    func spend() -> Bool {
+        budget?.spend(on: decodedText) ?? true
+    }
+
+    var hasBudget: Bool { budget?.isExhausted != true }
 
     init(kind: Kind) {
         self.kind = kind
@@ -541,7 +590,8 @@ private final class DOMNode {
     }
 
     /// Computes visibility, document order, and stripped text metrics bottom-up.
-    func computeMetrics(nextOrder: inout Int) {
+    func computeMetrics(nextOrder: inout Int, budget: WorkBudget) {
+        self.budget = budget
         docOrder = nextOrder
         nextOrder += 1
         switch kind {
@@ -573,7 +623,7 @@ private final class DOMNode {
             var anyText = false
             var anyImg = false
             for child in children {
-                child.computeMetrics(nextOrder: &nextOrder)
+                child.computeMetrics(nextOrder: &nextOrder, budget: budget)
                 if !child.isHiddenByStyle {
                     if child.hasVisibleText { anyText = true }
                     if child.hasVisibleImage { anyImg = true }
@@ -637,7 +687,7 @@ private final class DOMNode {
             var anyBRDesc = false
             var blockCount = 0
             for child in children {
-                child.computeMetrics(nextOrder: &nextOrder)
+                child.computeMetrics(nextOrder: &nextOrder, budget: budget)
                 if let childTag = child.tagName {
                     if childTag == "br" { anyBRDesc = true }
                     if DOMBuilder.blockTags.contains(childTag) {
@@ -695,32 +745,53 @@ private final class DOMNode {
         return false
     }
 
-    /// Collects logical text lines (splitting on block boundaries and `<br>`).
-    func collectLogicalLines(into out: inout [String]) {
-        if isHiddenByStyle { return }
+    /// Gives `take` each logical line in turn until it says to stop, charging every node read, so that
+    /// an early answer doesn't cost the whole subtree. Returns `false` if it stopped early.
+    func forEachLogicalLine(_ take: (String) -> Bool) -> Bool {
+        var lines: [String] = []
+        let readAll = collectLogicalLines(into: &lines) { node, lines in
+            guard node.spend() else { return false }
+            // All but the last line are complete.
+            guard lines.count > 1 else { return true }
+            let goOn = lines.dropLast().allSatisfy(take)
+            lines.removeFirst(lines.count - 1)
+            return goOn
+        }
+        return readAll && lines.allSatisfy(take)
+    }
+
+    /// Collects logical text lines (splitting on block boundaries and `<br>`), as long as `goOn` returns
+    /// `true` for each node about to be read.
+    @discardableResult
+    func collectLogicalLines(
+        into out: inout [String], while goOn: (DOMNode, inout [String]) -> Bool = { _, _ in true }
+    ) -> Bool {
+        if isHiddenByStyle { return true }
+        guard goOn(self, &out) else { return false }
         switch kind {
         case .text(let raw):
             let decoded = HTMLTokenizer.decodeHTMLEntities(raw)
             appendInlineText(decoded, into: &out)
         case .element(let name, _, _):
-            if name == "head" || name == "style" || name == "script" { return }
+            if name == "head" || name == "style" || name == "script" { return true }
             if name == "br" || name == "hr" {
                 out.append("")
-                return
+                return true
             }
             let isBlock = DOMBuilder.blockTags.contains(name)
             if isBlock { out.append("") }
             for child in children {
-                child.collectLogicalLines(into: &out)
+                guard child.collectLogicalLines(into: &out, while: goOn) else { return false }
             }
             if isBlock { out.append("") }
         case .document:
             for child in children {
-                child.collectLogicalLines(into: &out)
+                guard child.collectLogicalLines(into: &out, while: goOn) else { return false }
             }
         default:
             break
         }
+        return true
     }
 
     private func appendInlineText(_ text: String, into out: inout [String]) {
@@ -974,29 +1045,35 @@ private func findHTMLCut(bodyRoot: DOMNode, context: CollapseContext) -> CutDeci
         return nil
     }
 
-    // If the outermost subject prefix is a forward (`Fwd:` / `FW:`) *inside* an existing thread,
-    // only allow collapsing via Stage 1 when the forwarded content genuinely duplicates a prior
-    // message in this thread (never collapse a freshly forwarded external email!).
+    // A forward inside a thread only collapses what an earlier message already holds.
     if context.subjectIsForward {
-        return stage1ThreadMatch(bodyRoot: bodyRoot, context: context)
+        return search(context.budget, { _ in refinedHTMLCut(nil, bodyRoot: bodyRoot, context: context) })
     }
 
     // Pass A: Structural cuts — Stage 2 (client containers) & Stage 3 (header blocks / attributions).
     // Pick the EARLIEST valid document-order cut across Stage 2 and Stage 3 so mixed-client threads
     // (e.g. Samsung Mail `-------- Original message --------` replying to an email containing a nested
     // `.gmail_quote`) always collapse at the outermost boundary rather than an inner nested quote!
-    let stage2Cut = stage2ClientContainers(bodyRoot: bodyRoot, context: context)
-    let stage3Cut = stage3HeadersAndAttributions(bodyRoot: bodyRoot, context: context)
-    let structuralCut: CutDecision?
-    switch (stage2Cut, stage3Cut) {
-    case let (c2?, c3?):
-        structuralCut = (c3.cutDocOrder < c2.cutDocOrder) ? c3 : c2
-    case let (c2?, nil):
-        structuralCut = c2
-    case let (nil, c3?):
-        structuralCut = c3
-    case (nil, nil):
-        structuralCut = nil
+    // Should Stage 3 run out, Stage 2's cut stands: it only hides less than an earlier one would.
+    return search(
+        context.budget,
+        { _ in stage2ClientContainers(bodyRoot: bodyRoot, context: context) },
+        { stage2Cut in
+            // Only an earlier cut than Stage 2's is of use, so nothing from there on is searched.
+            let limit = stage2Cut?.cutDocOrder ?? .max
+            let cut = stage3HeadersAndAttributions(bodyRoot: bodyRoot, before: limit, context: context)
+            return cut.map { $0.cutDocOrder < limit } == true ? cut : stage2Cut
+        },
+        { structuralCut in refinedHTMLCut(structuralCut, bodyRoot: bodyRoot, context: context) }
+    )
+}
+
+private func refinedHTMLCut(_ structuralCut: CutDecision?, bodyRoot: DOMNode, context: CollapseContext) -> CutDecision? {
+    // If the outermost subject prefix is a forward (`Fwd:` / `FW:`) *inside* an existing thread,
+    // only allow collapsing via Stage 1 when the forwarded content genuinely duplicates a prior
+    // message in this thread (never collapse a freshly forwarded external email!).
+    if context.subjectIsForward {
+        return stage1ThreadMatch(bodyRoot: bodyRoot, context: context)
     }
 
     // Pass B: Stage 1 (Thread-aware content matching against earlier messages in the same thread).
@@ -1024,9 +1101,7 @@ private func findHTMLCut(bodyRoot: DOMNode, context: CollapseContext) -> CutDeci
 
     // Stage 4: Trailing `<blockquote>` fallback (ONLY for replies).
     if context.isLikelyReply {
-        if let cut = stage4TrailingBlockquote(bodyRoot: bodyRoot, context: context) {
-            return cut
-        }
+        return stage4TrailingBlockquote(bodyRoot: bodyRoot, context: context)
     }
 
     return nil
@@ -1062,6 +1137,7 @@ private func stage1ThreadMatch(bodyRoot: DOMNode, context: CollapseContext) -> C
 
     // Search for the earliest block whose text matches a prior message's *body* anchor and passes trailing validation.
     for (blockPos, block) in blocks.enumerated() {
+        if context.budget.isExhausted { break }
         guard let anchor = matchedAnchors[blockPos] else {
             continue
         }
@@ -1438,6 +1514,7 @@ private func stage2ClientContainers(bodyRoot: DOMNode, context: CollapseContext)
     collectClientContainers(in: bodyRoot, context: context, into: &matches)
 
     for match in matches {
+        if context.budget.isExhausted { break }
         guard let parent = match.node.parent, let idx = parent.childIndex(of: match.node) else {
             continue
         }
@@ -1652,21 +1729,29 @@ private func enclosingQuoteContainer(of node: DOMNode, stopAt: DOMNode) -> DOMNo
 
 // MARK: Stage 3 — Header Blocks & Stripped-Text Attribution Lines
 
-private func stage3HeadersAndAttributions(bodyRoot: DOMNode, context: CollapseContext) -> CutDecision? {
+private func stage3HeadersAndAttributions(bodyRoot: DOMNode, before limit: Int, context: CollapseContext) -> CutDecision? {
     // Walk block containers looking for:
     // (a) Mail header block (`From:` + `Sent:`/`Date:`/`To:`/`Subject:`)
     // (b) `-----Original Message-----` (replies only)
     // (c) Attribution line (`On ... wrote:` on stripped text)
-    return scanForStage3Cut(in: bodyRoot, bodyRoot: bodyRoot, context: context)
+    return scanForStage3Cut(in: bodyRoot, bodyRoot: bodyRoot, before: limit, context: context)
 }
 
-private func scanForStage3Cut(in container: DOMNode, bodyRoot: DOMNode, context: CollapseContext) -> CutDecision? {
+private func scanForStage3Cut(
+    in container: DOMNode,
+    bodyRoot: DOMNode,
+    before limit: Int,
+    context: CollapseContext
+) -> CutDecision? {
     if container.isHiddenByStyle { return nil }
 
     let children = container.children
     var idx = 0
+    /// Where the line after the last `<br>` looked at starts.
+    var lineStart = 0
     while idx < children.count {
         let child = children[idx]
+        if child.docOrder >= limit || context.budget.isExhausted { break }
         if child.isHiddenByStyle {
             idx += 1
             continue
@@ -1763,15 +1848,17 @@ private func scanForStage3Cut(in container: DOMNode, bodyRoot: DOMNode, context:
         }
 
         // Also check `<br>`-separated inline lines inside `container` (e.g. `<div>Thanks!<br><br>On Mon, Alice wrote:<br>...</div>`)
-        if let tag = child.tagName, tag == "br" {
-            if let inlineHit = checkInlineLineAfterBR(in: container, brIndex: idx, bodyRoot: bodyRoot, context: context) {
+        // The breaks of a run all lead to the same line, which is looked at once.
+        if let tag = child.tagName, tag == "br", idx >= lineStart {
+            lineStart = startOfLine(after: idx, in: children)
+            if let inlineHit = checkInlineLineAfterBR(in: container, startIndex: lineStart, bodyRoot: bodyRoot, context: context) {
                 return inlineHit
             }
         }
 
         // Recurse into child elements
         if !child.children.isEmpty {
-            if let nested = scanForStage3Cut(in: child, bodyRoot: bodyRoot, context: context) {
+            if let nested = scanForStage3Cut(in: child, bodyRoot: bodyRoot, before: limit, context: context) {
                 return nested
             }
         }
@@ -1782,28 +1869,34 @@ private func scanForStage3Cut(in container: DOMNode, bodyRoot: DOMNode, context:
     return nil
 }
 
-/// Checks if the inline run immediately following a `<br>` (up to the next `<br>` or block child)
-/// is an attribution line, `-----Original Message-----`, or `From:/Sent:` header block.
-private func checkInlineLineAfterBR(
-    in container: DOMNode,
-    brIndex: Int,
-    bodyRoot: DOMNode,
-    context: CollapseContext
-) -> CutDecision? {
-    let children = container.children
-    var startIdx = brIndex + 1
-    while startIdx < children.count {
-        let c = children[startIdx]
+/// The first child after the `<br>` at `brIndex` that isn't another one or blank text.
+private func startOfLine(after brIndex: Int, in children: [DOMNode]) -> Int {
+    var start = brIndex + 1
+    while start < children.count {
+        let c = children[start]
+        guard c.spend() else { break }
         if c.tagName == "br" {
-            startIdx += 1
+            start += 1
             continue
         }
         if case .text(let t) = c.kind, TextNormalizer.stripInvisibleAndWhitespace(HTMLTokenizer.decodeHTMLEntities(t)).isEmpty {
-            startIdx += 1
+            start += 1
             continue
         }
         break
     }
+    return start
+}
+
+/// Checks if the inline run immediately following a `<br>` (up to the next `<br>` or block child)
+/// is an attribution line, `-----Original Message-----`, or `From:/Sent:` header block.
+private func checkInlineLineAfterBR(
+    in container: DOMNode,
+    startIndex startIdx: Int,
+    bodyRoot: DOMNode,
+    context: CollapseContext
+) -> CutDecision? {
+    let children = container.children
     guard startIdx < children.count else { return nil }
 
     // Collect the single logical line (stopping at `<br>` or block tag)
@@ -1811,6 +1904,7 @@ private func checkInlineLineAfterBR(
     var lineText = ""
     while endIdx < children.count {
         let c = children[endIdx]
+        guard c.spend() else { return nil }
         if let tag = c.tagName, (tag == "br" || DOMBuilder.blockTags.contains(tag)) {
             break
         }
@@ -1862,6 +1956,7 @@ private func checkInlineLineAfterBR(
         var extraLines = 0
         while probe < children.count && extraLines < 6 {
             let c = children[probe]
+            guard c.spend() else { return nil }
             if c.tagName == "br" {
                 multiLine.append("\n")
                 extraLines += 1
@@ -1901,6 +1996,7 @@ private func collectConsecutiveHeaderText(in children: [DOMNode], startingAt sta
     var count = 0
     while i < children.count && count < 6 {
         let c = children[i]
+        guard c.spend() else { break }
         if c.isHiddenByStyle {
             i += 1
             continue
@@ -1931,6 +2027,7 @@ private func stage4TrailingBlockquote(bodyRoot: DOMNode, context: CollapseContex
     collectBlockquotes(in: bodyRoot, into: &blockquotes)
 
     for bq in blockquotes {
+        if context.budget.isExhausted { break }
         guard let parent = bq.parent, let idx = parent.childIndex(of: bq) else { continue }
         // Strict trailing-only: nothing meaningful after this blockquote up to bodyRoot.
         if hasMeaningfulFollowingContent(parent: parent, afterIndex: idx, stopAt: bodyRoot) {
@@ -1966,6 +2063,7 @@ private func nextMeaningfulSibling(in parent: DOMNode, after index: Int) -> DOMN
     guard index + 1 < parent.children.count else { return nil }
     for i in (index + 1)..<parent.children.count {
         let sib = parent.children[i]
+        guard sib.spend() else { break }
         if sib.isMeaningfulVisible {
             return sib
         }
@@ -2030,6 +2128,7 @@ private func firstLeadingBlockquoteInsideWrapper(_ node: DOMNode, maxDepth: Int)
         return nil
     }
     for child in node.children {
+        guard child.spend() else { break }
         if !child.isMeaningfulVisible { continue }
         if child.tagName == "blockquote" {
             return child
@@ -2082,15 +2181,7 @@ private func isFooterOrSignatureOnlyNode(_ node: DOMNode) -> Bool {
     if !node.hasBlockDescendant && !node.hasBRDescendant {
         result = checkLine(node.decodedText) && sawAny
     } else {
-        var lines: [String] = []
-        node.collectLogicalLines(into: &lines)
-        var allFooter = true
-        for line in lines {
-            if !checkLine(line) {
-                allFooter = false
-                break
-            }
-        }
+        let allFooter = node.forEachLogicalLine(checkLine)
         result = allFooter && sawAny
     }
     node.cachedIsFooterOrSignatureOnly = result
@@ -2104,6 +2195,7 @@ private func hasNonQuoteNonFooterFollowingContent(parent: DOMNode, afterIndex: I
         var inSignoff = false
         for i in (idx + 1)..<container.children.count {
             let sib = container.children[i]
+            guard sib.spend() else { break }
             if !sib.isMeaningfulVisible { continue }
             if sib.tagName == "blockquote" || classifyClientContainer(sib) != nil { continue }
             if isQuotePrefixedBlock(sib.decodedText, isPreformatted: sib.tagName == "pre") { continue }
@@ -2146,6 +2238,7 @@ private func hasUnquotedProseAfterQuoteBlock(parent: DOMNode, startIndex: Int, s
     var stoppedAtAttachments = false
 
     func inspectLine(_ rawLine: String) -> Bool {
+        guard parent.budget?.spend(on: rawLine) != false else { return false }
         let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return false }
         if trimmed.hasPrefix(">") {
@@ -2184,6 +2277,7 @@ private func hasUnquotedProseAfterQuoteBlock(parent: DOMNode, startIndex: Int, s
     }
 
     func inspectNode(_ sib: DOMNode) -> Bool {
+        guard sib.spend() else { return false }
         if sib.isHiddenByStyle { return false }
         if sib.tagName == "blockquote" || classifyClientContainer(sib) != nil {
             sawQuote = true
@@ -2197,16 +2291,16 @@ private func hasUnquotedProseAfterQuoteBlock(parent: DOMNode, startIndex: Int, s
         if !sib.hasBlockDescendant && !sib.hasBRDescendant {
             return inspectLine(sib.decodedText)
         }
-        var lines: [String] = []
-        sib.collectLogicalLines(into: &lines)
-        for line in lines {
-            if inspectLine(line) { return true }
-            if stoppedAtAttachments { return false }
+        var foundProse = false
+        _ = sib.forEachLogicalLine { line in
+            foundProse = inspectLine(line)
+            return !foundProse && !stoppedAtAttachments && sib.hasBudget
         }
-        return false
+        return foundProse
     }
 
     for i in startIndex..<parent.children.count {
+        guard parent.hasBudget else { return false }
         if inspectNode(parent.children[i]) { return true }
         if stoppedAtAttachments { return false }
     }
@@ -2214,6 +2308,7 @@ private func hasUnquotedProseAfterQuoteBlock(parent: DOMNode, startIndex: Int, s
     while cur !== stopAt, let p = cur.parent {
         if let idx = p.childIndex(of: cur), idx + 1 < p.children.count {
             for i in (idx + 1)..<p.children.count {
+                guard parent.hasBudget else { return false }
                 if inspectNode(p.children[i]) { return true }
                 if stoppedAtAttachments { return false }
             }
@@ -2243,6 +2338,7 @@ private func isInsideTableCellWithFollowingContent(_ node: DOMNode, stopAt: DOMN
 private func hasMeaningfulFollowingContent(parent: DOMNode, afterIndex: Int, stopAt: DOMNode) -> Bool {
     if afterIndex + 1 < parent.children.count {
         for i in (afterIndex + 1)..<parent.children.count {
+            guard parent.children[i].spend() else { break }
             if parent.children[i].isMeaningfulVisible {
                 return true
             }
@@ -2256,6 +2352,7 @@ private func hasMeaningfulAncestorFollowingContent(of node: DOMNode, stopAt: DOM
     while cur !== stopAt, let p = cur.parent {
         if let idx = p.childIndex(of: cur), idx + 1 < p.children.count {
             for i in (idx + 1)..<p.children.count {
+                guard p.children[i].spend() else { break }
                 if p.children[i].isMeaningfulVisible {
                     return true
                 }
@@ -2277,6 +2374,7 @@ private func ancestorFollowingContentIsOnlyQuote(of node: DOMNode, stopAt: DOMNo
         if let idx = p.childIndex(of: cur), idx + 1 < p.children.count {
             for i in (idx + 1)..<p.children.count {
                 let sib = p.children[i]
+                guard sib.spend() else { break }
                 if !sib.isMeaningfulVisible { continue }
                 if sib.tagName == "blockquote" || classifyClientContainer(sib) != nil {
                     continue
@@ -2322,6 +2420,7 @@ private func expandBackwardToQuoteStart(
 
         while probe >= 0 {
             let sib = curParent.children[probe]
+            guard sib.spend() else { break }
 
             // Skip ignorable whitespace / <br> / comments / hidden nodes while looking for an attribution/header.
             if isIgnorableSeparatorNode(sib) {
@@ -2448,6 +2547,7 @@ private func findAbsorbableInlineRunEndingAt(
     var start = endIndex
     while start > 0 {
         let prev = parent.children[start - 1]
+        guard prev.spend() else { return nil }
         if let tag = prev.tagName, (tag == "br" || tag == "hr" || DOMBuilder.blockTags.contains(tag)) {
             break
         }
@@ -2472,6 +2572,7 @@ private func findAbsorbableInlineRunEndingAt(
 
 private func hasMeaningfulContent(in slice: ArraySlice<DOMNode>) -> Bool {
     for node in slice {
+        guard node.spend() else { break }
         if node.isMeaningfulVisible { return true }
     }
     return false
@@ -2481,6 +2582,7 @@ private func hasMeaningfulContent(in slice: ArraySlice<DOMNode>) -> Bool {
 private func passesSafetyValve(parent: DOMNode, startIndex: Int, bodyRoot: DOMNode) -> Bool {
     // Any meaningful sibling before `startIndex` in `parent`?
     for i in 0..<startIndex {
+        guard parent.children[i].spend() else { break }
         if parent.children[i].isMeaningfulVisible {
             return true
         }
@@ -2490,6 +2592,7 @@ private func passesSafetyValve(parent: DOMNode, startIndex: Int, bodyRoot: DOMNo
     while cur !== bodyRoot, let p = cur.parent {
         if let idx = p.childIndex(of: cur) {
             for i in 0..<idx {
+                guard p.children[i].spend() else { break }
                 if p.children[i].isMeaningfulVisible {
                     return true
                 }
@@ -2575,22 +2678,31 @@ private func findPlainTextCut(lines: [String], context: CollapseContext) -> Plai
         return nil
     }
 
+    return search(
+        context.budget,
+        { _ in structuralPlainTextCut(lines: lines, context: context) },
+        { structuralCut in refinedPlainTextCut(structuralCut, lines: lines, context: context) }
+    )
+}
+
+private func structuralPlainTextCut(lines: [String], context: CollapseContext) -> PlainTextCut? {
     // Stage 2/3 first (skipped when outermost subject prefix is a forward inside a thread,
     // which only collapses via Stage 1 when duplicating a prior thread message).
     var structuralCut: PlainTextCut?
     if !context.subjectIsForward {
         for idx in 1..<lines.count {
+            if context.budget.isExhausted { break }
             let trimmed = lines[idx].trimmingCharacters(in: .whitespaces)
             guard !trimmed.isEmpty else { continue }
 
             // Attribution line (allow 2-line wrapped `On ... \n ... wrote:`)
             if Patterns.isAttributionLine(trimmed, strict: !context.isLikelyReply) {
-                if let nextIdx = nextNonEmptyLineIndex(in: lines, after: idx) {
+                if let nextIdx = nextNonEmptyLineIndex(in: lines, budget: context.budget, after: idx) {
                     if lines[nextIdx].trimmingCharacters(in: .whitespaces).hasPrefix(">")
-                        && hasNonQuotedPlainTextAfter(lines: lines, from: nextIdx) {
+                        && hasNonQuotedPlainTextAfter(lines: lines, budget: context.budget, from: nextIdx) {
                         continue
                     }
-                    let cutIdx = expandPlainTextBackward(lines: lines, from: idx, allowForwardHeader: false)
+                    let cutIdx = expandPlainTextBackward(lines: lines, budget: context.budget, from: idx, allowForwardHeader: false)
                     if cutIdx > 0 && hasNonEmptyPlainText(lines[..<cutIdx]) {
                         structuralCut = PlainTextCut(lineIndex: cutIdx, strategy: .attributionLine, snippet: String(trimmed.prefix(120)))
                         break
@@ -2599,12 +2711,12 @@ private func findPlainTextCut(lines: [String], context: CollapseContext) -> Plai
             } else if idx + 1 < lines.count {
                 let twoLine = trimmed + " " + lines[idx + 1].trimmingCharacters(in: .whitespaces)
                 if twoLine.count <= 260 && Patterns.isAttributionLine(twoLine, strict: !context.isLikelyReply) {
-                    if let nextIdx = nextNonEmptyLineIndex(in: lines, after: idx + 1) {
+                    if let nextIdx = nextNonEmptyLineIndex(in: lines, budget: context.budget, after: idx + 1) {
                         if lines[nextIdx].trimmingCharacters(in: .whitespaces).hasPrefix(">")
-                            && hasNonQuotedPlainTextAfter(lines: lines, from: nextIdx) {
+                            && hasNonQuotedPlainTextAfter(lines: lines, budget: context.budget, from: nextIdx) {
                             continue
                         }
-                        let cutIdx = expandPlainTextBackward(lines: lines, from: idx, allowForwardHeader: false)
+                        let cutIdx = expandPlainTextBackward(lines: lines, budget: context.budget, from: idx, allowForwardHeader: false)
                         if cutIdx > 0 && hasNonEmptyPlainText(lines[..<cutIdx]) {
                             structuralCut = PlainTextCut(lineIndex: cutIdx, strategy: .attributionLine, snippet: String(twoLine.prefix(120)))
                             break
@@ -2615,12 +2727,12 @@ private func findPlainTextCut(lines: [String], context: CollapseContext) -> Plai
 
             // `-----Original Message-----`
             if context.isLikelyReply && Patterns.isOriginalMessageDivider(trimmed) {
-                if let nextIdx = nextNonEmptyLineIndex(in: lines, after: idx) {
+                if let nextIdx = nextNonEmptyLineIndex(in: lines, budget: context.budget, after: idx) {
                     if lines[nextIdx].trimmingCharacters(in: .whitespaces).hasPrefix(">")
-                        && hasNonQuotedPlainTextAfter(lines: lines, from: nextIdx) {
+                        && hasNonQuotedPlainTextAfter(lines: lines, budget: context.budget, from: nextIdx) {
                         continue
                     }
-                    let cutIdx = expandPlainTextBackward(lines: lines, from: idx, allowForwardHeader: false)
+                    let cutIdx = expandPlainTextBackward(lines: lines, budget: context.budget, from: idx, allowForwardHeader: false)
                     if cutIdx > 0 && hasNonEmptyPlainText(lines[..<cutIdx]) {
                         structuralCut = PlainTextCut(lineIndex: cutIdx, strategy: .headerBlock, snippet: String(trimmed.prefix(120)))
                         break
@@ -2638,7 +2750,7 @@ private func findPlainTextCut(lines: [String], context: CollapseContext) -> Plai
                     }
                     // Find first non-header line after the header block to check for inline-reply `>` quoting.
                     var bodyStart = idx + 1
-                    while bodyStart < lines.count {
+                    while bodyStart < lines.count && context.budget.spend(on: lines[bodyStart]) {
                         let t = lines[bodyStart].trimmingCharacters(in: .whitespaces)
                         if t.isEmpty || Patterns.isSingleMailHeaderLine(t) {
                             bodyStart += 1
@@ -2648,10 +2760,10 @@ private func findPlainTextCut(lines: [String], context: CollapseContext) -> Plai
                     }
                     if bodyStart < lines.count,
                        lines[bodyStart].trimmingCharacters(in: .whitespaces).hasPrefix(">"),
-                       hasNonQuotedPlainTextAfter(lines: lines, from: bodyStart) {
+                       hasNonQuotedPlainTextAfter(lines: lines, budget: context.budget, from: bodyStart) {
                         continue
                     }
-                    let cutIdx = expandPlainTextBackward(lines: lines, from: idx, allowForwardHeader: false)
+                    let cutIdx = expandPlainTextBackward(lines: lines, budget: context.budget, from: idx, allowForwardHeader: false)
                     if cutIdx > 0 && hasNonEmptyPlainText(lines[..<cutIdx]) {
                         structuralCut = PlainTextCut(lineIndex: cutIdx, strategy: .headerBlock, snippet: String(trimmed.prefix(120)))
                         break
@@ -2661,6 +2773,10 @@ private func findPlainTextCut(lines: [String], context: CollapseContext) -> Plai
         }
     }
 
+    return structuralCut
+}
+
+private func refinedPlainTextCut(_ structuralCut: PlainTextCut?, lines: [String], context: CollapseContext) -> PlainTextCut? {
     // Stage 1: Thread-aware match against prior messages (non-signature body anchors only)
     if !context.priorAnchors.isEmpty {
         let searchLimit = structuralCut?.lineIndex ?? lines.count
@@ -2679,19 +2795,20 @@ private func findPlainTextCut(lines: [String], context: CollapseContext) -> Plai
 
         for idx in 1..<searchLimit {
             let trimmed = lines[idx].trimmingCharacters(in: .whitespaces)
+            if context.budget.isExhausted { break }
             guard !trimmed.isEmpty else { continue }
             guard let anchor = matchedAnchors[idx] else { continue }
             if anchor.isSignatureOrFooter || anchor.isWeakAnchor { continue }
 
             let isQuotedLine = trimmed.hasPrefix(">")
-            let cutIdx = expandPlainTextBackward(lines: lines, from: idx, allowForwardHeader: true)
+            let cutIdx = expandPlainTextBackward(lines: lines, budget: context.budget, from: idx, allowForwardHeader: true)
             let precededByCue = cutIdx < idx || isQuotedLine
 
             let matchedLines = suffixBodyLines[idx]
             if anchor.normalized.count < 28 && !precededByCue && matchedLines < 2 { continue }
             if structuralCut != nil && anchor.normalized.count < 36 && matchedLines < 2 { continue }
 
-            if isQuotedLine && hasNonQuotedPlainTextAfter(lines: lines, from: idx) {
+            if isQuotedLine && hasNonQuotedPlainTextAfter(lines: lines, budget: context.budget, from: idx) {
                 continue
             }
 
@@ -2729,7 +2846,7 @@ private func findPlainTextCut(lines: [String], context: CollapseContext) -> Plai
             break
         }
         if let qIdx = firstTrailingQuote {
-            let cutIdx = expandPlainTextBackward(lines: lines, from: qIdx, allowForwardHeader: false)
+            let cutIdx = expandPlainTextBackward(lines: lines, budget: context.budget, from: qIdx, allowForwardHeader: false)
             if cutIdx > 0 && hasNonEmptyPlainText(lines[..<cutIdx]) {
                 return PlainTextCut(lineIndex: cutIdx, strategy: .plainTextPrefix, snippet: String(lines[qIdx].prefix(120)))
             }
@@ -2739,10 +2856,10 @@ private func findPlainTextCut(lines: [String], context: CollapseContext) -> Plai
     return nil
 }
 
-private func expandPlainTextBackward(lines: [String], from start: Int, allowForwardHeader: Bool) -> Int {
+private func expandPlainTextBackward(lines: [String], budget: WorkBudget, from start: Int, allowForwardHeader: Bool) -> Int {
     var cut = start
     var probe = start - 1
-    while probe >= 0 {
+    while probe >= 0 && budget.spend(on: lines[probe]) {
         let trimmed = lines[probe].trimmingCharacters(in: .whitespaces)
         if trimmed.isEmpty {
             probe -= 1
@@ -2772,9 +2889,10 @@ private func expandPlainTextBackward(lines: [String], from start: Int, allowForw
     return cut
 }
 
-private func nextNonEmptyLineIndex(in lines: [String], after idx: Int) -> Int? {
+private func nextNonEmptyLineIndex(in lines: [String], budget: WorkBudget, after idx: Int) -> Int? {
     guard idx + 1 < lines.count else { return nil }
     for i in (idx + 1)..<lines.count {
+        guard budget.spend(on: lines[i]) else { break }
         if !lines[i].trimmingCharacters(in: .whitespaces).isEmpty {
             return i
         }
@@ -2782,10 +2900,11 @@ private func nextNonEmptyLineIndex(in lines: [String], after idx: Int) -> Int? {
     return nil
 }
 
-private func hasNonQuotedPlainTextAfter(lines: [String], from start: Int) -> Bool {
+private func hasNonQuotedPlainTextAfter(lines: [String], budget: WorkBudget, from start: Int) -> Bool {
     var sawQuote = false
     var inFooterOrSignoff = false
     for i in start..<lines.count {
+        guard budget.spend(on: lines[i]) else { break }
         let trimmed = lines[i].trimmingCharacters(in: .whitespaces)
         if trimmed.isEmpty { continue }
         if trimmed.hasPrefix(">") {
@@ -2852,11 +2971,11 @@ private enum TextNormalizer {
     static func normalizeLine(_ raw: String) -> String {
         var s = HTMLTokenizer.decodeHTMLEntities(raw)
         // Strip leading quote prefixes like `> > `
-        var trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
-        while trimmed.hasPrefix(">") {
-            trimmed = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
-        }
-        s = trimmed.lowercased()
+        let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        // In one go: a line can be all `>`.
+        let unquoted = trimmed.hasPrefix(">")
+            ? String(trimmed.unicodeScalars.drop { $0 == ">" || CharacterSet.whitespaces.contains($0) }) : trimmed
+        s = unquoted.lowercased()
 
         var out = String()
         out.reserveCapacity(s.count)
