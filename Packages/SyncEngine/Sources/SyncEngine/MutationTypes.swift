@@ -56,12 +56,33 @@ public struct EmailPatchPayload: Codable, Sendable, Equatable {
     }
 }
 
+/// Where the user saw the mail they asked to delete for good. Only mail still in no other mailbox is destroyed.
+public enum DeletionSource: Sendable, Equatable {
+    case mailbox(String)
+    /// For a conversation or search result, which is in no one mailbox.
+    case trashAndSpam
+    case drafts
+}
+
 /// Permanent deletion mutation for one or more emails (`Email/set destroy`).
 public struct EmailDestroyPayload: Codable, Sendable, Equatable {
-    public let emailIds: [String]
+    /// What the row still deletes locally.
+    public var emailIds: [String]
+    /// The mailboxes the mail is being deleted from. An email is destroyed only while it is in no other.
+    /// Missing in rows queued by older versions.
+    public let fromMailboxIds: [String]?
+    /// The mail was not stored here when queued, so it is only stored if spared and wanted anyway.
+    var isServerOnly: Bool?
+    /// Server IDs already destroyed, so a retry doesn't ask again.
+    var destroyedIds: [String]?
+    /// Server IDs spared and still to be stored again. No longer in `emailIds`.
+    var restoreIds: [String]?
+    /// How often the mail changed under every attempt, to space the next one.
+    var timesOvertaken: Int?
 
-    public init(emailIds: [String]) {
+    public init(emailIds: [String], fromMailboxIds: [String]? = nil) {
         self.emailIds = emailIds
+        self.fromMailboxIds = fromMailboxIds
     }
 }
 

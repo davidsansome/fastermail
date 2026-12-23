@@ -168,7 +168,7 @@ public struct ThreadListView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("All messages in \(displayInfo.title) will be permanently deleted. This cannot be undone.")
+            Text(emptyMailboxDialogMessage)
         }
         .confirmationDialog(
             deleteConfirmationTitle,
@@ -435,6 +435,12 @@ public struct ThreadListView: View {
 
     private var emptyMailboxDialogTitle: String {
         displayInfo.isTrash ? "Empty Trash?" : "Empty Spam?"
+    }
+
+    private var emptyMailboxDialogMessage: String {
+        let message = "All messages in \(displayInfo.title) will be permanently deleted. Copies in other mailboxes will not be affected. This cannot be undone."
+        // The server can't be asked for mail that isn't stored here.
+        return environment.isOffline ? message + " While offline, only messages on this device are deleted." : message
     }
 
     private var deleteConfirmationTitle: String {
@@ -1226,7 +1232,7 @@ public struct ThreadListView: View {
                     inMailboxId: currentMailboxId,
                     from: environment.database.reader
                 )
-                return [try await outbox.deletePermanently(emailIds: snapshots.map(\.emailId))]
+                return [try await outbox.deletePermanently(emailIds: snapshots.map(\.emailId), from: .mailbox(currentMailboxId))]
             }) {
                 finishListAction(closing: threadIds)
                 router.showUndoBanner(

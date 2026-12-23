@@ -132,6 +132,191 @@ struct DraftUploadTests {
         #expect(try await uploadRows(fixture.database) == [PendingMutationState.acked.rawValue])
     }
 
+    @Test(
+        "An old copy sent from another device is kept, on the server and on this phone",
+        arguments: ["upload", "send", "queued send", "send with a stale snapshot"]
+    )
+    func sentCopySurvives(by route: String) async throws {
+        let fixture = try await makeFixture()
+        defer { Task { await fixture.backend.teardown() } }
+        let drafts = fixture.engine.draftSync
+        try await drafts.saveLocalDraft(draft("First"))
+        let firstId = try #require(try await drafts.syncDraftNow(clientId: "draft-1"))
+        await fixture.backend.refile(firstId, to: ["mb-sent"])
+        try await storeSent(firstId, in: fixture.database)
+
+        var sent = draft("Latest")
+        if route == "upload" || route == "send with a stale snapshot" {
+            try await drafts.saveLocalDraft(sent)
+            _ = try await drafts.syncDraftNow(clientId: "draft-1")
+        }
+        if route != "upload" {
+            if route == "send with a stale snapshot" { sent.serverEmailId = firstId }
+            _ = try await fixture.engine.submissionManager.send(
+                draft: sent, mode: .immediate, isOffline: route == "queued send"
+            )
+        }
+        _ = try await fixture.engine.flushOutbox()
+
+        #expect(await fixture.backend.emails[firstId]?.mailboxIds == ["mb-sent": true])
+        #expect(try await waitUntil { await fixture.backend.emails.count == 2 })
+        let stored = try await fixture.database.reader.read { db in
+            try EmailRecord.fetchOne(accountId: "acc-test", id: firstId, in: db)
+        }
+        #expect(stored != nil)
+    }
+
+    private func storeSent(_ id: String, in database: AppGroupDatabase) async throws {
+        try await database.writer.write { db in
+            let email = EmailRecord(
+                accountId: "acc-test", id: id, threadId: "th-\(id)", receivedAt: 1, sentAt: 1,
+                subject: "Going out", fromJson: "[]", toJson: "[]", ccJson: "[]", bccJson: "[]",
+                preview: "First", size: 1, keywordsJson: "{}",
+                mailboxIdsJson: StorageJSON.encode(["mb-sent": true])
+            )
+            try email.upsert(in: db, preserveFetchedBody: false, syncMailboxIndex: true)
+        }
+    }
+
+    /// The server copies queued for removal.
+    private func removals(_ database: AppGroupDatabase) async throws -> [String] {
+        try await database.reader.read { db in
+            try String.fetchAll(db, sql: """
+                SELECT value FROM pending_mutations, json_each(payloadJson, '$.emailIds')
+                WHERE mutationType = 'emailDestroy' ORDER BY pending_mutations.rowid
+                """)
+        }
+    }
+
+    private func uploaded(_ body: String, _ fixture: Fixture) async throws -> String {
+        try await fixture.engine.draftSync.saveLocalDraft(draft(body))
+        return try #require(try await fixture.engine.draftSync.syncDraftNow(clientId: "draft-1"))
+    }
+
+    @Test("A send is one request, and the old copy is checked and removed after it")
+    func oldCopyRemovedAfterSend() async throws {
+        let fixture = try await makeFixture()
+        defer { Task { await fixture.backend.teardown() } }
+        let first = try await uploaded("First", fixture)
+        await fixture.backend.clearRecordedRequests()
+
+        _ = try await fixture.engine.submissionManager.send(draft: draft("Latest"), mode: .immediate)
+
+        #expect(await fixture.backend.recordedRequests.first?.methodCalls.map(\.name) == ["Email/set", "EmailSubmission/set"])
+        let create = await fixture.backend.recordedRequests.first?.methodCalls.first
+        #expect(create?.arguments["destroy"] == nil)
+        #expect(try await removals(fixture.database) == [first])
+        #expect(try await waitUntil { await fixture.backend.emails[first] == nil })
+        #expect(await serverDrafts(fixture.backend).isEmpty)
+    }
+
+    @Test("A check of the old copy that fails does not touch the send", arguments: [false, true])
+    func failingCheckAfterSend(isOffline: Bool) async throws {
+        let fixture = try await makeFixture()
+        defer { Task { await fixture.backend.teardown() } }
+        _ = try await uploaded("First", fixture)
+        await fixture.backend.setCustomMethodHandler { call, _ in
+            call.name == "Email/get"
+                ? InvocationResponse(name: "error", arguments: ["type": .string("forbidden")], callId: call.callId)
+                : nil
+        }
+
+        _ = try await fixture.engine.submissionManager.send(draft: draft("Latest"), mode: .immediate, isOffline: isOffline)
+        _ = try await fixture.engine.flushOutbox()
+
+        #expect(await fixture.backend.submissions.count == 1)
+        let sendState = try await fixture.database.reader.read { db in
+            try String.fetchOne(db, sql: "SELECT state FROM pending_mutations WHERE mutationType = 'submitEmail'")
+        }
+        #expect(sendState == PendingMutationState.acked.rawValue)
+    }
+
+    @Test("A create the server refuses leaves the old copy", arguments: ["upload", "send", "queued send"])
+    func refusedCreate(by route: String) async throws {
+        let fixture = try await makeFixture()
+        defer { Task { await fixture.backend.teardown() } }
+        let first = try await uploaded("First", fixture)
+        await fixture.backend.setCustomMethodHandler { call, _ in
+            guard call.name == "Email/set", let key = call.arguments["create"]?.objectValue?.keys.first
+            else { return nil }
+            return InvocationResponse(
+                name: "Email/set",
+                arguments: [
+                    "accountId": .string("acc-test"),
+                    "newState": .string("e-refused"),
+                    "notCreated": .object([key: .object(["type": .string("tooLarge")])]),
+                ],
+                callId: call.callId
+            )
+        }
+
+        if route == "upload" {
+            try await fixture.engine.draftSync.saveLocalDraft(draft("Latest"))
+            _ = try? await fixture.engine.draftSync.syncDraftNow(clientId: "draft-1")
+        } else {
+            _ = try? await fixture.engine.submissionManager.send(
+                draft: draft("Latest"), mode: .immediate, isOffline: route == "queued send"
+            )
+        }
+        _ = try await fixture.engine.flushOutbox()
+
+        #expect(await fixture.backend.emails[first] != nil)
+        #expect(try await removals(fixture.database).isEmpty)
+    }
+
+    @Test("Several uploads in a row remove each replaced copy once")
+    func uploadsInARow() async throws {
+        let fixture = try await makeFixture()
+        defer { Task { await fixture.backend.teardown() } }
+        let first = try await uploaded("First", fixture)
+        let second = try await uploaded("Second", fixture)
+        _ = try await uploaded("Third", fixture)
+
+        #expect(try await removals(fixture.database) == [first, second])
+        #expect(try await waitUntil { await serverDrafts(fixture.backend) == ["Third"] })
+    }
+
+    @Test("A send whose reply is lost queues the old copy's removal once")
+    func lostReplyToSend() async throws {
+        let fixture = try await makeFixture()
+        defer { Task { await fixture.backend.teardown() } }
+        let first = try await uploaded("First", fixture)
+        await fixture.backend.setCommitThenDropNext(true)
+
+        _ = try await fixture.engine.submissionManager.send(draft: draft("Latest"), mode: .immediate)
+        try await makeDue(fixture.database)
+        _ = try await fixture.engine.flushOutbox()
+        _ = try await fixture.engine.flushOutbox()
+
+        #expect(try await removals(fixture.database) == [first])
+        #expect(try await waitUntil { await fixture.backend.emails.count == 1 })
+        #expect(await serverDrafts(fixture.backend).isEmpty)
+    }
+
+    @Test("An undone send leaves the draft on the server once, and complete", arguments: [false, true])
+    func undoAfterOldCopyQueued(hasBcc: Bool) async throws {
+        let fixture = try await makeFixture(idleDelay: 0)
+        defer { Task { await fixture.backend.teardown() } }
+        let first = try await uploaded("First", fixture)
+        var latest = draft("Latest")
+        if hasBcc {
+            latest.bccJson = StorageJSON.encode([EmailAddressValue(email: "bcc@example.com")])
+        }
+
+        let undo = UndoableSend()
+        _ = try await fixture.engine.submissionManager.send(draft: latest, mode: .undoSend(holdForSeconds: 30), undo: undo)
+        #expect(try await removals(fixture.database) == [first])
+        _ = try await fixture.engine.submissionManager.undoSend(undo, draft: latest)
+        _ = try await fixture.engine.flushOutbox()
+        _ = try await fixture.engine.flushOutbox()
+
+        #expect(try await waitUntil { await serverDrafts(fixture.backend) == ["Latest"] })
+        #expect(try await waitUntil { await fixture.backend.emails.count == 1 })
+        let stored = try await fixture.engine.draftSync.fetchLocalDraft(clientId: "draft-1")
+        #expect(stored?.bodyMarkdown == "Latest")
+        #expect(StorageJSON.parseAddresses(from: stored?.bccJson ?? "[]").map(\.email) == (hasBcc ? ["bcc@example.com"] : []))
+    }
+
     @Test("A save during an upload is uploaded after it")
     func saveDuringUpload() async throws {
         let fixture = try await makeFixture()
@@ -150,7 +335,8 @@ struct DraftUploadTests {
         _ = try await second.value
 
         #expect(await serverDrafts(fixture.backend) == ["Latest"])
-        #expect(await requests("Email/set", fixture.backend) == 2)
+        // Two creates, then the removal of the first copy.
+        #expect(await requests("Email/set", fixture.backend) == 3)
     }
 
     @Test("A send waits for the upload under way and leaves no draft behind")
@@ -170,7 +356,7 @@ struct DraftUploadTests {
         _ = try await upload.value
 
         #expect(await fixture.backend.submissions.count == 1)
-        #expect(await serverDrafts(fixture.backend).isEmpty)
+        #expect(try await waitUntil { await serverDrafts(fixture.backend).isEmpty })
         #expect(await fixture.backend.emails.count == 1)
     }
 
@@ -215,8 +401,9 @@ struct DraftUploadTests {
         }
 
         #expect(try await waitUntil { await fixture.backend.submissions.count == 1 })
-        #expect(await requests("Email/set", fixture.backend) == 1)
-        #expect(await serverDrafts(fixture.backend).isEmpty)
+        #expect(try await waitUntil { await serverDrafts(fixture.backend).isEmpty })
+        // At most the send's create, and the removal of what the upload left.
+        #expect(await requests("Email/set", fixture.backend) == (reachedServer ? 2 : 1))
         #expect(await fixture.backend.emails.count == 1)
     }
 
@@ -418,11 +605,11 @@ struct DraftUploadTests {
         _ = try await fixture.engine.draftSync.syncDraftNow(clientId: "draft-2")
 
         #expect(await serverDrafts(fixture.backend) == ["Hello"])
-        // Replaced by the copy's upload, not removed ahead of it.
+        // Removed once, by way of the copy's upload.
         let removals = try await fixture.database.reader.read { db in
             try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM pending_mutations WHERE mutationType = 'emailDestroy'")
         }
-        #expect(removals == 0)
+        #expect(removals == 1)
     }
 
     @Test("An old failure isn't thrown again once a newer upload's row has been pruned")

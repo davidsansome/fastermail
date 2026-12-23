@@ -177,6 +177,16 @@ actor MockJMAPBackend {
     func removeSubmission(_ id: String) { submissions.removeValue(forKey: id) }
     func putBlob(_ id: String, data: Data) { blobs[id] = data }
     func setEmailState(_ state: String) { emailState = state }
+    /// A change by another client: the email moves to `mailboxIds` and the state moves on.
+    func refile(_ id: String, to mailboxIds: [String]) {
+        guard let email = emails[id] else { return }
+        var patches: [String: JSONValue] = [:]
+        for old in (email.mailboxIds ?? [:]).keys { patches["mailboxIds/\(old)"] = .null }
+        for new in mailboxIds { patches["mailboxIds/\(new)"] = .bool(true) }
+        emails[id] = applyPatch(to: email, patches: patches)
+        nextIdCounter += 1
+        emailState = "e\(nextIdCounter)"
+    }
     func setSubmissionState(_ state: String) { submissionState = state }
     func clearRecordedRequests() { recordedRequests.removeAll() }
 
@@ -547,6 +557,9 @@ actor MockJMAPBackend {
 
         case "Email/set":
             let oldState = emailState
+            if let expected = call.arguments["ifInState"]?.stringValue, expected != oldState {
+                return InvocationResponse(name: "error", arguments: ["type": .string("stateMismatch")], callId: call.callId)
+            }
             var created: [String: JSONValue] = [:]
             var updated: [String: JSONValue] = [:]
             var destroyed: [JSONValue] = []

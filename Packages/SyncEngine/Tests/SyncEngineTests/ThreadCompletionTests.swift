@@ -289,7 +289,9 @@ struct ThreadCompletionTests {
     func queuedDestroyStays() async throws {
         let backend = MockJMAPBackend()
         let (engine, db) = try await Self.makeIncompleteThread(backend)
-        _ = try await engine.outbox.deletePermanently(emailIds: ["em-old1"])
+        // Only mail in Trash or Spam (or a draft) is deleted permanently.
+        await backend.putEmail(Self.email("em-old1", daysAgo: 400, mailbox: "mb-trash"))
+        _ = try await engine.outbox.deletePermanently(emailIds: ["em-old1"], from: .trashAndSpam)
 
         try await engine.completeThread(threadId: "th-1")
 

@@ -6,7 +6,7 @@ import Storage
 /// Which emails the phone stores without being asked for them: those in the rolling window, plus those in
 /// places the user expects to be complete whatever their age (Inbox, Drafts, Scheduled and pinned),
 /// or in the part of a mailbox's history that has been loaded.
-private struct EagerSyncPolicy: Sendable {
+struct EagerSyncPolicy: Sendable {
     let cutoff: Double
     let inboxIds: [String]
     let draftMailboxIds: [String]
@@ -39,7 +39,7 @@ private struct EagerSyncPolicy: Sendable {
         includes(receivedAt: record.receivedAt, mailboxIds: record.parsedMailboxIds, isPinned: record.isPinned)
     }
 
-    private func includes(receivedAt: Double, mailboxIds: Set<String>, isPinned: Bool) -> Bool {
+    func includes(receivedAt: Double, mailboxIds: Set<String>, isPinned: Bool) -> Bool {
         receivedAt >= cutoff
             || !mailboxIds.isDisjoint(with: inboxIds + draftMailboxIds)
             || (isPinned && mailboxIds.isDisjoint(with: trashAndJunkIds))

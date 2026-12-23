@@ -376,7 +376,7 @@ public actor DraftSyncManager {
             try MutationOutbox.supersedeDraftUploads(accountId: accountId, localDraftId: clientId, in: db)
             if let serverId, !serverId.isEmpty {
                 try MutationOutbox.applyAndInsertEmailDestroy(
-                    accountId: accountId, emailIds: [serverId], now: now, projector: projector, in: db
+                    accountId: accountId, emailIds: [serverId], from: .drafts, now: now, projector: projector, in: db
                 )
             }
         }

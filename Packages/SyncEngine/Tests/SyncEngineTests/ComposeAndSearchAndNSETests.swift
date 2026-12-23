@@ -7,7 +7,7 @@ import Testing
 
 @Suite("Compose, Undo/Scheduled Send, Hybrid Search & NSE", .serialized)
 struct ComposeAndSearchAndNSETests {
-    @Test("Draft sync bundles create-new + destroy-old in one Email/set and updates serverEmailId")
+    @Test("Draft sync creates the new copy before destroying the old one, and updates serverEmailId")
     func draftCreateAndDestroyBatching() async throws {
         let now = Date(timeIntervalSince1970: 1_750_000_000)
         let backend = MockJMAPBackend()
@@ -38,7 +38,7 @@ struct ComposeAndSearchAndNSETests {
         _ = try await engine.draftSync.saveLocalDraft(draft1)
         let serverId1 = try #require(try await engine.draftSync.syncDraftNow(clientId: "local-draft-1"))
 
-        // Second draft sync must bundle create-new AND destroy-old (`serverId1`) in ONE Email/set call!
+        // Second draft sync creates the new copy, and only then removes the old one (`serverId1`).
         var draft2 = draft1
         draft2.subject = "Draft v2"
         draft2.bodyMarkdown = "Updated **draft**"
@@ -49,10 +49,10 @@ struct ComposeAndSearchAndNSETests {
         #expect(serverId2 != serverId1)
 
         let emailSetCalls = await backend.recordedRequests.flatMap(\.methodCalls).filter { $0.name == "Email/set" }
-        #expect(emailSetCalls.count == 1)
-        let call = try #require(emailSetCalls.first)
-        #expect(call.arguments["create"]?.objectValue?.count == 1)
-        #expect(call.arguments["destroy"]?.arrayValue?.compactMap(\.stringValue) == [serverId1])
+        #expect(emailSetCalls.count == 2)
+        #expect(emailSetCalls.first?.arguments["create"]?.objectValue?.count == 1)
+        #expect(emailSetCalls.first?.arguments["destroy"] == nil)
+        #expect(emailSetCalls.last?.arguments["destroy"]?.arrayValue?.compactMap(\.stringValue) == [serverId1])
 
         // Old server draft destroyed, local_drafts updated to new serverId2.
         #expect(await backend.emails[serverId1] == nil)
@@ -1040,6 +1040,10 @@ struct ComposeAndSearchAndNSETests {
         #expect(sentEmailId != syncedServerDraftId)
 
         // 3. Remote server draft MUST have been destroyed by Email/set destroy.
+        // Its removal is queued by the send and flushed behind it.
+        for _ in 0..<200 where await backend.emails[syncedServerDraftId] != nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         let remoteDraftAfterSend = await backend.emails[syncedServerDraftId]
         #expect(remoteDraftAfterSend == nil, "Synced server draft must be destroyed remotely on send")
 

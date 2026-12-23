@@ -285,14 +285,14 @@ public actor MutationOutbox {
 
     /// Permanently deletes emails locally and enqueues `Email/set destroy`.
     @discardableResult
-    public func deletePermanently(emailIds: [String]) async throws -> PendingMutationRecord? {
+    public func deletePermanently(emailIds: [String], from source: DeletionSource) async throws -> PendingMutationRecord? {
         let uniqueIds = Array(Set(emailIds)).sorted()
         guard !uniqueIds.isEmpty else { return nil }
         let now = configuration.now()
 
         return try await database.writer.write { [accountId, projector] db in
             try Self.applyAndInsertEmailDestroy(
-                accountId: accountId, emailIds: uniqueIds, now: now, projector: projector, in: db
+                accountId: accountId, emailIds: uniqueIds, from: source, now: now, projector: projector, in: db
             )
         }
     }
@@ -301,11 +301,19 @@ public actor MutationOutbox {
     static func applyAndInsertEmailDestroy(
         accountId: String,
         emailIds: [String],
+        from source: DeletionSource,
         now: Date,
         projector: ThreadSummaryProjector,
         in db: Database
     ) throws -> PendingMutationRecord {
-        let affectedThreads = try EmailRecord.deleteEmails(accountId: accountId, ids: emailIds, in: db)
+        let sources: Set<String> = switch source {
+        case .mailbox(let mailboxId): [mailboxId]
+        case .trashAndSpam: try discardMailboxIds(accountId: accountId, roles: binRoles, in: db)
+        case .drafts: try discardMailboxIds(accountId: accountId, roles: [draftsRole], in: db)
+        }
+        let resolvedIds = try resolveMappedIds(accountId: accountId, entityType: .email, ids: emailIds, in: db)
+
+        let affectedThreads = try applyDestroyLocally(accountId: accountId, ids: resolvedIds, from: sources, in: db)
         if !affectedThreads.isEmpty {
             try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
         }
@@ -314,13 +322,101 @@ public actor MutationOutbox {
             accountId: accountId,
             mutationType: MutationType.emailDestroy.rawValue,
             targetId: emailIds.count == 1 ? emailIds[0] : nil,
-            payloadJson: StorageJSON.encode(EmailDestroyPayload(emailIds: emailIds)),
+            payloadJson: StorageJSON.encode(
+                EmailDestroyPayload(emailIds: emailIds, fromMailboxIds: sources.sorted())
+            ),
             state: .queued,
             createdAt: now.timeIntervalSince1970,
             updatedAt: now.timeIntervalSince1970
         )
         try record.insert(db)
         return record
+    }
+
+    /// Queues the removal of server copies of a draft that `replacement` has taken over from, in the write
+    /// that records it, so that each is checked like any permanent deletion. Once per copy. Stored copies
+    /// still only in Drafts go from here at once.
+    /// Call before the draft's row is changed: the copy it names is one of those replaced.
+    /// - Returns: whether anything was queued.
+    @discardableResult
+    static func queueRemovalOfReplacedDrafts(
+        of localDraftId: String?,
+        alsoAt previousId: String? = nil,
+        replacedBy replacement: String?,
+        accountId: String,
+        now: Double,
+        in db: Database
+    ) throws -> Bool {
+        let storedId = try String.fetchOne(
+            db,
+            sql: "SELECT serverEmailId FROM local_drafts WHERE accountId = ? AND clientId = ?",
+            arguments: [accountId, localDraftId]
+        )
+        var replaced = Set(try resolveMappedIds(
+            accountId: accountId, entityType: .email, ids: [storedId, previousId].compactMap { $0 }, in: db
+        ))
+        replaced.remove("")
+        if let replacement {
+            replaced.remove(replacement)
+        }
+        guard !replaced.isEmpty else { return false }
+        for json in try String.fetchAll(
+            db,
+            sql: "SELECT payloadJson FROM pending_mutations WHERE accountId = ? AND mutationType = ? AND state <> ?",
+            arguments: [accountId, MutationType.emailDestroy.rawValue, PendingMutationState.failed.rawValue]
+        ) {
+            replaced.subtract(StorageJSON.decode(EmailDestroyPayload.self, from: json)?.emailIds ?? [])
+        }
+        guard !replaced.isEmpty else { return false }
+        try applyAndInsertEmailDestroy(
+            accountId: accountId, emailIds: replaced.sorted(), from: .drafts,
+            now: Date(timeIntervalSince1970: now), projector: ThreadSummaryProjector(), in: db
+        )
+        return true
+    }
+
+    private static let binRoles = [StorageConstants.MailboxRole.trash, StorageConstants.MailboxRole.junk]
+    private static let draftsRole = StorageConstants.MailboxRole.drafts
+
+    private static func discardMailboxIds(accountId: String, roles: [String], in db: Database) throws -> Set<String> {
+        Set(try roles.compactMap { try mailboxId(accountId: accountId, role: $0, in: db) })
+    }
+
+    /// Where a destroy row's mail is being deleted from, also for rows that don't say.
+    private static func destroySources(
+        _ payload: EmailDestroyPayload, targetId: String?, accountId: String, in db: Database
+    ) throws -> Set<String> {
+        if let from = payload.fromMailboxIds { return Set(from) }
+        // Older "empty" rows name their mailbox in `targetId`. An email's ID may equal some other
+        // mailbox's, so only Trash and Spam count.
+        if let targetId, try discardMailboxIds(accountId: accountId, roles: binRoles, in: db).contains(targetId) {
+            return [targetId]
+        }
+        return try discardMailboxIds(accountId: accountId, roles: binRoles + [draftsRole], in: db)
+    }
+
+    /// The local half of a destroy: stored mail that is nowhere else goes; mail also filed elsewhere only
+    /// leaves `sources`; mail that is in none of them any more stays.
+    private static func applyDestroyLocally(
+        accountId: String, ids: [String], from sources: Set<String>, in db: Database
+    ) throws -> Set<String> {
+        var gone: [String] = []
+        var affectedThreads = Set<String>()
+        for var email in try EmailFlags.fetch(accountId: accountId, ids: ids, in: db) {
+            let mailboxIds = StorageJSON.parseMailboxIDs(from: email.mailboxIdsJson)
+            if mailboxIds.isSubset(of: sources) {
+                gone.append(email.id)
+            } else if try email.update(
+                keywords: StorageJSON.parseKeywords(from: email.keywordsJson),
+                mailboxIds: mailboxIds.subtracting(sources),
+                accountId: accountId,
+                in: db
+            ) {
+                affectedThreads.insert(email.threadId)
+            }
+        }
+        affectedThreads.formUnion(try EmailRecord.deleteEmails(accountId: accountId, ids: gone, in: db))
+        return affectedThreads
     }
 
     /// Reports emails as spam: moves to `junk` role mailbox, sets `$junk: true`, clears `$notjunk`.
@@ -577,13 +673,14 @@ public actor MutationOutbox {
     }
 
     /// Empties the specified mailbox after verifying its role is `trash` or `junk`.
-    /// Paginates server-side `Email/query inMailbox` (best-effort when online) in addition to local
-    /// cached IDs so Trash/Junk emails older than the 90-day window are purged too.
+    /// The stored mail leaves the list at once. Then the server is asked (best effort) for the rest, so that
+    /// mail older than the stored window is purged too. Nothing is destroyed without the check in
+    /// `executeEmailDestroy`.
     @discardableResult
     public func emptyMailbox(mailboxId: String) async throws -> [PendingMutationRecord] {
         let now = configuration.now()
 
-        let localEmailIds = try await database.reader.read { db -> [String] in
+        let (localIds, held) = try await database.writer.write { db -> ([String], [PendingMutationRecord]) in
             guard let mailbox = try MailboxRecord.fetchOne(
                 db,
                 sql: "SELECT * FROM mailboxes WHERE accountId = ? AND id = ?",
@@ -594,65 +691,138 @@ public actor MutationOutbox {
             guard mailbox.isTrashOrJunk else {
                 throw SyncEngineError.emptyMailboxForbidden(mailbox.role ?? mailbox.name)
             }
-            return try String.fetchAll(
+            let ids = try String.fetchAll(
                 db,
                 sql: "SELECT emailId FROM email_mailboxes WHERE accountId = ? AND mailboxId = ?",
                 arguments: [accountId, mailboxId]
             )
+            // Held while the server is asked: destroying meanwhile would shift the pages of its answer.
+            // The hold is renewed with each page, and runs out by itself if the app dies here.
+            let records = try Self.insertEmptyRows(
+                accountId: accountId, mailboxId: mailboxId, ids: ids, now: now,
+                notBefore: now.addingTimeInterval(Self.emptyHold), projector: projector, in: db
+            )
+            return (ids, records)
         }
 
-        // Best-effort server-side pagination so emails in Trash/Junk older than 90 days are also destroyed.
-        var allIdSet = Set(localEmailIds)
-        var allEmailIds = localEmailIds
-        if let serverIds = try? await queryAllServerEmailIds(inMailbox: mailboxId) {
-            for id in serverIds where allIdSet.insert(id).inserted {
-                allEmailIds.append(id)
-            }
-        }
-
-        guard !allEmailIds.isEmpty else { return [] }
-        let idsToDeleteLocally = localEmailIds
-        let idsToDestroyOnServer = allEmailIds
+        let serverIds = (try? await queryAllServerEmailIds(inMailbox: mailboxId, before: now) {
+            await self.renewHold(of: held)
+        }) ?? []
 
         return try await database.writer.write { db in
-            if !idsToDeleteLocally.isEmpty {
-                let affectedThreads = try EmailRecord.deleteEmails(accountId: accountId, ids: idsToDeleteLocally, in: db)
-                if !affectedThreads.isEmpty {
-                    try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
-                }
-            }
-
-            // Chunk destroys into safe batch sizes (<= 250 per Email/set call).
-            let chunks = JMAPRequestChunker.chunkIDs(idsToDestroyOnServer, maxObjectsInGet: 250)
-            var records: [PendingMutationRecord] = []
-            for chunk in chunks where !chunk.isEmpty {
-                let payload = EmailDestroyPayload(emailIds: chunk)
-                let record = PendingMutationRecord(
-                    accountId: accountId,
-                    mutationType: MutationType.emailDestroy.rawValue,
-                    targetId: mailboxId,
-                    payloadJson: StorageJSON.encode(payload),
-                    state: .queued,
-                    createdAt: now.timeIntervalSince1970,
-                    updatedAt: now.timeIntervalSince1970
+            let known = Set(localIds).union(try Self.idsBeingRemoved(from: mailboxId, accountId: accountId, in: db))
+            let records = try Self.insertEmptyRows(
+                accountId: accountId, mailboxId: mailboxId, ids: serverIds.filter { !known.contains($0) },
+                now: now, notBefore: nil, isServerOnly: true, projector: projector, in: db
+            )
+            for record in held {
+                try db.execute(
+                    sql: "UPDATE pending_mutations SET nextAttemptAt = NULL WHERE accountId = ? AND id = ? AND state = ?",
+                    arguments: [accountId, record.id, PendingMutationState.queued.rawValue]
                 )
-                try record.insert(db)
-                records.append(record)
             }
-            return records
+            return held + records
         }
     }
 
-    private func queryAllServerEmailIds(inMailbox mailboxId: String) async throws -> [String] {
+    private static func insertEmptyRows(
+        accountId: String,
+        mailboxId: String,
+        ids: [String],
+        now: Date,
+        notBefore: Date?,
+        isServerOnly: Bool = false,
+        projector: ThreadSummaryProjector,
+        in db: Database
+    ) throws -> [PendingMutationRecord] {
+        guard !ids.isEmpty else { return [] }
+        let affectedThreads = try applyDestroyLocally(accountId: accountId, ids: ids, from: [mailboxId], in: db)
+        if !affectedThreads.isEmpty {
+            try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
+        }
+        return try JMAPRequestChunker.chunkIDs(ids, maxObjectsInGet: 250).map { chunk in
+            var payload = EmailDestroyPayload(emailIds: chunk, fromMailboxIds: [mailboxId])
+            payload.isServerOnly = isServerOnly ? true : nil
+            let record = PendingMutationRecord(
+                accountId: accountId,
+                mutationType: MutationType.emailDestroy.rawValue,
+                targetId: mailboxId,
+                payloadJson: StorageJSON.encode(payload),
+                state: .queued,
+                nextAttemptAt: notBefore?.timeIntervalSince1970,
+                createdAt: now.timeIntervalSince1970,
+                updatedAt: now.timeIntervalSince1970
+            )
+            try record.insert(db)
+            return record
+        }
+    }
+
+    /// Longer than one request can take.
+    private static let emptyHold: TimeInterval = 120
+
+    private func renewHold(of rows: [PendingMutationRecord]) async {
+        let until = configuration.now().addingTimeInterval(Self.emptyHold).timeIntervalSince1970
+        try? await database.writer.write { [accountId] db in
+            for row in rows {
+                try db.execute(
+                    sql: "UPDATE pending_mutations SET nextAttemptAt = ? WHERE accountId = ? AND id = ? AND state = ?",
+                    arguments: [until, accountId, row.id, PendingMutationState.queued.rawValue]
+                )
+            }
+        }
+    }
+
+    /// Mail that changes not yet sent take out of `mailboxId`. They win over what the server lists.
+    private static func idsBeingRemoved(from mailboxId: String, accountId: String, in db: Database) throws -> Set<String> {
+        let payloads = try String.fetchAll(
+            db,
+            sql: """
+                SELECT payloadJson FROM pending_mutations
+                WHERE accountId = ? AND mutationType = ? AND state IN (?, ?, ?, ?)
+                ORDER BY rowid
+            """,
+            arguments: [
+                accountId,
+                MutationType.emailPatch.rawValue,
+                PendingMutationState.queued.rawValue,
+                PendingMutationState.inFlight.rawValue,
+                PendingMutationState.needsReconcile.rawValue,
+                PendingMutationState.acked.rawValue,
+            ]
+        )
+        var removed = Set<String>()
+        for json in payloads {
+            guard let payload = StorageJSON.decode(EmailPatchPayload.self, from: json),
+                  let value = try resolvePatchObjectMailboxIds(accountId: accountId, patches: payload.patches, in: db)
+                      .patches["mailboxIds/\(mailboxId)"]
+            else { continue }
+            let ids = try resolveMappedIds(accountId: accountId, entityType: .email, ids: payload.emailIds, in: db)
+            if value == .bool(true) {
+                removed.subtract(ids)
+            } else {
+                removed.formUnion(ids)
+            }
+        }
+        return removed
+    }
+
+    /// Mail received since `before` arrived after the user asked, so it is not listed.
+    private func queryAllServerEmailIds(
+        inMailbox mailboxId: String,
+        before: Date,
+        beforeEachPage: () async -> Void
+    ) async throws -> [String] {
         var allIds: [String] = []
         var seen = Set<String>()
         var position = 0
         let pageSize = max(50, configuration.bootstrapQueryPageSize)
 
         while true {
+            await beforeEachPage()
             let resp = try await client.queryEmails(
                 accountId: accountId,
-                filter: .condition(EmailFilterCondition(inMailbox: mailboxId)),
+                filter: .condition(EmailFilterCondition(inMailbox: mailboxId, before: before)),
                 sort: [Comparator(property: "receivedAt", isAscending: false)],
                 position: position,
                 limit: pageSize,
@@ -1108,8 +1278,14 @@ public actor MutationOutbox {
         draft.fromEmail = payload.identityEmail
         draft.scheduledSendAt = nil
         draft.updatedAt = now
-        // An upload destroys what it replaces, so `onlyThatCopy` lets it replace nothing else: another may
-        // have been moved or changed by another client.
+        if let serverEmailId {
+            try queueRemovalOfReplacedDrafts(
+                of: draftId, alsoAt: draft.serverEmailId ?? payload.previousDraftServerEmailId,
+                replacedBy: serverEmailId, accountId: accountId, now: now, in: db
+            )
+        }
+        // `onlyThatCopy` lets the next upload replace nothing else: whether an older copy is this draft
+        // is no longer known.
         draft.serverEmailId = onlyThatCopy
             ? serverEmailId
             : serverEmailId ?? draft.serverEmailId ?? payload.previousDraftServerEmailId
@@ -1816,7 +1992,7 @@ public actor MutationOutbox {
                 return
             }
             // Discarded: the row goes only once the removal is queued.
-            _ = try await deletePermanently(emailIds: [found.email.id])
+            _ = try await deletePermanently(emailIds: [found.email.id], from: .drafts)
             try await deleteMutationRow(row)
         } else if isWithdrawn(localDraftId) || !draftStillExists || isBeingSent {
             // A send creates its own email.
@@ -2142,6 +2318,12 @@ public actor MutationOutbox {
                 current.updatedAt = now
                 try current.update(db)
                 if let draftId = payload.localDraftId {
+                    // The draft is gone, so no older copy of it should stay.
+                    try Self.queueRemovalOfReplacedDrafts(
+                        of: draftId, alsoAt: payload.previousDraftServerEmailId,
+                        replacedBy: payload.existingServerEmailId,
+                        accountId: accountId, now: now, in: db
+                    )
                     try db.execute(
                         sql: "DELETE FROM local_drafts WHERE accountId = ? AND clientId = ?",
                         arguments: [accountId, draftId]
@@ -2193,6 +2375,11 @@ public actor MutationOutbox {
                 payload.requestStarted = nil
                 // Reuse the email the server already has, so there is no second copy of it.
                 if let serverEmailId {
+                    try Self.queueRemovalOfReplacedDrafts(
+                        of: payload.localDraftId, alsoAt: payload.previousDraftServerEmailId,
+                        replacedBy: serverEmailId,
+                        accountId: accountId, now: now, in: db
+                    )
                     payload = payload.reusingServerEmail(serverEmailId)
                     try db.execute(
                         sql: "UPDATE local_drafts SET serverEmailId = ?, updatedAt = ? WHERE accountId = ? AND clientId = ?",
@@ -2408,6 +2595,10 @@ public actor MutationOutbox {
                     ).save(db)
                 }
 
+                try Self.queueRemovalOfReplacedDrafts(
+                    of: payload.localDraftId, alsoAt: payload.previousDraftServerEmailId,
+                    replacedBy: serverEmailId, accountId: accountId, now: now, in: db
+                )
                 if let localDraftId = payload.localDraftId {
                     try db.execute(
                         sql: "DELETE FROM local_drafts WHERE accountId = ? AND clientId = ?",
@@ -2573,6 +2764,8 @@ public actor MutationOutbox {
 
     private enum LocalDeferralSignal: Error {
         case holdUntil(Date)
+        /// Mail changed under every attempt of a destroy.
+        case overtaken
     }
 
     /// Atomically selects the next eligible queued mutation, marks it `inFlight` with `inFlightSince`,
@@ -2694,6 +2887,10 @@ public actor MutationOutbox {
                 try await executeSubmitEmail(row)
             }
             return .acked
+        } catch LocalDeferralSignal.overtaken {
+            // The server is fine and other rows can go, so this one alone backs off.
+            await postponeOvertaken(row)
+            return .deferredLocally
         } catch LocalDeferralSignal.holdUntil(let resumeAt) {
             // Drops it instead if the user undid it while this was being prepared.
             try? await requeueUnsentSubmit(row, serverEmailId: nil, notBefore: resumeAt)
@@ -2761,21 +2958,228 @@ public actor MutationOutbox {
             throw SyncEngineError.invalidOperation("Corrupt EmailDestroyPayload")
         }
 
-        let resolvedIds = try await database.reader.read { db in
-            try payload.emailIds.map {
-                try Self.resolveMappedId(accountId: accountId, entityType: .email, id: $0, in: db)
-            }
+        let session = try await client.discoverSession()
+        let limit = min(session.maxObjectsInGet, session.maxObjectsInSet)
+        let (ids, sources) = try await database.reader.read { [accountId] db in
+            (
+                try Self.resolveMappedIds(accountId: accountId, entityType: .email, ids: payload.emailIds, in: db),
+                try Self.destroySources(payload, targetId: row.targetId, accountId: accountId, in: db)
+            )
+        }
+        let destroyed = Set(payload.destroyedIds ?? [])
+        var newState: String?
+        var refused: [String: JMAPSetError] = [:]
+        // A refusal in one chunk doesn't hold back the others.
+        for chunk in JMAPRequestChunker.chunkIDs(ids.filter { !destroyed.contains($0) }, maxObjectsInGet: limit)
+        where !chunk.isEmpty {
+            let outcome = try await destroyIfStillThere(chunk, from: sources)
+            // What the server has done is noted at once, whatever happens next.
+            try await record(outcome, of: row)
+            newState = outcome.newState ?? newState
+            refused.merge(outcome.refused) { $1 }
+        }
+        try await restoreSpared(of: row, limit: limit)
+        if !refused.isEmpty {
+            throw JMAPError.setErrors(notCreated: [:], notUpdated: [:], notDestroyed: refused)
         }
 
-        let response = try await client.setEmails(accountId: accountId, destroy: resolvedIds)
-        if let notDestroyed = response.notDestroyed, !notDestroyed.isEmpty {
-            let nonNotFound = notDestroyed.filter { $0.value.type != .notFound }
-            if !nonNotFound.isEmpty {
-                throw JMAPError.setErrors(notCreated: [:], notUpdated: [:], notDestroyed: nonNotFound)
+        try await markAcked(row, newState: newState)
+    }
+
+    private struct DestroyOutcome {
+        var newState: String?
+        var destroyed: [String] = []
+        /// Kept, each as the server has it after the change.
+        var spared: [(email: Email, mailboxIds: Set<String>)] = []
+        var refused: [String: JMAPSetError] = [:]
+    }
+
+    /// Destroys those of `ids` still only where they were deleted from. One also filed elsewhere is only
+    /// taken out of there, and one moved away is left alone. `ifInState` closes the gap between check and
+    /// change. Safe to repeat.
+    private func destroyIfStillThere(_ ids: [String], from sources: Set<String>) async throws -> DestroyOutcome {
+        for _ in 0..<5 {
+            let check = try await client.getEmails(
+                accountId: accountId,
+                ids: ids,
+                properties: [EmailProperty.id, EmailProperty.mailboxIds, EmailProperty.keywords, EmailProperty.receivedAt]
+            )
+
+            var outcome = DestroyOutcome()
+            var destroy: [String] = []
+            var unfile: [String: PatchObject] = [:]
+            for email in check.list {
+                let mailboxIds = Set((email.mailboxIds ?? [:]).filter(\.value).keys)
+                if !mailboxIds.isEmpty, mailboxIds.isSubset(of: sources) {
+                    destroy.append(email.id)
+                    continue
+                }
+                let leaving = mailboxIds.intersection(sources)
+                if !leaving.isEmpty {
+                    var patch = PatchObject()
+                    for mailboxId in leaving {
+                        patch.setMailbox(mailboxId, included: false)
+                    }
+                    unfile[email.id] = patch
+                }
+                outcome.spared.append((email, mailboxIds.subtracting(leaving)))
+            }
+
+            if !destroy.isEmpty || !unfile.isEmpty {
+                do {
+                    let response = try await client.setEmails(
+                        accountId: accountId,
+                        ifInState: check.state,
+                        update: unfile.isEmpty ? nil : unfile,
+                        destroy: destroy.isEmpty ? nil : destroy
+                    )
+                    outcome.newState = response.newState
+                    outcome.refused = (response.notDestroyed ?? [:])
+                        .merging(response.notUpdated ?? [:]) { $1 }
+                        .filter { $0.value.type != .notFound }
+                } catch JMAPError.methodError(let error) where error.type == .stateMismatch {
+                    continue
+                }
+            }
+
+            // A refused one is still to be done.
+            outcome.destroyed = destroy.filter { outcome.refused[$0] == nil } + check.notFound
+            outcome.spared.removeAll { outcome.refused[$0.email.id] != nil }
+            return outcome
+        }
+        throw LocalDeferralSignal.overtaken
+    }
+
+    /// Writes down what was destroyed, and drops the spared from what the row deletes locally, noting
+    /// which of them have to be stored again.
+    private func record(_ outcome: DestroyOutcome, of row: PendingMutationRecord) async throws {
+        let now = configuration.now().timeIntervalSince1970
+        let window = configuration.rollingWindowSeconds
+        try await Self.runUninterruptible { [database, accountId] in
+            try await database.writer.write { db in
+                guard var current = try Self.current(row, in: db),
+                      var payload = StorageJSON.decode(EmailDestroyPayload.self, from: current.payloadJson)
+                else { return }
+                let spared = Set(outcome.spared.map(\.email.id))
+                let resolved = try Self.resolveMappedIds(
+                    accountId: accountId, entityType: .email, ids: payload.emailIds, in: db
+                )
+                payload.emailIds = zip(payload.emailIds, resolved).filter { !spared.contains($0.1) }.map(\.0)
+                payload.destroyedIds = (payload.destroyedIds ?? []) + outcome.destroyed
+
+                if !spared.isEmpty {
+                    let stored = Dictionary(uniqueKeysWithValues: try EmailFlags.fetch(
+                        accountId: accountId, ids: Array(spared), in: db
+                    ).map { ($0.id, StorageJSON.parseMailboxIDs(from: $0.mailboxIdsJson)) })
+                    // Mail that was never here is only stored if it would have been anyway.
+                    var policy: EagerSyncPolicy?
+                    if payload.isServerOnly == true {
+                        let cutoff = try Double.fetchOne(
+                            db,
+                            sql: "SELECT oldestEagerSyncDate FROM sync_states WHERE accountId = ? AND dataType = ?",
+                            arguments: [accountId, SyncDataType.email.rawValue]
+                        ) ?? now - window
+                        policy = try EagerSyncPolicy(accountId: accountId, cutoff: cutoff, in: db)
+                    }
+                    var restoreIds = payload.restoreIds ?? []
+                    for (email, mailboxIds) in outcome.spared {
+                        let isWanted: Bool
+                        if let storedIds = stored[email.id] {
+                            isWanted = storedIds != mailboxIds
+                        } else if let policy {
+                            let keywords = email.keywords ?? [:]
+                            isWanted = policy.includes(
+                                receivedAt: email.receivedAt?.timeIntervalSince1970 ?? 0,
+                                mailboxIds: mailboxIds,
+                                isPinned: keywords[EmailKeyword.flagged] == true || keywords["$pinned"] == true
+                            )
+                        } else {
+                            isWanted = true
+                        }
+                        if isWanted {
+                            restoreIds.append(email.id)
+                        }
+                    }
+                    payload.restoreIds = restoreIds
+                }
+                current.payloadJson = StorageJSON.encode(payload)
+                current.updatedAt = now
+                try current.update(db)
             }
         }
+    }
 
-        try await markAcked(row, newState: response.newState)
+    /// Stores the spared mail that isn't stored as it now is. A sync overtaking the response only has it
+    /// asked for again: what was destroyed stays done.
+    private func restoreSpared(of row: PendingMutationRecord, limit: Int) async throws {
+        let ids = try await database.reader.read { [accountId] db in
+            try String.fetchOne(
+                db,
+                sql: "SELECT payloadJson FROM pending_mutations WHERE accountId = ? AND id = ?",
+                arguments: [accountId, row.id]
+            ).flatMap { StorageJSON.decode(EmailDestroyPayload.self, from: $0)?.restoreIds }
+        } ?? []
+
+        for chunk in JMAPRequestChunker.chunkIDs(ids, maxObjectsInGet: limit) where !chunk.isEmpty {
+            var isStored = false
+            for _ in 0..<5 where !isStored {
+                let syncedState = try await database.reader.read { [accountId] db in
+                    try FetchGuard.stateToken(accountId: accountId, in: db)
+                }
+                let fetched = try await client.getEmails(
+                    accountId: accountId, ids: chunk, properties: SyncEmailProperties.metadata
+                )
+                let records = fetched.list.map {
+                    SyncRecordMapper.emailRecord(from: $0, accountId: accountId, bodyFetched: false)
+                }
+                isStored = try await database.writer.write { [accountId, projector] db in
+                    guard try FetchGuard.isCurrent(
+                        since: syncedState, responseState: fetched.state, accountId: accountId, in: db
+                    ) else { return false }
+                    var affectedThreads = Set<String>()
+                    for record in records {
+                        try record.upsert(in: db, preserveFetchedBody: true, syncMailboxIndex: true)
+                        affectedThreads.insert(record.threadId)
+                    }
+                    if var current = try Self.current(row, in: db),
+                       var payload = StorageJSON.decode(EmailDestroyPayload.self, from: current.payloadJson) {
+                        let done = Set(chunk)
+                        payload.restoreIds?.removeAll(where: done.contains)
+                        current.payloadJson = StorageJSON.encode(payload)
+                        try current.update(db)
+                    }
+                    if !affectedThreads.isEmpty {
+                        affectedThreads.formUnion(try Self.rebasePendingMutations(accountId: accountId, in: db))
+                        try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
+                    }
+                    return true
+                }
+            }
+            guard isStored else { throw LocalDeferralSignal.overtaken }
+        }
+    }
+
+    private func postponeOvertaken(_ row: PendingMutationRecord) async {
+        let now = configuration.now().timeIntervalSince1970
+        try? await Self.runUninterruptible { [database, configuration] in
+            try await database.writer.write { db in
+                guard var current = try Self.current(row, in: db),
+                      var payload = StorageJSON.decode(EmailDestroyPayload.self, from: current.payloadJson)
+                else { return }
+                let times = (payload.timesOvertaken ?? 0) + 1
+                payload.timesOvertaken = times
+                current.payloadJson = StorageJSON.encode(payload)
+                current.state = PendingMutationState.queued.rawValue
+                current.inFlightSince = nil
+                current.nextAttemptAt = now + min(
+                    configuration.outboxMaxRetryDelay,
+                    configuration.outboxBaseRetryDelay * pow(2.0, Double(times - 1))
+                )
+                current.lastError = "Mail kept changing"
+                current.updatedAt = now
+                try current.update(db)
+            }
+        }
     }
 
     private func executeMailboxCreate(_ row: PendingMutationRecord) async throws {
@@ -2886,7 +3290,7 @@ public actor MutationOutbox {
         let creationId = Self.makeClientId(prefix: "draft")
         let now = configuration.now().timeIntervalSince1970
         let attempt = try await database.writer.write {
-            [accountId] db -> (LocalDraftRecord, String, IdentityRecord?, ComposeThreadingContext, String, String?)? in
+            [accountId] db -> (LocalDraftRecord, String, IdentityRecord?, ComposeThreadingContext, String)? in
             guard let draft = try LocalDraftRecord.fetchOne(
                 db,
                 sql: "SELECT * FROM local_drafts WHERE accountId = ? AND clientId = ?",
@@ -2917,12 +3321,9 @@ public actor MutationOutbox {
             current.messageIdHeader = SyncRecordMapper.normalizeMessageID(messageId)
             current.updatedAt = now
             try current.update(db)
-            let previousId = try draft.serverEmailId.flatMap {
-                $0.isEmpty ? nil : try Self.resolveMappedId(accountId: accountId, entityType: .email, id: $0, in: db)
-            }
-            return (draft, draftsId, identity, threading, messageId, previousId)
+            return (draft, draftsId, identity, threading, messageId)
         }
-        guard let (draft, draftsMailboxId, identity, threading, messageId, previousId) = attempt else {
+        guard let (draft, draftsMailboxId, identity, threading, messageId) = attempt else {
             // Being sent, or sent or discarded while this was waiting.
             try await deleteMutationRow(row)
             return
@@ -2960,15 +3361,12 @@ public actor MutationOutbox {
             threading: threading
         )
 
-        var setArgs: [String: JSONValue] = [
+        let setArgs: [String: JSONValue] = [
             "accountId": .string(accountId),
             "create": .object([
                 creationId: try DraftSyncManager.encodeEmailCreateWithMessageId(emailCreate, messageId: messageId),
             ]),
         ]
-        if let previousId {
-            setArgs["destroy"] = .array([.string(previousId)])
-        }
 
         var builder = JMAPRequestBuilder(using: [JMAPCapability.core, JMAPCapability.mail])
         let callId = builder.addRaw(method: "Email/set", arguments: setArgs)
@@ -2979,7 +3377,6 @@ public actor MutationOutbox {
             expectedMethod: "Email/set"
         )
         if let notCreated = response.notCreated, !notCreated.isEmpty {
-            try await forgetDestroyedDraft(localDraftId, destroyed: response.destroyed)
             throw JMAPError.setErrors(notCreated: notCreated, notUpdated: [:], notDestroyed: [:])
         }
         guard let created = response.created?[creationId] else {
@@ -2994,23 +3391,20 @@ public actor MutationOutbox {
                 localDraftId: localDraftId,
                 creationId: creationId,
                 serverEmailId: created.id,
-                keptIds: Set((response.notDestroyed ?? [:]).keys),
                 newState: response.newState
             )
         }
         if !isKept {
-            try await destroyOrphanedDraft(created.id, replacing: previousId)
+            try await destroyOrphanedDraft(created.id)
             try await deleteMutationRow(row)
         }
     }
 
     /// Destroys at once, so that it can't be synced back, falling back to the outbox. Throws if neither is
     /// done, so that the row stays and the copy is looked up again.
-    private func destroyOrphanedDraft(_ emailId: String, replacing previousId: String?) async throws {
+    private func destroyOrphanedDraft(_ emailId: String) async throws {
         try? await database.writer.write { [accountId, projector] db in
-            let threads = try EmailRecord.deleteEmails(
-                accountId: accountId, ids: [emailId] + [previousId].compactMap { $0 }, in: db
-            )
+            let threads = try EmailRecord.deleteEmails(accountId: accountId, ids: [emailId], in: db)
             if !threads.isEmpty {
                 try projector.recompute(accountId: accountId, threadIds: threads, in: db)
             }
@@ -3026,7 +3420,7 @@ public actor MutationOutbox {
             expectedMethod: "Email/set"
         )
         if response?.destroyed?.contains(emailId) != true {
-            _ = try await deletePermanently(emailIds: [emailId])
+            _ = try await deletePermanently(emailIds: [emailId], from: .drafts)
         }
     }
 
@@ -3104,26 +3498,6 @@ public actor MutationOutbox {
             }
         }
 
-        // Resolve the latest `previousDraftServerEmailId` dynamically from `local_drafts.serverEmailId`
-        // (falling back to `payload.previousDraftServerEmailId`) so any prior synced server draft is destroyed!
-        let prevDraftFallback = payload.previousDraftServerEmailId
-        let localDraftIdForLookup = payload.localDraftId
-        let dynamicPrevDraftId: String? = try await database.reader.read { db in
-            var candidate = prevDraftFallback
-            if let localDraftId = localDraftIdForLookup,
-               let dbServerId = try String.fetchOne(
-                   db,
-                   sql: "SELECT serverEmailId FROM local_drafts WHERE accountId = ? AND clientId = ?",
-                   arguments: [accountId, localDraftId]
-               ),
-               !dbServerId.isEmpty {
-                candidate = dbServerId
-            }
-            return try candidate.map {
-                try Self.resolveMappedId(accountId: accountId, entityType: .email, id: $0, in: db)
-            }
-        }
-
         let subCreationId = "sub-\(row.id.prefix(8))"
         let onSuccessPatch: PatchObject
         if isScheduled {
@@ -3156,13 +3530,10 @@ public actor MutationOutbox {
                 emailCreate,
                 messageId: payload.messageIdHeader
             )
-            var emailSetArgs: [String: JSONValue] = [
+            let emailSetArgs: [String: JSONValue] = [
                 "accountId": .string(accountId),
                 "create": .object([payload.emailCreationId: createJSON]),
             ]
-            if let oldDraftId = dynamicPrevDraftId, !oldDraftId.isEmpty {
-                emailSetArgs["destroy"] = .array([.string(oldDraftId)])
-            }
             emailCallId = builder.addRaw(method: "Email/set", arguments: emailSetArgs)
             submissionCreate = EmailSubmissionCreate(
                 identityId: payload.identityId,
@@ -3191,7 +3562,6 @@ public actor MutationOutbox {
         let batchResponse = try await client.execute(builder.build())
 
         var createdServerEmailId = payload.existingServerEmailId
-        var notDestroyedDraftIds = Set<String>()
         if let emailCallId {
             let emailResp: SetResponse<Email> = try batchResponse.decodeResponse(
                 SetResponse<Email>.self,
@@ -3199,11 +3569,7 @@ public actor MutationOutbox {
                 expectedMethod: "Email/set"
             )
             if let notCreated = emailResp.notCreated, !notCreated.isEmpty {
-                try await forgetDestroyedDraft(payload.localDraftId, destroyed: emailResp.destroyed)
                 throw JMAPError.setErrors(notCreated: notCreated, notUpdated: [:], notDestroyed: [:])
-            }
-            if let notDestroyed = emailResp.notDestroyed {
-                notDestroyedDraftIds = Set(notDestroyed.keys)
             }
             createdServerEmailId = emailResp.created?[payload.emailCreationId]?.id ?? createdServerEmailId
         }
@@ -3246,41 +3612,14 @@ public actor MutationOutbox {
             mdnBlobIds: createdSub.mdnBlobIds
         )
 
-        var destroyedDraftIds: [String] = []
-        if let dynamicPrevDraftId,
-           !dynamicPrevDraftId.isEmpty,
-           !notDestroyedDraftIds.contains(dynamicPrevDraftId) {
-            destroyedDraftIds.append(dynamicPrevDraftId)
-        }
-        if let fallbackId = payload.previousDraftServerEmailId,
-           !fallbackId.isEmpty,
-           !notDestroyedDraftIds.contains(fallbackId),
-           !destroyedDraftIds.contains(fallbackId) {
-            destroyedDraftIds.append(fallbackId)
-        }
         let mustCancel = try await recordReconciledSubmission(
             row,
             payload: payload,
             submission: resolvedSub,
-            newState: subResp.newState,
-            destroyedDraftIds: destroyedDraftIds,
-            notDestroyedDraftIds: notDestroyedDraftIds
+            newState: subResp.newState
         )
         if mustCancel {
             try await cancelAcceptedSend(mutationId: row.id, submissionId: resolvedSub.id)
-        }
-    }
-
-    /// A `/set` can destroy the old server draft even though creating the new one failed.
-    func forgetDestroyedDraft(_ localDraftId: String?, destroyed: [String]?) async throws {
-        guard let localDraftId, let destroyed, !destroyed.isEmpty else { return }
-        try await database.writer.write { [accountId] db in
-            for id in destroyed {
-                try db.execute(
-                    sql: "UPDATE local_drafts SET serverEmailId = NULL WHERE accountId = ? AND clientId = ? AND serverEmailId = ?",
-                    arguments: [accountId, localDraftId, id]
-                )
-            }
         }
     }
 
@@ -3294,6 +3633,10 @@ public actor MutationOutbox {
                 current.payloadJson = StorageJSON.encode(payload.reusingServerEmail(serverEmailId))
                 current.updatedAt = now
                 try current.update(db)
+                try Self.queueRemovalOfReplacedDrafts(
+                    of: payload.localDraftId, alsoAt: payload.previousDraftServerEmailId,
+                    replacedBy: serverEmailId, accountId: accountId, now: now, in: db
+                )
                 if let localDraftId = payload.localDraftId {
                     try db.execute(
                         sql: "UPDATE local_drafts SET serverEmailId = ?, updatedAt = ? WHERE accountId = ? AND clientId = ?",
@@ -3845,7 +4188,10 @@ public actor MutationOutbox {
 
         case .emailDestroy:
             guard let payload = StorageJSON.decode(EmailDestroyPayload.self, from: row.payloadJson) else { return }
-            try await refetchAndRestoreEmails(rawIds: payload.emailIds)
+            let destroyed = Set(payload.destroyedIds ?? [])
+            try await refetchAndRestoreEmails(
+                rawIds: payload.emailIds.filter { !destroyed.contains($0) } + (payload.restoreIds ?? [])
+            )
 
         case .mailboxUpdate:
             guard let payload = StorageJSON.decode(MailboxUpdatePayload.self, from: row.payloadJson) else { return }
@@ -4032,24 +4378,20 @@ public actor MutationOutbox {
         localDraftId: String,
         creationId: String?,
         serverEmailId: String,
-        keptIds: Set<String> = [],
         newState: String?
     ) async throws -> Bool {
         let now = configuration.now().timeIntervalSince1970
-        return try await database.writer.write { [accountId, projector] db -> Bool in
+        let (isRecorded, removesOldCopy) = try await database.writer.write { [accountId] db -> (Bool, Bool) in
             guard let draft = try LocalDraftRecord.fetchOne(
                 db,
                 sql: "SELECT * FROM local_drafts WHERE accountId = ? AND clientId = ?",
                 arguments: [accountId, localDraftId]
             ) else {
-                return false
+                return (false, false)
             }
-            if let previousId = draft.serverEmailId, previousId != serverEmailId, !keptIds.contains(previousId) {
-                let threads = try EmailRecord.deleteEmails(accountId: accountId, ids: [previousId], in: db)
-                if !threads.isEmpty {
-                    try projector.recompute(accountId: accountId, threadIds: threads, in: db)
-                }
-            }
+            let removes = try Self.queueRemovalOfReplacedDrafts(
+                of: localDraftId, replacedBy: serverEmailId, accountId: accountId, now: now, in: db
+            )
             if let creationId {
                 try IDMappingRecord(
                     accountId: accountId,
@@ -4065,7 +4407,7 @@ public actor MutationOutbox {
                 arguments: [serverEmailId, accountId, localDraftId]
             )
 
-            guard var row = try Self.current(attempted, in: db) else { return true }
+            guard var row = try Self.current(attempted, in: db) else { return (true, removes) }
             try Self.dismissUploadFailures(accountId: accountId, localDraftId: localDraftId, in: db)
             if try Self.draftPayload(of: row, localDraftId: localDraftId).isOutdated
                 && !Self.hasUnresolvedSend(accountId: accountId, localDraftId: localDraftId, in: db) {
@@ -4079,40 +4421,30 @@ public actor MutationOutbox {
             }
             row.lastError = nil
             try row.update(db)
-            return true
+            return (true, removes)
         }
+        // For the flush under way to take it too.
+        if removesOldCopy {
+            isFlushRequested = true
+        }
+        return isRecorded
     }
 
     private func recordReconciledSubmission(
         _ row: PendingMutationRecord,
         payload: SubmitEmailPayload,
         submission: EmailSubmission,
-        newState: String?,
-        destroyedDraftIds: [String] = [],
-        notDestroyedDraftIds: Set<String> = []
+        newState: String?
     ) async throws -> Bool {
         let now = configuration.now()
 
-        var localDraftIdsToDelete = destroyedDraftIds.filter { !notDestroyedDraftIds.contains($0) }
-        if let prevId = payload.previousDraftServerEmailId,
-           !prevId.isEmpty,
-           !notDestroyedDraftIds.contains(prevId),
-           !localDraftIdsToDelete.contains(prevId) {
-            localDraftIdsToDelete.append(prevId)
-        }
-        if let sentEmailId = submission.emailId, !sentEmailId.isEmpty {
-            localDraftIdsToDelete.removeAll { $0 == sentEmailId }
-        }
-
-        let idsToDelete = localDraftIdsToDelete
-
-        return try await Self.runUninterruptible { [database, accountId, projector] in
-            try await database.writer.write { db -> Bool in
+        let (mustCancel, removesOldCopy) = try await Self.runUninterruptible { [database, accountId] in
+            try await database.writer.write { db -> (Bool, Bool) in
                 // That the server has it holds for this attempt whether or not a lookup got here first. Not
                 // so once an undo has finished the row.
                 guard var current = try Self.current(row, orIn: [.needsReconcile], in: db),
                       var stored = StorageJSON.decode(SubmitEmailPayload.self, from: current.payloadJson)
-                else { return false }
+                else { return (false, false) }
                 let isUndone = stored.isCancelRequested
                 // Also when already canceled: the email may still need moving back to Drafts.
                 let mustCancel = isUndone && submission.undoStatus != .final
@@ -4137,16 +4469,11 @@ public actor MutationOutbox {
                     try emailMapping.save(db)
                 }
 
-                if !idsToDelete.isEmpty {
-                    let deletedThreads = try EmailRecord.deleteEmails(
-                        accountId: accountId,
-                        ids: idsToDelete,
-                        in: db
-                    )
-                    if !deletedThreads.isEmpty {
-                        try projector.recompute(accountId: accountId, threadIds: deletedThreads, in: db)
-                    }
-                }
+                let removes = try Self.queueRemovalOfReplacedDrafts(
+                    of: payload.localDraftId, alsoAt: payload.previousDraftServerEmailId,
+                    replacedBy: submission.emailId ?? payload.existingServerEmailId,
+                    accountId: accountId, now: now.timeIntervalSince1970, in: db
+                )
 
                 if let localDraftId = payload.localDraftId {
                     if mustCancel {
@@ -4172,9 +4499,13 @@ public actor MutationOutbox {
                 current.payloadJson = StorageJSON.encode(stored)
                 current.nextAttemptAt = nil
                 try current.update(db)
-                return mustCancel
+                return (mustCancel, removes)
             }
         }
+        if removesOldCopy {
+            isFlushRequested = true
+        }
+        return mustCancel
     }
 
     private static func isUnresolved(accountId: String, mutationId: String, in db: Database) throws -> Bool {
@@ -4336,11 +4667,13 @@ public actor MutationOutbox {
 
             case .emailDestroy:
                 guard let payload = StorageJSON.decode(EmailDestroyPayload.self, from: row.payloadJson) else { continue }
-                let resolvedIds = try payload.emailIds.map {
-                    try resolveMappedId(accountId: accountId, entityType: .email, id: $0, in: db)
-                }
-                let threads = try EmailRecord.deleteEmails(accountId: accountId, ids: resolvedIds, in: db)
-                affectedThreads.formUnion(threads)
+                let resolvedIds = try resolveMappedIds(
+                    accountId: accountId, entityType: .email, ids: payload.emailIds, in: db
+                )
+                let sources = try destroySources(payload, targetId: row.targetId, accountId: accountId, in: db)
+                affectedThreads.formUnion(
+                    try applyDestroyLocally(accountId: accountId, ids: resolvedIds, from: sources, in: db)
+                )
 
             case .mailboxCreate:
                 guard let payload = StorageJSON.decode(MailboxCreatePayload.self, from: row.payloadJson) else { continue }
@@ -4543,6 +4876,26 @@ public actor MutationOutbox {
             return mapped
         }
         return id
+    }
+
+    /// `resolveMappedId` for many IDs in one query, in the same order.
+    static func resolveMappedIds(
+        accountId: String,
+        entityType: IDMappingEntityType,
+        ids: [String],
+        in db: Database
+    ) throws -> [String] {
+        let rows = try Row.fetchAll(
+            db,
+            sql: """
+                SELECT clientId, serverId FROM id_mappings
+                WHERE accountId = ? AND entityType = ? AND clientId IN (SELECT value FROM json_each(?))
+            """,
+            arguments: [accountId, entityType.rawValue, StorageJSON.encode(ids)]
+        )
+        guard !rows.isEmpty else { return ids }
+        let mapped = Dictionary(rows.map { ($0["clientId"] as String, $0["serverId"] as String) }) { $1 }
+        return ids.map { mapped[$0] ?? $0 }
     }
 
     static func mailboxId(accountId: String, role: String, in db: Database) throws -> String? {

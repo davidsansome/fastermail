@@ -1296,6 +1296,9 @@ public struct ThreadDetailView: View {
         let accountId = environment.accountId
         let isOnlyMessageInThread = emails.count <= 1
         let engine = environment.syncEngine
+        // A draft the user has trashed is deleted from there.
+        let isInBin = mailboxes.contains { $0.isTrashOrJunk && email.parsedMailboxIds.contains($0.id) }
+        let source: DeletionSource = isInBin ? .trashAndSpam : .drafts
 
         Task {
             do {
@@ -1314,7 +1317,7 @@ public struct ThreadDetailView: View {
                         }
                         // Enqueue permanent deletion BEFORE removing any other local draft row so a failed
                         // enqueue never leaves an orphaned live draft hidden from the user.
-                        _ = try await engine.outbox.deletePermanently(emailIds: [emailId])
+                        _ = try await engine.outbox.deletePermanently(emailIds: [emailId], from: source)
                     } else {
                         try await environment.database.writer.write { db in
                             _ = try EmailRecord.deleteEmails(accountId: accountId, ids: [emailId], in: db)
@@ -1332,7 +1335,7 @@ public struct ThreadDetailView: View {
                         _ = try? await engine.flushOutbox()
                     }
                 } else if let engine {
-                    _ = try await engine.outbox.deletePermanently(emailIds: [emailId])
+                    _ = try await engine.outbox.deletePermanently(emailIds: [emailId], from: source)
                     _ = try? await engine.flushOutbox()
                 }
 
@@ -2241,8 +2244,9 @@ public struct ThreadDetailView: View {
         guard let plan = confirmed.revalidated(emails: emails, mailboxes: mailboxes) else { return }
 
         switch plan {
-        case .deleteForever(let ids, _, _):
-            record("delete", write: { [try await $0.deletePermanently(emailIds: ids)] }) {
+        case .deleteForever(let ids, _, let scope):
+            let source: DeletionSource = scope.map { .mailbox($0.mailboxId) } ?? .trashAndSpam
+            record("delete", write: { [try await $0.deletePermanently(emailIds: ids, from: source)] }) {
                 router.showUndoBanner(message: plan.bannerMessage, systemImage: "trash", duration: 3.5)
                 clearSelectionIfCompact()
             }

@@ -1687,7 +1687,7 @@ final class ComposeViewModel {
         if hasSavedDraftLocally || serverEmailId != nil {
             if !hasSavedDraftLocally, let serverEmailId {
                 // Server draft opened without a local_drafts row: delete permanently via outbox
-                _ = try? await engine.outbox.deletePermanently(emailIds: [serverEmailId])
+                _ = try? await engine.outbox.deletePermanently(emailIds: [serverEmailId], from: .drafts)
             } else {
                 try? await engine.draftSync.discardDraft(clientId: localDraftId)
             }

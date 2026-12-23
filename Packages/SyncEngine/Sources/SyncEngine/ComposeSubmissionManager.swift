@@ -403,13 +403,10 @@ public actor ComposeSubmissionManager {
 
         var builder = JMAPRequestBuilder(using: [JMAPCapability.core, JMAPCapability.mail, JMAPCapability.submission])
         let emailCreateJSON = try DraftSyncManager.encodeEmailCreateWithMessageId(emailCreate, messageId: messageId)
-        var emailSetArgs: [String: JSONValue] = [
+        let emailSetArgs: [String: JSONValue] = [
             "accountId": .string(accountId),
             "create": .object([emailCreationId: emailCreateJSON]),
         ]
-        if let oldDraftId = effectivePreviousDraftServerEmailId {
-            emailSetArgs["destroy"] = .array([.string(oldDraftId)])
-        }
         let emailCallId = builder.addRaw(method: "Email/set", arguments: emailSetArgs)
 
         let submissionCreate = EmailSubmissionCreate(
@@ -474,7 +471,6 @@ public actor ComposeSubmissionManager {
                 expectedMethod: "Email/set"
             )
             if let notCreated = emailResp.notCreated, !notCreated.isEmpty {
-                try await outbox.forgetDestroyedDraft(savedDraft.clientId, destroyed: emailResp.destroyed)
                 let err = JMAPError.setErrors(notCreated: notCreated, notUpdated: [:], notDestroyed: [:])
                 await markInFlightSubmitFailedShielded(inFlightRow, error: String(describing: err))
                 await draftSync.unretireDraft(clientId: savedDraft.clientId)
@@ -491,7 +487,7 @@ public actor ComposeSubmissionManager {
                 expectedMethod: "EmailSubmission/set"
             )
             if let notCreated = subResp.notCreated, !notCreated.isEmpty {
-                // Email/set created `createdEmail.id` (and may have destroyed old draft), but EmailSubmission/set
+                // Email/set created `createdEmail.id`, but EmailSubmission/set
                 // definitely rejected creating the submission! Point `local_drafts.serverEmailId` at `createdEmail.id`
                 // so it is never orphaned, mark failed, un-retire draft, and throw.
                 let err = JMAPError.setErrors(notCreated: notCreated, notUpdated: [:], notDestroyed: [:])
@@ -526,13 +522,14 @@ public actor ComposeSubmissionManager {
 
             // Persist EmailSubmission, optimistic local Email copy, clean up LocalDraftRecord, AND mark
             // the `pending_mutations` row `.acked` atomically, shielded from task cancellation.
+            var removesOldDraft = false
             do {
-                try await MutationOutbox.runUninterruptible { [database, accountId, projector] in
-                    try await database.writer.write { db in
+                removesOldDraft = try await MutationOutbox.runUninterruptible { [database, accountId, projector] in
+                    try await database.writer.write { db -> Bool in
                         // An undo may have found the send on the server and finished the row already.
                         guard var current = try MutationOutbox.current(inFlightRow, in: db),
                               var storedPayload = StorageJSON.decode(SubmitEmailPayload.self, from: current.payloadJson)
-                        else { return }
+                        else { return false }
                         storedPayload.serverSubmissionId = resolvedSub.id
                         let subRecord = SyncRecordMapper.submissionRecord(from: resolvedSub, accountId: accountId, now: now)
                         try subRecord.save(db)
@@ -593,25 +590,11 @@ public actor ComposeSubmissionManager {
                             in: db
                         )
 
-                        var localDraftIdsToDelete: [String] = []
-                        if let oldDraftId = effectivePreviousDraftServerEmailId, !oldDraftId.isEmpty, oldDraftId != createdEmail.id {
-                            localDraftIdsToDelete.append(oldDraftId)
-                        }
-                        if let callerDraftId = draft.serverEmailId,
-                           !callerDraftId.isEmpty,
-                           callerDraftId != createdEmail.id,
-                           !localDraftIdsToDelete.contains(callerDraftId) {
-                            localDraftIdsToDelete.append(callerDraftId)
-                        }
-                        var affectedThreadIds: Set<String> = [localEmail.threadId]
-                        if !localDraftIdsToDelete.isEmpty {
-                            let deletedThreadIds = try EmailRecord.deleteEmails(
-                                accountId: accountId,
-                                ids: localDraftIdsToDelete,
-                                in: db
-                            )
-                            affectedThreadIds.formUnion(deletedThreadIds)
-                        }
+                        let removes = try MutationOutbox.queueRemovalOfReplacedDrafts(
+                            of: savedDraft.clientId, alsoAt: effectivePreviousDraftServerEmailId,
+                            replacedBy: createdEmail.id,
+                            accountId: accountId, now: now.timeIntervalSince1970, in: db
+                        )
                         // An undo recorded on the row is left for reconciliation to carry out.
                         if storedPayload.isCancelRequested {
                             // The draft to restore is now the email just created.
@@ -635,7 +618,8 @@ public actor ComposeSubmissionManager {
                         current.lastError = nil
                         current.updatedAt = now.timeIntervalSince1970
                         try current.update(db)
-                        try projector.recompute(accountId: accountId, threadIds: affectedThreadIds, in: db)
+                        try projector.recompute(accountId: accountId, threadIds: [localEmail.threadId], in: db)
+                        return removes
                     }
                 }
             } catch {
@@ -649,7 +633,10 @@ public actor ComposeSubmissionManager {
                 )
             }
 
-            flushIfUndone(undo)
+            // Not awaited, so that the send is reported at once.
+            if removesOldDraft || undo?.isUndone == true {
+                Task { [outbox] in _ = try? await outbox.flush() }
+            }
 
             return SendSubmissionResult(
                 state: .submittedOnline(submissionId: resolvedSub.id, emailId: createdEmail.id),
@@ -1109,6 +1096,10 @@ public actor ComposeSubmissionManager {
                 let payload = StorageJSON.decode(SubmitEmailPayload.self, from: current.payloadJson)
                 if let createdEmailId, let draftId = payload?.localDraftId {
                     // Created but not submitted, so the draft is that email.
+                    try MutationOutbox.queueRemovalOfReplacedDrafts(
+                        of: draftId, alsoAt: payload?.previousDraftServerEmailId, replacedBy: createdEmailId,
+                        accountId: accountId, now: now, in: db
+                    )
                     try db.execute(
                         sql: "UPDATE local_drafts SET serverEmailId = ?, updatedAt = ? WHERE accountId = ? AND clientId = ?",
                         arguments: [createdEmailId, now, accountId, draftId]
