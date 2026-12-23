@@ -58,6 +58,18 @@ Every check reads `HTMLTokenizer`'s tokens, so `serialize` must write something 
 
 ---
 
+## Opening a Thread
+
+A tap must show the conversation on the next frame or two, so the main thread never reads or hashes a body to open one (`ThreadLoading.swift`):
+
+- **`PreparedThreadCache`** holds the content and per-email digests (body hash, visible attachments) of threads the list preloaded or that were opened lately: at most 32 MB, least recently used first out. `ThreadDocumentRenderCache` holds their rendered documents (40, at most 16 MB). Both empty on a memory warning, sign-out and account switch, and after sign-out or a switch they take nothing more of that account, however late a load or render finishes.
+- **On tap**, a held thread is used at once if `ThreadStamp` still matches the database: every email's metadata, the mailboxes, and each body's size by `octet_length`, which doesn't load it. The attachment columns follow the bodies in the row, so they are compared only when the bodies are 64 KB or less. It takes about 0.3 ms.
+- **Otherwise** the header (subject and senders from the list row) goes up at once, and `ThreadLoader`'s `ValueObservation` reads and hashes off the main thread. Documents are only ever rendered off the main thread.
+- **The observation's first read verifies** what was shown and delivers nothing if it is the same. The stamp can't see a body rewritten at the same size; this read does, a moment later.
+- **A finished render is compared** with the state now, by cache key. If they differ it goes up only when nothing else is on screen, and the current state is rendered next. Starting or finding a newer render cancels the older.
+- **A failed read is retried** three times, then the ordinary empty state shows; returning to the app tries again.
+- **The header stays until the page is painted** (two animation frames), which is some frames after WebKit reports it loaded.
+
 ## Native Read-Only Attachments & Recursive `.eml` (`App/Features/Attachments/` + `Packages/MIMEParser`)
 
 - **PDF (`PDFAttachmentView.swift`):** Native `PDFKit` viewer with live in-document text search and match navigation.

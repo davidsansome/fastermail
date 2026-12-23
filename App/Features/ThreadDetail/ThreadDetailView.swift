@@ -22,6 +22,11 @@ public struct ThreadDetailView: View {
     @State private var emails: [EmailRecord] = []
     @State private var priorMessagesByEmailId: [String: [PriorThreadMessage]] = [:]
     @State private var mailboxes: [MailboxRecord] = []
+    @State private var digests: [String: EmailDigest] = [:]
+    @State private var shownAccountId: String?
+    @State private var shownThreadId: String?
+    /// The header stands in for the document until it is on screen.
+    @State private var showsOpeningHeader = false
     @State private var hasLoadedOnce = false
     @State private var expandedEmailIds: Set<String> = []
     @State private var quotedOpenEmailIds: Set<String> = []
@@ -94,7 +99,7 @@ public struct ThreadDetailView: View {
     @State private var pendingDiscardDraftEmail: EmailRecord?
     @State private var suspiciousLinkWarning: SuspiciousLinkWarning?
     @State private var discardDraftErrorMessage: String?
-    @State private var observationCancellable: AnyDatabaseCancellable?
+    @State private var loader = ThreadLoader()
 
     public init(threadId: String?) {
         self.threadId = threadId
@@ -140,7 +145,8 @@ public struct ThreadDetailView: View {
             fetchingBodyIds: fetchingBodyIds,
             loadRemoteImagesIds: loadRemoteImagesEmailIds,
             directImagesIds: directImagesEmailIds,
-            reloadGeneration: webViewReloadGeneration
+            reloadGeneration: webViewReloadGeneration,
+            digests: digests
         )
     }
 
@@ -150,12 +156,17 @@ public struct ThreadDetailView: View {
         let attachmentKey: String
     }
 
+    private func digest(for email: EmailRecord) -> EmailDigest {
+        digests[email.id] ?? EmailDigest(email)
+    }
+
     private func bodySignature(for email: EmailRecord) -> BodyContentSignature {
-        BodyContentSignature(
+        let digest = digest(for: email)
+        return BodyContentSignature(
             bodyFetched: email.bodyFetched,
-            bodyHash: ThreadContentHash.bodyHash(html: email.htmlBody, text: email.textBody),
+            bodyHash: digest.bodyHash,
             attachmentKey: ThreadRenderState.attachmentKey(
-                for: email,
+                for: digest,
                 attachmentCache: environment.attachmentCache
             )
         )
@@ -170,8 +181,8 @@ public struct ThreadDetailView: View {
         RenderedMessageBodyCacheKey(
             accountId: environment.accountId,
             emailId: email.id,
-            contentHash: ThreadContentHash.bodyHash(html: email.htmlBody, text: email.textBody),
-            priorBodiesHash: ThreadContentHash.priorMessagesHash(priors),
+            contentHash: digest(for: email).bodyHash,
+            priorBodiesHash: ThreadContentHash.priorMessagesHash(priors, digests: digests),
             isDarkMode: isDarkMode,
             forceLightMode: forceLightModeEmailIds.contains(email.id),
             loadRemoteImages: loadRemoteImages,
@@ -252,8 +263,10 @@ public struct ThreadDetailView: View {
         .background(ThemePalette.backgroundPrimary)
         .navigationBarTitleDisplayMode(.inline)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if threadId != nil, !emails.isEmpty {
+            // There from the first frame, so it doesn't pop in once the thread has loaded.
+            if threadId != nil, !emails.isEmpty || !hasLoadedOnce {
                 bottomActionToolbar
+                    .disabled(emails.isEmpty)
             }
         }
         .sheet(item: $activePickerSheet) { sheetMode in
@@ -416,10 +429,10 @@ public struct ThreadDetailView: View {
                 ThreadPerfLogger.log(
                     threadId: threadId,
                     stage: "detail_on_appear",
-                    details: "hasObservation=\(observationCancellable != nil)"
+                    details: "hasObservation=\(loader.isOpen)"
                 )
             }
-            if observationCancellable == nil {
+            if !loader.isOpen {
                 startObservingThread(source: "onAppear")
             }
         }
@@ -431,6 +444,12 @@ public struct ThreadDetailView: View {
         .task(id: CompletionKey(accountId: environment.accountId, threadId: threadId, isOffline: environment.isOffline)) {
             if let threadId, !environment.isOffline {
                 try? await environment.syncEngine?.completeThread(threadId: threadId)
+            }
+        }
+        // Loading gives up after a few failed reads, so returning to the app tries again.
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active, !loader.isOpen {
+                startObservingThread(source: "foreground")
             }
         }
         // A body that failed to load is asked for again on reconnecting and on returning to the app.
@@ -449,8 +468,7 @@ public struct ThreadDetailView: View {
             await rebuildThreadDocumentOffMainThread()
         }
         .onDisappear {
-            observationCancellable?.cancel()
-            observationCancellable = nil
+            loader.close()
             observingKey = nil
             terminationRetryTask?.cancel()
             terminationRetryTask = nil
@@ -499,16 +517,7 @@ public struct ThreadDetailView: View {
                     accessibilityIdentifier: "threadDetail.unavailable"
                 )
             } else {
-                VStack(spacing: DesignMetrics.spacingMD) {
-                    ProgressView()
-                        .tint(ThemePalette.accent)
-                    Text("Loading conversation…")
-                        .font(Typography.emptyStateBody)
-                        .foregroundStyle(ThemePalette.textSecondary)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(ThemePalette.backgroundPrimary)
-                .accessibilityIdentifier("threadDetail.loading")
+                openingPlaceholder(threadId: threadId)
             }
         } else if let renderFailure = webViewRenderFailure {
             VStack(spacing: DesignMetrics.spacingMD) {
@@ -537,72 +546,98 @@ public struct ThreadDetailView: View {
             .background(ThemePalette.backgroundPrimary)
             .accessibilityIdentifier("threadDetail.webViewFallback")
         } else if let document = renderedDocument {
-            ThreadWebView(
-                threadId: threadId,
-                documentKey: renderedDocumentKey ?? documentBuildKey,
-                actionNonce: document.actionNonce,
-                html: document.html,
-                inlineParts: mergedInlineCIDParts,
-                webViewPool: environment.webViewPool,
-                loadsImagesDirectly: loadsImagesDirectly,
-                attachmentCache: environment.attachmentCache,
-                syncEngine: environment.syncEngine,
-                controller: webViewController,
-                retargetsOpeningPosition: retargetsScrollOnLoad && !userInteractedWithExpansion,
-                onAction: { action in
-                    handleThreadWebAction(action)
-                },
-                onExternalLink: { url in
-                    handleExternalLinkTap(url)
-                },
-                onBuildMessageMenu: { emailId in
-                    buildNativeMessageMenu(for: emailId)
-                },
-                onDocumentLoaded: {
-                    terminationRetryCount = 0
-                    performInitialAutoScrollIfNeeded(for: threadId)
-                    scheduleLazyCollapsedHydration()
-                },
-                onNeedsRebuild: {
-                    handleWebContentTerminationRecovery()
-                },
-                onRenderFailed: { message in
-                    webViewRenderFailure = message
+            ZStack {
+                ThreadWebView(
+                    threadId: threadId,
+                    documentKey: renderedDocumentKey ?? documentBuildKey,
+                    actionNonce: document.actionNonce,
+                    html: document.html,
+                    inlineParts: mergedInlineCIDParts,
+                    webViewPool: environment.webViewPool,
+                    loadsImagesDirectly: loadsImagesDirectly,
+                    attachmentCache: environment.attachmentCache,
+                    syncEngine: environment.syncEngine,
+                    controller: webViewController,
+                    retargetsOpeningPosition: retargetsScrollOnLoad && !userInteractedWithExpansion,
+                    onAction: { action in
+                        handleThreadWebAction(action)
+                    },
+                    onExternalLink: { url in
+                        handleExternalLinkTap(url)
+                    },
+                    onBuildMessageMenu: { emailId in
+                        buildNativeMessageMenu(for: emailId)
+                    },
+                    onDocumentLoaded: {
+                        terminationRetryCount = 0
+                        performInitialAutoScrollIfNeeded(for: threadId)
+                        scheduleLazyCollapsedHydration()
+                        guard showsOpeningHeader else { return }
+                        Task {
+                            await webViewController.waitForPaint()
+                            hideOpeningHeader(for: threadId)
+                        }
+                    },
+                    onNeedsRebuild: {
+                        handleWebContentTerminationRecovery()
+                    },
+                    onRenderFailed: { message in
+                        webViewRenderFailure = message
+                    }
+                )
+                .id(webViewReloadGeneration)
+                .background(ThemePalette.backgroundPrimary)
+                .accessibilityIdentifier("threadDetail.scrollView")
+
+                if showsOpeningHeader {
+                    openingPlaceholder(threadId: threadId)
+                        .allowsHitTesting(false)
+                        // In case the load is never reported.
+                        .task(id: threadId) {
+                            try? await Task.sleep(for: .seconds(3))
+                            guard !Task.isCancelled else { return }
+                            hideOpeningHeader(for: threadId)
+                        }
                 }
-            )
-            .id(webViewReloadGeneration)
-            .background(ThemePalette.backgroundPrimary)
-            .accessibilityIdentifier("threadDetail.scrollView")
-        } else {
-            VStack(spacing: DesignMetrics.spacingMD) {
-                ProgressView()
-                    .tint(ThemePalette.accent)
-                Text("Loading conversation…")
-                    .font(Typography.emptyStateBody)
-                    .foregroundStyle(ThemePalette.textSecondary)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(ThemePalette.backgroundPrimary)
-            .accessibilityIdentifier("threadDetail.loading")
+        } else {
+            openingPlaceholder(threadId: threadId)
         }
+    }
+
+    /// The subject and senders in the place the document's header will take, while the thread loads.
+    private func openingPlaceholder(threadId: String) -> some View {
+        let header = router.openingHeader.flatMap { $0.threadId == threadId ? $0 : nil }
+        return ThreadOpeningPlaceholder(
+            subject: header?.subject ?? emails.first?.subject,
+            senders: header?.senders
+        )
+        // Each thread waits afresh before it counts as slow.
+        .id(threadId)
+    }
+
+    private func hideOpeningHeader(for threadId: String) {
+        guard shownThreadId == threadId, showsOpeningHeader else { return }
+        ThreadPerfLogger.log(threadId: threadId, stage: "content_shown")
+        showsOpeningHeader = false
     }
 
     // MARK: - Single-WebView Document Building & In-Place DOM Updates
 
+    /// What a full render works from. Cheap: turning `state` into HTML is left to a background task.
     private func makeDocumentRenderInput() -> (
-        input: ThreadDocumentRenderInput,
+        state: ThreadRenderState,
         signatures: [String: BodyContentSignature],
         buildKey: ThreadRenderState.BuildKey
     )? {
         guard threadId != nil, !emails.isEmpty else { return nil }
         let state = renderState
-        let input = state.renderInput()
         let signatures = Dictionary(
             uniqueKeysWithValues: emails.map { email in
                 (email.id, bodySignature(for: email))
             }
         )
-        return (input, signatures, state.buildKey)
+        return (state, signatures, state.buildKey)
     }
 
     private func currentRenderCacheKey() -> AnyHashable {
@@ -621,10 +656,7 @@ public struct ThreadDetailView: View {
         Set(
             emails
                 .filter { email in
-                    expandedEmailIds.contains(email.id)
-                        && (email.bodyFetched
-                            || !(email.htmlBody?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-                            || !(email.textBody?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true))
+                    expandedEmailIds.contains(email.id) && (email.bodyFetched || digest(for: email).hasText)
                 }
                 .map(\.id)
         )
@@ -649,6 +681,7 @@ public struct ThreadDetailView: View {
                 (email.id, bodySignature(for: email))
             }
         )
+        cancelInFlightRender()
         webViewRenderFailure = nil
         renderedDocument = cached
         renderedDocumentKey = documentBuildKey
@@ -663,56 +696,24 @@ public struct ThreadDetailView: View {
         return true
     }
 
-    private func renderInitialThreadDocumentSynchronouslyIfSmall() {
-        guard renderedDocument == nil else { return }
-        if applyCachedDocumentIfAvailable() { return }
-        // Only expanded messages are rendered in the initial document (collapsed rows emit a
-        // lightweight 1-line shell), so base the Frame-0 synchronous cap strictly on expanded bytes.
-        let expandedBodyBytes = emails
-            .filter { expandedEmailIds.contains($0.id) }
-            .reduce(0) { acc, email in
-                acc + (email.htmlBody?.utf8.count ?? 0) + (email.textBody?.utf8.count ?? 0)
-            }
-        guard expandedBodyBytes <= 96_000,
-              let prepared = makeDocumentRenderInput() else {
-            ThreadPerfLogger.log(
-                threadId: threadId,
-                stage: "render_sync_skip",
-                details: "reason=expanded_over_96kb emails=\(emails.count) expanded=\(expandedEmailIds.count) expandedBodyBytes=\(expandedBodyBytes)"
-            )
-            return
-        }
-        let renderNum = threadId.map { ThreadPerfLogger.nextFullRenderIndex(for: $0) } ?? 0
-        let start = ThreadPerfLogger.nowNs()
-        let cacheKey = currentRenderCacheKey()
-        let doc = ThreadHTMLDocumentBuilder.render(prepared.input)
-        ThreadDocumentRenderCache.shared.store(doc, for: cacheKey)
-        webViewRenderFailure = nil
-        renderedDocument = doc
-        renderedDocumentKey = prepared.buildKey
-        renderedBodySignatures = prepared.signatures
-        hydratedBodyEmailIds = initialHydratedIdsForCurrentExpanded()
-        ThreadPerfLogger.log(
-            threadId: threadId,
-            stage: "render_sync_done",
-            durationMs: ThreadPerfLogger.elapsedMs(since: start),
-            details: "renderNum=\(renderNum) htmlBytes=\(doc.html.utf8.count) expandedBodyBytes=\(expandedBodyBytes)"
-        )
+    private func cancelInFlightRender() {
+        inFlightRenderTask?.cancel()
+        inFlightRenderTask = nil
+        inFlightRenderKey = nil
+        inFlightRenderToken = nil
     }
 
-    private func rebuildThreadDocumentOffMainThread() async {
+    /// - Parameter isOutdated: the document on screen is for the current `buildKey` but not the current state.
+    private func rebuildThreadDocumentOffMainThread(isOutdated: Bool = false) async {
         guard let prepared = makeDocumentRenderInput() else {
-            inFlightRenderTask?.cancel()
-            inFlightRenderTask = nil
-            inFlightRenderKey = nil
-            inFlightRenderToken = nil
+            cancelInFlightRender()
             renderedDocument = nil
             renderedDocumentKey = nil
             renderedBodySignatures = [:]
             hydratedBodyEmailIds = []
             return
         }
-        if renderedDocument != nil, renderedDocumentKey == prepared.buildKey {
+        if !isOutdated, renderedDocument != nil, renderedDocumentKey == prepared.buildKey {
             return
         }
 
@@ -723,10 +724,7 @@ public struct ThreadDetailView: View {
                 stage: "cache_lookup",
                 details: "path=async_rebuild result=HIT htmlBytes=\(cached.html.utf8.count)"
             )
-            inFlightRenderTask?.cancel()
-            inFlightRenderTask = nil
-            inFlightRenderKey = nil
-            inFlightRenderToken = nil
+            cancelInFlightRender()
             webViewRenderFailure = nil
             renderedDocument = cached
             renderedDocumentKey = prepared.buildKey
@@ -740,96 +738,67 @@ public struct ThreadDetailView: View {
             await existingTask.value
             return
         }
-        inFlightRenderTask?.cancel()
+        cancelInFlightRender()
         let renderToken = UUID()
         inFlightRenderKey = cacheKey
         inFlightRenderToken = renderToken
 
         let renderNum = prepared.buildKey.threadId.map { ThreadPerfLogger.nextFullRenderIndex(for: $0) } ?? 0
-        let input = prepared.input
+        let state = prepared.state
         let targetThreadId = prepared.buildKey.threadId
-        let builtExpandedIds = Set(input.messages.filter(\.isExpanded).map(\.emailId))
-        let builtHydratedIds = Set(
-            input.messages
-                .filter { msg in
-                    msg.isExpanded
-                        && (msg.bodyFetched
-                            || !(msg.htmlBody?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-                            || !(msg.textBody?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true))
-                }
-                .map(\.emailId)
-        )
+        let builtHydratedIds = initialHydratedIdsForCurrentExpanded()
         let scheduledNs = ThreadPerfLogger.nowNs()
         ThreadPerfLogger.log(
             threadId: targetThreadId,
             stage: "render_async_start",
-            details: "renderNum=\(renderNum) msgs=\(input.messages.count) expanded=\(builtExpandedIds.count) cacheResult=MISS"
+            details: "renderNum=\(renderNum) msgs=\(state.emails.count) expanded=\(state.expandedIds.count) cacheResult=MISS"
         )
 
         let task = Task { @MainActor in
             let (doc, dispatchDelayMs, workerDurMs) = await Task.detached(priority: .userInitiated) { () -> (RenderedThreadDocument, Double, Double) in
                 let workerStart = ThreadPerfLogger.nowNs()
                 let delayMs = ThreadPerfLogger.elapsedMs(since: scheduledNs, to: workerStart)
-                let rendered = ThreadHTMLDocumentBuilder.render(input)
+                let rendered = ThreadHTMLDocumentBuilder.render(state.renderInput())
                 let durMs = ThreadPerfLogger.elapsedMs(since: workerStart)
                 return (rendered, delayMs, durMs)
             }.value
 
             guard !Task.isCancelled, self.threadId == targetThreadId, self.inFlightRenderToken == renderToken else { return }
-            let totalAsyncMs = ThreadPerfLogger.elapsedMs(since: scheduledNs)
             ThreadDocumentRenderCache.shared.store(doc, for: cacheKey)
-            cancelAllInPlaceUpdates()
-            lazyHydrationTask?.cancel()
-            lazyHydrationTask = nil
-            webViewRenderFailure = nil
-            renderedDocument = doc
-            renderedDocumentKey = prepared.buildKey
-            renderedBodySignatures = prepared.signatures
-            hydratedBodyEmailIds = builtHydratedIds
+            cancelInFlightRender()
 
-            // Reconcile any email expanded, collapsed, or hydrated while this full document rebuild was in flight.
-            var reconciledCount = 0
-            for email in emails where expandedEmailIds.contains(email.id) {
-                let currentSig = bodySignature(for: email)
-                if !builtExpandedIds.contains(email.id) {
-                    renderedBodySignatures[email.id] = currentSig
-                    reconciledCount += 1
-                    if email.bodyFetched {
-                        updateSingleMessageBodyInPlace(for: email, setExpandedOnComplete: true)
-                    } else {
-                        webViewController.toggleMessageExpanded(emailId: email.id, expanded: true, isBodyLoading: true)
-                    }
-                } else if let builtSig = prepared.signatures[email.id], builtSig != currentSig {
-                    renderedBodySignatures[email.id] = currentSig
-                    reconciledCount += 1
-                    updateSingleMessageBodyInPlace(for: email)
-                }
-            }
-            for collapsedId in builtExpandedIds.subtracting(expandedEmailIds) {
-                reconciledCount += 1
-                webViewController.toggleMessageExpanded(emailId: collapsedId, expanded: false)
+            // Anything may have changed meanwhile. An outdated document only goes up if there is nothing
+            // on screen, and either way the current state is rendered next.
+            let isCurrent = currentRenderCacheKey() == cacheKey
+            if isCurrent || renderedDocument == nil {
+                cancelAllInPlaceUpdates()
+                lazyHydrationTask?.cancel()
+                lazyHydrationTask = nil
+                webViewRenderFailure = nil
+                renderedDocument = doc
+                renderedDocumentKey = prepared.buildKey
+                renderedBodySignatures = prepared.signatures
+                hydratedBodyEmailIds = builtHydratedIds
             }
             ThreadPerfLogger.log(
                 threadId: targetThreadId,
                 stage: "render_async_done",
-                durationMs: totalAsyncMs,
+                durationMs: ThreadPerfLogger.elapsedMs(since: scheduledNs),
                 details: String(
-                    format: "renderNum=%d dispatchDelayMs=%.1f workerMs=%.1f htmlBytes=%d reconciledInFlight=%d",
+                    format: "renderNum=%d dispatchDelayMs=%.1f workerMs=%.1f htmlBytes=%d outdated=%d",
                     renderNum,
                     dispatchDelayMs,
                     workerDurMs,
                     doc.html.utf8.count,
-                    reconciledCount
+                    isCurrent ? 0 : 1
                 )
             )
+            if !isCurrent {
+                await rebuildThreadDocumentOffMainThread(isOutdated: true)
+            }
         }
         inFlightRenderTask = task
         await task.value
-        if inFlightRenderToken == renderToken {
-            inFlightRenderKey = nil
-            inFlightRenderTask = nil
-            inFlightRenderToken = nil
-        }
     }
 
     /// After bodies hydrate in place, re-render the full thread off-main and cache it so closing and
@@ -844,9 +813,9 @@ public struct ThreadDetailView: View {
                   let prepared = self.makeDocumentRenderInput() else { return }
             let cacheKey = self.currentRenderCacheKey()
             if ThreadDocumentRenderCache.shared.document(for: cacheKey) != nil { return }
-            let input = prepared.input
+            let state = prepared.state
             let doc = await Task.detached(priority: .utility) {
-                ThreadHTMLDocumentBuilder.render(input)
+                ThreadHTMLDocumentBuilder.render(state.renderInput())
             }.value
             guard !Task.isCancelled, self.threadId == targetThreadId else { return }
             ThreadDocumentRenderCache.shared.store(doc, for: cacheKey)
@@ -1710,6 +1679,8 @@ public struct ThreadDetailView: View {
             .frame(maxWidth: .infinity, minHeight: DesignMetrics.minimumTapTarget)
             .contentShape(Rectangle())
         }
+        .menuStyle(.button)
+        .buttonStyle(UndimmedButtonStyle())
         .accessibilityLabel("More")
         .accessibilityIdentifier("threadDetail.action.more")
     }
@@ -1733,7 +1704,7 @@ public struct ThreadDetailView: View {
             .frame(maxWidth: .infinity, minHeight: DesignMetrics.minimumTapTarget)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(UndimmedButtonStyle())
         .accessibilityLabel(title)
         .accessibilityIdentifier(id)
     }
@@ -1742,18 +1713,21 @@ public struct ThreadDetailView: View {
 
     private func startObservingThread(source: String = "unknown") {
         let key = ObservationKey(accountId: environment.accountId, threadId: threadId)
-        if observingKey == key, observationCancellable != nil {
+        if observingKey == key, loader.isOpen {
             return
         }
 
-        observationCancellable?.cancel()
-        observationCancellable = nil
+        loader.close()
         observingKey = key
 
         guard let accountId = environment.accountId, let threadId else {
             observingKey = nil
             emails = []
             mailboxes = []
+            digests = [:]
+            shownAccountId = nil
+            shownThreadId = nil
+            showsOpeningHeader = false
             expandedEmailIds = []
             quotedOpenEmailIds = []
             recipientsOpenEmailIds = []
@@ -1790,7 +1764,15 @@ public struct ThreadDetailView: View {
             return
         }
 
-        if initializedExpansionThreadId != threadId {
+        if shownThreadId != threadId || shownAccountId != accountId {
+            shownThreadId = threadId
+            shownAccountId = accountId
+            // Nothing of the last thread may be shown, or acted on, while this one loads.
+            emails = []
+            mailboxes = []
+            digests = [:]
+            priorMessagesByEmailId = [:]
+            showsOpeningHeader = false
             expandedEmailIds = []
             quotedOpenEmailIds = []
             recipientsOpenEmailIds = []
@@ -1835,49 +1817,40 @@ public struct ThreadDetailView: View {
             details: "source=\(source) alreadyInitialized=\(initializedExpansionThreadId == threadId)"
         )
 
-        // Immediate synchronous local SQLite read so the thread appears on frame 0 with zero flicker.
-        let dbSyncStart = ThreadPerfLogger.nowNs()
-        if let initial = try? environment.database.reader.read({ db in
-            try ThreadContent.fetch(accountId: accountId, threadId: threadId, in: db)
-        }) {
-            let dbSyncMs = ThreadPerfLogger.elapsedMs(since: dbSyncStart)
-            ThreadPerfLogger.log(
-                threadId: threadId,
-                stage: "db_sync_read",
-                durationMs: dbSyncMs,
-                details: "source=\(source) emails=\(initial.emails.count) mailboxes=\(initial.mailboxes.count)"
-            )
-            applyLoadedSnapshot(emails: initial.emails, mailboxes: initial.mailboxes, threadId: threadId, source: "sync_\(source)")
-        }
-
-        // Any write to any email reports again, and search indexing makes many.
-        let observation = ValueObservation.tracking { db in
-            try ThreadContent.fetch(accountId: accountId, threadId: threadId, in: db)
-        }.removeDuplicates()
-
-        observationCancellable = observation.start(
-            in: environment.database.reader,
-            scheduling: .async(onQueue: .main),
-            onError: { _ in },
-            onChange: { [threadId] content in
-                Task { @MainActor in
-                    ThreadPerfLogger.log(
-                        threadId: threadId,
-                        stage: "db_observation_change",
-                        details: "emails=\(content.emails.count) mailboxes=\(content.mailboxes.count)"
-                    )
-                    applyLoadedSnapshot(emails: content.emails, mailboxes: content.mailboxes, threadId: threadId, source: "grdb_obs")
-                }
+        // A prepared thread appears on frame 0; anything else is loaded off the main thread.
+        let openStart = ThreadPerfLogger.nowNs()
+        let prepared = loader.open(
+            accountId: accountId,
+            threadId: threadId,
+            showing: emails.isEmpty ? nil : ThreadContent(emails: emails, mailboxes: mailboxes),
+            reader: environment.database.reader,
+            onFailure: {
+                // Nothing stored could be read. What is already shown stays.
+                guard shownThreadId == threadId else { return }
+                hasLoadedOnce = true
             }
+        ) { thread in
+            // `self` is as it was when captured, so the check has to be against state.
+            guard shownThreadId == threadId, environment.accountId == accountId else { return }
+            applyLoadedSnapshot(thread, threadId: threadId, source: "grdb_obs")
+        }
+        if let prepared {
+            applyLoadedSnapshot(prepared, threadId: threadId, source: "prepared_\(source)")
+        } else {
+            // Coming back to a thread already shown, which the load won't repeat if nothing changed.
+            triggerMissingBodyFetches(for: emails)
+        }
+        ThreadPerfLogger.log(
+            threadId: threadId,
+            stage: "main_open",
+            durationMs: ThreadPerfLogger.elapsedMs(since: openStart),
+            details: "prepared=\(prepared != nil)"
         )
     }
 
-    private func applyLoadedSnapshot(
-        emails loadedEmails: [EmailRecord],
-        mailboxes loadedMailboxes: [MailboxRecord],
-        threadId: String,
-        source: String = "unknown"
-    ) {
+    private func applyLoadedSnapshot(_ thread: LoadedThread, threadId: String, source: String) {
+        let loadedEmails = thread.content.emails
+        let loadedMailboxes = thread.content.mailboxes
         #if DEBUG
         let snapStart = ThreadPerfLogger.nowNs()
         let snapIndex = ThreadPerfLogger.nextSnapshotIndex(for: threadId)
@@ -1891,6 +1864,7 @@ public struct ThreadDetailView: View {
         #endif
 
         self.emails = loadedEmails
+        self.digests = thread.digests
         var priorsMap: [String: [PriorThreadMessage]] = Dictionary(minimumCapacity: loadedEmails.count)
         var runningPriors: [PriorThreadMessage] = []
         runningPriors.reserveCapacity(loadedEmails.count)
@@ -1978,10 +1952,11 @@ public struct ThreadDetailView: View {
         // 3b. Prefetch inline CID images & small attachments for hydrated messages at utility priority.
         triggerAttachmentPrefetchIfNeeded(for: loadedEmails)
 
-        // 4. Synchronously render small threads on Frame 0 so WKWebView starts parsing & painting
-        // during the NavigationStack push transition (eliminating the post-push blank gap).
+        // 4. A document already rendered goes up at once; otherwise the `documentBuildKey` task renders one
+        // off the main thread.
         if renderedDocument == nil {
-            renderInitialThreadDocumentSynchronouslyIfSmall()
+            showsOpeningHeader = true
+            _ = applyCachedDocumentIfAvailable()
         } else {
             // Hydrate expanded (or already-hydrated) messages immediately in-place; defer collapsed
             // messages to the low-priority lazy hydration queue so expanded messages appear first.
@@ -2422,5 +2397,13 @@ private struct OptionalUnsubscribeAlertsModifier: ViewModifier {
         } else {
             content
         }
+    }
+}
+
+/// A plain button that doesn't fade while disabled: the toolbar is only disabled for the moment a
+/// thread takes to load, which would show as a flicker.
+private struct UndimmedButtonStyle: ButtonStyle {
+    func makeBody(configuration: ButtonStyleConfiguration) -> some View {
+        configuration.label.opacity(configuration.isPressed ? 0.5 : 1)
     }
 }

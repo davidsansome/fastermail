@@ -45,6 +45,11 @@ This document records **every major product, UX, protocol, and engineering decis
 
 ---
 
+### Prepared Threads Instead of a Main-Thread Read
+- **Decision:** Opening a thread no longer reads it synchronously on the main thread. It uses content prepared ahead of time, checked against the database without reading bodies, and otherwise loads off the main thread behind the list row's header (see `rendering-and-security.md`).
+- **Why:** Reading, hashing and (for small threads) rendering several MB before the first frame stuttered the push animation.
+- **Trade-off:** `bodyFetchedAt` has one-second resolution and doesn't change on every body write, so no cheap column says for certain that a body is unchanged. The check compares sizes, and the observation's full read, a moment later, is what guarantees it.
+
 ## 3. Design System & Real-Device UX Polish
 
 ### Single-File Color System (`ThemePalette.swift`)

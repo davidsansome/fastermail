@@ -3,8 +3,8 @@ import Storage
 import SwiftUI
 import SyncEngine
 
-/// Makes the threads on screen in the list open instantly: downloads their missing bodies, then renders them
-/// into `ThreadDocumentRenderCache` off the main thread.
+/// Makes the threads on screen in the list open instantly: downloads their missing bodies, then loads them
+/// into `PreparedThreadCache` and renders them into `ThreadDocumentRenderCache` off the main thread.
 @MainActor
 final class VisibleThreadPreloader {
     private struct Request {
@@ -85,15 +85,22 @@ final class VisibleThreadPreloader {
 
         for threadId in request.threadIds {
             guard !Task.isCancelled else { return }
-            let prepared = await Task.detached(priority: .utility) { () -> (ThreadRenderState, ThreadRenderState.CacheKey)? in
+            let prepared = await Task.detached(priority: .utility) {
+                () -> (LoadedThread, (ThreadRenderState, ThreadRenderState.CacheKey)?)? in
                 guard let content = try? await reader.read({ db in
                     try ThreadContent.fetch(accountId: accountId, threadId: threadId, in: db)
                 }) else { return nil }
-                guard let state = ThreadRenderState.initial(threadId: threadId, content: content, settings: settings)
-                else { return nil }
-                return (state, state.cacheKey)
+                let thread = LoadedThread(content)
+                let state = ThreadRenderState.initial(
+                    threadId: threadId, content: content, settings: settings, digests: thread.digests
+                )
+                return (thread, state.map { ($0, $0.cacheKey) })
             }.value
-            guard let (state, key) = prepared,
+            // Signing out or switching account clears the caches; don't put this account's mail back.
+            guard request.environment.accountId == accountId else { return }
+            guard let (thread, render) = prepared else { continue }
+            PreparedThreadCache.shared.store(thread, accountId: accountId, threadId: threadId)
+            guard let (state, key) = render,
                   ThreadDocumentRenderCache.shared.document(for: AnyHashable(key)) == nil
             else { continue }
             guard !Task.isCancelled else { return }

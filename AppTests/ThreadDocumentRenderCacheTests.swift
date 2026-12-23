@@ -32,6 +32,28 @@ struct ThreadDocumentRenderCacheTests {
         #expect(cache.document(for: AnyHashable("c")) != nil)
     }
 
+    @Test("Evicts beyond its byte limit, counting a replaced document once")
+    func byteEviction() {
+        let cache = ThreadDocumentRenderCache(capacity: 10, byteLimit: 20)
+        cache.store(doc("aaa"), for: AnyHashable("a"))
+        cache.store(doc("aaa"), for: AnyHashable("a"))
+        cache.store(doc("bbb"), for: AnyHashable("b"))
+        #expect(cache.document(for: AnyHashable("a")) != nil)
+        cache.store(doc("ccc"), for: AnyHashable("c"))
+        #expect(cache.document(for: AnyHashable("b")) == nil)
+        #expect(cache.document(for: AnyHashable("a")) != nil)
+        #expect(cache.document(for: AnyHashable("c")) != nil)
+    }
+
+    @Test("A document over the limit is not kept, and pushes nothing out")
+    func oversizedDocument() {
+        let cache = ThreadDocumentRenderCache(capacity: 10, byteLimit: 20)
+        cache.store(doc("aaa"), for: AnyHashable("a"))
+        cache.store(doc(String(repeating: "x", count: 100)), for: AnyHashable("big"))
+        #expect(cache.document(for: AnyHashable("big")) == nil)
+        #expect(cache.document(for: AnyHashable("a")) != nil)
+    }
+
     @Test("Different keys (content/theme change) never serve stale documents")
     func keyInvalidation() {
         let cache = ThreadDocumentRenderCache(capacity: 4)
@@ -180,6 +202,8 @@ struct ThreadDocumentRenderCacheTests {
             try await Task.sleep(for: .milliseconds(50))
         }
         #expect(ThreadDocumentRenderCache.shared.document(for: key)?.html.contains("Preloaded body") == true)
+        // So tapping it reads no bodies either.
+        #expect(PreparedThreadCache.shared.current(accountId: "acc-preload", threadId: "t-cached", reader: database.reader) != nil)
 
         let missingContent = try await database.reader.read {
             try ThreadContent.fetch(accountId: "acc-preload", threadId: "t-missing", in: $0)

@@ -162,14 +162,18 @@ extension EmailRecord {
 /// the capacity must comfortably exceed one screen of rows. Keys must capture every input that affects the rendered HTML.
 @MainActor
 final class ThreadDocumentRenderCache {
-    static let shared = ThreadDocumentRenderCache(capacity: 40)
+    static let shared = ThreadDocumentRenderCache(capacity: 40, byteLimit: 16 * 1024 * 1024)
 
     private let capacity: Int
+    private let byteLimit: Int
+    private var byteCount = 0
+    private var retiredAccountIds: Set<String> = []
     private var order: [AnyHashable] = []
     private var storage: [AnyHashable: RenderedThreadDocument] = [:]
 
-    init(capacity: Int) {
+    init(capacity: Int, byteLimit: Int = .max) {
         self.capacity = max(1, capacity)
+        self.byteLimit = byteLimit
         memoryWarningObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
             object: nil,
@@ -195,23 +199,47 @@ final class ThreadDocumentRenderCache {
     }
 
     func store(_ document: RenderedThreadDocument, for key: AnyHashable) {
-        storage[key] = document
+        if let accountId = (key.base as? ThreadRenderState.CacheKey)?.accountId,
+           retiredAccountIds.contains(accountId) {
+            return
+        }
+        byteCount -= storage.removeValue(forKey: key)?.html.utf8.count ?? 0
         order.removeAll { $0 == key }
+        // Keeping it would only push out everything else first.
+        guard document.html.utf8.count <= byteLimit else { return }
+        byteCount += document.html.utf8.count
+        storage[key] = document
         order.append(key)
-        while order.count > capacity {
-            storage.removeValue(forKey: order.removeFirst())
+        while order.count > capacity || byteCount > byteLimit {
+            byteCount -= storage.removeValue(forKey: order.removeFirst())?.html.utf8.count ?? 0
         }
     }
 
     func removeAll() {
         order.removeAll()
         storage.removeAll()
+        byteCount = 0
+    }
+
+    /// From signing out of or switching from an account until it is used again, the shared caches take
+    /// none of its mail, however late the render or load that brings it.
+    static func retireAccount(_ accountId: String) {
+        shared.retiredAccountIds.insert(accountId)
+        RenderedMessageBodyCache.shared.retiredAccountIds.insert(accountId)
+        PreparedThreadCache.shared.retire(accountId: accountId)
+    }
+
+    static func admitAccount(_ accountId: String) {
+        shared.retiredAccountIds.remove(accountId)
+        RenderedMessageBodyCache.shared.retiredAccountIds.remove(accountId)
+        PreparedThreadCache.shared.admit(accountId: accountId)
     }
 
     /// Clears all in-memory thread and per-message render caches (call on sign-out, account switch, or memory pressure).
     static func clearAllCaches() {
         ThreadDocumentRenderCache.shared.removeAll()
         RenderedMessageBodyCache.shared.removeAll()
+        PreparedThreadCache.shared.removeAll()
     }
 }
 
@@ -247,6 +275,7 @@ final class RenderedMessageBodyCache {
     private let capacity: Int
     private var order: [RenderedMessageBodyCacheKey] = []
     private var storage: [RenderedMessageBodyCacheKey: RenderedMessageBodyEntry] = [:]
+    fileprivate var retiredAccountIds: Set<String> = []
     nonisolated(unsafe) private var memoryWarningObserver: NSObjectProtocol?
 
     init(capacity: Int) {
@@ -274,6 +303,7 @@ final class RenderedMessageBodyCache {
     }
 
     func store(_ entry: RenderedMessageBodyEntry, for key: RenderedMessageBodyCacheKey) {
+        if let accountId = key.accountId, retiredAccountIds.contains(accountId) { return }
         storage[key] = entry
         order.removeAll { $0 == key }
         order.append(key)
@@ -311,12 +341,12 @@ enum ThreadContentHash {
         return hash
     }
 
-    static func priorMessagesHash(_ priors: [PriorThreadMessage]) -> UInt64 {
+    static func priorMessagesHash(_ priors: [PriorThreadMessage], digests: [String: EmailDigest] = [:]) -> UInt64 {
         var hash: UInt64 = 0xcbf29ce484222325
         for prior in priors {
             hash ^= fnv1a64(prior.id)
             hash &*= 0x100000001b3
-            hash ^= bodyHash(html: prior.htmlBody, text: prior.textBody)
+            hash ^= digests[prior.id]?.bodyHash ?? bodyHash(html: prior.htmlBody, text: prior.textBody)
             hash &*= 0x100000001b3
         }
         return hash

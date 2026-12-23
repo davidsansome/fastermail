@@ -15,6 +15,11 @@ final class ThreadWebViewController {
     /// Whether the user has dragged the conversation, after which it must not be moved for them.
     var hasUserScrolled = false
 
+    /// Returns once the page is on screen, which is some frames after it reports being loaded.
+    func waitForPaint() async {
+        await coordinator?.waitForPaint()
+    }
+
     func toggleMessageExpanded(emailId: String, expanded: Bool, isBodyLoading: Bool? = nil) {
         coordinator?.evaluateAndSyncMenus(
             ThreadHTMLDocumentBuilder.toggleMessageExpandedJS(
@@ -390,6 +395,14 @@ struct ThreadWebView: UIViewRepresentable {
 
         // MARK: - `.defaultClient` JS Evaluation & Menu Anchor Sync
 
+        func waitForPaint() async {
+            // Animation frames only run for a page that is being drawn.
+            _ = try? await pooled?.webView.callAsyncJavaScript(
+                "await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))",
+                contentWorld: .defaultClient
+            )
+        }
+
         func evaluateScript(_ js: String) {
             guard let webView = pooled?.webView else { return }
             if isReloadPending || webView.isLoading {
@@ -670,8 +683,12 @@ struct ThreadWebView: UIViewRepresentable {
             loadingObservation = webView.observe(\.isLoading, options: [.new]) { [weak self] _, change in
                 guard let isLoading = change.newValue, !isLoading else { return }
                 Task { @MainActor [weak self] in
+                    // A blank page finishing as the next load starts, or while the real one is held for
+                    // its rule list, isn't this document loading.
                     guard let self,
                           self.pooled?.webView === webView,
+                          !webView.isLoading,
+                          self.pooled?.pendingHTML == nil,
                           self.lastLoadedHTML != nil else { return }
                     let loadDurMs: Double? = self.activeLoadStartNs > 0
                         ? ThreadPerfLogger.elapsedMs(since: self.activeLoadStartNs)

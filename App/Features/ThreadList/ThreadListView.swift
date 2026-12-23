@@ -325,7 +325,10 @@ public struct ThreadListView: View {
                                 if router.isSidebarDrawerOpen {
                                     router.closeSidebarDrawer()
                                 }
-                                router.openThreadFromList(threadId)
+                                let row = (pinnedRows + regularRows).first { $0.threadId == threadId }
+                                router.openThreadFromList(threadId, header: row.map {
+                                    ThreadOpeningHeader(threadId: threadId, subject: $0.subject, senders: $0.senderText)
+                                })
                             },
                             onToggleMultiSelect: { threadId in
                                 toggleSelection(threadId)

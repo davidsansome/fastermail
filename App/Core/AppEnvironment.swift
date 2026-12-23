@@ -356,6 +356,9 @@ public final class AppEnvironment {
         defer { isSigningOut = false }
         // Before the first wait: no push work may start or go on from here.
         pushCoordinator.stopForSignOut()
+        if let accountId {
+            ThreadDocumentRenderCache.retireAccount(accountId)
+        }
         ThreadDocumentRenderCache.clearAllCaches()
         // Ends a wind-down, so nothing more is sent for this account, and keeps the database open.
         let teardown = await lifecycle.beginTeardown()
@@ -1246,8 +1249,12 @@ public final class AppEnvironment {
         client: JMAPClient
     ) {
         if self.accountId != accountId {
+            if let previous = self.accountId {
+                ThreadDocumentRenderCache.retireAccount(previous)
+            }
             ThreadDocumentRenderCache.clearAllCaches()
         }
+        ThreadDocumentRenderCache.admitAccount(accountId)
         self.accountId = accountId
         self.accountEmail = email
         self.accountDisplayName = displayName

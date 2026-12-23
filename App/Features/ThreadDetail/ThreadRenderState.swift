@@ -44,11 +44,15 @@ struct ThreadContent: Equatable, Sendable {
                 sql: "SELECT * FROM emails WHERE accountId = ? AND threadId = ? ORDER BY receivedAt ASC",
                 arguments: [accountId, threadId]
             ),
-            mailboxes: try MailboxRecord.fetchAll(
-                db,
-                sql: "SELECT * FROM mailboxes WHERE accountId = ? ORDER BY sortOrder ASC, name ASC",
-                arguments: [accountId]
-            )
+            mailboxes: try fetchMailboxes(accountId: accountId, in: db)
+        )
+    }
+
+    static func fetchMailboxes(accountId: String, in db: Database) throws -> [MailboxRecord] {
+        try MailboxRecord.fetchAll(
+            db,
+            sql: "SELECT * FROM mailboxes WHERE accountId = ? ORDER BY sortOrder ASC, name ASC",
+            arguments: [accountId]
         )
     }
 }
@@ -103,12 +107,15 @@ struct ThreadRenderState: Sendable {
     /// Messages the user chose to load without the proxy while it was unavailable.
     var directImagesIds: Set<String> = []
     var reloadGeneration = 0
+    /// Digests made when the emails were loaded, so their bodies aren't hashed again.
+    var digests: [String: EmailDigest] = [:]
 
     /// The state in which `ThreadDetailView` first shows a thread, or `nil` if a body still has to be downloaded.
     static func initial(
         threadId: String,
         content: ThreadContent,
-        settings: ThreadRenderSettings
+        settings: ThreadRenderSettings,
+        digests: [String: EmailDigest] = [:]
     ) -> ThreadRenderState? {
         guard !content.emails.isEmpty, content.emails.allSatisfy(\.bodyFetched) else { return nil }
         let presentation = ThreadInitialPresentation.compute(
@@ -119,8 +126,13 @@ struct ThreadRenderState: Sendable {
             threadId: threadId,
             emails: content.emails,
             mailboxes: content.mailboxes,
-            expandedIds: presentation.expandedIds
+            expandedIds: presentation.expandedIds,
+            digests: digests
         )
+    }
+
+    func digest(for email: EmailRecord) -> EmailDigest {
+        digests[email.id] ?? EmailDigest(email)
     }
 
     var subject: String {
@@ -156,16 +168,12 @@ struct ThreadRenderState: Sendable {
         }
     }
 
-    static func attachmentKey(for email: EmailRecord, attachmentCache: AttachmentDiskCache) -> String {
-        let raw = email.attachmentsJson
-        guard !raw.isEmpty, raw != "[]" else { return "" }
-        let jsonHash = ThreadContentHash.fnv1a64(raw)
-        let visible = email.visibleAttachments
-        guard !visible.isEmpty else { return "\(jsonHash)" }
-        let cachedFlags = visible
-            .map { "\($0.blobId):\(attachmentCache.contains(blobId: $0.blobId) ? 1 : 0)" }
+    static func attachmentKey(for digest: EmailDigest, attachmentCache: AttachmentDiskCache) -> String {
+        guard !digest.visibleBlobIds.isEmpty else { return "\(digest.attachmentsHash)" }
+        let cachedFlags = digest.visibleBlobIds
+            .map { "\($0):\(attachmentCache.contains(blobId: $0) ? 1 : 0)" }
             .joined(separator: ",")
-        return "\(jsonHash)|\(cachedFlags)"
+        return "\(digest.attachmentsHash)|\(cachedFlags)"
     }
 
     var buildKey: BuildKey {
@@ -206,9 +214,9 @@ struct ThreadRenderState: Sendable {
             accountId: settings.accountId,
             accountEmail: settings.accountEmail,
             emailStates: emails.map { email in
-                let bodyHash = ThreadContentHash.bodyHash(html: email.htmlBody, text: email.textBody)
-                let attachments = Self.attachmentKey(for: email, attachmentCache: settings.attachmentCache)
-                return "\(email.id):\(email.isUnread):\(email.isPinned):\(email.isDraft):\(email.bodyFetched):\(bodyHash):\(attachments)"
+                let digest = digest(for: email)
+                let attachments = Self.attachmentKey(for: digest, attachmentCache: settings.attachmentCache)
+                return "\(email.id):\(email.isUnread):\(email.isPinned):\(email.isDraft):\(email.bodyFetched):\(digest.bodyHash):\(attachments)"
             }
         )
     }

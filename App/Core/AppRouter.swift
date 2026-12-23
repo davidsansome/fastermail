@@ -212,10 +212,15 @@ public final class AppRouter {
     public var selectedThreadID: String? {
         // Reset on every change, so a thread opened from search or a notification never inherits
         // the list's Trash/Spam scope. `openThreadFromList` sets it afterwards.
-        didSet { threadSourceDestination = nil }
+        didSet {
+            threadSourceDestination = nil
+            openingHeader = nil
+        }
     }
     /// The list the open thread was picked from, or `nil` if it was opened any other way (or from the default Inbox).
     public private(set) var threadSourceDestination: SidebarDestination?
+    /// What the list row showed of the thread last picked from it, for its header while it loads.
+    private(set) var openingHeader: ThreadOpeningHeader?
     public var columnVisibility: NavigationSplitViewVisibility = .all
     public var isSidebarDrawerOpen: Bool = false
 
@@ -254,8 +259,9 @@ public final class AppRouter {
         }
     }
 
-    public func openThreadFromList(_ threadId: String) {
+    func openThreadFromList(_ threadId: String, header: ThreadOpeningHeader? = nil) {
         selectedThreadID = threadId
+        openingHeader = header
         threadSourceDestination = selectedDestination
     }
 
