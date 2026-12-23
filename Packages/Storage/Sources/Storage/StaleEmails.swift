@@ -30,6 +30,19 @@ public enum StaleEmails {
         )
     }
 
+    /// Queues those of `ids` that are stored, to be checked with what is on show.
+    public static func queue(accountId: String, ids: Set<String>, in db: Database) throws {
+        guard !ids.isEmpty else { return }
+        try db.execute(
+            sql: """
+                INSERT OR IGNORE INTO stale_emails (accountId, priority, emailId)
+                SELECT accountId, 0, id FROM emails
+                WHERE accountId = ? AND id NOT GLOB 'c-*' AND id IN (SELECT value FROM json_each(?))
+            """,
+            arguments: [accountId, StorageJSON.encode(Array(ids))]
+        )
+    }
+
     /// Up to `limit` queued IDs of one kind: those on show while there are any, then the rest.
     public static func next(accountId: String, limit: Int, in db: Database) throws -> (ids: [String], onShow: Bool) {
         let rows = try Row.fetchAll(

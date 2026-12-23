@@ -75,7 +75,9 @@ public struct EmailDestroyPayload: Codable, Sendable, Equatable {
     var isServerOnly: Bool?
     /// Server IDs already destroyed, so a retry doesn't ask again.
     var destroyedIds: [String]?
-    /// Server IDs spared and still to be stored again. No longer in `emailIds`.
+    /// Server IDs spared, so no longer in `emailIds`: the mail has only left `fromMailboxIds`, or wasn't in them.
+    var sparedIds: [String]?
+    /// Those of `sparedIds` still to be stored again.
     var restoreIds: [String]?
     /// How often the mail changed under every attempt, to space the next one.
     var timesOvertaken: Int?

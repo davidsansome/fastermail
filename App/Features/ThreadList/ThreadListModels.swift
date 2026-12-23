@@ -670,6 +670,14 @@ enum ThreadListDataLoader {
         }
     }
 
+    /// The writes that can change what a saved search matches. A search goes by each email, and a thread's
+    /// summaries can stay as they are when one of its emails changes. By column, as bodies are stored and
+    /// indexed all the time.
+    static let searchedRegions: [any DatabaseRegionConvertible] = [
+        Table("thread_mailbox_summaries"), Table("mailboxes"),
+        Table("emails").select(Column("mailboxIdsJson"), Column("keywordsJson")),
+    ]
+
     /// The rows of a saved search: the mail stored here that matches, with what the server matched.
     static func savedSearchRows(
         query: String,

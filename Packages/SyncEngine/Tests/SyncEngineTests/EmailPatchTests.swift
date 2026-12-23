@@ -137,7 +137,7 @@ struct EmailPatchTests {
     }
 
     /// With many ids, SQLite must still look each one up rather than walk every email of the account.
-    @Test func threadIdsOfManyEmailsAreLookedUpById() throws {
+    @Test func manyEmailsAreLookedUpById() throws {
         let database = try makeDatabase()
         try database.writer.write { db in
             let statements = Mutex<[String]>([])
@@ -147,7 +147,7 @@ struct EmailPatchTests {
                 }
             }
             let ids = (0..<500).map { "em-\($0)" }
-            _ = try MutationOutbox.fetchThreadIds(accountId: "a", emailIds: ids, in: db)
+            _ = try apply(patch(keywords: ["$seen": true]), to: ids, in: db)
             db.trace(options: [])
 
             let query = try #require(statements.withLock { $0 }.first { $0.contains("threadId") })

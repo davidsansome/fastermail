@@ -189,11 +189,14 @@ struct AppGroupDatabaseTests {
                 ("queued", "draftSync", "queued", 90.0), ("sending", "submitEmail", "queued", 90),
                 ("refused", "draftSync", "failed", 110), ("in-doubt", "draftSync", "needsReconcile", 90),
             ] {
-                try PendingMutationRecord(
-                    accountId: "acc", id: target, mutationType: type, targetId: target,
-                    payloadJson: "{\"localDraftId\":\"\(target)\"}",
-                    state: PendingMutationState(rawValue: state)!, createdAt: at, updatedAt: at
-                ).insert(db)
+                try db.execute(
+                    sql: """
+                        INSERT INTO pending_mutations
+                            (accountId, id, mutationType, targetId, payloadJson, state, createdAt, updatedAt)
+                        VALUES ('acc', ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    arguments: [target, type, target, "{\"localDraftId\":\"\(target)\"}", state, at, at]
+                )
             }
         }
 

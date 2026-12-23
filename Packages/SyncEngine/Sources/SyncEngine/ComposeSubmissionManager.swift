@@ -795,13 +795,16 @@ public actor ComposeSubmissionManager {
                     try db.execute(
                         sql: """
                             UPDATE pending_mutations
-                            SET state = ?, ackedNewState = ?, inFlightSince = NULL, lastError = NULL, updatedAt = ?
+                            SET state = ?, ackedNewState = ?, inFlightSince = NULL, lastError = NULL, updatedAt = ?,
+                                ackedOrder = ?, sentAfter = ?
                             WHERE accountId = ? AND id = ? AND state IN (?, ?, ?)
                         """,
                         arguments: [
                             PendingMutationState.acked.rawValue,
                             newState,
                             ackTime,
+                            try MutationOutbox.lastAckedOrder(accountId: accountId, in: db) + 1,
+                            durableRestoreMutation.sentAfter,
                             accountId,
                             restoreMutId,
                             // The outbox may have taken it up meanwhile; a failed one stays failed.

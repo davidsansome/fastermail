@@ -1112,6 +1112,10 @@ public struct PendingMutationRecord: Codable, Equatable, Sendable, FetchableReco
     public var lastError: String?
     public var createdAt: Double
     public var updatedAt: Double
+    /// Numbers the acknowledgements in the order they were heard.
+    public var ackedOrder: Int64?
+    /// The last of them when this was sent.
+    public var sentAfter: Int64?
 
     public init(
         accountId: String,

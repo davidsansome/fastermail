@@ -609,4 +609,50 @@ struct EmailProjectionAndSearchTests {
             }
         }
     }
+
+    @Test("Recomputing writes only the summaries that differ, in place")
+    func recomputeWritesDifferences() throws {
+        let database = try AppGroupDatabase.openInMemory()
+        let projector = ThreadSummaryProjector()
+        func store(_ id: String, keywords: String, mailboxes: String, in db: Database) throws {
+            try EmailRecord(
+                accountId: "acc-1", id: id, threadId: "t-1", receivedAt: id == "e-1" ? 1 : 2, subject: "Hello",
+                keywordsJson: keywords, mailboxIdsJson: mailboxes
+            ).upsert(in: db, syncMailboxIndex: true)
+        }
+        func recompute(in db: Database) throws -> Int {
+            let before = db.totalChangesCount
+            try projector.recompute(accountId: "acc-1", threadIds: ["t-1"], in: db)
+            return db.totalChangesCount - before
+        }
+        func rowids(in db: Database) throws -> [String: Int64] {
+            try Dictionary(uniqueKeysWithValues: Row.fetchAll(
+                db, sql: "SELECT rowid AS number, mailboxId FROM thread_mailbox_summaries"
+            ).map { ($0["mailboxId"], $0["number"]) })
+        }
+        try database.writer.write { db in
+            try store("e-1", keywords: "{}", mailboxes: #"{"inbox":true,"work":true}"#, in: db)
+            try store("e-2", keywords: #"{"$seen":true}"#, mailboxes: #"{"inbox":true}"#, in: db)
+            #expect(try recompute(in: db) == 3) // inbox, work and unread
+            let first = try rowids(in: db)
+            #expect(try recompute(in: db) == 0)
+            // The same in another order.
+            try store("e-1", keywords: "{}", mailboxes: #"{"work":true,"inbox":true}"#, in: db)
+            #expect(try recompute(in: db) == 0)
+
+            // Unread once more: only the counts of Inbox and Unread are different.
+            try store("e-2", keywords: "{}", mailboxes: #"{"inbox":true}"#, in: db)
+            #expect(try recompute(in: db) == 2)
+            #expect(try rowids(in: db) == first)
+
+            // All read: Unread goes, the others change.
+            try db.execute(sql: #"UPDATE emails SET keywordsJson = '{"$seen":true}'"#)
+            #expect(try recompute(in: db) == 3)
+            #expect(try rowids(in: db) == first.filter { $0.key != "smart:unread" })
+
+            try db.execute(sql: "DELETE FROM emails")
+            #expect(try recompute(in: db) == 2)
+            #expect(try rowids(in: db).isEmpty)
+        }
+    }
 }

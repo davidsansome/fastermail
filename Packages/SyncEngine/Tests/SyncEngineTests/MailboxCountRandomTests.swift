@@ -7,7 +7,7 @@ import Testing
 @testable import SyncEngine
 
 /// A mock server that counts its mail as Fastmail does, and a client that stores only part of it.
-private struct CountingFixture: Sendable {
+struct CountingFixture: Sendable {
     static let start = Date(timeIntervalSince1970: 1_750_000_000)
     static let mailboxIds = ["mb-inbox", "mb-archive", "mb-work", "mb-trash", "mb-junk", "mb-sent"]
 
@@ -31,14 +31,15 @@ private struct CountingFixture: Sendable {
         )
     }
 
-    init(_ emails: [Email]) async throws {
+    init(_ emails: [Email], maxObjectsInGet: Int = 50) async throws {
         backend = MockJMAPBackend()
+        await backend.setMaxObjectsInGet(maxObjectsInGet)
         await backend.seedDefaultMailboxes()
         await backend.countsMail()
         for email in emails {
             await backend.putEmail(email)
         }
-        database = try AppGroupDatabase.openInMemory()
+        database = try AppGroupDatabase.openInMemory(notificationCenter: NotificationCenter())
         let clock = Clock()
         self.clock = clock
         engine = SyncEngine(
@@ -291,7 +292,7 @@ struct MailboxCountRandomTests {
 }
 
 /// SplitMix64.
-private struct SeededGenerator: RandomNumberGenerator {
+struct SeededGenerator: RandomNumberGenerator {
     var state: UInt64
     init(seed: UInt64) { state = seed &+ 0x9E37_79B9_7F4A_7C15 }
 

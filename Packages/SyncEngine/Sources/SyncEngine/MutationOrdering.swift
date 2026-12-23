@@ -16,6 +16,8 @@ struct MutationFootprint: Sendable {
     }
 
     var changes: [Object] = []
+    /// Mail that a deletion turned out not to delete. Nothing has to wait for it any more.
+    var spared: [Object] = []
     /// Mailboxes referred to but not changed: rows may share them.
     var uses: [Object] = []
     var changesEmails = false
@@ -41,6 +43,7 @@ struct MutationFootprint: Sendable {
             guard let payload = decode(EmailDestroyPayload.self) else { return }
             changesEmails = true
             changes = payload.emailIds.map(Object.email)
+            spared = (payload.sparedIds ?? []).map(Object.email)
         case .mailboxCreate:
             guard let payload = decode(MailboxCreatePayload.self) else { return }
             creates = payload.clientId

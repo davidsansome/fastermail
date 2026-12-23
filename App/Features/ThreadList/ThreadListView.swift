@@ -949,7 +949,7 @@ public struct ThreadListView: View {
         await follow(
             environment.database.reader,
             isDuplicate: { _, _ in false },
-            regions: [Table("thread_mailbox_summaries"), Table("mailboxes")]
+            regions: ThreadListDataLoader.searchedRegions
         ) { _ in
             0
         } onChange: { _ in

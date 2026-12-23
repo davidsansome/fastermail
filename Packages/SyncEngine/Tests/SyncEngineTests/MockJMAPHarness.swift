@@ -111,6 +111,29 @@ actor MockJMAPBackend {
     /// When set, `Mailbox/get` counts the emails held here, and `Email/changes` lists what changed.
     private var history: [(version: Int, id: String, isNew: Bool)]?
     private var version = 0
+    /// Has `Email/changes` keep to `maxChanges`, as far as whole changes allow, and `Mailbox/changes` list only
+    /// the mailboxes that changed.
+    func listChangesExactly() {
+        pagesChanges = true
+        mailboxLog = [(mailboxState, mailboxes.mapValues(MailboxFacts.init(counted:)))]
+        noteMailboxes()
+    }
+    private var pagesChanges = false
+    /// Has `/changes` list no more than this many of anything at once, whatever `maxChanges` allows.
+    func setMostChanges(_ value: Int) { mostChanges = value }
+    private var mostChanges = Int.max
+    private struct MailboxFacts: Equatable {
+        let name: String?, parentId: String?, role: MailboxRole?, unread: Int?, total: Int?
+        init(counted mailbox: Mailbox) {
+            (name, parentId, role) = (mailbox.name, mailbox.parentId, mailbox.role)
+            (unread, total) = (mailbox.unreadThreads, mailbox.totalThreads)
+        }
+    }
+    /// All mailboxes at each state.
+    private var mailboxLog: [(state: String, mailboxes: [String: MailboxFacts])]?
+    private func noteMailboxes() {
+        mailboxLog?.append((mailboxState, mailboxes.mapValues { MailboxFacts(counted: counted($0)) }))
+    }
 
     /// The most `Email/query` returns, however many are asked for.
     var maxQueryLimit: Int?
@@ -203,6 +226,63 @@ actor MockJMAPBackend {
         nextIdCounter += 1
         mailboxState = "m\(nextIdCounter)"
     }
+    /// Refuses every part of the next `Email/set` or `Mailbox/set`.
+    func refuseNextChange() {
+        customMethodHandler = { call, mock in
+            guard call.name == "Email/set" || call.name == "Mailbox/set" else { return nil }
+            await mock.setCustomMethodHandler(nil)
+            var arguments: [String: JSONValue] = ["accountId": .string("acc-test")]
+            let refusal = JSONValue.object(["type": .string("forbidden")])
+            for (kind, key) in [("create", "notCreated"), ("update", "notUpdated")] {
+                let ids = Array(call.arguments[kind]?.objectValue?.keys ?? [:].keys)
+                arguments[key] = .object(Dictionary(uniqueKeysWithValues: ids.map { ($0, refusal) }))
+            }
+            let destroyed = call.arguments["destroy"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            arguments["notDestroyed"] = .object(Dictionary(uniqueKeysWithValues: destroyed.map { ($0, refusal) }))
+            return InvocationResponse(name: call.name, arguments: arguments, callId: call.callId)
+        }
+    }
+    /// A mailbox renamed or moved by another client.
+    func changeMailboxElsewhere(_ id: String, name: String? = nil, parentId: String? = nil) {
+        guard let old = mailboxes[id] else { return }
+        mailboxes[id] = Mailbox(
+            id: id, name: name ?? old.name, parentId: parentId ?? old.parentId, role: old.role, sortOrder: old.sortOrder
+        )
+        mailboxesChanged()
+    }
+    func createMailboxElsewhere(_ id: String, name: String) {
+        mailboxes[id] = Mailbox(id: id, name: name)
+        mailboxesChanged()
+    }
+    /// The mailbox with `role`, if any, loses it to `id`, which is created if need be. With no `id` nobody has it.
+    func moveRoleElsewhere(_ role: MailboxRole, to id: String?) {
+        for old in mailboxes.values where old.role == role {
+            mailboxes[old.id] = Mailbox(id: old.id, name: old.name, parentId: old.parentId, sortOrder: old.sortOrder)
+        }
+        if let id {
+            let old = mailboxes[id]
+            mailboxes[id] = Mailbox(
+                id: id, name: old?.name ?? id, parentId: old?.parentId, role: role, sortOrder: old?.sortOrder
+            )
+        }
+        mailboxesChanged()
+    }
+    /// Mail that is nowhere else goes with it.
+    func destroyMailboxElsewhere(_ id: String) {
+        guard mailboxes.removeValue(forKey: id) != nil else { return }
+        let inside = emails.values.filter { $0.mailboxIds?[id] == true }
+        for email in inside {
+            emails[email.id] = email.mailboxIds?.count == 1
+                ? nil : applyPatch(to: email, patches: ["mailboxIds/\(id)": .null])
+        }
+        mailboxesChanged()
+        changed(inside.map(\.id))
+    }
+    private func mailboxesChanged() {
+        nextIdCounter += 1
+        mailboxState = "m\(nextIdCounter)"
+        noteMailboxes()
+    }
     func countsMail() {
         history = []
         emailState = "h0"
@@ -214,6 +294,7 @@ actor MockJMAPBackend {
         history? += ids.map { (version, $0, isNew) }
         emailState = "h\(version)"
         mailboxState = "m-h\(version)"
+        noteMailboxes()
     }
 
     /// Mail arriving, or changed by another client.
@@ -487,6 +568,32 @@ actor MockJMAPBackend {
 
         case "Mailbox/changes":
             let since = call.arguments["sinceState"]?.stringValue ?? mailboxState
+            if let log = mailboxLog, let index = log.lastIndex(where: { $0.state == since }) {
+                var (updated, destroyed) = (Set<String>(), Set<String>())
+                var now = log[index]
+                for new in log[(index + 1)...] {
+                    let changed = Set(new.mailboxes.filter { now.mailboxes[$0.key] != $0.value }.keys)
+                    let gone = Set(now.mailboxes.keys).subtracting(new.mailboxes.keys)
+                    let isFirst = now.state == since
+                    guard isFirst || updated.union(destroyed).union(changed).union(gone).count <= mostChanges else { break }
+                    updated.formUnion(changed)
+                    destroyed.formUnion(gone)
+                    now = new
+                }
+                updated.formIntersection(now.mailboxes.keys)
+                destroyed.subtract(now.mailboxes.keys)
+                // One made and gone since is left out, as RFC 8620 (5.2) recommends.
+                destroyed.formIntersection(log[index].mailboxes.keys)
+                return try makeResponse(call, payload: [
+                    "accountId": .string(accountId),
+                    "oldState": .string(since),
+                    "newState": .string(now.state),
+                    "hasMoreChanges": .bool(now.state != log.last?.state),
+                    "created": .array([]),
+                    "updated": .array(updated.map { .string($0) }),
+                    "destroyed": .array(destroyed.map { .string($0) }),
+                ])
+            }
             return try makeResponse(call, payload: [
                 "accountId": .string(accountId),
                 "oldState": .string(since),
@@ -544,8 +651,7 @@ actor MockJMAPBackend {
                     }
                 }
             }
-            nextIdCounter += 1
-            mailboxState = "m\(nextIdCounter)"
+            mailboxesChanged()
             return try makeResponse(call, payload: [
                 "accountId": .string(accountId),
                 "oldState": .string(oldState),
@@ -640,17 +746,23 @@ actor MockJMAPBackend {
         case "Email/changes":
             let since = call.arguments["sinceState"]?.stringValue ?? emailState
             if let history, let sinceVersion = Int(since.dropFirst()) {
-                let later = history.filter { $0.version > sinceVersion }
+                var later = history.filter { $0.version > sinceVersion }
+                var newState = emailState
+                if pagesChanges, let most = call.arguments["maxChanges"]?.intValue.map({ min($0, self.mostChanges) }), later.count > most {
+                    let last = later[most - 1].version
+                    later = later.filter { $0.version <= last }
+                    newState = "h\(last)"
+                }
                 let created = Set(later.filter(\.isNew).map(\.id))
                 let all = Set(later.map(\.id))
                 return try makeResponse(call, payload: [
                     "accountId": .string(accountId),
                     "oldState": .string(since),
-                    "newState": .string(emailState),
-                    "hasMoreChanges": .bool(false),
+                    "newState": .string(newState),
+                    "hasMoreChanges": .bool(newState != emailState),
                     "created": .array(created.filter { emails[$0] != nil }.sorted().map { .string($0) }),
                     "updated": .array(all.subtracting(created).filter { emails[$0] != nil }.sorted().map { .string($0) }),
-                    "destroyed": .array(all.filter { emails[$0] == nil }.sorted().map { .string($0) }),
+                    "destroyed": .array(all.subtracting(created).filter { emails[$0] == nil }.sorted().map { .string($0) }),
                 ])
             }
             return try makeResponse(call, payload: [

@@ -4,7 +4,7 @@ import Storage
 
 /// Keeps a slow response from overwriting newer mail. While it is on the wire, a delta sync can apply a
 /// later change or deletion and move the state token past it, so `/changes` never reports it again.
-/// Our own outbox changes need no check: their rows are rebased onto every write until a sync catches up.
+/// Our own outbox changes need no check: they are rebased onto every row written until a sync catches up.
 enum FetchGuard {
     static func stateToken(_ dataType: SyncDataType = .email, accountId: String, in db: Database) throws -> String? {
         try String.fetchOne(
@@ -62,6 +62,7 @@ enum FetchGuard {
         in db: Database
     ) throws -> Bool {
         var affectedThreads = Set<String>()
+        var inserted: [String] = []
         var storedAll = true
         for record in records {
             let isCached = try Bool.fetchOne(
@@ -76,12 +77,15 @@ enum FetchGuard {
             } else if isCurrent {
                 try record.upsert(in: db)
                 affectedThreads.insert(record.threadId)
+                inserted.append(record.id)
             } else {
                 storedAll = false
             }
         }
-        if !affectedThreads.isEmpty {
-            affectedThreads.formUnion(try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db))
+        if !inserted.isEmpty {
+            affectedThreads.formUnion(
+                try MutationOutbox.rebasePendingMutations(onto: .emails(inserted), accountId: accountId, in: db)
+            )
             try ThreadSummaryProjector().recompute(accountId: accountId, threadIds: affectedThreads, in: db)
         }
         return storedAll

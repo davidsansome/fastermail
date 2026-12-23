@@ -303,7 +303,9 @@ public actor DeltaSyncCoordinator {
                 affectedThreads.insert(record.threadId)
             }
             try MailboxCounts.serverHas(records, in: db)
-            let rebasedThreads = try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db)
+            let rebasedThreads = try MutationOutbox.rebasePendingMutations(
+                onto: .emails(records.map(\.id)), accountId: accountId, in: db
+            )
             affectedThreads.formUnion(rebasedThreads)
             if !affectedThreads.isEmpty {
                 try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
@@ -387,12 +389,15 @@ public actor DeltaSyncCoordinator {
                         guard try isCurrent(db, response.state) else { return false }
                         var affectedThreads = Set<String>()
                         let cached = try Set(Self.filterCachedEmailIds(accountId: accountId, ids: records.map(\.id), in: db))
-                        for record in records where !cached.contains(record.id) {
+                        let new = records.filter { !cached.contains($0.id) }
+                        for record in new {
                             try record.upsert(in: db, preserveFetchedBody: true, syncMailboxIndex: true)
                             affectedThreads.insert(record.threadId)
                         }
                         try Self.queueNewThreads(affectedThreads, as: .sweep, accountId: accountId, in: db)
-                        affectedThreads.formUnion(try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db))
+                        affectedThreads.formUnion(try MutationOutbox.rebasePendingMutations(
+                            onto: .emails(new.map(\.id)), accountId: accountId, in: db
+                        ))
                         try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
                         return true
                     }
@@ -445,6 +450,7 @@ public actor DeltaSyncCoordinator {
                     var affectedThreads = try EmailRecord.deleteEmails(accountId: accountId, ids: response.notFound, in: db)
                     let stored = try EmailFlags.fetch(accountId: accountId, ids: response.list.map(\.id), in: db)
                     var storedById = Dictionary(uniqueKeysWithValues: stored.map { ($0.id, $0) })
+                    var updated: [String] = []
                     for email in response.list {
                         // Unchanged rows are left alone, so that lists don't reload for nothing.
                         guard var flags = storedById.removeValue(forKey: email.id),
@@ -456,10 +462,13 @@ public actor DeltaSyncCoordinator {
                               )
                         else { continue }
                         affectedThreads.insert(flags.threadId)
+                        updated.append(flags.id)
                     }
                     try StaleEmails.remove(accountId: accountId, ids: chunk, in: db)
                     if !affectedThreads.isEmpty {
-                        affectedThreads.formUnion(try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db))
+                        affectedThreads.formUnion(try MutationOutbox.rebasePendingMutations(
+                            onto: .emails(updated), accountId: accountId, in: db
+                        ))
                         try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
                     }
                     return true
@@ -601,13 +610,16 @@ public actor DeltaSyncCoordinator {
                         guard try isCurrent(db, emailState) else { return (false, false) }
                         var affectedThreads = Set<String>()
                         let cached = try Set(Self.filterCachedEmailIds(accountId: accountId, ids: records.map(\.id), in: db))
-                        for record in records where !cached.contains(record.id) {
+                        let new = records.filter { !cached.contains($0.id) }
+                        for record in new {
                             try record.upsert(in: db, preserveFetchedBody: true, syncMailboxIndex: true)
                             affectedThreads.insert(record.threadId)
                         }
                         // A batch that adds nothing must not make the list reload.
                         if !affectedThreads.isEmpty {
-                            affectedThreads.formUnion(try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db))
+                            affectedThreads.formUnion(try MutationOutbox.rebasePendingMutations(
+                                onto: .emails(new.map(\.id)), accountId: accountId, in: db
+                            ))
                             try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
                         }
                     }
@@ -905,6 +917,11 @@ public actor DeltaSyncCoordinator {
 
     // MARK: - Per-Type Delta Sync Implementations
 
+    /// Rolls back the write of a page that would drop changes to mailboxes not fetched with it.
+    private struct MissingMailboxes: Error {
+        let ids: Set<String>
+    }
+
     private func syncMailboxChanges(
         syncStartedAt: Double,
         maxObjectsInGet: Int,
@@ -920,6 +937,8 @@ public actor DeltaSyncCoordinator {
         var totalDestroyed = 0
         // Good only for the state it was asked at.
         var next = ahead?.sinceState == sinceState ? ahead : nil
+        // To fetch with the page, though it may not list them.
+        var alsoNeeded = Set<String>()
 
         while true {
             let page = next
@@ -936,62 +955,86 @@ public actor DeltaSyncCoordinator {
                 return (count, totalDestroyed, true)
             }
 
-            let fetchIds = page?.fetched == nil ? Array(Set(changes.created + changes.updated)) : []
+            let isFinalPage = !changes.hasMoreChanges || changes.newState == sinceState
+            var fetchIds = page?.fetched == nil ? Set(changes.created + changes.updated) : []
+            fetchIds.formUnion(alsoNeeded)
             var fetchedMailboxes: [Mailbox] = page?.fetched?.list ?? []
-            for chunk in JMAPRequestChunker.chunkIDs(fetchIds, maxObjectsInGet: maxObjectsInGet) where !chunk.isEmpty {
+            // `/changes` may leave out a mailbox made and deleted since the state, though it is stored here.
+            var goneIds = changes.destroyed + (page?.fetched?.notFound ?? [])
+            for chunk in JMAPRequestChunker.chunkIDs(Array(fetchIds), maxObjectsInGet: maxObjectsInGet) where !chunk.isEmpty {
                 let getResp = try await client.getMailboxes(accountId: accountId, ids: chunk)
                 fetchedMailboxes.append(contentsOf: getResp.list)
+                goneIds += getResp.notFound
             }
 
             let now = configuration.now()
             let previousState = sinceState
-            let isFinalPage = !changes.hasMoreChanges || changes.newState == sinceState
+            let immutableGoneIds = goneIds
             let immutableFetchedMailboxes = fetchedMailboxes
+            let broughtIds = alsoNeeded.union(changes.created + changes.updated + changes.destroyed)
 
-            try await database.writer.write { db in
-                for mb in immutableFetchedMailboxes {
-                    let existing = try MailboxRecord.fetchOne(
-                        db,
-                        sql: "SELECT * FROM mailboxes WHERE accountId = ? AND id = ?",
-                        arguments: [accountId, mb.id]
+            do {
+                try await database.writer.write { db in
+                    let binsBefore = try ThreadSummaryProjector.trashAndJunkIds(accountId: accountId, in: db)
+                    for mb in immutableFetchedMailboxes {
+                        let existing = try MailboxRecord.fetchOne(
+                            db,
+                            sql: "SELECT * FROM mailboxes WHERE accountId = ? AND id = ?",
+                            arguments: [accountId, mb.id]
+                        )
+                        let record = SyncRecordMapper.mailboxRecord(from: mb, accountId: accountId, existing: existing)
+                        try record.save(db)
+                    }
+
+                    for destroyedId in immutableGoneIds {
+                        try db.execute(
+                            sql: "DELETE FROM mailboxes WHERE accountId = ? AND id = ?",
+                            arguments: [accountId, destroyedId]
+                        )
+                    }
+
+                    try Self.saveSyncState(
+                        accountId: accountId,
+                        dataType: .mailbox,
+                        stateToken: changes.newState,
+                        oldestEagerSyncDate: nil,
+                        now: now,
+                        in: db
                     )
-                    let record = SyncRecordMapper.mailboxRecord(from: mb, accountId: accountId, existing: existing)
-                    try record.save(db)
-                }
 
-                for destroyedId in changes.destroyed {
-                    try db.execute(
-                        sql: "DELETE FROM mailboxes WHERE accountId = ? AND id = ?",
-                        arguments: [accountId, destroyedId]
+                    if isFinalPage {
+                        try MailboxCounts.serverCounted(accountId: accountId, requestedAt: syncStartedAt, in: db)
+                    }
+                    let unsure = try MutationOutbox.pruneCaughtUpAckedMutations(
+                        accountId: accountId,
+                        dataType: .mailbox,
+                        previousSyncState: previousState,
+                        currentSyncState: changes.newState,
+                        deltaRequestStartedAt: syncStartedAt,
+                        isFinalPage: isFinalPage,
+                        in: db
                     )
+                    guard unsure.isSubset(of: broughtIds) else {
+                        throw MissingMailboxes(ids: unsure.subtracting(broughtIds))
+                    }
+                    // Which mailboxes are Trash and Spam decides what a change does and where mail is listed.
+                    let binsAfter = try ThreadSummaryProjector.trashAndJunkIds(accountId: accountId, in: db)
+                    var affectedThreads = try MutationOutbox.rebasePendingMutations(
+                        onto: binsAfter == binsBefore ? .mailboxes(immutableFetchedMailboxes.map(\.id)) : .everything,
+                        accountId: accountId,
+                        in: db
+                    )
+                    affectedThreads.formUnion(try ThreadSummaryProjector.threadIds(
+                        inBinsChangedSince: binsBefore, accountId: accountId, in: db
+                    ))
+                    try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
                 }
-
-                try Self.saveSyncState(
-                    accountId: accountId,
-                    dataType: .mailbox,
-                    stateToken: changes.newState,
-                    oldestEagerSyncDate: nil,
-                    now: now,
-                    in: db
-                )
-
-                if isFinalPage {
-                    try MailboxCounts.serverCounted(accountId: accountId, requestedAt: syncStartedAt, in: db)
-                }
-                try MutationOutbox.pruneCaughtUpAckedMutations(
-                    accountId: accountId,
-                    dataType: .mailbox,
-                    previousSyncState: previousState,
-                    currentSyncState: changes.newState,
-                    deltaRequestStartedAt: syncStartedAt,
-                    isFinalPage: isFinalPage,
-                    in: db
-                )
-                let rebasedThreads = try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db)
-                if !rebasedThreads.isEmpty {
-                    try projector.recompute(accountId: accountId, threadIds: rebasedThreads, in: db)
-                }
+            } catch let error as MissingMailboxes {
+                // Nothing is written yet. The same page again, with at least one mailbox more than before.
+                alsoNeeded.formUnion(error.ids)
+                continue
             }
+            alsoNeeded = []
 
             totalUpdated += fetchedMailboxes.count
             totalDestroyed += changes.destroyed.count
@@ -1017,6 +1060,7 @@ public actor DeltaSyncCoordinator {
         let serverIds = Set(response.list.map(\.id))
 
         try await database.writer.write { db in
+            let binsBefore = try ThreadSummaryProjector.trashAndJunkIds(accountId: accountId, in: db)
             let existingRows = try MailboxRecord.fetchAll(
                 db,
                 sql: "SELECT * FROM mailboxes WHERE accountId = ?",
@@ -1054,7 +1098,11 @@ public actor DeltaSyncCoordinator {
                 isFullReconcile: true,
                 in: db
             )
-            _ = try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db)
+            var affectedThreads = try MutationOutbox.rebasePendingMutations(onto: .everything, accountId: accountId, in: db)
+            affectedThreads.formUnion(try ThreadSummaryProjector.threadIds(
+                inBinsChangedSince: binsBefore, accountId: accountId, in: db
+            ))
+            try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
         }
     }
 
@@ -1397,7 +1445,7 @@ public actor DeltaSyncCoordinator {
                 try MailboxCounts.serverHas(immutableRecordsToUpsert + cachedOldRecords, in: db)
                 try MailboxCounts.serverDestroyed(accountId: accountId, emailIds: changes.destroyed, in: db)
 
-                try MutationOutbox.pruneCaughtUpAckedMutations(
+                let unsure = try MutationOutbox.pruneCaughtUpAckedMutations(
                     accountId: accountId,
                     dataType: .email,
                     previousSyncState: previousState,
@@ -1406,8 +1454,13 @@ public actor DeltaSyncCoordinator {
                     isFinalPage: isFinalPage,
                     in: db
                 )
+                try StaleEmails.queue(
+                    accountId: accountId, ids: unsure.subtracting(changes.created + changes.updated), in: db
+                )
 
-                let rebasedThreads = try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db)
+                let rebasedThreads = try MutationOutbox.rebasePendingMutations(
+                    onto: .emails((immutableRecordsToUpsert + cachedOldRecords).map(\.id)), accountId: accountId, in: db
+                )
                 affectedThreads.formUnion(rebasedThreads)
 
                 if !affectedThreads.isEmpty {
@@ -1546,7 +1599,9 @@ public actor DeltaSyncCoordinator {
                 isFinalPage: true,
                 in: db
             )
-            let rebasedThreads = try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db)
+            let rebasedThreads = try MutationOutbox.rebasePendingMutations(
+                onto: .everything, accountId: accountId, in: db
+            )
             affectedThreads.formUnion(rebasedThreads)
 
             if !affectedThreads.isEmpty {
@@ -2121,7 +2176,9 @@ public actor DeltaSyncCoordinator {
                         accountId: accountId, mailboxId: mailboxId, to: reached, lastEmailId: newLastId, in: db
                     )
                 }
-                affectedThreads.formUnion(try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db))
+                affectedThreads.formUnion(
+                    try MutationOutbox.rebasePendingMutations(onto: .emails(records.map(\.id)), accountId: accountId, in: db)
+                )
                 if !affectedThreads.isEmpty {
                     try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
                 }

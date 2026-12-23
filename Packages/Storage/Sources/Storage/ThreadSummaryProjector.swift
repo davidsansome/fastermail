@@ -44,6 +44,10 @@ public struct ThreadPage: Equatable, Sendable {
 /// - **Trash & Junk exclusion:** Emails belonging to any mailbox with role `trash` or `junk`
 ///   are strictly excluded from all non-Trash/non-Junk mailboxes and from all Smart Views
 ///   (`smart:unread`, `smart:pinned`, `smart:attachments`). They appear only in Trash/Junk views.
+/// - **Only differences are written:** rows that come out as they are stored are left alone, so a write that
+///   changes no summary wakes no list. Whatever goes into a row must come out the same each time
+///   (sorted, or in the order of the emails). A list that shows more than the summaries hold has to watch
+///   `emails` too.
 public struct ThreadSummaryProjector: Sendable {
     public init() {}
 
@@ -92,15 +96,29 @@ public struct ThreadSummaryProjector: Sendable {
         #if DEBUG
         let t0 = StoragePerfLogger.now()
         #endif
-        let trashOrJunkIds = try fetchTrashAndJunkMailboxIds(accountId: accountId, in: db)
+        let trashOrJunkIds = try Self.trashAndJunkIds(accountId: accountId, in: db)
+
+        let mailboxesJson = try StorageJSON.encode(fetchSummarizedMailboxIds(accountId: accountId, in: db))
 
         for threadId in uniqueThreadIds {
-            try recomputeSingleThread(
-                accountId: accountId,
-                threadId: threadId,
-                trashOrJunkIds: trashOrJunkIds,
-                in: db
+            var stored = try fetchSummaries(
+                accountId: accountId, threadId: threadId, mailboxesJson: mailboxesJson, in: db
             )
+            let summaries = try summarize(
+                accountId: accountId, threadId: threadId, trashOrJunkIds: trashOrJunkIds, in: db
+            )
+            for summary in summaries {
+                guard let old = stored.removeValue(forKey: summary.mailboxId) else {
+                    try summary.insert(db)
+                    continue
+                }
+                if summary != old {
+                    try summary.updateChanges(db, from: old)
+                }
+            }
+            for gone in stored.values {
+                try gone.delete(db)
+            }
         }
         #if DEBUG
         let elapsed = StoragePerfLogger.elapsedMs(since: t0)
@@ -223,7 +241,7 @@ public struct ThreadSummaryProjector: Sendable {
 
     // MARK: - Internal Projection Logic
 
-    private func fetchTrashAndJunkMailboxIds(
+    public static func trashAndJunkIds(
         accountId: String,
         in db: Database
     ) throws -> Set<String> {
@@ -244,30 +262,76 @@ public struct ThreadSummaryProjector: Sendable {
         return Set(ids)
     }
 
-    private func recomputeSingleThread(
+    /// The threads with mail in a mailbox that has become Trash or Spam, or stopped being it, since `before`:
+    /// the role decides which lists their mail is in, so all their summaries are due.
+    public static func threadIds(
+        inBinsChangedSince before: Set<String>, accountId: String, in db: Database
+    ) throws -> Set<String> {
+        let changed = try trashAndJunkIds(accountId: accountId, in: db).symmetricDifference(before)
+        guard !changed.isEmpty else { return [] }
+        return try String.fetchSet(
+            db,
+            sql: """
+                SELECT e.threadId FROM email_mailboxes AS em
+                JOIN emails AS e ON e.accountId = em.accountId AND e.id = em.emailId
+                WHERE em.accountId = ? AND em.mailboxId IN (SELECT value FROM json_each(?))
+            """,
+            arguments: [accountId, StorageJSON.encode(Array(changed))]
+        )
+    }
+
+    /// Every mailbox and smart view with a stored row, found by stepping through the primary key from one to
+    /// the next. No index leads to a thread's rows, but with these the key does: without, each thread would
+    /// cost a walk through the whole account's.
+    private func fetchSummarizedMailboxIds(accountId: String, in db: Database) throws -> [String] {
+        try String.fetchAll(
+            db,
+            sql: """
+                WITH RECURSIVE found(id) AS (
+                    SELECT MIN(mailboxId) FROM thread_mailbox_summaries WHERE accountId = ?1
+                    UNION ALL
+                    SELECT (
+                        SELECT MIN(mailboxId) FROM thread_mailbox_summaries WHERE accountId = ?1 AND mailboxId > found.id
+                    ) FROM found WHERE found.id IS NOT NULL
+                )
+                SELECT id FROM found WHERE id IS NOT NULL
+            """,
+            arguments: [accountId]
+        )
+    }
+
+    /// The stored rows of a thread, by mailbox.
+    private func fetchSummaries(
+        accountId: String,
+        threadId: String,
+        mailboxesJson: String,
+        in db: Database
+    ) throws -> [String: ThreadMailboxSummaryRecord] {
+        let statement = try db.cachedStatement(sql: """
+            SELECT * FROM thread_mailbox_summaries
+            WHERE accountId = ? AND mailboxId IN (SELECT value FROM json_each(?)) AND threadId = ?
+        """)
+        let rows = try ThreadMailboxSummaryRecord.fetchAll(statement, arguments: [accountId, mailboxesJson, threadId])
+        return Dictionary(uniqueKeysWithValues: rows.map { ($0.mailboxId, $0) })
+    }
+
+    /// The rows a thread should have, one for each mailbox and smart view it is in.
+    private func summarize(
         accountId: String,
         threadId: String,
         trashOrJunkIds: Set<String>,
         in db: Database
-    ) throws {
-        try db.execute(
-            sql: "DELETE FROM thread_mailbox_summaries WHERE accountId = ? AND threadId = ?",
-            arguments: [accountId, threadId]
-        )
-
+    ) throws -> [ThreadMailboxSummaryRecord] {
         // Select only lightweight columns so cached HTML/text bodies are never decoded here.
-        let emails = try ProjectedEmailRow.fetchAll(
-            db,
-            sql: """
-                SELECT rowid, id, receivedAt, subject, preview,
-                       fromJson, keywordsJson, mailboxIdsJson, hasAttachment
-                FROM emails
-                WHERE accountId = ? AND threadId = ?
-                ORDER BY receivedAt ASC, rowid ASC
-            """,
-            arguments: [accountId, threadId]
-        )
-        guard !emails.isEmpty else { return }
+        let statement = try db.cachedStatement(sql: """
+            SELECT rowid, id, receivedAt, subject, preview,
+                   fromJson, keywordsJson, mailboxIdsJson, hasAttachment
+            FROM emails
+            WHERE accountId = ? AND threadId = ?
+            ORDER BY receivedAt ASC, rowid ASC
+        """)
+        let emails = try ProjectedEmailRow.fetchAll(statement, arguments: [accountId, threadId])
+        guard !emails.isEmpty else { return [] }
 
         let emailMemberships: [(email: ProjectedEmailRow, mailboxIds: Set<String>, isTrashOrJunk: Bool)] = emails.map { email in
             let ids = email.parsedMailboxIds
@@ -293,18 +357,18 @@ public struct ThreadSummaryProjector: Sendable {
         }
 
         let sortedActiveLabels = activeLabelIds.sorted()
+        var summaries: [ThreadMailboxSummaryRecord] = []
 
         for (mailboxId, subset) in emailsByMailbox {
             guard !subset.isEmpty else { continue }
             let labelsForRow = trashOrJunkIds.contains(mailboxId) ? [mailboxId] : sortedActiveLabels
-            let summary = buildSummary(
+            summaries.append(buildSummary(
                 accountId: accountId,
                 mailboxId: mailboxId,
                 threadId: threadId,
                 subset: subset,
                 labelMailboxIds: labelsForRow
-            )
-            try summary.insert(db)
+            ))
         }
 
         if !activeEmails.isEmpty {
@@ -313,38 +377,36 @@ public struct ThreadSummaryProjector: Sendable {
             let activeHasAttachment = activeEmails.contains(where: \.hasAttachment)
 
             if activeHasUnread {
-                let summary = buildSummary(
+                summaries.append(buildSummary(
                     accountId: accountId,
                     mailboxId: StorageConstants.SmartView.unread,
                     threadId: threadId,
                     subset: activeEmails,
                     labelMailboxIds: sortedActiveLabels
-                )
-                try summary.insert(db)
+                ))
             }
 
             if activeHasPinned {
-                let summary = buildSummary(
+                summaries.append(buildSummary(
                     accountId: accountId,
                     mailboxId: StorageConstants.SmartView.pinned,
                     threadId: threadId,
                     subset: activeEmails,
                     labelMailboxIds: sortedActiveLabels
-                )
-                try summary.insert(db)
+                ))
             }
 
             if activeHasAttachment {
-                let summary = buildSummary(
+                summaries.append(buildSummary(
                     accountId: accountId,
                     mailboxId: StorageConstants.SmartView.attachments,
                     threadId: threadId,
                     subset: activeEmails,
                     labelMailboxIds: sortedActiveLabels
-                )
-                try summary.insert(db)
+                ))
             }
         }
+        return summaries
     }
 
     private func buildSummary(

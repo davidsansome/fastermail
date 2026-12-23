@@ -25,6 +25,8 @@ Current package suites include:
 
 A test that opens an extension database (`AppGroupDatabase.openForExtension`, `NSESyncHelper`) passes a `NotificationCenter` of its own (to `openForExtension` in an `ExtensionOwner`). On the default one, ending the access suspends every database that other tests running in the same process opened for the extension.
 
+After a change to what goes on top of synced data (`rebasePendingMutations`, `pruneCaughtUpAckedMutations`), run many random histories once: `REBASE_SEEDS=200 swift test --filter PendingRebaseTests` in `Packages/SyncEngine` takes about two minutes, and `REBASE_FROM=200 REBASE_SEEDS=400` runs the next 200. More at once make requests time out.
+
 ### B. Fake JMAP Server Tests (Node 22+, zero npm deps)
 ```bash
 node --experimental-strip-types --test Tools/FakeJMAPServer/test/*.test.ts

@@ -612,7 +612,9 @@ public final class NSESyncHelper: Sendable {
 
                 if !written.isEmpty {
                     // Rebase any local pending mutations so NSE writes never overwrite optimistic main-app edits.
-                    let rebasedThreads = try MutationOutbox.rebasePendingMutations(accountId: accountId, in: db)
+                    let rebasedThreads = try MutationOutbox.rebasePendingMutations(
+                        onto: .emails(written.map(\.id)), accountId: accountId, in: db
+                    )
                     affectedThreads.formUnion(rebasedThreads)
 
                     if !affectedThreads.isEmpty {

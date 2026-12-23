@@ -382,6 +382,41 @@ struct ListReloadTests {
         await environment.syncEngine?.shutDown()
     }
 
+    @Test("A saved search hears of an email whose thread's summaries stay the same, not of bookkeeping")
+    func searchedEmailChanges() throws {
+        let database = try database()
+        func setPinned(_ ids: [String], in db: Database) throws {
+            for var email in try EmailFlags.fetch(accountId: "acc", ids: ["t1", "reply"], in: db) {
+                _ = try email.update(
+                    keywords: ids.contains(email.id) ? ["$flagged": true] : [:], mailboxIds: email.mailboxIds,
+                    accountId: "acc", in: db
+                )
+            }
+            try ThreadSummaryProjector().recompute(accountId: "acc", threadIds: ["t1"], in: db)
+        }
+        try database.writer.write { db in
+            try EmailRecord(
+                accountId: "acc", id: "reply", threadId: "t1", receivedAt: 5, subject: "Re",
+                mailboxIdsJson: "{\"\(inboxId)\":true}"
+            ).upsert(in: db, syncMailboxIndex: true)
+            try setPinned(["t1", "reply"], in: db)
+        }
+        let wakes = Mutex(0)
+        let observer = DatabaseRegionObservation(tracking: ThreadListDataLoader.searchedRegions)
+            .start(in: database.writer, onError: { Issue.record($0) }, onChange: { _ in wakes.withLock { $0 += 1 } })
+        defer { observer.cancel() }
+
+        for sql in bookkeeping {
+            try database.writer.write { try $0.execute(sql: sql) }
+        }
+        #expect(wakes.withLock { $0 } == 0)
+        let before = try content(database).summaries
+        // Still a pinned thread, but no longer one with a pinned email from the first sender.
+        try database.writer.write { try setPinned(["reply"], in: $0) }
+        #expect(try content(database).summaries == before)
+        #expect(wakes.withLock { $0 } == 1)
+    }
+
     @Test("A server match since stored is dropped once it leaves the search")
     func serverMatchesFollowStoredMail() throws {
         let database = try database()

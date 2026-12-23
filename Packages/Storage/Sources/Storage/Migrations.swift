@@ -10,7 +10,7 @@ import GRDB
 public enum Migrations: Sendable {
     /// Current `PRAGMA user_version` expected by both the main app and the NSE.
     /// Increment this whenever a new migration is registered.
-    public static let currentSchemaVersion: Int = 13
+    public static let currentSchemaVersion: Int = 14
 
     public static var migrator: DatabaseMigrator {
         var migrator = DatabaseMigrator()
@@ -603,6 +603,13 @@ public enum Migrations: Sendable {
             // Older pinned mail is asked about once more, to record whether all of it could be fetched.
             try db.execute(sql: "DELETE FROM sync_states WHERE dataType = 'OlderEmail'")
             try db.execute(sql: "PRAGMA user_version = 13")
+        }
+
+        // Which acknowledged changes a server state has: see `MutationOutbox.pruneCaughtUpAckedMutations`.
+        migrator.registerMigration("v14_mutation_order") { db in
+            try db.execute(sql: "ALTER TABLE pending_mutations ADD COLUMN ackedOrder INTEGER")
+            try db.execute(sql: "ALTER TABLE pending_mutations ADD COLUMN sentAfter INTEGER")
+            try db.execute(sql: "PRAGMA user_version = 14")
         }
 
         return migrator
