@@ -162,18 +162,17 @@ public struct ImageProxyRewriter: Sendable, Equatable {
         rewritten.reserveCapacity(tokens.count)
 
         for token in tokens {
-            switch token {
-            case .startTag(let name, let attributes, let selfClosing):
-                let newAttrs = rewriteAttributes(
-                    attributes,
-                    tagName: name,
-                    now: now,
-                    trackerStripper: trackerStripper
-                )
-                rewritten.append(.startTag(name: name, attributes: newAttrs, selfClosing: selfClosing))
-            default:
+            guard let element = token.element else {
                 rewritten.append(token)
+                continue
             }
+            let newAttrs = rewriteAttributes(
+                element.attributes,
+                tagName: element.name,
+                now: now,
+                trackerStripper: trackerStripper
+            )
+            rewritten.append(token.withAttributes(newAttrs))
         }
 
         return HTMLTokenizer.serialize(rewritten)
@@ -271,7 +270,7 @@ public struct ImageProxyRewriter: Sendable, Equatable {
     ) -> URLRewriteOutcome {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .keepOriginal }
-        let normalized = trimmed.hasPrefix("//") ? "https:\(trimmed)" : trimmed
+        let normalized = trimmed.hasBytePrefix("//") ? "https:\(trimmed)" : trimmed
         guard let url = URL(string: normalized),
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else {
@@ -308,7 +307,7 @@ public struct ImageProxyRewriter: Sendable, Equatable {
         }
         let basePath = proxyBaseURL.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let expectedPrefix = basePath.isEmpty ? "/img" : "/\(basePath)/img"
-        return url.path == expectedPrefix || url.path.hasPrefix(expectedPrefix + "/")
+        return url.path == expectedPrefix || url.path.hasBytePrefix(expectedPrefix + "/")
     }
 
     private func buildProxyEndpointURL(pathSuffix: String, u: String, exp: Int64, sig: String) -> URL? {

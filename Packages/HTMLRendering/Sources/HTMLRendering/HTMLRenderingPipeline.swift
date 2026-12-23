@@ -118,8 +118,8 @@ public struct HTMLRenderingPipeline: Sendable {
         )
         let trackerResult = effectiveStripper.strip(withCIDs)
 
-        // Detect whether safe remote images remain after tracker stripping.
-        var hasRemoteImages = Self.containsRemoteImageURLs(trackerResult.html)
+        // While images are held back, whether there are any is known from what was removed.
+        var hasRemoteImages = options.loadRemoteImages && Self.containsRemoteImageURLs(trackerResult.html)
 
         // Stage 4: Rewrite remaining safe remote images through the signed image proxy (when enabled).
         let afterProxy: String
@@ -132,10 +132,7 @@ public struct HTMLRenderingPipeline: Sendable {
         } else if options.loadRemoteImages {
             afterProxy = trackerResult.html
         } else {
-            let holding = HTMLSanitizer.holdingBackRemoteImages(in: trackerResult.html)
-            afterProxy = holding.html
-            // Also true for images only CSS asks for, which the check above doesn't see.
-            hasRemoteImages = hasRemoteImages || holding.held
+            (afterProxy, hasRemoteImages) = HTMLSanitizer.holdingBackRemoteImages(in: trackerResult.html)
         }
 
         // Stage 5: Apply Dark Mode detection / styling (preserving CSP as first element of <head>).
@@ -145,10 +142,14 @@ public struct HTMLRenderingPipeline: Sendable {
             forceLightMode: options.forceLightMode
         )
 
-        // Stage 6: Ensure responsive viewport meta (inserted after CSP so CSP stays first).
-        let finalHTML = options.injectViewportMeta
-            ? Self.ensureViewportMetaAfterCSP(darkResult.html)
-            : darkResult.html
+        // Stage 6: The last word on what may load, after everything that rewrites it.
+        var finished = HTMLTokenizer.tokenize(darkResult.html)
+        let check = HTMLSanitizer.enforcingPolicy(in: &finished, holdingImages: !options.loadRemoteImages)
+        hasRemoteImages = hasRemoteImages || check.held
+
+        // Stage 7: Ensure responsive viewport meta (inserted after CSP so CSP stays first).
+        let addedViewport = options.injectViewportMeta && Self.ensureViewportMetaAfterCSP(&finished)
+        let finalHTML = check.dropped || addedViewport ? HTMLTokenizer.serialize(finished) : darkResult.html
 
         return RenderedEmailHTML(
             html: finalHTML,
@@ -184,7 +185,8 @@ public struct HTMLRenderingPipeline: Sendable {
     public static func extractShadowRootFragment(
         from sanitizedDocument: String,
         isDarkMode: Bool,
-        forceLightMode: Bool
+        forceLightMode: Bool,
+        loadRemoteImages: Bool = false
     ) -> String {
         let tokens = HTMLTokenizer.tokenize(sanitizedDocument)
         var headStyles: [HTMLToken] = []
@@ -285,6 +287,9 @@ public struct HTMLRenderingPipeline: Sendable {
         outputTokens.append(contentsOf: bodyTokens)
         outputTokens.append(.endTag(name: "div"))
 
+        // Rewriting selectors and making a style out of `<body>`'s attributes changes CSS again.
+        _ = HTMLSanitizer.enforcingPolicy(in: &outputTokens, holdingImages: !loadRemoteImages)
+
         return neutralizeTemplateClose(HTMLTokenizer.serialize(outputTokens), forCSS: false)
     }
 
@@ -303,16 +308,19 @@ public struct HTMLRenderingPipeline: Sendable {
         )
     }
 
+    private static let templateTag = try! NSRegularExpression(pattern: #"(?i)<(\s*(?:/\s*)?template\b)"#)
+
     /// Escapes `<` in any `</template` or `<template` sequence (looping until stable) so nested
     /// reassembly payloads like `</tem</template>plate>` can never break out of `<template shadowrootmode="open">`.
     private static func neutralizeTemplateClose(_ raw: String, forCSS: Bool) -> String {
         // Run over the whole document, and nearly no email says "template".
         guard raw.containsBytes("template", ignoringASCIICase: true) else { return raw }
-        let pattern = #"(?i)<(\s*/?\s*template\b)"#
         let replacement = forCSS ? "\\\\3c $1" : "&lt;$1"
         var current = raw
-        while current.range(of: pattern, options: .regularExpression) != nil {
-            let next = current.replacingOccurrences(of: pattern, with: replacement, options: .regularExpression)
+        // Not `range(of:)`, which misses a match that starts inside a character.
+        while current.hasMatch(of: templateTag) {
+            let next = templateTag.stringByReplacingMatches(
+                in: current, range: NSRange(location: 0, length: current.utf16.count), withTemplate: replacement)
             if next == current { break }
             current = next
         }
@@ -329,18 +337,18 @@ public struct HTMLRenderingPipeline: Sendable {
                 guard let val = attr.value?.trimmingCharacters(in: .whitespacesAndNewlines) else { continue }
                 let lower = val.lowercased()
                 if (name == "img" || name == "source" || name == "input") && attr.name == "src" {
-                    if lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("//") {
+                    if lower.hasBytePrefix("http://") || lower.hasBytePrefix("https://") || lower.hasBytePrefix("//") {
                         return true
                     }
                 } else if attr.name == "background" || attr.name == "poster" {
-                    if lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("//") {
+                    if lower.hasBytePrefix("http://") || lower.hasBytePrefix("https://") || lower.hasBytePrefix("//") {
                         return true
                     }
                 } else if attr.name == "srcset" {
                     let candidates = HTMLSanitizer.parseSrcset(val)
                     if candidates.contains(where: {
                         let c = $0.url.lowercased()
-                        return c.hasPrefix("http://") || c.hasPrefix("https://") || c.hasPrefix("//")
+                        return c.hasBytePrefix("http://") || c.hasBytePrefix("https://") || c.hasBytePrefix("//")
                     }) {
                         return true
                     }
@@ -350,15 +358,15 @@ public struct HTMLRenderingPipeline: Sendable {
         return false
     }
 
-    private static func ensureViewportMetaAfterCSP(_ html: String) -> String {
-        var tokens = HTMLTokenizer.tokenize(html)
+    /// Returns whether it added one.
+    private static func ensureViewportMetaAfterCSP(_ tokens: inout [HTMLToken]) -> Bool {
         let hasViewport = tokens.contains { token in
             guard case .startTag(let name, let attrs, _) = token, name == "meta" else {
                 return false
             }
             return attrs.contains { $0.name == "name" && $0.value?.lowercased() == "viewport" }
         }
-        guard !hasViewport else { return html }
+        guard !hasViewport else { return false }
 
         guard let headIndex = tokens.firstIndex(where: {
             if case .startTag(let name, _, let selfClosing) = $0 { return name == "head" && !selfClosing }
@@ -375,7 +383,7 @@ public struct HTMLRenderingPipeline: Sendable {
                 return false
             }
         }) else {
-            return html
+            return false
         }
 
         var insertAt = headIndex + 1
@@ -402,6 +410,6 @@ public struct HTMLRenderingPipeline: Sendable {
             selfClosing: false
         )
         tokens.insert(viewportMeta, at: insertAt)
-        return HTMLTokenizer.serialize(tokens)
+        return true
     }
 }

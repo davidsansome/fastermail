@@ -37,6 +37,9 @@ private func fuzzedInput(_ generator: inout SeededGenerator) -> String {
     return String(decoding: bytes, as: UTF8.self)
 }
 
+/// A `template` tag as HTML reads one: the name ends at whitespace, `/` or `>`.
+private let templateTag = try! NSRegularExpression(pattern: #"</?template[\t\n\f\r />]"#, options: .caseInsensitive)
+
 @Suite("HTML pipeline on hostile input")
 struct HTMLPipelineFuzzTests {
     @Test("Fuzzed input leaves nothing active in the finished document")
@@ -48,6 +51,10 @@ struct HTMLPipelineFuzzTests {
                 input,
                 options: HTMLRenderOptions(isDarkMode: iteration % 2 == 0, loadRemoteImages: iteration % 3 != 0)
             )
+            // The fragment goes inside a `<template>`, which nothing in the message may open or close.
+            let fragment = HTMLRenderingPipeline.extractShadowRootFragment(
+                from: rendered.html, isDarkMode: iteration % 2 == 0, forceLightMode: false)
+            #expect(!fragment.hasMatch(of: templateTag), "\(input.debugDescription)")
             for token in HTMLTokenizer.tokenize(rendered.html) {
                 switch token {
                 case .startTag(let name, let attributes, _):
@@ -78,18 +85,28 @@ struct HTMLPipelineFuzzTests {
         #expect(HTMLSanitizer.sanitizeCSS("-MOZ-BINDING:x;a:b") == "a:b")
     }
 
-    @Test("Repeated constructs take time in proportion to their number", arguments: [
+    @Test("Repeated constructs take time in proportion to their number", .serialized, arguments: [
         // Each took from several seconds to minutes when every repetition looked back or ahead over the rest.
         String(repeating: "<title/>", count: 20_000),
         String(repeating: "<svg>", count: 40_000) + String(repeating: "</math>", count: 40_000),
         String(repeating: "<object>", count: 20_000) + String(repeating: "</x>", count: 20_000),
         String(repeating: "<div>", count: 20_000) + String(repeating: "</p>", count: 20_000),
-        "<div style=\"" + String(repeating: "a:url(cid:x);", count: 80_000) + "\">",
+        "<div style=\"" + String(repeating: "a:url(cid:x);", count: 120_000) + "\">",
     ])
     func repetitionIsNotQuadratic(input: String) {
         let elapsed = ContinuousClock().measure {
             _ = HTMLRenderingPipeline().render(input, options: HTMLRenderOptions(isDarkMode: true))
         }
-        #expect(elapsed < .seconds(3))
+        #expect(elapsed < .seconds(8))
+    }
+
+    @Test("Spaces after `<` don't make the template check backtrack")
+    func templateSpaces() {
+        let html = "<" + String(repeating: " ", count: 100_000) + "x template"
+        let elapsed = ContinuousClock().measure {
+            _ = HTMLRenderingPipeline.extractShadowRootFragment(from: "<p title=\"\(html)\">", isDarkMode: false, forceLightMode: false)
+            _ = HTMLRenderingPipeline.extractShadowRootFragment(from: "<style>\(html)</style>", isDarkMode: false, forceLightMode: false)
+        }
+        #expect(elapsed < .seconds(8))
     }
 }

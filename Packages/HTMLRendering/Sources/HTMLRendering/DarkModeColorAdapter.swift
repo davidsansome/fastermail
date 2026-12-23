@@ -556,12 +556,28 @@ internal struct DarkModeColorAdapter: Sendable {
     // MARK: - Stylesheet Adaptation
 
     func adaptStylesheet(_ css: String) -> String {
-        let chars = Array(css)
-        let count = chars.count
+        let tokens = CSSTokenizer.tokenize(css)
+        let bytes = Array(css.utf8)
+        func text(_ range: Range<Int>) -> String {
+            String(decoding: bytes[range], as: UTF8.self)
+        }
+
+        // Where each `{` closes, found in one pass.
+        var closing: [Int: Int] = [:]
+        var open: [Int] = []
+        for (index, token) in tokens.enumerated() {
+            if token.kind == .delim("{") {
+                open.append(index)
+            } else if token.kind == .delim("}"), let start = open.popLast() {
+                closing[start] = index
+            }
+        }
+
         var out = String()
-        out.reserveCapacity(count)
+        out.reserveCapacity(bytes.count)
+        /// How much of the source is in `out`.
+        var copied = 0
         var i = 0
-        var selectorStart = 0
 
         func stripHTMLCommentMarkers(_ s: String) -> String {
             s.replacingOccurrences(of: "<!--", with: "")
@@ -602,101 +618,70 @@ internal struct DarkModeColorAdapter: Sendable {
             return parts.joined(separator: "; ")
         }
 
-        var inQuote: Character? = nil
-        while i < count {
-            let c = chars[i]
-            if let q = inQuote {
-                if c == "\\" && i + 1 < count {
-                    i += 2
-                    continue
-                }
-                if c == q { inQuote = nil }
-                i += 1
-                continue
-            }
-            if c == "\"" || c == "'" {
-                inQuote = c
-                i += 1
-                continue
-            }
-            if c == "/" && i + 1 < count && chars[i + 1] == "*" {
-                i += 2
-                while i + 1 < count && !(chars[i] == "*" && chars[i + 1] == "/") { i += 1 }
-                i = min(i + 2, count)
-                continue
-            }
-
-            if c == "{" {
-                let prelude = String(chars[selectorStart..<i])
+        // One pass over the tokens: a group rule's block is read on from here, not recursed into.
+        var groups: Set<Int> = []
+        while i < tokens.count {
+            if tokens[i].kind == .delim("}") && groups.contains(i) {
+                out.append(text(copied..<tokens[i].range.upperBound))
+                copied = tokens[i].range.upperBound
+            } else if tokens[i].kind == .delim("{") {
+                // An unterminated block stays as it is.
+                guard let close = closing[i] else { break }
+                let prelude = text(copied..<tokens[i].range.lowerBound)
                 let trimmedPrelude = stripHTMLCommentMarkers(prelude).lowercased()
-                // Find matching `}`
-                var depth = 1
-                var j = i + 1
-                var q2: Character? = nil
-                while j < count && depth > 0 {
-                    let ch = chars[j]
-                    if let qq = q2 {
-                        if ch == "\\" && j + 1 < count { j += 2; continue }
-                        if ch == qq { q2 = nil }
-                    } else if ch == "\"" || ch == "'" {
-                        q2 = ch
-                    } else if ch == "{" {
-                        depth += 1
-                    } else if ch == "}" {
-                        depth -= 1
-                    }
-                    j += 1
-                }
-                if depth > 0 {
-                    // Unterminated `{` block: emit the remainder verbatim without dropping any characters.
-                    out.append(String(chars[selectorStart..<count]))
-                    selectorStart = count
-                    break
-                }
-                let blockContentEnd = max(i + 1, j - 1)
-                let inner = String(chars[(i + 1)..<blockContentEnd])
                 out.append(prelude)
                 out.append("{")
+                copied = tokens[i].range.upperBound
                 if trimmedPrelude.hasPrefix("@media") || trimmedPrelude.hasPrefix("@supports") || trimmedPrelude.hasPrefix("@layer") {
-                    out.append(adaptStylesheet(inner))
-                } else if trimmedPrelude.hasPrefix("@") {
-                    // Leave @font-face, @keyframes, @page, etc. untouched.
-                    out.append(inner)
+                    groups.insert(close)
                 } else {
-                    out.append(adaptBlock(selector: prelude, body: inner))
+                    let inner = text(copied..<tokens[close].range.lowerBound)
+                    // Leave @font-face, @keyframes, @page, etc. untouched.
+                    out.append(trimmedPrelude.hasPrefix("@") ? inner : adaptBlock(selector: prelude, body: inner))
+                    out.append("}")
+                    copied = tokens[close].range.upperBound
+                    i = close
                 }
-                out.append("}")
-                i = j
-                selectorStart = j
-                continue
             }
             i += 1
         }
-
-        if selectorStart < count {
-            out.append(String(chars[selectorStart..<count]))
-        }
+        out.append(text(copied..<bytes.count))
         return out
     }
 
     // MARK: - CSS Declaration Parsing & Rewriting
 
     private func parseDeclarations(_ raw: String) -> [(prop: String, val: String, important: Bool)] {
+        let tokens = CSSTokenizer.tokenize(raw)
+        let bytes = Array(raw.utf8)
+        /// Without the whitespace and comments around it. By tokens: to CSS, U+2028 or a no-break space
+        /// is part of a name, and trimming one off `\u{2028}url(…)` would make it a `url()`.
+        func trimmed(_ part: Range<Int>) -> Range<Int> {
+            func isFiller(_ index: Int) -> Bool { tokens[index].kind == .whitespace || tokens[index].kind == .comment }
+            guard let first = part.first(where: { !isFiller($0) }), let last = part.last(where: { !isFiller($0) }) else {
+                return part.lowerBound..<part.lowerBound
+            }
+            return first..<(last + 1)
+        }
+        func text(_ part: Range<Int>) -> String {
+            String(decoding: bytes[tokens[part.lowerBound].range.lowerBound..<tokens[part.upperBound - 1].range.upperBound], as: UTF8.self)
+        }
+
         var result: [(prop: String, val: String, important: Bool)] = []
-        let segments = splitCSS(raw, separator: ";")
-        for seg in segments {
-            let trimmed = seg.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, let colon = trimmed.firstIndex(of: ":") else { continue }
-            let prop = String(trimmed[..<colon]).trimmingCharacters(in: .whitespacesAndNewlines)
-            var val = String(trimmed[trimmed.index(after: colon)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        for part in tokens.split(tokens.indices, at: { $0.kind == .delim(";") }) {
+            guard let colon = part.tokens.first(where: { tokens[$0].kind == .delim(":") }) else { continue }
+            let prop = trimmed(part.tokens.lowerBound..<colon)
+            var val = trimmed((colon + 1)..<part.tokens.upperBound)
             guard !prop.isEmpty, !val.isEmpty else { continue }
             var important = false
-            if let range = val.range(of: #"\s*!\s*important\s*$"#, options: [.regularExpression, .caseInsensitive]) {
-                important = true
-                val.removeSubrange(range)
-                val = val.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let last = val.last, tokens[last].kind == .ident, tokens[last].name == "important" {
+                let before = trimmed(val.lowerBound..<last)
+                if let mark = before.last, tokens[mark].kind == .delim("!") {
+                    important = true
+                    val = trimmed(val.lowerBound..<mark)
+                }
             }
-            result.append((prop: prop, val: val, important: important))
+            result.append((prop: text(prop), val: val.isEmpty ? "" : text(val), important: important))
         }
         return result
     }
@@ -762,84 +747,15 @@ internal struct DarkModeColorAdapter: Sendable {
 
     /// Splits a CSS value into space-separated tokens while keeping `rgb(...)`, `url(...)`, and quotes intact.
     private func tokenizeCSSValue(_ value: String) -> [String] {
-        var tokens: [String] = []
-        var current = ""
-        var parenDepth = 0
-        var quote: Character? = nil
-
-        for ch in value {
-            if let q = quote {
-                current.append(ch)
-                if ch == q { quote = nil }
-                continue
-            }
-            if ch == "\"" || ch == "'" {
-                quote = ch
-                current.append(ch)
-                continue
-            }
-            if ch == "(" {
-                parenDepth += 1
-                current.append(ch)
-                continue
-            }
-            if ch == ")" {
-                parenDepth = max(0, parenDepth - 1)
-                current.append(ch)
-                continue
-            }
-            if ch.isWhitespace && parenDepth == 0 {
-                if !current.isEmpty {
-                    tokens.append(current)
-                    current = ""
-                }
-                continue
-            }
-            current.append(ch)
-        }
-        if !current.isEmpty {
-            tokens.append(current)
-        }
-        return tokens
+        splitCSS(value) { $0.kind == .whitespace }
     }
 
-    private func splitCSS(_ raw: String, separator: Character) -> [String] {
-        var parts: [String] = []
-        var current = ""
-        var parenDepth = 0
-        var quote: Character? = nil
-
-        for ch in raw {
-            if let q = quote {
-                current.append(ch)
-                if ch == q { quote = nil }
-                continue
-            }
-            if ch == "\"" || ch == "'" {
-                quote = ch
-                current.append(ch)
-                continue
-            }
-            if ch == "(" {
-                parenDepth += 1
-                current.append(ch)
-                continue
-            }
-            if ch == ")" {
-                parenDepth = max(0, parenDepth - 1)
-                current.append(ch)
-                continue
-            }
-            if ch == separator && parenDepth == 0 {
-                parts.append(current)
-                current = ""
-                continue
-            }
-            current.append(ch)
+    private func splitCSS(_ raw: String, at separator: (CSSToken) -> Bool) -> [String] {
+        let tokens = CSSTokenizer.tokenize(raw)
+        let bytes = Array(raw.utf8)
+        return tokens.split(tokens.indices, at: separator).compactMap { part in
+            guard let first = part.tokens.first, let last = part.tokens.last else { return nil }
+            return String(decoding: bytes[tokens[first].range.lowerBound..<tokens[last].range.upperBound], as: UTF8.self)
         }
-        if !current.isEmpty {
-            parts.append(current)
-        }
-        return parts
     }
 }

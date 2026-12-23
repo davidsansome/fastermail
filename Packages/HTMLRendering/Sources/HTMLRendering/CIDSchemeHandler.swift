@@ -184,16 +184,15 @@ public enum CIDURLUtility: Sendable {
         rewritten.reserveCapacity(tokens.count)
 
         for token in tokens {
-            switch token {
-            case .startTag(let name, let attributes, let selfClosing):
-                let newAttrs = attributes.map { rewriteAttribute($0) }
-                rewritten.append(.startTag(name: name, attributes: newAttrs, selfClosing: selfClosing))
-            case .rawTextElement(let name, let attributes, let content) where name == "style":
-                let newAttrs = attributes.map { rewriteAttribute($0) }
-                let newCSS = rewriteCSSCIDURLs(content)
-                rewritten.append(.rawTextElement(name: "style", attributes: newAttrs, content: newCSS))
-            default:
+            guard let element = token.element else {
                 rewritten.append(token)
+                continue
+            }
+            let newAttrs = element.attributes.map { rewriteAttribute($0) }
+            if case .rawTextElement("style", _, let content) = token {
+                rewritten.append(.rawTextElement(name: "style", attributes: newAttrs, content: rewriteCSSCIDURLs(content)))
+            } else {
+                rewritten.append(token.withAttributes(newAttrs))
             }
         }
 
@@ -234,30 +233,36 @@ public enum CIDURLUtility: Sendable {
     }
 
     private static func rewriteCSSCIDURLs(_ css: String) -> String {
-        // Foundation's search is slow, and this runs for every style attribute.
-        guard !css.isAllASCII || css.containsBytes("cid:", ignoringASCIICase: true),
-              css.range(of: "cid:", options: .caseInsensitive) != nil else { return css }
-        guard let regex = try? NSRegularExpression(
-            pattern: #"(?i)url\(\s*(['"]?)(cid:[^)'"]+)\1\s*\)"#
-        ) else {
-            return css
+        // This runs for every style attribute.
+        guard css.containsBytes("cid:", ignoringASCIICase: true) || css.utf8.contains(UInt8(ascii: "\\")) else { return css }
+        let tokens = CSSTokenizer.tokenize(css)
+        let bytes = Array(css.utf8)
+        var out: [UInt8] = []
+        var copied = 0
+        var i = 0
+        while i < tokens.count {
+            var address = ""
+            var next = i + 1
+            if tokens[i].kind == .url {
+                address = tokens[i].value
+            } else if tokens[i].kind == .function && tokens[i].name == "url" {
+                // Only a `url()` holding one string and nothing else.
+                next = tokens.end(ofBlockAt: i)
+                let arguments = tokens[(i + 1)..<next].filter { $0.kind != .whitespace }
+                if arguments.count == 2 && arguments[0].kind == .string && arguments[1].kind == .delim(")") {
+                    address = arguments[0].value
+                }
+            }
+            if let rewritten = rewriteSingleCIDString(address) {
+                out.append(contentsOf: bytes[copied..<tokens[i].range.lowerBound])
+                out.append(contentsOf: "url(\"\(rewritten)\")".utf8)
+                copied = tokens[next - 1].range.upperBound
+            }
+            i = next
         }
-        let ns = css as NSString
-        let matches = regex.matches(in: css, range: NSRange(location: 0, length: ns.length))
-        guard !matches.isEmpty else { return css }
-
-        // Built front to back: replacing in place moves the rest of the style for every match.
-        var result = ""
-        var copied = css.startIndex
-        for match in matches {
-            guard let rewritten = rewriteSingleCIDString(ns.substring(with: match.range(at: 2))),
-                  let range = Range(match.range, in: css) else { continue }
-            result.append(contentsOf: Substring(css.unicodeScalars[copied..<range.lowerBound]))
-            result.append("url(\"\(rewritten)\")")
-            copied = range.upperBound
-        }
-        result.append(contentsOf: Substring(css.unicodeScalars[copied...]))
-        return result
+        guard copied > 0 else { return css }
+        out.append(contentsOf: bytes[copied...])
+        return String(decoding: out, as: UTF8.self)
     }
 }
 
@@ -379,7 +384,9 @@ public final class CIDSchemeHandler: NSObject, WKURLSchemeHandler {
     }
 
     internal nonisolated static func sanitizedMIMEType(_ raw: String) -> String {
-        let lower = raw.split(separator: ";").first?
+        // By code points, or `text/html;` and a combining mark would pass as some other type.
+        let lower = raw.unicodeScalars.split(separator: ";").first
+            .map { String($0) }?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased() ?? "application/octet-stream"
         if blockedInlineMIMETypes.contains(lower) || lower.isEmpty {

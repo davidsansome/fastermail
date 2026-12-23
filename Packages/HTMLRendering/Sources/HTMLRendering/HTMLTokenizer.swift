@@ -11,9 +11,23 @@ internal struct HTMLAttribute: Sendable, Equatable {
     }
 }
 
-// Byte-level shortcuts for the render path, where `String`'s Unicode-aware search and case mapping
-// cost more than everything else.
+// Byte-level tests for the render path. `String` compares whole characters, so a combining mark after
+// a delimiter, or a U+0600 before one, hides it from `contains`, `hasPrefix`, `split`, `firstIndex`
+// and even `range(of:)` with a regular expression, while WebKit still reads it. It's slow, too.
 extension String {
+    func hasBytePrefix(_ prefix: String) -> Bool {
+        utf8.starts(with: prefix.utf8)
+    }
+
+    func hasByteSuffix(_ suffix: String) -> Bool {
+        utf8.reversed().starts(with: suffix.utf8.reversed())
+    }
+
+    /// Whether `regex` matches anywhere, by code points.
+    func hasMatch(of regex: NSRegularExpression) -> Bool {
+        regex.firstMatch(in: self, range: NSRange(location: 0, length: utf16.count)) != nil
+    }
+
     /// `lowercased()`, without the copy when there's nothing to change.
     func asciiFastLowercased() -> String {
         utf8.allSatisfy { $0 < 0x80 && !($0 >= 0x41 && $0 <= 0x5A) } ? self : lowercased()
@@ -77,6 +91,25 @@ internal enum HTMLToken: Sendable, Equatable {
     case endTag(name: String)
     /// Raw text / RCDATA element whose inner contents are captured verbatim until its matching end tag.
     case rawTextElement(name: String, attributes: [HTMLAttribute], content: String)
+
+    /// The element a token opens. Whatever inspects or changes attributes goes by this and
+    /// `withAttributes`, so that no kind of token that has them is forgotten.
+    var element: (name: String, attributes: [HTMLAttribute])? {
+        switch self {
+        case .startTag(let name, let attributes, _), .rawTextElement(let name, let attributes, _): (name, attributes)
+        case .doctype, .comment, .text, .endTag: nil
+        }
+    }
+
+    func withAttributes(_ attributes: [HTMLAttribute]) -> HTMLToken {
+        switch self {
+        case .startTag(let name, _, let selfClosing):
+            .startTag(name: name, attributes: attributes, selfClosing: selfClosing)
+        case .rawTextElement(let name, _, let content):
+            .rawTextElement(name: name, attributes: attributes, content: content)
+        case .doctype, .comment, .text, .endTag: self
+        }
+    }
 }
 
 /// Pure-Swift, zero-dependency HTML5-aware tokenizer designed for defensive email HTML processing.
@@ -545,8 +578,7 @@ internal enum HTMLTokenizer {
     /// Decodes HTML character references (named common entities + decimal/hex numeric references,
     /// including legacy semicolon-less numeric entities used in XSS bypasses like `&#106avascript:`).
     static func decodeHTMLEntities(_ input: String) -> String {
-        // The byte test is only a shortcut: `String.contains` decides, and it goes by characters.
-        guard input.utf8.contains(UInt8(ascii: "&")), input.contains("&") else { return input }
+        guard input.utf8.contains(UInt8(ascii: "&")) else { return input }
         let bytes = Array(input.utf8)
         let count = bytes.count
         var out: [UInt8] = []

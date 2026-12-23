@@ -624,13 +624,15 @@ enum EmailBodyDocumentBuilder {
         let mainShadow = HTMLRenderingPipeline.extractShadowRootFragment(
             from: mainRendered.html,
             isDarkMode: input.isDarkMode,
-            forceLightMode: input.forceLightMode
+            forceLightMode: input.forceLightMode,
+            loadRemoteImages: input.loadRemoteImages
         )
         let quotedShadow = quotedRendered.map {
             HTMLRenderingPipeline.extractShadowRootFragment(
                 from: $0.html,
                 isDarkMode: input.isDarkMode,
-                forceLightMode: input.forceLightMode
+                forceLightMode: input.forceLightMode,
+                loadRemoteImages: input.loadRemoteImages
             )
         }
 
@@ -690,17 +692,18 @@ enum EmailBodyDocumentBuilder {
             isDarkMode: options.isDarkMode,
             forceLightMode: options.forceLightMode
         )
+        let checked = HTMLSanitizer.enforcingPolicy(in: darkResult.html, holdingImages: !options.loadRemoteImages)
         let finalHTML: String
         if options.injectViewportMeta,
-           darkResult.html.range(of: #"name\s*=\s*["']viewport["']"#, options: [.regularExpression, .caseInsensitive]) == nil,
-           let headClose = darkResult.html.range(of: "</head>", options: [.caseInsensitive]) {
-            var copy = darkResult.html
+           checked.html.range(of: #"name\s*=\s*["']viewport["']"#, options: [.regularExpression, .caseInsensitive]) == nil,
+           let headClose = checked.html.range(of: "</head>", options: [.caseInsensitive]) {
+            var copy = checked.html
             copy.insert(contentsOf: "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">", at: headClose.lowerBound)
             finalHTML = copy
         } else {
-            finalHTML = darkResult.html
+            finalHTML = checked.html
         }
-        let hasRemote = held || afterProxy.range(of: #"(?i)src\s*=\s*["']https?://"#, options: .regularExpression) != nil
+        let hasRemote = held || checked.held || options.loadRemoteImages && afterProxy.range(of: #"(?i)src\s*=\s*["']https?://"#, options: .regularExpression) != nil
         return RenderedEmailHTML(
             html: finalHTML,
             blockedTrackerCount: 0,

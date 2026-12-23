@@ -240,7 +240,7 @@ public struct TrackerStripper: Sendable, Equatable {
         }
 
         for token in tokens {
-            guard case .startTag(let name, let attributes, let selfClosing) = token else {
+            guard let (name, attributes) = token.element else {
                 output.append(token)
                 continue
             }
@@ -321,7 +321,7 @@ public struct TrackerStripper: Sendable, Equatable {
             }
 
             if !dropElement {
-                output.append(.startTag(name: name, attributes: updatedAttrs, selfClosing: selfClosing))
+                output.append(token.withAttributes(updatedAttrs))
             }
         }
 
@@ -359,7 +359,7 @@ public struct TrackerStripper: Sendable, Equatable {
         }
         let basePath = proxyBaseURL.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let expectedPrefix = basePath.isEmpty ? "/img" : "/\(basePath)/img"
-        return url.path == expectedPrefix || url.path.hasPrefix(expectedPrefix + "/")
+        return url.path == expectedPrefix || url.path.hasBytePrefix(expectedPrefix + "/")
     }
 
     /// Returns `true` if the given remote image URL matches a known tracker domain or tracking path pattern.
@@ -370,14 +370,14 @@ public struct TrackerStripper: Sendable, Equatable {
 
         // 1. Extra configured domains
         for domain in extraTrackerDomains {
-            if host == domain || host.hasSuffix("." + domain) {
+            if host == domain || host.hasByteSuffix("." + domain) {
                 return true
             }
         }
 
         // 2. Built-in tracker domain suffixes
         for suffix in Self.knownTrackerDomainSuffixes {
-            if host == suffix || host.hasSuffix("." + suffix) {
+            if host == suffix || host.hasByteSuffix("." + suffix) {
                 return true
             }
         }
@@ -392,8 +392,8 @@ public struct TrackerStripper: Sendable, Equatable {
         // 4. Multi-purpose host + path rules
         let lowerPath = url.path.lowercased()
         for rule in Self.trackerHostPathRules {
-            if (host == rule.hostSuffix || host.hasSuffix("." + rule.hostSuffix))
-                && lowerPath.hasPrefix(rule.pathPrefix) {
+            if (host == rule.hostSuffix || host.hasByteSuffix("." + rule.hostSuffix))
+                && lowerPath.hasBytePrefix(rule.pathPrefix) {
                 return true
             }
         }
@@ -425,7 +425,7 @@ public struct TrackerStripper: Sendable, Equatable {
         guard !lowerPath.isEmpty else { return false }
 
         // Split path into segments (e.g. "/wf/open" -> ["wf", "open"], "/pixel.gif" -> ["pixel.gif"])
-        let segments = lowerPath.split(separator: "/").map(String.init)
+        let segments = lowerPath.unicodeScalars.split(separator: "/").map { String($0) }
         let exactOrExtensionBases: Set<String> = ["open", "pixel", "track", "beacon", "spy", "1x1"]
         let imageExtensions: Set<String> = ["gif", "png", "jpg", "jpeg", "webp", "bmp", "ico", "php", "jsp", "aspx", "ashx", "cgi"]
 
@@ -443,7 +443,7 @@ public struct TrackerStripper: Sendable, Equatable {
         }
 
         // Common encoded open-tracking prefixes (e.g. Mailgun `/o/eJ...`, SendGrid `/wf/open`, `/t/o/`)
-        if lowerPath.hasPrefix("/t/o/") || lowerPath.hasPrefix("/wf/open") {
+        if lowerPath.hasBytePrefix("/t/o/") || lowerPath.hasBytePrefix("/wf/open") {
             return true
         }
 
@@ -507,19 +507,21 @@ public struct TrackerStripper: Sendable, Equatable {
 
     private func parseInlineStyle(_ style: String) -> [String: String] {
         var result: [String: String] = [:]
-        for declaration in style.split(separator: ";") {
-            guard let colon = declaration.firstIndex(of: ":") else { continue }
-            let prop = declaration[..<colon].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            var val = declaration[declaration.index(after: colon)...]
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased()
+        let tokens = CSSTokenizer.tokenize(style)
+        let bytes = Array(style.utf8)
+        for part in tokens.split(tokens.indices, at: { $0.kind == .delim(";") }) {
+            let declaration = tokens[part.tokens].filter { $0.kind != .comment }
+            guard let colon = declaration.firstIndex(where: { $0.kind == .delim(":") }),
+                  let property = declaration[..<colon].first(where: { $0.kind == .ident })
+            else { continue }
+            var value = declaration[(colon + 1)...].filter { $0.kind != .whitespace }
             // Strip trailing `!important`
-            if let bangRange = val.range(of: "!important") {
-                val = String(val[..<bangRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if value.count >= 2 && value[value.count - 2].kind == .delim("!") && value[value.count - 1].name == "important" {
+                value.removeLast(2)
             }
-            if !prop.isEmpty {
-                result[prop] = val
-            }
+            guard let first = value.first, let last = value.last else { continue }
+            result[property.name] = String(decoding: bytes[first.range.lowerBound..<last.range.upperBound], as: UTF8.self)
+                .lowercased()
         }
         return result
     }
@@ -548,7 +550,7 @@ public struct TrackerStripper: Sendable, Equatable {
     private func parseRemoteHTTPURL(_ raw: String) -> URL? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        let normalized = trimmed.hasPrefix("//") ? "https:\(trimmed)" : trimmed
+        let normalized = trimmed.hasBytePrefix("//") ? "https:\(trimmed)" : trimmed
         guard let url = URL(string: normalized),
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else {

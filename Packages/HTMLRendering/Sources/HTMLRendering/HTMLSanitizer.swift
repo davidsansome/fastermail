@@ -81,18 +81,25 @@ public struct HTMLSanitizer: Sendable, Equatable {
         "embed", "form", "base", "link", "param", "isindex", "keygen"
     ]
 
-    // Attributes whose values are URLs that must pass scheme validation.
+    // Attributes whose values are URLs that must pass scheme validation. Those that load images are in
+    // `filter(_:of:css:keeps:)`.
     private static let navigationURLAttributes: Set<String> = [
-        "href", "action", "formaction", "cite", "data", "codebase", "xlink:href"
-    ]
-
-    private static let imageURLAttributes: Set<String> = [
-        "src", "background", "poster"
+        "href", "cite", "data", "codebase", "xlink:href"
     ]
 
     // Attributes unconditionally removed from every element.
     private static let strippedAttributes: Set<String> = [
         "ping", "srcdoc", "formaction", "action", "dynsrc", "lowsrc", "fscommand", "seeksegmenttime"
+    ]
+
+    // All that `<style>` keeps: what decides whether it applies, and the `id` the app's own go by.
+    private static let styleElementAttributes: Set<String> = ["type", "media", "title", "id"]
+
+    // Attributes that never load anything, whatever address is in them. See `loadsNothing`.
+    private static let inertAttributes: Set<String> = [
+        "alt", "title", "name", "id", "class", "value", "content", "summary", "label", "placeholder", "abbr",
+        "cite", "longdesc", "usemap", "rel", "target", "download", "lang", "originalsrc",
+        "profile", "prefix", "vocab", "typeof", "property", "resource", "about", "itemtype", "itemid", "itemprop",
     ]
 
     private static let safeRasterDataPrefixes: [String] = [
@@ -147,7 +154,7 @@ public struct HTMLSanitizer: Sendable, Equatable {
                 guard name == "style" else {
                     continue
                 }
-                let safeAttrs = sanitizeAttributes(attributes, tagName: name)
+                let safeAttrs = Self.sanitizeAttributes(attributes, of: name)
                 if let safeCSS = Self.sanitizeStyleElementCSS(content) {
                     cleaned.append(.rawTextElement(name: "style", attributes: safeAttrs, content: safeCSS))
                 }
@@ -175,7 +182,7 @@ public struct HTMLSanitizer: Sendable, Equatable {
                     }
                 }
 
-                let safeAttrs = sanitizeAttributes(attributes, tagName: name)
+                let safeAttrs = Self.sanitizeAttributes(attributes, of: name)
                 cleaned.append(.startTag(name: name, attributes: safeAttrs, selfClosing: selfClosing))
 
             case .endTag(let name):
@@ -197,155 +204,164 @@ public struct HTMLSanitizer: Sendable, Equatable {
     /// Needed because one thread document and its web view are shared by all of a thread's messages.
     /// `held` says whether any of the removed references was remote.
     public static func holdingBackRemoteImages(in html: String) -> (html: String, held: Bool) {
-        var held = false
-        func keeps(_ raw: String) -> Bool {
-            let url = String(raw.unicodeScalars.filter { $0.value > 0x20 }).lowercased()
+        var holdback = Holdback()
+        let tokens = HTMLTokenizer.tokenize(html).compactMap { token -> HTMLToken? in
+            // Never CSS that wasn't checked: see `sanitize`.
+            switch token {
+            case .startTag(name: "style", _, _), .endTag(name: "style"): return nil
+            default: break
+            }
+            guard let element = token.element else { return token }
+            let plain = element.attributes.filter { attr in
+                // `<body>`'s become CSS in the shadow root, so only a plain colour may pass.
+                // By code points: some letters join the character after them, `(` or `;` too.
+                guard attr.name == "bgcolor" || attr.name == "text", let value = attr.value else { return true }
+                return value.unicodeScalars.allSatisfy {
+                    $0.properties.isAlphabetic || $0.properties.numericType != nil || $0 == "#" || $0 == " "
+                }
+            }
+            let kept = filter(plain, of: element.name, css: { holdback.filterCSS($0).css }, keeps: { holdback.keeps($0) })
+            if case .rawTextElement("style", _, let content) = token {
+                return .rawTextElement(name: "style", attributes: kept, content: holdback.filterCSS(content).css)
+            }
+            return token.withAttributes(kept)
+        }
+        return (HTMLTokenizer.serialize(tokens), holdback.held)
+    }
+
+    /// Decides what stays while remote images are held back, and notes whether any was.
+    private struct Holdback {
+        private(set) var held = false
+
+        mutating func keeps(_ address: String) -> Bool {
+            let url = String(address.unicodeScalars.filter { $0.value > 0x20 }).lowercased()
             if url.hasPrefix("data:") || url.hasPrefix("cid:") || url.hasPrefix("fastermail-cid:") {
                 return true
             }
-            if url.hasPrefix("http:") || url.hasPrefix("https:") || url.hasPrefix("//") || url.hasPrefix("\\") {
+            if url.hasBytePrefix("http:") || url.hasBytePrefix("https:") || url.hasBytePrefix("//") || url.hasBytePrefix("\\") {
                 held = true
             }
             return false
         }
 
-        let tokens = HTMLTokenizer.tokenize(html).compactMap { token -> HTMLToken? in
-            switch token {
-            // Never CSS that wasn't checked: see `sanitize`.
-            case .startTag(name: "style", _, _), .endTag(name: "style"):
-                return nil
-            case .startTag(let name, let attributes, let selfClosing):
-                let kept = attributes.compactMap { attr -> HTMLAttribute? in
-                    guard let value = attr.value else { return attr }
-                    switch attr.name {
-                    case "src", "background", "poster":
-                        return keeps(value) ? attr : nil
-                    case "srcset":
-                        let candidates = parseSrcset(value)
-                        // Every candidate is checked, so that `held` sees them all.
-                        let local = candidates.filter { keeps($0.url) }
-                        // Written back from what was checked, so WebKit can't find another URL in it.
-                        guard local.count == candidates.count, !local.isEmpty else { return nil }
-                        return HTMLAttribute(name: attr.name, value: serializeSrcset(local))
-                    case "style":
-                        return HTMLAttribute(name: attr.name, value: holdingBackCSSImages(value, keeps: keeps))
-                    case "bgcolor", "text":
-                        // `<body>`'s become CSS in the shadow root, so only a plain colour may pass.
-                        let isColour = value.allSatisfy { $0.isLetter || $0.isNumber || $0 == "#" || $0 == " " }
-                        return isColour ? attr : nil
-                    default:
-                        return attr
+        /// Drops every CSS declaration that could fetch something that isn't local. This fails closed: a
+        /// declaration that could fetch and whose meaning isn't plain (an escape, `var()`, a bad string
+        /// or URL) goes whole.
+        mutating func filterCSS(_ css: String) -> (css: String, dropped: Bool) {
+            // Every way to fetch needs a `(`, written out or escaped.
+            guard css.utf8.contains(where: { $0 == UInt8(ascii: "(") || $0 == UInt8(ascii: "\\") }) else { return (css, false) }
+            let tokens = CSSTokenizer.tokenize(css)
+            let bytes = Array(css.utf8)
+            func text(_ range: Range<Int>) -> String {
+                guard let first = range.first, let last = range.last else { return "" }
+                return String(decoding: bytes[tokens[first].range.lowerBound..<tokens[last].range.upperBound], as: UTF8.self)
+            }
+            // A string left open has swallowed whatever follows it, which may have been meant to fetch.
+            func isUnclosed(_ token: CSSToken) -> Bool {
+                token.kind == .string
+                    && (token.range.count < 2 || bytes[token.range.lowerBound] != bytes[token.range.upperBound - 1])
+            }
+            var out = ""
+            var dropped = false
+            for part in tokens.split(tokens.indices, at: { $0.kind == .delim(";") || $0.kind == .delim("{") || $0.kind == .delim("}") }) {
+                let declaration = tokens[part.tokens]
+                let source = text(part.tokens)
+                var stays = true
+                if declaration.contains(where: { isFetching($0) || isUnclosed($0) }) {
+                    // Every address is looked at, so that `held` sees them all.
+                    for token in declaration where token.kind == .url || token.kind == .string {
+                        if !keeps(token.value) { stays = false }
+                    }
+                    if source.utf8.contains(UInt8(ascii: "\\"))
+                        || declaration.contains(where: { $0.kind == .badString || $0.kind == .badURL || isSubstitution($0) }) {
+                        stays = false
+                        // What such a declaration would load isn't known, only what is written in it.
+                        if namesRemoteAddress(source) { held = true }
                     }
                 }
-                return .startTag(name: name, attributes: kept, selfClosing: selfClosing)
-            case .rawTextElement(let name, let attributes, let content) where name == "style":
-                return .rawTextElement(name: name, attributes: attributes, content: holdingBackCSSImages(content, keeps: keeps))
-            default:
-                return token
+                if stays { out += source } else { dropped = true }
+                if let separator = part.separator { out += text(separator..<(separator + 1)) }
             }
+            return (out, dropped)
         }
-        return (HTMLTokenizer.serialize(tokens), held)
     }
 
-    /// Drops every CSS declaration that could fetch something that isn't local. This fails closed
-    /// instead of reading CSS as cleverly as WebKit does: a declaration that could fetch and whose
-    /// meaning isn't plain (an escape, `var()`) goes whole, and so does the whole sheet when it can't
-    /// be split into declarations with certainty.
-    private static func holdingBackCSSImages(_ css: String, keeps: (String) -> Bool) -> String {
-        guard couldFetch(css) else { return css }
-        /// Marks `held` for CSS that is dropped without being read.
-        func drop(_ dropped: String) -> String {
-            if decodeCSSEscapesWithMap(dropped).decodedString.contains("//") {
-                _ = keeps("//")
+    // MARK: - The Last Check
+
+    /// Holds the finished document to the policy, whatever happened to it on the way: a style or
+    /// attribute that could load what sanitizing (and, if `holdingImages`, holding back) would have
+    /// removed is dropped. `held` says whether a remote image went with one.
+    ///
+    /// It judges what the tokens mean and never compares text with what sanitizing would write, or a
+    /// harmless difference (a comment, a space) would cost ordinary mail a whole style sheet.
+    static func enforcingPolicy(in tokens: inout [HTMLToken], holdingImages: Bool) -> (dropped: Bool, held: Bool) {
+        var dropped = false
+        var holdback = Holdback()
+        func passes(_ css: String) -> Bool {
+            // Every fetch is written with a `(`, an `@` or an escape.
+            guard css.utf8.contains(where: { $0 == UInt8(ascii: "(") || $0 == UInt8(ascii: "@") || $0 == UInt8(ascii: "\\") }) else {
+                return true
             }
-            return ""
-        }
-        guard let declarations = splitCSSDeclarations(css) else { return drop(css) }
-        return declarations.map { declaration in
-            guard couldFetch(declaration.text) else { return declaration.text + declaration.terminator }
-            let remote = declaration.urls.filter { !keeps($0) }
-            let isPlain = !declaration.text.unicodeScalars.contains("\\")
-                && declaration.text.range(of: #"(var|attr|env)\("#, options: [.regularExpression, .caseInsensitive]) == nil
-            return (isPlain && remote.isEmpty ? declaration.text : drop(declaration.text)) + declaration.terminator
-        }.joined()
-    }
-
-    private static func couldFetch(_ css: String) -> Bool {
-        // Every way to fetch needs a `(`, written out or escaped.
-        guard css.utf8.contains(where: { $0 == UInt8(ascii: "(") || $0 == UInt8(ascii: "\\") }) else { return false }
-        return decodeCSSEscapesWithMap(css).decodedString
-            .range(of: #"(url|image-set|image|src)\s*\("#, options: [.regularExpression, .caseInsensitive]) != nil
-    }
-
-    private struct CSSDeclaration {
-        var text = ""
-        /// The `;`, `{` or `}` that ended it.
-        var terminator = ""
-        /// Its quoted strings and unquoted `url()` arguments.
-        var urls: [String] = []
-    }
-
-    /// Splits CSS at each `;`, `{` and `}` outside strings and parentheses. Returns `nil` for anything
-    /// that makes where those are uncertain: unbalanced quotes or parentheses, an escape outside a
-    /// string, a comment, or an unquoted `url()` with more in it than a plain URL.
-    private static func splitCSSDeclarations(_ css: String) -> [CSSDeclaration]? {
-        let scalars = Array(css.unicodeScalars)
-        let count = scalars.count
-        var declarations: [CSSDeclaration] = []
-        var current = CSSDeclaration()
-        var start = 0
-        var depth = 0
-        var i = 0
-
-        func text(_ range: Range<Int>) -> String {
-            String(String.UnicodeScalarView(scalars[range]))
+            // First, so that `held` hears of it even if the style goes for something else.
+            let losesImage = holdingImages && holdback.filterCSS(css).dropped
+            return !losesImage && !cleaningCSS(css).foundForbidden
         }
 
-        while i < count {
-            let c = scalars[i]
-            if c == "\"" || c == "'" {
-                var j = i + 1
-                while j < count && scalars[j] != c {
-                    if scalars[j] == "\n" || scalars[j] == "\r" || scalars[j] == "\u{0C}" { return nil }
-                    j += scalars[j] == "\\" ? 2 : 1
-                }
-                guard j < count else { return nil }
-                current.urls.append(text((i + 1)..<j))
-                i = j
-            } else if c == "(" {
-                var argument = i + 1
-                while argument < count && isCSSWhitespaceScalar(scalars[argument]) {
-                    argument += 1
-                }
-                let isUnquotedURL = i >= 3 && text((i - 3)..<i).lowercased() == "url"
-                    && argument < count && scalars[argument] != "\"" && scalars[argument] != "'"
-                if isUnquotedURL {
-                    guard let close = scalars[argument...].firstIndex(of: ")") else { return nil }
-                    let url = text(argument..<close).trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !url.unicodeScalars.contains(where: { "\"'(\\".unicodeScalars.contains($0) || $0.properties.isWhitespace }) else { return nil }
-                    current.urls.append(url)
-                    i = close
-                } else {
-                    depth += 1
-                }
-            } else if c == ")" {
-                guard depth > 0 else { return nil }
-                depth -= 1
-            } else if c == "\\" || (c == "/" && i + 1 < count && scalars[i + 1] == "*") {
+        tokens = tokens.compactMap { token -> HTMLToken? in
+            guard let element = token.element else { return token }
+            // A literal `<` could end the element.
+            if case .rawTextElement("style", _, let content) = token,
+               content.utf8.contains(UInt8(ascii: "<")) || !passes(content) {
+                dropped = true
                 return nil
-            } else if depth == 0 && (c == ";" || c == "{" || c == "}") {
-                current.text = text(start..<i)
-                current.terminator = text(i..<(i + 1))
-                declarations.append(current)
-                current = CSSDeclaration()
-                start = i + 1
             }
-            i += 1
+            guard !element.attributes.isEmpty else { return token }
+            let kept = filter(element.attributes, of: element.name, css: { passes($0) ? $0 : nil }) {
+                isAllowedURL($0, allowRasterData: true) && (!holdingImages || holdback.keeps($0))
+            }
+            guard kept != element.attributes else { return token }
+            dropped = true
+            return token.withAttributes(kept)
         }
-        guard depth == 0 else { return nil }
-        current.text = text(start..<count)
-        declarations.append(current)
-        return declarations
+        return (dropped, holdback.held)
+    }
+
+    /// The same for a whole document, which is returned as it was if nothing is dropped.
+    public static func enforcingPolicy(in html: String, holdingImages: Bool) -> (html: String, held: Bool) {
+        var tokens = HTMLTokenizer.tokenize(html)
+        let outcome = enforcingPolicy(in: &tokens, holdingImages: holdingImages)
+        return (outcome.dropped ? HTMLTokenizer.serialize(tokens) : html, outcome.held)
+    }
+
+    /// Whether a remote address is written anywhere in a value that couldn't be read for certain.
+    private static func namesRemoteAddress(_ value: String) -> Bool {
+        // Nearly every value has none of these.
+        guard value.utf8.contains(where: { $0 == UInt8(ascii: "/") || $0 == UInt8(ascii: ":") || $0 == UInt8(ascii: "\\") }) else {
+            return false
+        }
+        // URLs are read without the whitespace in them, and CSS strings without a `\` before a newline.
+        let text = String(CSSTokenizer.decodingEscapes(value).unicodeScalars.filter { $0.value > 0x20 && $0 != "\\" })
+        // `https:a.example` is one too.
+        return text.containsBytes("//") || text.containsBytes("http:", ignoringASCIICase: true)
+            || text.containsBytes("https:", ignoringASCIICase: true)
+    }
+
+    private static func isFetching(_ token: CSSToken) -> Bool {
+        switch token.kind {
+        case .url, .badURL: true
+        case .function: token.name == "url" || takesAddressStrings(token.name)
+        default: false
+        }
+    }
+
+    /// Functions whose string arguments are addresses.
+    private static func takesAddressStrings(_ function: String) -> Bool {
+        function == "image" || function == "src" || function.hasByteSuffix("image-set")
+    }
+
+    /// Functions that put in text from somewhere else, which could be an address.
+    private static func isSubstitution(_ token: CSSToken) -> Bool {
+        token.kind == .function && ["var", "attr", "env"].contains(token.name)
     }
 
     // MARK: - Attribute & Tag Filtering
@@ -353,73 +369,57 @@ public struct HTMLSanitizer: Sendable, Equatable {
     private func shouldStripMeta(attributes: [HTMLAttribute]) -> Bool {
         for attr in attributes where attr.name == "http-equiv" {
             let val = (attr.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if val == "refresh" || val == "content-security-policy" || val == "set-cookie" {
+            if ["refresh", "content-security-policy", "set-cookie", "x-dns-prefetch-control"].contains(val) {
                 return true
             }
         }
         return false
     }
 
-    private func sanitizeAttributes(_ attributes: [HTMLAttribute], tagName: String) -> [HTMLAttribute] {
-        var result: [HTMLAttribute] = []
-        result.reserveCapacity(attributes.count)
-
-        for attr in attributes {
-            let name = attr.name
-
-            // Strip all inline event handlers (onclick, onerror, onload, onmouseover, etc.)
-            if name.hasPrefix("on") {
-                continue
-            }
-
-            if Self.strippedAttributes.contains(name) {
-                continue
-            }
-
-            if name == "style" {
-                if let css = attr.value {
-                    let safeCSS = Self.sanitizeCSS(css)
-                    if !safeCSS.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        result.append(HTMLAttribute(name: "style", value: safeCSS))
-                    }
-                }
-                continue
-            }
-
-            if name == "srcset" {
-                if let srcset = attr.value {
-                    let filtered = sanitizeSrcset(srcset)
-                    if !filtered.isEmpty {
-                        result.append(HTMLAttribute(name: "srcset", value: filtered))
-                    }
-                }
-                continue
-            }
-
-            if Self.navigationURLAttributes.contains(name) {
-                if let url = attr.value, Self.isAllowedURL(url, allowRasterData: false) {
-                    result.append(attr)
-                }
-                continue
-            }
-
-            if Self.imageURLAttributes.contains(name) {
-                if let url = attr.value, Self.isAllowedURL(url, allowRasterData: true) {
-                    result.append(attr)
-                }
-                continue
-            }
-
-            result.append(attr)
-        }
-
-        return result
+    private static func sanitizeAttributes(_ attributes: [HTMLAttribute], of element: String) -> [HTMLAttribute] {
+        filter(attributes, of: element, css: { css in
+            let safeCSS = sanitizeCSS(css)
+            return safeCSS.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : safeCSS
+        }, keeps: { isAllowedURL($0, allowRasterData: true) })
     }
 
-    private func sanitizeSrcset(_ srcset: String) -> String {
-        Self.serializeSrcset(Self.parseSrcset(srcset).filter { candidate in
-            Self.isAllowedURL(candidate.url, allowRasterData: true)
-        })
+    /// The one place that knows what each attribute can load, for sanitizing, holding back images and the
+    /// last check alike. An image's address stays if `keeps` says so, a style as `css` returns it. An
+    /// attribute not known to be harmless never keeps a remote address, whether images load or not.
+    private static func filter(
+        _ attributes: [HTMLAttribute], of element: String, css: (String) -> String?, keeps: (String) -> Bool
+    ) -> [HTMLAttribute] {
+        attributes.compactMap { attr in
+            let name = attr.name
+            // Event handlers (onclick, onerror, onload, onmouseover, etc.) go whatever they are called.
+            if name.hasBytePrefix("on") || strippedAttributes.contains(name)
+                || (element == "style" && !styleElementAttributes.contains(name)) {
+                return nil
+            }
+            switch name {
+            case "style":
+                return attr.value.flatMap(css).map { HTMLAttribute(name: name, value: $0) }
+            case "srcset":
+                // Written back from what was checked, so WebKit can't find another URL in it.
+                let kept = parseSrcset(attr.value ?? "").filter { keeps($0.url) }
+                return kept.isEmpty ? nil : HTMLAttribute(name: name, value: serializeSrcset(kept))
+            case "src", "background", "poster":
+                return attr.value.map(keeps) == true ? attr : nil
+            default:
+                if navigationURLAttributes.contains(name) {
+                    guard let url = attr.value, isAllowedURL(url, allowRasterData: false) else { return nil }
+                }
+                guard let value = attr.value else { return attr }
+                return loadsNothing(name, on: element) || !namesRemoteAddress(value) ? attr : nil
+            }
+        }
+    }
+
+    private static func loadsNothing(_ attribute: String, on element: String) -> Bool {
+        // Followed when tapped. On other elements it does nothing, or loads what it names.
+        if attribute == "href" { return element == "a" || element == "area" }
+        return inertAttributes.contains(attribute) || attribute.hasBytePrefix("data-")
+            || attribute.hasBytePrefix("aria-") || attribute.hasBytePrefix("xmlns")
     }
 
     private static func serializeSrcset(_ candidates: [(url: String, descriptor: String?)]) -> String {
@@ -486,11 +486,13 @@ public struct HTMLSanitizer: Sendable, Equatable {
         }
 
         // Fragments and relative paths without a scheme are safe (no colon before first '/', '?', '#').
-        if let colonIndex = normalized.firstIndex(of: ":") {
-            let beforeColon = normalized[..<colonIndex]
+        // By code points: a combining mark after the `:` mustn't hide it (see `String.hasBytePrefix`).
+        let scalars = normalized.unicodeScalars
+        if let colonIndex = scalars.firstIndex(of: ":") {
+            let beforeColon = scalars[..<colonIndex]
             let isRelativePath = beforeColon.contains("/") || beforeColon.contains("?") || beforeColon.contains("#")
             if !isRelativePath {
-                let scheme = String(beforeColon)
+                let scheme = String(String.UnicodeScalarView(beforeColon))
                 switch scheme {
                 case "http", "https", "mailto", "tel", "cid", "fastermail-cid":
                     return true
@@ -519,401 +521,244 @@ public struct HTMLSanitizer: Sendable, Equatable {
     /// Security invariant: CSS escapes are decoded ONLY into a temporary scratch copy for detection
     /// and are NEVER written back out, preventing `\3c /style\3e` breakout attacks.
     public static func sanitizeCSS(_ rawCSS: String) -> String {
-        // 1. Strip CSS comments (`/* ... */`) so `@/**/import` or `expr/**/ession` cannot hide.
-        let noComments = stripCSSComments(rawCSS)
-        // 2. Strip all `@import` statements (detecting escaped forms via scratch copy, editing original).
-        let noImports = stripCSSAtImports(noComments)
-        // 3. Neutralize dangerous `url(...)` values (detecting escaped forms via scratch copy, editing original).
-        let safeURLs = sanitizeCSSURLs(noImports) { isAllowedURL($0, allowRasterData: true) }
-        // 4. Strip legacy script-execution CSS features (`expression(...)`, `-moz-binding`, `behavior`).
-        return stripLegacyCSSExec(safeURLs)
+        cleaningCSS(rawCSS).css
+    }
+
+    /// `foundForbidden` says whether anything was removed that isn't harmless in itself.
+    private static func cleaningCSS(_ rawCSS: String) -> (css: String, foundForbidden: Bool) {
+        // Nothing to remove takes a comment, an `@`, a `(`, a property name or an escape, and most
+        // style attributes have none of them.
+        guard !rawCSS.isAllASCII
+            || rawCSS.utf8.contains(where: { $0 == UInt8(ascii: "@") || $0 == UInt8(ascii: "(") || $0 == UInt8(ascii: "\\") })
+            || rawCSS.containsBytes("/*")
+            || rawCSS.containsBytes("-moz-binding", ignoringASCIICase: true)
+            || rawCSS.containsBytes("behavior", ignoringASCIICase: true)
+        else { return (rawCSS, false) }
+
+        let tokens = CSSTokenizer.tokenize(rawCSS)
+        let bytes = Array(rawCSS.utf8)
+        // Only functions ask anything of their blocks.
+        let blocks = tokens.contains { $0.kind == .function } ? blocks(of: tokens) : []
+        // What is kept is copied a run at a time, when something after it goes. Most CSS loses nothing.
+        var out: [UInt8] = []
+        var copied = 0
+        var removed = false
+        var foundForbidden = false
+        /// The token last kept, by its index, or `-1` for a `none` written in place of one.
+        var last: Int?
+        var i = 0
+
+        /// Call for each thing that stays, before it is written.
+        func keep(_ kind: CSSToken.Kind, as index: Int) {
+            // What stood on either side of something removed must not now read as one token, so an empty
+            // comment goes between them. Not decided by their bytes: an escape may end in a space, and
+            // takes up one that comes to follow it. It is left out only where the two can't join.
+            if removed {
+                if let last, !isSealed(last < 0 ? .ident : tokens[last].kind), !isSeparator(kind),
+                   kind != .whitespace || (last >= 0 && bytes[tokens[last].range].contains(UInt8(ascii: "\\"))) {
+                    out.append(contentsOf: "/**/".utf8)
+                }
+                removed = false
+            }
+            last = index
+        }
+
+        /// Takes out the tokens from here to `end`.
+        func remove(to end: Int, isHarmless: Bool = false) {
+            out.append(contentsOf: bytes[copied..<tokens[i].range.lowerBound])
+            copied = end < tokens.count ? tokens[end].range.lowerBound : bytes.count
+            removed = true
+            if !isHarmless { foundForbidden = true }
+            i = end
+        }
+
+        func replaceWithNone(to end: Int) {
+            out.append(contentsOf: bytes[copied..<tokens[i].range.lowerBound])
+            copied = tokens[i].range.lowerBound
+            keep(.ident, as: -1)
+            out.append(contentsOf: "none".utf8)
+            // Nothing more is copied: `copied` is at this token.
+            remove(to: end)
+        }
+
+        while i < tokens.count {
+            let token = tokens[i]
+            switch token.kind {
+            case .comment:
+                remove(to: i + 1, isHarmless: true)
+                continue
+            case .atKeyword where token.name == "import":
+                remove(to: end(ofStatementFrom: i + 1, in: tokens))
+                continue
+            // No browser reads an escaped or split `@` as an at-rule's, but nothing good writes one.
+            case .ident where token.name == "@import":
+                remove(to: end(ofStatementFrom: i + 1, in: tokens))
+                continue
+            case .delim("@"):
+                var word = i + 1
+                while word < tokens.count && tokens[word].kind == .comment {
+                    word += 1
+                }
+                if word < tokens.count && tokens[word].kind == .ident && tokens[word].name == "import" {
+                    remove(to: end(ofStatementFrom: word + 1, in: tokens))
+                } else {
+                    // A stray `@` means nothing, and could come to stand before an `import` once what
+                    // is between them has gone.
+                    remove(to: i + 1, isHarmless: true)
+                }
+                continue
+            case .url where !isAllowedURL(token.value, allowRasterData: true), .badURL:
+                replaceWithNone(to: i + 1)
+                continue
+            case .function:
+                // IE's case folding reached further than CSS's: `ſ` is an `s`.
+                if folded(token.value) == "expression" {
+                    remove(to: blocks[i].end)
+                    continue
+                }
+                if token.name == "url" || takesAddressStrings(token.name) {
+                    if !blocks[i].allowsAddresses {
+                        replaceWithNone(to: blocks[i].end)
+                        continue
+                    }
+                }
+            case .ident where ["behavior", "-moz-binding"].contains(folded(token.value)):
+                var colon = i + 1
+                while colon < tokens.count && (tokens[colon].kind == .whitespace || tokens[colon].kind == .comment) {
+                    colon += 1
+                }
+                if colon < tokens.count && tokens[colon].kind == .delim(":") {
+                    remove(to: end(ofStatementFrom: colon + 1, in: tokens))
+                    continue
+                }
+            default:
+                break
+            }
+            keep(token.kind, as: i)
+            i += 1
+        }
+        // Every removal moves `copied` on.
+        guard copied > 0 else { return (rawCSS, false) }
+        out.append(contentsOf: bytes[copied...])
+        return (String(decoding: out, as: UTF8.self), foundForbidden)
+    }
+
+    private static func folded(_ name: String) -> String {
+        name.isAllASCII ? name.asciiFastLowercased() : name.uppercased().lowercased()
+    }
+
+    /// Whether nothing that follows can change how a token of this kind was read.
+    private static func isSealed(_ kind: CSSToken.Kind) -> Bool {
+        switch kind {
+        case .whitespace: true
+        case .delim("{"), .delim("}"), .delim(";"), .delim(","), .delim(":"), .delim("("), .delim(")"), .delim("["), .delim("]"): true
+        default: false
+        }
+    }
+
+    /// Whether a token of this kind reads the same whatever comes before it.
+    private static func isSeparator(_ kind: CSSToken.Kind) -> Bool {
+        switch kind {
+        case .delim("{"), .delim("}"), .delim(";"), .delim(","), .delim(":"), .delim(")"), .delim("]"): true
+        default: false
+        }
+    }
+
+    /// What the emit loop asks of the block a token opens.
+    private struct Block {
+        /// The index after what closes it.
+        var end: Int
+        /// Whether everything a `url()`, `image-set()` or the like can be asked to load is allowed. Inner
+        /// functions of their own (`url()`, `type()`) answer for themselves.
+        var allowsAddresses = true
+    }
+
+    /// Every block's answers, by the index of the token that opens it, found in one pass: asking each
+    /// function to read to its own end is quadratic when they nest.
+    private static func blocks(of tokens: [CSSToken]) -> [Block] {
+        struct Open {
+            let index: Int
+            let closer: Unicode.Scalar
+            /// The innermost `(` or function, whose arguments what is in here belongs to.
+            let parentheses: Int?
+            var strings = 0
+            /// An address of its own that isn't allowed.
+            var isRefused = false
+            /// Something whose text isn't known (a bad string or URL, `var()`), which refuses every
+            /// block around it too.
+            var isUnreadable = false
+        }
+        var blocks = [Block](repeating: Block(end: tokens.count), count: tokens.count)
+        var open: [Open] = []
+
+        func close(_ frame: Open, end: Int) {
+            let isURL = tokens[frame.index].kind == .function && tokens[frame.index].name == "url"
+            // A quoted `url()` holds one string.
+            blocks[frame.index] = Block(
+                end: end, allowsAddresses: !frame.isRefused && !frame.isUnreadable && (!isURL || frame.strings == 1))
+            if frame.isUnreadable, !open.isEmpty { open[open.count - 1].isUnreadable = true }
+        }
+
+        func push(_ index: Int, _ closer: Unicode.Scalar) {
+            open.append(Open(index: index, closer: closer, parentheses: closer == ")" ? open.count : open.last?.parentheses))
+        }
+
+        for (index, token) in tokens.enumerated() {
+            switch token.kind {
+            case .function, .delim("("):
+                if isSubstitution(token), !open.isEmpty { open[open.count - 1].isUnreadable = true }
+                push(index, ")")
+            case .delim("["): push(index, "]")
+            case .delim("{"): push(index, "}")
+            case .delim(let c) where c == open.last?.closer:
+                let frame = open.removeLast()
+                close(frame, end: index + 1)
+            case .badString, .badURL:
+                if !open.isEmpty { open[open.count - 1].isUnreadable = true }
+            case .string:
+                if let at = open.last?.parentheses {
+                    open[at].strings += 1
+                    if !isAllowedURL(token.value, allowRasterData: true) { open[at].isRefused = true }
+                }
+            default: break
+            }
+        }
+        while let frame = open.popLast() {
+            close(frame, end: tokens.count)
+        }
+        return blocks
+    }
+
+    /// The index after the `;` ending the statement or declaration at `start`, or of the `{` or `}`
+    /// that ends it, which stays.
+    private static func end(ofStatementFrom start: Int, in tokens: [CSSToken]) -> Int {
+        var i = start
+        while i < tokens.count {
+            switch tokens[i].kind {
+            case .delim(";"): return i + 1
+            case .delim("{"), .delim("}"): return i
+            case .function, .delim("("), .delim("["): i = tokens.end(ofBlockAt: i)
+            default: i += 1
+            }
+        }
+        return i
     }
 
     /// Sanitizes raw text for a `<style>` element, enforcing the raw-text HTML breakout barrier.
     /// Returns `nil` if the `<style>` block must be dropped entirely.
     private static func sanitizeStyleElementCSS(_ rawCSS: String) -> String? {
         let sanitized = sanitizeCSS(rawCSS)
-        let lower = sanitized.lowercased()
-        if lower.contains("</style") || sanitized.contains("<!--") {
+        // Also inspect with escapes decoded so obfuscated `</style` or `<!--` payloads are dropped.
+        for text in [sanitized, CSSTokenizer.decodingEscapes(sanitized)]
+        where text.containsBytes("</style", ignoringASCIICase: true) || text.containsBytes("<!--") {
             return nil
         }
-        // Also inspect escape-decoded scratch copy so obfuscated `</style` or `<!--` payloads are dropped.
-        let decodedScratch = decodeCSSEscapesWithMap(sanitized).decodedString
-        let decodedLower = decodedScratch.lowercased()
-        if decodedLower.contains("</style") || decodedScratch.contains("<!--") {
-            return nil
-        }
-        // Neutralize any remaining literal `<` so HTML parsing can never break out of `<style>`.
+        // Neutralize any remaining literal `<` so HTML parsing can never break out of `<style>`. That
+        // changes how the CSS reads (`\<` becomes an escaped `\`), so it is sanitized again.
         if sanitized.unicodeScalars.contains("<") {
-            return sanitized.replacingOccurrences(of: "<", with: "\\3c ", options: .literal)
+            return sanitizeCSS(sanitized.replacingOccurrences(of: "<", with: "\\3c ", options: .literal))
         }
         return sanitized
-    }
-
-    private struct DecodedCSSScratch {
-        let sourceScalars: [UnicodeScalar]
-        let decodedScalars: [UnicodeScalar]
-        /// Maps each index in `decodedScalars` to its exact range in `sourceScalars`.
-        let sourceRanges: [Range<Int>]
-
-        var decodedString: String {
-            String(String.UnicodeScalarView(decodedScalars))
-        }
-    }
-
-    private static func applySourceEdits(
-        to sourceScalars: [UnicodeScalar],
-        edits: [(range: Range<Int>, replacement: String)]
-    ) -> String {
-        guard !edits.isEmpty else {
-            return String(String.UnicodeScalarView(sourceScalars))
-        }
-        let sorted = edits.sorted { lhs, rhs in
-            if lhs.range.lowerBound != rhs.range.lowerBound {
-                return lhs.range.lowerBound < rhs.range.lowerBound
-            }
-            return lhs.range.upperBound > rhs.range.upperBound
-        }
-
-        var out = String()
-        out.reserveCapacity(sourceScalars.count)
-        var cursor = 0
-
-        for edit in sorted {
-            let start = max(edit.range.lowerBound, cursor)
-            let end = min(edit.range.upperBound, sourceScalars.count)
-            guard start <= end else { continue }
-            // Skip edits completely covered by an earlier removal/replacement
-            if edit.range.lowerBound < cursor && edit.range.upperBound <= cursor {
-                continue
-            }
-            if start > cursor {
-                out.unicodeScalars.append(contentsOf: sourceScalars[cursor..<start])
-            }
-            out.append(edit.replacement)
-            cursor = max(cursor, end)
-        }
-
-        if cursor < sourceScalars.count {
-            out.unicodeScalars.append(contentsOf: sourceScalars[cursor..<sourceScalars.count])
-        }
-        return out
-    }
-
-    private static func stripCSSComments(_ css: String) -> String {
-        guard css.containsBytes("/*"), css.contains("/*") else { return css }
-        let chars = Array(css)
-        let count = chars.count
-        var out = String()
-        out.reserveCapacity(count)
-        var i = 0
-        var inQuote: Character? = nil
-
-        while i < count {
-            let c = chars[i]
-            if let q = inQuote {
-                out.append(c)
-                if c == "\\" && i + 1 < count {
-                    i += 1
-                    out.append(chars[i])
-                } else if c == q {
-                    inQuote = nil
-                }
-                i += 1
-                continue
-            }
-
-            if c == "\"" || c == "'" {
-                inQuote = c
-                out.append(c)
-                i += 1
-                continue
-            }
-
-            if c == "/" && i + 1 < count && chars[i + 1] == "*" {
-                i += 2
-                while i + 1 < count && !(chars[i] == "*" && chars[i + 1] == "/") {
-                    i += 1
-                }
-                if i + 1 < count {
-                    i += 2
-                } else {
-                    i = count
-                }
-                continue
-            }
-
-            out.append(c)
-            i += 1
-        }
-        return out
-    }
-
-    /// Decodes CSS escapes into a scratch copy with a scalar-to-source-range map for detection only.
-    private static func decodeCSSEscapesWithMap(_ css: String) -> DecodedCSSScratch {
-        let scalars = Array(css.unicodeScalars)
-        let count = scalars.count
-        var decoded: [UnicodeScalar] = []
-        var ranges: [Range<Int>] = []
-        decoded.reserveCapacity(count)
-        ranges.reserveCapacity(count)
-        var i = 0
-
-        func isHex(_ s: UnicodeScalar) -> Bool {
-            (s >= "0" && s <= "9") || (s >= "a" && s <= "f") || (s >= "A" && s <= "F")
-        }
-
-        func isNewline(_ s: UnicodeScalar) -> Bool {
-            s == "\n" || s == "\r" || s == "\u{0C}"
-        }
-
-        while i < count {
-            if scalars[i] == "\\" && i + 1 < count {
-                var j = i + 1
-                let hexStart = j
-                while j < count && j - hexStart < 6 && isHex(scalars[j]) {
-                    j += 1
-                }
-                if j > hexStart {
-                    let hexStr = String(String.UnicodeScalarView(scalars[hexStart..<j]))
-                    let scalar: UnicodeScalar
-                    if let cp = UInt32(hexStr, radix: 16), cp != 0, let valid = UnicodeScalar(cp) {
-                        scalar = valid
-                    } else {
-                        scalar = "\u{FFFD}"
-                    }
-                    // CSS Syntax §4.3.7 consumes a single optional whitespace (including CRLF) after a hex escape.
-                    if j < count {
-                        if scalars[j] == "\r" && j + 1 < count && scalars[j + 1] == "\n" {
-                            j += 2
-                        } else if scalars[j] == " " || scalars[j] == "\t" || scalars[j] == "\n" || scalars[j] == "\r" || scalars[j] == "\u{0C}" {
-                            j += 1
-                        }
-                    }
-                    decoded.append(scalar)
-                    ranges.append(i..<j)
-                    i = j
-                    continue
-                } else if !isNewline(scalars[i + 1]) {
-                    // CSS Syntax §4.3.7: backslash followed by any non-hex, non-newline scalar decodes to that literal scalar.
-                    decoded.append(scalars[i + 1])
-                    ranges.append(i..<(i + 2))
-                    i += 2
-                    continue
-                }
-            }
-            decoded.append(scalars[i])
-            ranges.append(i..<(i + 1))
-            i += 1
-        }
-        return DecodedCSSScratch(sourceScalars: scalars, decodedScalars: decoded, sourceRanges: ranges)
-    }
-
-    private static func isCSSIdentScalar(_ s: UnicodeScalar) -> Bool {
-        (s >= "a" && s <= "z") || (s >= "A" && s <= "Z") || (s >= "0" && s <= "9") || s == "_" || s == "-"
-    }
-
-    private static func isCSSWhitespaceScalar(_ s: UnicodeScalar) -> Bool {
-        s == " " || s == "\t" || s == "\n" || s == "\r" || s == "\u{0C}"
-    }
-
-    // Without a `\` there are no escapes to see through, so each pass below first looks for the bytes
-    // it can't act without. Most style attributes have none of them.
-
-    private static func stripCSSAtImports(_ css: String) -> String {
-        guard css.utf8.contains(where: { $0 == UInt8(ascii: "@") || $0 == UInt8(ascii: "\\") }) else { return css }
-        let scratch = decodeCSSEscapesWithMap(css)
-        let scalars = scratch.decodedScalars
-        let count = scalars.count
-        var edits: [(range: Range<Int>, replacement: String)] = []
-        var i = 0
-
-        func lowerASCII(_ s: UnicodeScalar) -> UnicodeScalar {
-            (s >= "A" && s <= "Z") ? UnicodeScalar(s.value + 32)! : s
-        }
-
-        func matchesAtImport(at idx: Int) -> Bool {
-            let target: [UnicodeScalar] = ["@", "i", "m", "p", "o", "r", "t"]
-            guard idx + target.count <= count else { return false }
-            for offset in 0..<target.count {
-                if lowerASCII(scalars[idx + offset]) != target[offset] {
-                    return false
-                }
-            }
-            if idx + target.count < count {
-                if isCSSIdentScalar(scalars[idx + target.count]) {
-                    return false
-                }
-            }
-            return true
-        }
-
-        while i < count {
-            if scalars[i] == "@" && matchesAtImport(at: i) {
-                let startIdx = i
-                i += 7
-                var quote: UnicodeScalar? = nil
-                var parenDepth = 0
-                while i < count {
-                    let c = scalars[i]
-                    if let q = quote {
-                        if c == q {
-                            quote = nil
-                        }
-                        i += 1
-                        continue
-                    }
-                    if c == "\"" || c == "'" {
-                        quote = c
-                        i += 1
-                        continue
-                    }
-                    if c == "(" {
-                        parenDepth += 1
-                        i += 1
-                        continue
-                    }
-                    if c == ")" && parenDepth > 0 {
-                        parenDepth -= 1
-                        i += 1
-                        continue
-                    }
-                    if c == ";" && parenDepth == 0 {
-                        i += 1
-                        break
-                    }
-                    if (c == "}" || c == "{") && parenDepth == 0 {
-                        break
-                    }
-                    i += 1
-                }
-                let srcStart = scratch.sourceRanges[startIdx].lowerBound
-                let srcEnd = scratch.sourceRanges[i - 1].upperBound
-                edits.append((range: srcStart..<srcEnd, replacement: ""))
-                continue
-            }
-
-            i += 1
-        }
-
-        return applySourceEdits(to: scratch.sourceScalars, edits: edits)
-    }
-
-    private static func sanitizeCSSURLs(_ css: String, allows: (String) -> Bool) -> String {
-        guard css.utf8.contains(UInt8(ascii: "\\")) || css.containsBytes("url", ignoringASCIICase: true) else { return css }
-        let scratch = decodeCSSEscapesWithMap(css)
-        let scalars = scratch.decodedScalars
-        let count = scalars.count
-        var edits: [(range: Range<Int>, replacement: String)] = []
-        var i = 0
-
-        func matchesURLOpen(at idx: Int) -> Bool {
-            guard idx + 4 <= count else { return false }
-            let ok = (scalars[idx] == "u" || scalars[idx] == "U")
-                && (scalars[idx + 1] == "r" || scalars[idx + 1] == "R")
-                && (scalars[idx + 2] == "l" || scalars[idx + 2] == "L")
-            guard ok else { return false }
-            if idx > 0 && isCSSIdentScalar(scalars[idx - 1]) {
-                return false
-            }
-            var j = idx + 3
-            while j < count && isCSSWhitespaceScalar(scalars[j]) {
-                j += 1
-            }
-            return j < count && scalars[j] == "("
-        }
-
-        while i < count {
-            if matchesURLOpen(at: i) {
-                let startIdx = i
-                var openParen = i + 3
-                while openParen < count && isCSSWhitespaceScalar(scalars[openParen]) {
-                    openParen += 1
-                }
-                // As CSS reads it: a quoted URL ends at its closing quote, an unquoted one at the
-                // first `)`, and neither at a character written as an escape.
-                func isLiteral(_ index: Int, _ scalar: UnicodeScalar) -> Bool {
-                    scalars[index] == scalar && scratch.sourceRanges[index].count == 1
-                }
-                var j = openParen + 1
-                while j < count && isCSSWhitespaceScalar(scalars[j]) {
-                    j += 1
-                }
-                if j < count, let quote = ["\"", "'"].first(where: { isLiteral(j, $0) }) {
-                    j += 1
-                    while j < count && !isLiteral(j, quote) && !isLiteral(j, "\n") {
-                        j += 1
-                    }
-                }
-                while j < count && !isLiteral(j, ")") {
-                    j += 1
-                }
-
-                let inner = String(String.UnicodeScalarView(scalars[(openParen + 1)..<min(j, count)]))
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
-
-                let endIdx = min(j + 1, count)
-                if !allows(inner) {
-                    let srcStart = scratch.sourceRanges[startIdx].lowerBound
-                    let srcEnd = scratch.sourceRanges[endIdx - 1].upperBound
-                    edits.append((range: srcStart..<srcEnd, replacement: "none"))
-                }
-                i = endIdx
-                continue
-            }
-
-            i += 1
-        }
-
-        return applySourceEdits(to: scratch.sourceScalars, edits: edits)
-    }
-
-    private static let legacyCSSExecPatterns: [NSRegularExpression] = [
-        #"(?i)expression\s*\([^)]*\)"#,
-        #"(?i)-moz-binding\s*:[^;}\n]*;?"#,
-        #"(?i)\bbehavior\s*:[^;}\n]*;?"#,
-    ].compactMap { try? NSRegularExpression(pattern: $0) }
-
-    private static func stripLegacyCSSExec(_ css: String) -> String {
-        // Outside ASCII the patterns' case folding reaches further (`ſ` is an `s`), so they decide.
-        guard !css.isAllASCII || css.utf8.contains(UInt8(ascii: "\\"))
-            || css.containsBytes("expression", ignoringASCIICase: true)
-            || css.containsBytes("-moz-binding", ignoringASCIICase: true)
-            || css.containsBytes("behavior", ignoringASCIICase: true)
-        else { return css }
-        let scratch = decodeCSSEscapesWithMap(css)
-        let decoded = scratch.decodedString
-        guard !decoded.isEmpty else { return css }
-
-        // Map UTF-16 offsets in `decoded` back to scalar indices in `scratch.decodedScalars`.
-        var utf16ToScalar: [Int] = []
-        utf16ToScalar.reserveCapacity(decoded.utf16.count + 1)
-        for (scalarIdx, scalar) in scratch.decodedScalars.enumerated() {
-            for _ in 0..<scalar.utf16.count {
-                utf16ToScalar.append(scalarIdx)
-            }
-        }
-        utf16ToScalar.append(scratch.decodedScalars.count)
-
-        let fullNSRange = NSRange(location: 0, length: decoded.utf16.count)
-        var edits: [(range: Range<Int>, replacement: String)] = []
-
-        for regex in legacyCSSExecPatterns {
-            for match in regex.matches(in: decoded, range: fullNSRange) {
-                let utf16Start = match.range.location
-                let utf16End = match.range.location + match.range.length
-                guard utf16Start >= 0, utf16End <= decoded.utf16.count, utf16End > utf16Start else { continue }
-                let scalarStart = utf16ToScalar[utf16Start]
-                let scalarEnd = utf16ToScalar[utf16End]
-                guard scalarStart < scalarEnd, scalarEnd <= scratch.sourceRanges.count else { continue }
-                let srcStart = scratch.sourceRanges[scalarStart].lowerBound
-                let srcEnd = scratch.sourceRanges[scalarEnd - 1].upperBound
-                edits.append((range: srcStart..<srcEnd, replacement: ""))
-            }
-        }
-
-        return applySourceEdits(to: scratch.sourceScalars, edits: edits)
     }
 
     // MARK: - CSP Injection
