@@ -6,8 +6,65 @@ internal struct HTMLAttribute: Sendable, Equatable {
     var value: String?
 
     init(name: String, value: String?) {
-        self.name = name.lowercased()
+        self.name = name.asciiFastLowercased()
         self.value = value
+    }
+}
+
+// Byte-level shortcuts for the render path, where `String`'s Unicode-aware search and case mapping
+// cost more than everything else.
+extension String {
+    /// `lowercased()`, without the copy when there's nothing to change.
+    func asciiFastLowercased() -> String {
+        utf8.allSatisfy { $0 < 0x80 && !($0 >= 0x41 && $0 <= 0x5A) } ? self : lowercased()
+    }
+
+    var isAllASCII: Bool {
+        utf8.allSatisfy { $0 < 0x80 }
+    }
+
+    /// Whether the UTF-8 bytes of `needle` (lowercase ASCII if `ignoringASCIICase`) occur.
+    func containsBytes(_ needle: StaticString, ignoringASCIICase: Bool = false) -> Bool {
+        needle.withUTF8Buffer { needle in
+            var text = self
+            return text.withUTF8 { bytes in
+                guard let first = needle.first, bytes.count >= needle.count else { return false }
+                func fold(_ byte: UInt8) -> UInt8 {
+                    ignoringASCIICase && byte >= 0x41 && byte <= 0x5A ? byte + 32 : byte
+                }
+                for start in 0...(bytes.count - needle.count) where fold(bytes[start]) == first {
+                    var offset = 1
+                    while offset < needle.count && fold(bytes[start + offset]) == needle[offset] {
+                        offset += 1
+                    }
+                    if offset == needle.count { return true }
+                }
+                return false
+            }
+        }
+    }
+}
+
+/// The elements open around the current token. An end tag closes back to its nearest match; the count
+/// per name spares looking for a match that isn't there, which hostile mail would make quadratic.
+internal struct OpenElements<Value> {
+    private var elements: [(name: String, value: Value)] = []
+    private var counts: [String: Int] = [:]
+
+    var isEmpty: Bool { elements.isEmpty }
+    var innermost: Value? { elements.last?.value }
+
+    mutating func open(_ name: String, _ value: Value) {
+        elements.append((name, value))
+        counts[name, default: 0] += 1
+    }
+
+    mutating func close(_ name: String) {
+        guard counts[name, default: 0] > 0 else { return }
+        while let element = elements.popLast() {
+            counts[element.name, default: 0] -= 1
+            if element.name == name { return }
+        }
     }
 }
 
@@ -46,42 +103,49 @@ internal enum HTMLTokenizer {
         "link", "meta", "param", "source", "track", "wbr"
     ]
 
+    /// Works on UTF-8 bytes: everything that delimits anything is ASCII, and no byte of a longer
+    /// character equals an ASCII one.
     static func tokenize(_ html: String) -> [HTMLToken] {
         var tokens: [HTMLToken] = []
-        let scalars = Array(html.unicodeScalars)
-        let count = scalars.count
+        let bytes = Array(html.utf8)
+        let count = bytes.count
         var i = 0
-        var foreignStack: [String] = []
+        var foreignStack = OpenElements<Void>()
+        // Raw-text elements found to have no end tag; looking again from further on can't find one.
+        var unclosedRawText: Set<String> = []
 
         func slice(_ start: Int, _ end: Int) -> String {
-            String(String.UnicodeScalarView(scalars[start..<end]))
+            String(decoding: bytes[start..<end], as: UTF8.self)
         }
 
-        func isASCIIWhitespace(_ s: UnicodeScalar) -> Bool {
-            s == " " || s == "\t" || s == "\n" || s == "\r" || s == "\u{0C}"
+        func isASCIIWhitespace(_ b: UInt8) -> Bool {
+            b == UInt8(ascii: " ") || b == UInt8(ascii: "\t") || b == UInt8(ascii: "\n") || b == UInt8(ascii: "\r") || b == 0x0C
         }
 
-        func isASCIIAlpha(_ s: UnicodeScalar) -> Bool {
-            (s >= "a" && s <= "z") || (s >= "A" && s <= "Z")
+        func isASCIIAlpha(_ b: UInt8) -> Bool {
+            (b | 0x20) >= UInt8(ascii: "a") && (b | 0x20) <= UInt8(ascii: "z")
         }
 
-        func isTagNameChar(_ s: UnicodeScalar) -> Bool {
-            isASCIIAlpha(s) || (s >= "0" && s <= "9") || s == "-" || s == "_" || s == ":"
+        func isTagNameChar(_ b: UInt8) -> Bool {
+            isASCIIAlpha(b) || (b >= UInt8(ascii: "0") && b <= UInt8(ascii: "9"))
+                || b == UInt8(ascii: "-") || b == UInt8(ascii: "_") || b == UInt8(ascii: ":")
         }
 
-        func isAttrNameChar(_ s: UnicodeScalar) -> Bool {
-            !isASCIIWhitespace(s) && s != "=" && s != ">" && s != "/" && s != "<"
+        func isAttrNameChar(_ b: UInt8) -> Bool {
+            !isASCIIWhitespace(b) && b != UInt8(ascii: "=") && b != UInt8(ascii: ">")
+                && b != UInt8(ascii: "/") && b != UInt8(ascii: "<")
         }
 
-        func matchASCIIPrefixCI(_ idx: Int, _ target: String) -> Bool {
-            let targetScalars = Array(target.unicodeScalars)
-            guard idx + targetScalars.count <= count else { return false }
-            for offset in 0..<targetScalars.count {
-                let a = scalars[idx + offset]
-                let b = targetScalars[offset]
-                let lowerA: UnicodeScalar = (a >= "A" && a <= "Z") ? UnicodeScalar(a.value + 32)! : a
-                let lowerB: UnicodeScalar = (b >= "A" && b <= "Z") ? UnicodeScalar(b.value + 32)! : b
-                if lowerA != lowerB { return false }
+        func lowerASCII(_ b: UInt8) -> UInt8 {
+            b >= UInt8(ascii: "A") && b <= UInt8(ascii: "Z") ? b + 32 : b
+        }
+
+        /// `target` is lowercase ASCII.
+        func matchASCIIPrefixCI(_ idx: Int, _ target: some Collection<UInt8>) -> Bool {
+            var at = idx
+            for byte in target {
+                guard at < count, lowerASCII(bytes[at]) == byte else { return false }
+                at += 1
             }
             return true
         }
@@ -94,7 +158,7 @@ internal enum HTMLTokenizer {
         }
 
         while i < count {
-            if scalars[i] != "<" {
+            if bytes[i] != UInt8(ascii: "<") {
                 i += 1
                 continue
             }
@@ -106,29 +170,29 @@ internal enum HTMLTokenizer {
                 continue
             }
 
-            let nextScalar = scalars[next]
+            let nextByte = bytes[next]
 
             // Comment or DOCTYPE or CDATA / bogus comment: <! ...
-            if nextScalar == "!" {
+            if nextByte == UInt8(ascii: "!") {
                 flushText(upTo: i)
 
-                if matchASCIIPrefixCI(i, "<!--") {
+                if matchASCIIPrefixCI(i, "<!--".utf8) {
                     let bodyStart = i + 4
                     // As HTML: `<!-->` and `<!--->` are whole comments, and `--!>` also ends one.
                     var bodyEnd = count
                     var end = count
-                    if matchASCIIPrefixCI(bodyStart, ">") {
+                    if matchASCIIPrefixCI(bodyStart, ">".utf8) {
                         (bodyEnd, end) = (bodyStart, bodyStart + 1)
-                    } else if matchASCIIPrefixCI(bodyStart, "->") {
+                    } else if matchASCIIPrefixCI(bodyStart, "->".utf8) {
                         (bodyEnd, end) = (bodyStart, bodyStart + 2)
                     } else {
                         var j = bodyStart
                         while j < count {
-                            if matchASCIIPrefixCI(j, "-->") {
+                            if matchASCIIPrefixCI(j, "-->".utf8) {
                                 (bodyEnd, end) = (j, j + 3)
                                 break
                             }
-                            if matchASCIIPrefixCI(j, "--!>") {
+                            if matchASCIIPrefixCI(j, "--!>".utf8) {
                                 (bodyEnd, end) = (j, j + 4)
                                 break
                             }
@@ -141,9 +205,9 @@ internal enum HTMLTokenizer {
                     continue
                 }
 
-                if matchASCIIPrefixCI(i, "<!doctype") {
+                if matchASCIIPrefixCI(i, "<!doctype".utf8) {
                     var j = i + 9
-                    while j < count && scalars[j] != ">" {
+                    while j < count && bytes[j] != UInt8(ascii: ">") {
                         j += 1
                     }
                     let endIdx = min(j + 1, count)
@@ -155,7 +219,7 @@ internal enum HTMLTokenizer {
 
                 // CDATA or other bogus comment: consume until '>'
                 var j = i + 2
-                while j < count && scalars[j] != ">" {
+                while j < count && bytes[j] != UInt8(ascii: ">") {
                     j += 1
                 }
                 let endIdx = min(j + 1, count)
@@ -166,10 +230,10 @@ internal enum HTMLTokenizer {
             }
 
             // Processing instruction <? ... >
-            if nextScalar == "?" {
+            if nextByte == UInt8(ascii: "?") {
                 flushText(upTo: i)
                 var j = i + 2
-                while j < count && scalars[j] != ">" {
+                while j < count && bytes[j] != UInt8(ascii: ">") {
                     j += 1
                 }
                 let endIdx = min(j + 1, count)
@@ -180,22 +244,21 @@ internal enum HTMLTokenizer {
             }
 
             // End tag </name...>
-            if nextScalar == "/" {
-                if next + 1 < count && isASCIIAlpha(scalars[next + 1]) {
+            if nextByte == UInt8(ascii: "/") {
+                if next + 1 < count && isASCIIAlpha(bytes[next + 1]) {
                     flushText(upTo: i)
                     var j = next + 1
                     let nameStart = j
-                    while j < count && isTagNameChar(scalars[j]) {
+                    while j < count && isTagNameChar(bytes[j]) {
                         j += 1
                     }
-                    let tagName = slice(nameStart, j).lowercased()
-                    while j < count && scalars[j] != ">" {
+                    let tagName = slice(nameStart, j).asciiFastLowercased()
+                    while j < count && bytes[j] != UInt8(ascii: ">") {
                         j += 1
                     }
                     let endIdx = min(j + 1, count)
-                    if foreignContentRoots.contains(tagName),
-                       let idx = foreignStack.lastIndex(of: tagName) {
-                        foreignStack.removeSubrange(idx...)
+                    if foreignContentRoots.contains(tagName) {
+                        foreignStack.close(tagName)
                     }
                     tokens.append(.endTag(name: tagName))
                     i = endIdx
@@ -205,7 +268,7 @@ internal enum HTMLTokenizer {
                     // Bogus comment per HTML5
                     flushText(upTo: i)
                     var j = next + 1
-                    while j < count && scalars[j] != ">" {
+                    while j < count && bytes[j] != UInt8(ascii: ">") {
                         j += 1
                     }
                     let endIdx = min(j + 1, count)
@@ -217,14 +280,14 @@ internal enum HTMLTokenizer {
             }
 
             // Start tag <name ...>
-            if isASCIIAlpha(nextScalar) {
+            if isASCIIAlpha(nextByte) {
                 flushText(upTo: i)
                 var j = next
                 let nameStart = j
-                while j < count && isTagNameChar(scalars[j]) {
+                while j < count && isTagNameChar(bytes[j]) {
                     j += 1
                 }
-                let tagName = slice(nameStart, j).lowercased()
+                let tagName = slice(nameStart, j).asciiFastLowercased()
 
                 var attributes: [HTMLAttribute] = []
                 var attributeNames: Set<String> = []
@@ -232,18 +295,18 @@ internal enum HTMLTokenizer {
 
                 // Parse attributes
                 while j < count {
-                    while j < count && isASCIIWhitespace(scalars[j]) {
+                    while j < count && isASCIIWhitespace(bytes[j]) {
                         j += 1
                     }
                     if j >= count { break }
 
-                    if scalars[j] == ">" {
+                    if bytes[j] == UInt8(ascii: ">") {
                         j += 1
                         break
                     }
 
-                    if scalars[j] == "/" {
-                        if j + 1 < count && scalars[j + 1] == ">" {
+                    if bytes[j] == UInt8(ascii: "/") {
+                        if j + 1 < count && bytes[j + 1] == UInt8(ascii: ">") {
                             hasSlash = true
                             j += 2
                             break
@@ -253,48 +316,48 @@ internal enum HTMLTokenizer {
                     }
 
                     // Unexpected '<' starts a new tag; recover safely without consuming it
-                    if scalars[j] == "<" {
+                    if bytes[j] == UInt8(ascii: "<") {
                         break
                     }
 
                     // Attribute name
                     let attrNameStart = j
-                    while j < count && isAttrNameChar(scalars[j]) {
+                    while j < count && isAttrNameChar(bytes[j]) {
                         j += 1
                     }
                     if j == attrNameStart {
                         j += 1
                         continue
                     }
-                    let attrName = slice(attrNameStart, j).lowercased()
+                    let attrName = slice(attrNameStart, j).asciiFastLowercased()
 
-                    while j < count && isASCIIWhitespace(scalars[j]) {
+                    while j < count && isASCIIWhitespace(bytes[j]) {
                         j += 1
                     }
 
                     var attrValue: String? = nil
-                    if j < count && scalars[j] == "=" {
+                    if j < count && bytes[j] == UInt8(ascii: "=") {
                         j += 1
-                        while j < count && isASCIIWhitespace(scalars[j]) {
+                        while j < count && isASCIIWhitespace(bytes[j]) {
                             j += 1
                         }
                         if j < count {
-                            if scalars[j] == "\"" || scalars[j] == "'" {
-                                let quote = scalars[j]
+                            if bytes[j] == UInt8(ascii: "\"") || bytes[j] == UInt8(ascii: "'") {
+                                let quote = bytes[j]
                                 j += 1
                                 let valStart = j
-                                while j < count && scalars[j] != quote {
+                                while j < count && bytes[j] != quote {
                                     j += 1
                                 }
                                 let rawVal = slice(valStart, j)
                                 attrValue = decodeHTMLEntities(rawVal)
-                                if j < count && scalars[j] == quote {
+                                if j < count && bytes[j] == quote {
                                     j += 1
                                 }
                             } else {
                                 let valStart = j
                                 // A `/` here is part of the value, even before `>`.
-                                while j < count && !isASCIIWhitespace(scalars[j]) && scalars[j] != ">" {
+                                while j < count && !isASCIIWhitespace(bytes[j]) && bytes[j] != UInt8(ascii: ">") {
                                     j += 1
                                 }
                                 let rawVal = slice(valStart, j)
@@ -319,7 +382,7 @@ internal enum HTMLTokenizer {
                 // Track foreign-content roots (<svg>, <math>). Inside foreign content, elements like
                 // <style>, <title>, and <textarea> are parsed as normal markup, NOT HTML raw text.
                 if foreignContentRoots.contains(tagName) && !selfClosing {
-                    foreignStack.append(tagName)
+                    foreignStack.open(tagName, ())
                 }
 
                 // A raw text element (NOT inside foreign content): capture content until </tagName>.
@@ -328,16 +391,16 @@ internal enum HTMLTokenizer {
                     var contentEnd = count
                     var end = count
                     var foundClose = false
-                    let closeTagPrefix = "</" + tagName
-                    let closeTagLen = closeTagPrefix.unicodeScalars.count
+                    let closeTagPrefix = Array(("</" + tagName).utf8)
+                    let closeTagLen = closeTagPrefix.count
 
-                    var k = j
+                    var k = unclosedRawText.contains(tagName) ? count : j
                     while k < count {
-                        if scalars[k] == "<" && matchASCIIPrefixCI(k, closeTagPrefix) {
+                        if bytes[k] == UInt8(ascii: "<") && matchASCIIPrefixCI(k, closeTagPrefix) {
                             let afterName = k + closeTagLen
-                            if afterName >= count || isASCIIWhitespace(scalars[afterName]) || scalars[afterName] == ">" || scalars[afterName] == "/" {
+                            if afterName >= count || isASCIIWhitespace(bytes[afterName]) || bytes[afterName] == UInt8(ascii: ">") || bytes[afterName] == UInt8(ascii: "/") {
                                 var closeEnd = afterName
-                                while closeEnd < count && scalars[closeEnd] != ">" {
+                                while closeEnd < count && bytes[closeEnd] != UInt8(ascii: ">") {
                                     closeEnd += 1
                                 }
                                 (contentEnd, end) = (k, min(closeEnd + 1, count))
@@ -346,6 +409,10 @@ internal enum HTMLTokenizer {
                             }
                         }
                         k += 1
+                    }
+
+                    if !foundClose {
+                        unclosedRawText.insert(tagName)
                     }
 
                     // XHTML-style `<title/>` with no end tag would swallow the whole message. All but a
@@ -390,7 +457,8 @@ internal enum HTMLTokenizer {
                 out.append("-->")
             case .text(let text):
                 // A `<` in text is literal, but dropping the tag or comment after it could make it one.
-                out.append(text.replacingOccurrences(of: "<", with: "&lt;", options: .literal))
+                out.append(text.utf8.contains(UInt8(ascii: "<"))
+                    ? text.replacingOccurrences(of: "<", with: "&lt;", options: .literal) : text)
             case .startTag(let name, let attributes, let selfClosing):
                 out.append("<")
                 out.append(name)
@@ -410,7 +478,8 @@ internal enum HTMLTokenizer {
                 serializeAttributes(attributes, into: &out)
                 out.append(">")
                 // Content that would close its own element goes.
-                if content.range(of: "</" + name, options: [.caseInsensitive, .literal]) == nil {
+                if !content.containsBytes("</")
+                    || content.range(of: "</" + name, options: [.caseInsensitive, .literal]) == nil {
                     out.append(content)
                 }
                 out.append("</")
@@ -435,79 +504,94 @@ internal enum HTMLTokenizer {
     }
 
     static func escapeAttributeValue(_ value: String) -> String {
-        var out = String()
-        out.reserveCapacity(value.utf8.count)
-        for ch in value.unicodeScalars {
-            switch ch {
-            case "&": out.append("&amp;")
-            case "\"": out.append("&quot;")
-            case "<": out.append("&lt;")
-            case ">": out.append("&gt;")
-            default: out.unicodeScalars.append(ch)
+        escape(value) { byte in
+            switch byte {
+            case UInt8(ascii: "&"): "&amp;"
+            case UInt8(ascii: "\""): "&quot;"
+            case UInt8(ascii: "<"): "&lt;"
+            case UInt8(ascii: ">"): "&gt;"
+            default: nil
             }
         }
-        return out
     }
 
     static func escapeHTMLText(_ value: String) -> String {
-        var out = String()
-        out.reserveCapacity(value.utf8.count)
-        for ch in value.unicodeScalars {
-            switch ch {
-            case "&": out.append("&amp;")
-            case "<": out.append("&lt;")
-            case ">": out.append("&gt;")
-            case "\"": out.append("&quot;")
-            case "'": out.append("&#39;")
-            default: out.unicodeScalars.append(ch)
+        escape(value) { byte in
+            switch byte {
+            case UInt8(ascii: "&"): "&amp;"
+            case UInt8(ascii: "<"): "&lt;"
+            case UInt8(ascii: ">"): "&gt;"
+            case UInt8(ascii: "\""): "&quot;"
+            case UInt8(ascii: "'"): "&#39;"
+            default: nil
             }
         }
-        return out
+    }
+
+    private static func escape(_ value: String, _ replacement: (UInt8) -> String?) -> String {
+        guard value.utf8.contains(where: { replacement($0) != nil }) else { return value }
+        var out: [UInt8] = []
+        out.reserveCapacity(value.utf8.count + 16)
+        for byte in value.utf8 {
+            if let escaped = replacement(byte) {
+                out.append(contentsOf: escaped.utf8)
+            } else {
+                out.append(byte)
+            }
+        }
+        return String(decoding: out, as: UTF8.self)
     }
 
     /// Decodes HTML character references (named common entities + decimal/hex numeric references,
     /// including legacy semicolon-less numeric entities used in XSS bypasses like `&#106avascript:`).
     static func decodeHTMLEntities(_ input: String) -> String {
-        guard input.contains("&") else { return input }
-        let scalars = Array(input.unicodeScalars)
-        let count = scalars.count
-        var out = String()
-        out.reserveCapacity(input.count)
+        // The byte test is only a shortcut: `String.contains` decides, and it goes by characters.
+        guard input.utf8.contains(UInt8(ascii: "&")), input.contains("&") else { return input }
+        let bytes = Array(input.utf8)
+        let count = bytes.count
+        var out: [UInt8] = []
+        out.reserveCapacity(count)
         var i = 0
 
+        func isDigit(_ b: UInt8) -> Bool {
+            b >= UInt8(ascii: "0") && b <= UInt8(ascii: "9")
+        }
+
+        func isLetter(_ b: UInt8, upTo last: Character) -> Bool {
+            (b | 0x20) >= UInt8(ascii: "a") && (b | 0x20) <= last.asciiValue!
+        }
+
+        let semicolon = UInt8(ascii: ";")
+
         while i < count {
-            if scalars[i] != "&" {
-                out.unicodeScalars.append(scalars[i])
+            if bytes[i] != UInt8(ascii: "&") {
+                out.append(bytes[i])
                 i += 1
                 continue
             }
 
-            if i + 1 < count && scalars[i + 1] == "#" {
+            if i + 1 < count && bytes[i + 1] == UInt8(ascii: "#") {
                 var j = i + 2
                 var isHex = false
-                if j < count && (scalars[j] == "x" || scalars[j] == "X") {
+                if j < count && (bytes[j] | 0x20) == UInt8(ascii: "x") {
                     isHex = true
                     j += 1
                 }
                 let digitsStart = j
                 while j < count {
-                    let s = scalars[j]
-                    let isDigit = isHex
-                        ? ((s >= "0" && s <= "9") || (s >= "a" && s <= "f") || (s >= "A" && s <= "F"))
-                        : (s >= "0" && s <= "9")
-                    if !isDigit { break }
+                    if !(isDigit(bytes[j]) || (isHex && isLetter(bytes[j], upTo: "f"))) { break }
                     j += 1
                     // Cap digit count to prevent overflow on padded entities like &#0000000106;
                     if j - digitsStart > 16 { break }
                 }
                 if j > digitsStart {
-                    let numStr = String(String.UnicodeScalarView(scalars[digitsStart..<j]))
+                    let numStr = String(decoding: bytes[digitsStart..<j], as: UTF8.self)
                     let trimmed = numStr.drop(while: { $0 == "0" })
                     let parseStr = trimmed.isEmpty ? "0" : String(trimmed)
                     if let codePoint = UInt32(parseStr, radix: isHex ? 16 : 10),
                        let scalar = UnicodeScalar(codePoint) {
-                        out.unicodeScalars.append(scalar)
-                        if j < count && scalars[j] == ";" {
+                        out.append(contentsOf: String(Character(scalar)).utf8)
+                        if j < count && bytes[j] == semicolon {
                             j += 1
                         }
                         i = j
@@ -518,29 +602,28 @@ internal enum HTMLTokenizer {
                 // Named entity
                 var j = i + 1
                 while j < count && j - i <= 12 {
-                    let s = scalars[j]
-                    if (s >= "a" && s <= "z") || (s >= "A" && s <= "Z") || (s >= "0" && s <= "9") {
+                    if isDigit(bytes[j]) || isLetter(bytes[j], upTo: "z") {
                         j += 1
                     } else {
                         break
                     }
                 }
                 if j > i + 1 {
-                    let name = String(String.UnicodeScalarView(scalars[(i + 1)..<j]))
-                    let hasSemi = j < count && scalars[j] == ";"
+                    let name = String(decoding: bytes[(i + 1)..<j], as: UTF8.self)
+                    let hasSemi = j < count && bytes[j] == semicolon
                     if let decoded = decodeNamedEntity(name, requireSemicolon: !hasSemi) {
-                        out.append(decoded)
+                        out.append(contentsOf: decoded.utf8)
                         i = hasSemi ? j + 1 : j
                         continue
                     }
                 }
             }
 
-            out.unicodeScalars.append(scalars[i])
+            out.append(bytes[i])
             i += 1
         }
 
-        return out
+        return String(decoding: out, as: UTF8.self)
     }
 
     private static func decodeNamedEntity(_ name: String, requireSemicolon: Bool) -> String? {

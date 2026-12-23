@@ -39,6 +39,13 @@ Raw Email HTML / Plain Text
   - Rewrites safe remote image URLs to `GET /img?did=<deviceId>&u=<base64url>&exp=<nextWeekBucket>&sig=<hmac>` using `HMAC-SHA256(deviceKey, "v1|" + u + "|" + exp)`.
   - Uses weekly expiry buckets (`exp` pinned to next-week boundary, >= 7d / <= 14d) so Cloudflare `caches.default` gets high cache hit rates across reloads.
   - **Never passes through attacker-supplied `/img` URLs:** unwraps or strips inbound `/img` URLs before tracker checks and re-signs only verified safe targets.
+#### Speed
+Every message passes through the tokenizer several times: each step takes a string and returns one, so that it reads exactly what the step before wrote. Don't hand tokens from one step to the next without showing that they equal `tokenize(serialize(tokens))` (they don't in general: dropping a comment leaves two text tokens that are read back as one). The cost is kept down instead:
+
+- `HTMLTokenizer` works on UTF-8 bytes; everything that delimits anything is ASCII.
+- CSS sanitizing, `cid:` rewriting and quote detection first look for bytes they can't act without (a `\`, an `@`, a `:`), since most text has none and `String` searches and `NSRegularExpression` are slow. Such a shortcut must allow for what Unicode case folding reaches (`ſ` is an `s`).
+- Nothing may rescan the rest of a message once per element (`OpenElements`, the tokenizer's `unclosedRawText`). `HTMLPipelineFuzzTests` times the cases that did. One remains: in `QuotedTextCollapser`, a long run of `<br>`-separated `On … wrote:` lines with nothing but such lines before them is quadratic.
+
 #### The output means one thing
 Every check reads `HTMLTokenizer`'s tokens, so `serialize` must write something WebKit reads as those same tokens: `<` in text is escaped (removing a tag must not join text into a new one), attributes are escaped by Unicode scalar, only `<svg>`/`<math>` are written self-closed (HTML ignores `<style/>`'s slash), raw-text content can't close its own element, and `srcset` is rewritten from its parsed candidates. A new transformation must go through tokens, not edit the string. `ImageProxyTests` checks this against a real `WKWebView`.
 

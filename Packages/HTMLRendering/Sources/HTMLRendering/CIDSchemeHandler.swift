@@ -234,7 +234,9 @@ public enum CIDURLUtility: Sendable {
     }
 
     private static func rewriteCSSCIDURLs(_ css: String) -> String {
-        guard css.range(of: "cid:", options: .caseInsensitive) != nil else { return css }
+        // Foundation's search is slow, and this runs for every style attribute.
+        guard !css.isAllASCII || css.containsBytes("cid:", ignoringASCIICase: true),
+              css.range(of: "cid:", options: .caseInsensitive) != nil else { return css }
         guard let regex = try? NSRegularExpression(
             pattern: #"(?i)url\(\s*(['"]?)(cid:[^)'"]+)\1\s*\)"#
         ) else {
@@ -244,15 +246,17 @@ public enum CIDURLUtility: Sendable {
         let matches = regex.matches(in: css, range: NSRange(location: 0, length: ns.length))
         guard !matches.isEmpty else { return css }
 
-        var result = css
-        for match in matches.reversed() {
-            let cidURLRange = match.range(at: 2)
-            let cidStr = ns.substring(with: cidURLRange)
-            if let rewritten = rewriteSingleCIDString(cidStr),
-               let swiftRange = Range(match.range, in: result) {
-                result.replaceSubrange(swiftRange, with: "url(\"\(rewritten)\")")
-            }
+        // Built front to back: replacing in place moves the rest of the style for every match.
+        var result = ""
+        var copied = css.startIndex
+        for match in matches {
+            guard let rewritten = rewriteSingleCIDString(ns.substring(with: match.range(at: 2))),
+                  let range = Range(match.range, in: css) else { continue }
+            result.append(contentsOf: Substring(css.unicodeScalars[copied..<range.lowerBound]))
+            result.append("url(\"\(rewritten)\")")
+            copied = range.upperBound
         }
+        result.append(contentsOf: Substring(css.unicodeScalars[copied...]))
         return result
     }
 }

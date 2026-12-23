@@ -306,6 +306,8 @@ public struct HTMLRenderingPipeline: Sendable {
     /// Escapes `<` in any `</template` or `<template` sequence (looping until stable) so nested
     /// reassembly payloads like `</tem</template>plate>` can never break out of `<template shadowrootmode="open">`.
     private static func neutralizeTemplateClose(_ raw: String, forCSS: Bool) -> String {
+        // Run over the whole document, and nearly no email says "template".
+        guard raw.containsBytes("template", ignoringASCIICase: true) else { return raw }
         let pattern = #"(?i)<(\s*/?\s*template\b)"#
         let replacement = forCSS ? "\\\\3c $1" : "&lt;$1"
         var current = raw

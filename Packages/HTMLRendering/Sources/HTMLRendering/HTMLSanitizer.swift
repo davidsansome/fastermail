@@ -114,19 +114,17 @@ public struct HTMLSanitizer: Sendable, Equatable {
         cleaned.reserveCapacity(tokens.count + 8)
 
         // Track nesting depth for non-raw-text dropped subtrees (<object>, <applet>, <frameset>, etc.)
-        var dropStack: [String] = []
+        var dropStack = OpenElements<Void>()
 
         for token in tokens {
             if !dropStack.isEmpty {
                 switch token {
                 case .startTag(let name, _, let selfClosing):
                     if !selfClosing && Self.dropSubtreeElements.contains(name) {
-                        dropStack.append(name)
+                        dropStack.open(name, ())
                     }
                 case .endTag(let name):
-                    if let idx = dropStack.lastIndex(of: name) {
-                        dropStack.removeSubrange(idx...)
-                    }
+                    dropStack.close(name)
                 default:
                     break
                 }
@@ -162,7 +160,7 @@ public struct HTMLSanitizer: Sendable, Equatable {
 
                 if Self.dropSubtreeElements.contains(name) {
                     if !selfClosing {
-                        dropStack.append(name)
+                        dropStack.open(name, ())
                     }
                     continue
                 }
@@ -273,7 +271,9 @@ public struct HTMLSanitizer: Sendable, Equatable {
     }
 
     private static func couldFetch(_ css: String) -> Bool {
-        decodeCSSEscapesWithMap(css).decodedString
+        // Every way to fetch needs a `(`, written out or escaped.
+        guard css.utf8.contains(where: { $0 == UInt8(ascii: "(") || $0 == UInt8(ascii: "\\") }) else { return false }
+        return decodeCSSEscapesWithMap(css).decodedString
             .range(of: #"(url|image-set|image|src)\s*\("#, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
@@ -601,7 +601,7 @@ public struct HTMLSanitizer: Sendable, Equatable {
     }
 
     private static func stripCSSComments(_ css: String) -> String {
-        guard css.contains("/*") else { return css }
+        guard css.containsBytes("/*"), css.contains("/*") else { return css }
         let chars = Array(css)
         let count = chars.count
         var out = String()
@@ -717,7 +717,11 @@ public struct HTMLSanitizer: Sendable, Equatable {
         s == " " || s == "\t" || s == "\n" || s == "\r" || s == "\u{0C}"
     }
 
+    // Without a `\` there are no escapes to see through, so each pass below first looks for the bytes
+    // it can't act without. Most style attributes have none of them.
+
     private static func stripCSSAtImports(_ css: String) -> String {
+        guard css.utf8.contains(where: { $0 == UInt8(ascii: "@") || $0 == UInt8(ascii: "\\") }) else { return css }
         let scratch = decodeCSSEscapesWithMap(css)
         let scalars = scratch.decodedScalars
         let count = scalars.count
@@ -796,6 +800,7 @@ public struct HTMLSanitizer: Sendable, Equatable {
     }
 
     private static func sanitizeCSSURLs(_ css: String, allows: (String) -> Bool) -> String {
+        guard css.utf8.contains(UInt8(ascii: "\\")) || css.containsBytes("url", ignoringASCIICase: true) else { return css }
         let scratch = decodeCSSEscapesWithMap(css)
         let scalars = scratch.decodedScalars
         let count = scalars.count
@@ -864,7 +869,19 @@ public struct HTMLSanitizer: Sendable, Equatable {
         return applySourceEdits(to: scratch.sourceScalars, edits: edits)
     }
 
+    private static let legacyCSSExecPatterns: [NSRegularExpression] = [
+        #"(?i)expression\s*\([^)]*\)"#,
+        #"(?i)-moz-binding\s*:[^;}\n]*;?"#,
+        #"(?i)\bbehavior\s*:[^;}\n]*;?"#,
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
+
     private static func stripLegacyCSSExec(_ css: String) -> String {
+        // Outside ASCII the patterns' case folding reaches further (`ſ` is an `s`), so they decide.
+        guard !css.isAllASCII || css.utf8.contains(UInt8(ascii: "\\"))
+            || css.containsBytes("expression", ignoringASCIICase: true)
+            || css.containsBytes("-moz-binding", ignoringASCIICase: true)
+            || css.containsBytes("behavior", ignoringASCIICase: true)
+        else { return css }
         let scratch = decodeCSSEscapesWithMap(css)
         let decoded = scratch.decodedString
         guard !decoded.isEmpty else { return css }
@@ -879,17 +896,10 @@ public struct HTMLSanitizer: Sendable, Equatable {
         }
         utf16ToScalar.append(scratch.decodedScalars.count)
 
-        let patterns = [
-            #"(?i)expression\s*\([^)]*\)"#,
-            #"(?i)-moz-binding\s*:[^;}\n]*;?"#,
-            #"(?i)\bbehavior\s*:[^;}\n]*;?"#,
-        ]
-
         let fullNSRange = NSRange(location: 0, length: decoded.utf16.count)
         var edits: [(range: Range<Int>, replacement: String)] = []
 
-        for pattern in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+        for regex in legacyCSSExecPatterns {
             for match in regex.matches(in: decoded, range: fullNSRange) {
                 let utf16Start = match.range.location
                 let utf16End = match.range.location + match.range.length

@@ -399,11 +399,10 @@ internal struct DarkModeColorAdapter: Sendable {
         result.reserveCapacity(tokens.count)
 
         struct BgFrame {
-            let tag: String
             let bg: CSSColor
             let isNonDefault: Bool
         }
-        var bgStack: [BgFrame] = []
+        var bgStack = OpenElements<BgFrame>()
 
         for token in tokens {
             switch token {
@@ -419,7 +418,7 @@ internal struct DarkModeColorAdapter: Sendable {
                 }
 
             case .startTag(let name, let attrs, let selfClosing):
-                let parentFrame = bgStack.last
+                let parentFrame = bgStack.innermost
                 let parentBg = parentFrame?.bg ?? background
                 let parentNonDefault = parentFrame?.isNonDefault ?? false
                 let isRoot = (name == "html" || name == "body")
@@ -434,13 +433,11 @@ internal struct DarkModeColorAdapter: Sendable {
                 result.append(.startTag(name: name, attributes: adaptedAttrs, selfClosing: selfClosing))
 
                 if !selfClosing && !Self.voidTags.contains(name) {
-                    bgStack.append(BgFrame(tag: name, bg: resolvedBg, isNonDefault: hasNonDefaultBg))
+                    bgStack.open(name, BgFrame(bg: resolvedBg, isNonDefault: hasNonDefaultBg))
                 }
 
             case .endTag(let name):
-                if let idx = bgStack.lastIndex(where: { $0.tag == name }) {
-                    bgStack.removeSubrange(idx...)
-                }
+                bgStack.close(name)
                 result.append(token)
 
             default:

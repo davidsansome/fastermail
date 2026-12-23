@@ -684,10 +684,14 @@ private final class DOMNode {
     private static func hasHiddenInlineStyle(_ style: String) -> Bool {
         guard !style.isEmpty else { return false }
         let compact = style.replacingOccurrences(of: " ", with: "")
-        if compact.contains("display:none") { return true }
-        if compact.contains("visibility:hidden") { return true }
-        if compact.contains("mso-hide:all") && compact.contains("max-height:0") { return true }
-        if compact.contains("font-size:0") && compact.contains("max-height:0") { return true }
+        // `String.contains` goes by characters and is slow; without the bytes it can't match.
+        func has(_ needle: StaticString) -> Bool {
+            compact.containsBytes(needle) && compact.contains("\(needle)")
+        }
+        if has("display:none") { return true }
+        if has("visibility:hidden") { return true }
+        if has("mso-hide:all") && has("max-height:0") { return true }
+        if has("font-size:0") && has("max-height:0") { return true }
         return false
     }
 
@@ -3049,7 +3053,21 @@ private enum Patterns {
         return false
     }
 
+    // The predicates below run on every block of a message. Each first looks for what its patterns
+    // can't match without, which is far cheaper than preparing the text for them.
+
+    /// Whether `text`, after leading whitespace, could start with one of the ASCII `initials` in
+    /// either case. Anything outside ASCII is left to the pattern's case folding.
+    private static func couldStart(_ text: String, withAnyOf initials: String) -> Bool {
+        guard let first = text.unicodeScalars.first(where: { !CharacterSet.whitespacesAndNewlines.contains($0) }) else {
+            return false
+        }
+        return !first.isASCII || initials.utf8.contains(UInt8(first.value) | 0x20)
+    }
+
     static func isAttributionLine(_ text: String, strict: Bool = false) -> Bool {
+        // Every pattern ends in a colon and starts with one of these words.
+        guard text.utf8.contains(UInt8(ascii: ":")), couldStart(text, withAnyOf: "oaleigdw") else { return false }
         // Collapse internal line wraps (clients frequently wrap `On ... wrote:` across 2–3 lines).
         let collapsed = text
             .replacingOccurrences(of: "\r\n", with: " ")
@@ -3082,6 +3100,7 @@ private enum Patterns {
     }
 
     static func isOriginalMessageDivider(_ text: String) -> Bool {
+        guard couldStart(text, withAnyOf: "-") else { return false }
         let firstLine = text.components(separatedBy: .newlines).first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !firstLine.isEmpty, firstLine.count <= 80 else { return false }
         let ns = firstLine as NSString
@@ -3094,6 +3113,7 @@ private enum Patterns {
     }
 
     static func startsWithFromHeader(_ text: String) -> Bool {
+        guard text.utf8.contains(UInt8(ascii: ":")), couldStart(text, withAnyOf: "fvd") else { return false }
         let firstLine = text
             .replacingOccurrences(of: "\u{00A0}", with: " ")
             .components(separatedBy: .newlines)
