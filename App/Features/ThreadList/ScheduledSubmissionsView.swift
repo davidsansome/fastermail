@@ -359,6 +359,10 @@ struct ScheduledSubmissionsView: View {
                 alertDraftContext = nil
                 alertTitle = "Not Canceled Yet"
                 alertMessage = "It will be canceled if it hasn't been sent."
+            case .unconfirmed:
+                alertDraftContext = nil
+                alertTitle = "Couldn't Confirm"
+                alertMessage = "Couldn't confirm that this message was sent."
             case .alreadySent:
                 alertDraftContext = nil
                 alertTitle = "Already Sent"
@@ -403,6 +407,13 @@ struct ScheduledSubmissionsView: View {
             alertDraftContext = nil
             alertTitle = "Not Rescheduled"
             alertMessage = "It will be canceled if it hasn't been sent."
+            return
+
+        case .unconfirmed:
+            localReloadToken &+= 1
+            alertDraftContext = nil
+            alertTitle = "Not Rescheduled"
+            alertMessage = "Couldn't confirm that this message was sent."
             return
 
         case .alreadySent:

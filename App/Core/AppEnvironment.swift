@@ -706,10 +706,11 @@ public final class AppEnvironment {
     private nonisolated static func hasUnreportedFailure(accountId: String, in db: Database) throws -> Bool {
         try Int.fetchOne(
             db,
-            sql: "SELECT 1 FROM pending_mutations WHERE accountId = ? AND state = 'failed' AND attemptId IN (?, ?, ?, ?)",
+            sql: "SELECT 1 FROM pending_mutations WHERE accountId = ? AND state = 'failed' AND attemptId IN (?, ?, ?, ?, ?)",
             arguments: [
                 accountId,
                 MutationOutbox.unreportedFailureMarker,
+                MutationOutbox.unconfirmedSendMarker,
                 OutboxFailure.UndoOutcome.canceled.rawValue,
                 OutboxFailure.UndoOutcome.alreadySent.rawValue,
                 OutboxFailure.UndoOutcome.cancelFailed.rawValue,
@@ -778,6 +779,23 @@ public final class AppEnvironment {
                 )
             }
             try? await engine.acknowledgeFailures(ids: result.ids)
+            return
+        }
+
+        if let failure = failures.first(where: { $0.unconfirmedSubject != nil }) {
+            // Kept short so that the end of the message is not cut off.
+            let subject = failure.unconfirmedSubject.flatMap {
+                $0.isEmpty ? nil : "“\($0.count > 40 ? $0.prefix(39) + "…" : $0[...])”"
+            } ?? "your email"
+            router.showUndoBanner(
+                message: "Couldn't confirm that \(subject) was sent."
+                    + (failure.isLocalOnly ? "" : " It's still in Drafts."),
+                systemImage: "exclamationmark.triangle",
+                undoTitle: "Edit Draft",
+                duration: 30,
+                onUndo: editDraftAction(failure.draftId)
+            )
+            try? await engine.acknowledgeFailures(ids: failure.ids)
             return
         }
 

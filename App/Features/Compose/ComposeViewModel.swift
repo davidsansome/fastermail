@@ -2081,6 +2081,10 @@ final class ComposeViewModel {
                     )
                 }
 
+            case .unconfirmed:
+                // The failure banner says so.
+                break
+
             case .cancelPending:
                 // The outbox finds out and reports which way it went; the draft comes back if it is canceled.
                 router.showUndoBanner(

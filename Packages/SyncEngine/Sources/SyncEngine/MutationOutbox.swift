@@ -8,6 +8,7 @@ enum SubmissionCancelPreparation: Sendable, Equatable {
     case canceledQueued
     case markedCancelRequested
     case accepted(serverSubmissionId: String)
+    case unconfirmed
     case notFoundOrFinal
 }
 
@@ -35,6 +36,8 @@ public actor MutationOutbox {
 
     /// `attemptId` of a `failed` row the user has not been told about yet.
     public static let unreportedFailureMarker = "unreported"
+    /// The same, for a send that may or may not have gone out.
+    public static let unconfirmedSendMarker = "unconfirmed-send"
 
     /// What an error says about the mutation that hit it.
     enum Verdict {
@@ -995,6 +998,14 @@ public actor MutationOutbox {
                 guard payload.serverSubmissionId != nil else { return (.notFoundOrFinal, nil) }
                 isUnsent = false
             case .failed:
+                // Not canceled and not known to be unsent: say so again rather than give it back as canceled.
+                if payload.isUnconfirmed == true {
+                    try db.execute(
+                        sql: "UPDATE pending_mutations SET attemptId = ?, updatedAt = ? WHERE accountId = ? AND id = ?",
+                        arguments: [Self.unconfirmedSendMarker, now, accountId, mutationId]
+                    )
+                    return (.unconfirmed, nil)
+                }
                 if let undone = row.attemptId.flatMap(OutboxFailure.UndoOutcome.init), undone != .canceled {
                     return (.notFoundOrFinal, nil)
                 }
@@ -1078,6 +1089,7 @@ public actor MutationOutbox {
         accountId: String,
         payload: SubmitEmailPayload,
         serverEmailId: String?,
+        onlyThatCopy: Bool = false,
         idleDelay: TimeInterval,
         now: Double,
         in db: Database
@@ -1096,9 +1108,14 @@ public actor MutationOutbox {
         draft.fromEmail = payload.identityEmail
         draft.scheduledSendAt = nil
         draft.updatedAt = now
-        draft.serverEmailId = serverEmailId ?? draft.serverEmailId ?? payload.previousDraftServerEmailId
+        // An upload destroys what it replaces, so `onlyThatCopy` lets it replace nothing else: another may
+        // have been moved or changed by another client.
+        draft.serverEmailId = onlyThatCopy
+            ? serverEmailId
+            : serverEmailId ?? draft.serverEmailId ?? payload.previousDraftServerEmailId
         try draft.save(db)
-        if serverEmailId == nil {
+        // A copy made to be sent has no Bcc header.
+        if serverEmailId == nil || (onlyThatCopy && !StorageJSON.parseAddresses(from: draft.bccJson).isEmpty) {
             try oweDraftUpload(
                 accountId: accountId,
                 localDraftId: draftId,
@@ -1148,7 +1165,9 @@ public actor MutationOutbox {
                 )
                 guard !query.ids.isEmpty else { continue }
                 let found = try await fetchSubmissionsChunked(ids: query.ids)
-                guard let submission = found.list.first else { continue }
+                // A canceled one says nothing while another is there.
+                guard let submission = found.list.first(where: { $0.undoStatus != .canceled }) ?? found.list.first
+                else { continue }
                 try await handleReconciledMatchedSubmission(
                     row: row, payload: payload, submission: submission, newState: found.state
                 )
@@ -1676,17 +1695,19 @@ public actor MutationOutbox {
         return (list, latestState)
     }
 
-    private func fetchSubmissionsChunked(ids: [String]) async throws -> (list: [EmailSubmission], state: String) {
-        guard !ids.isEmpty else { return ([], "") }
+    private func fetchSubmissionsChunked(ids: [String]) async throws -> (list: [EmailSubmission], notFound: [String], state: String) {
+        guard !ids.isEmpty else { return ([], [], "") }
         let limit = await maxObjectsInGet()
         var list: [EmailSubmission] = []
+        var notFound: [String] = []
         var latestState = ""
         for chunk in JMAPRequestChunker.chunkIDs(ids, maxObjectsInGet: limit) where !chunk.isEmpty {
             let resp = try await client.getEmailSubmissions(accountId: accountId, ids: chunk)
             list.append(contentsOf: resp.list)
+            notFound.append(contentsOf: resp.notFound)
             if !resp.state.isEmpty { latestState = resp.state }
         }
-        return (list, latestState)
+        return (list, notFound, latestState)
     }
 
     private func reconcileMailboxCreate(_ row: PendingMutationRecord) async throws {
@@ -1807,8 +1828,8 @@ public actor MutationOutbox {
 
     /// Reconciles an uncertain `submitEmail` mutation using `EmailSubmission/changes` and `Email/changes`
     /// from `preRequestState` (falling back to `Email/query` ONLY if `preRequestState` is absent or
-    /// the server returns `cannotCalculateChanges`). Also inspects `mailboxIds`, `keywords`, and
-    /// `subChanges.destroyed` for sent-email proof, and honors `cancelRequested` intent! Guarantees ZERO double-sends!
+    /// the server returns `cannotCalculateChanges`), honoring `cancelRequested`. It ends as sent only on
+    /// proof, is sent again only if the send evidently never happened, and is otherwise left to the user.
     private func reconcileSubmitEmail(_ row: PendingMutationRecord) async throws {
         guard let payload = StorageJSON.decode(SubmitEmailPayload.self, from: row.payloadJson) else {
             await markFailedShielded(row, error: "Corrupt SubmitEmailPayload")
@@ -1821,118 +1842,340 @@ public actor MutationOutbox {
             return
         }
 
-        let normalizedMsgId = SyncRecordMapper.normalizeMessageID(row.messageIdHeader ?? payload.messageIdHeader)
-        let snapshot = PreRequestStateSnapshot.decode(from: row.preRequestState, fallbackType: .emailSubmission)
-        var sawDestroyedSubmissions = false
+        let found = try await gatherSendEvidence(row, payload: payload)
+        switch found.evidence.verdict {
+        case .sent:
+            if let live = found.live {
+                try await handleReconciledMatchedSubmission(
+                    row: row, payload: payload, submission: live, newState: found.submissionState
+                )
+            } else {
+                try await recordReconciledEmailAlreadySubmitted(
+                    row,
+                    payload: payload,
+                    serverEmailId: found.email?.id ?? payload.existingServerEmailId,
+                    newState: found.emailState
+                )
+            }
+        case .notSent:
+            try await requeueUnsentSubmit(row, serverEmailId: found.email?.id)
+        case .unknown:
+            try await keepUnsettledDraft(row, outcome: nil, plainDraftId: found.plainDraftId)
+        case .canceled:
+            let undone = found.evidence.undoRequested
+            if undone, let canceled = found.canceled,
+               found.evidence.place == .plainDraft || found.evidence.place == .sentOrScheduled {
+                // Our own cancel: finish it, moving the email back to Drafts.
+                try await handleReconciledMatchedSubmission(
+                    row: row, payload: payload, submission: canceled, newState: found.submissionState
+                )
+            } else if !undone, found.email == nil || found.isTrashed {
+                try await discardCanceledSend(row)
+            } else {
+                try await keepUnsettledDraft(row, outcome: .canceled, plainDraftId: found.plainDraftId)
+            }
+        }
+    }
 
-        // 1. Primary path: inspect `EmailSubmission/changes` from preRequestState.
+    private struct GatheredSend {
+        var evidence: SendEvidence
+        var email: Email?
+        var emailState: String?
+        var isTrashed = false
+        var live: EmailSubmission?
+        var canceled: EmailSubmission?
+        var submissionState: String?
+
+        var plainDraftId: String? { evidence.place == .plainDraft ? email?.id : nil }
+    }
+
+    private func gatherSendEvidence(_ row: PendingMutationRecord, payload: SubmitEmailPayload) async throws -> GatheredSend {
+        let messageId = SyncRecordMapper.normalizeMessageID(row.messageIdHeader ?? payload.messageIdHeader)
+        let snapshot = PreRequestStateSnapshot.decode(from: row.preRequestState, fallbackType: .emailSubmission)
+        var gathered = GatheredSend(evidence: SendEvidence(
+            historyIsComplete: false,
+            hadServerEmail: payload.existingServerEmailId != nil,
+            successMovesEmail: !payload.sendMode.isScheduled || payload.scheduledMailboxId != nil,
+            undoRequested: payload.isCancelRequested
+        ))
+        var destroyedIds: Set<String> = []
+        var newSubmissions: [EmailSubmission] = []
+        var matched: [EmailSubmission] = []
+
+        // 1. `EmailSubmission/changes` since the attempt.
         if let sinceSubState = snapshot.state(for: .emailSubmission), !sinceSubState.isEmpty {
             do {
-                let subChanges = try await collectAllChanges(for: .emailSubmission, sinceState: sinceSubState)
-                if !subChanges.destroyed.isEmpty {
-                    sawDestroyedSubmissions = true
-                }
-                let candidateIds = Array(Set(subChanges.created + subChanges.updated))
+                let changes = try await collectAllChanges(for: .emailSubmission, sinceState: sinceSubState)
+                destroyedIds.formUnion(changes.destroyed)
+                gathered.evidence.historyIsComplete = true
+                let candidateIds = Array(Set(changes.created + changes.updated))
                 if !candidateIds.isEmpty {
-                    let subResp = try await fetchSubmissionsChunked(ids: candidateIds)
-                    if let matched = try await matchSubmission(
-                        submissions: subResp.list,
+                    let fetched = try await fetchSubmissionsChunked(ids: candidateIds)
+                    // One destroyed since `/changes` answered.
+                    destroyedIds.formUnion(fetched.notFound)
+                    newSubmissions = fetched.list.filter { changes.created.contains($0.id) }
+                    matched = try await matchSubmissions(
+                        fetched.list,
                         expectedEmailId: payload.existingServerEmailId,
-                        normalizedMessageId: normalizedMsgId
-                    ) {
-                        try await handleReconciledMatchedSubmission(
-                            row: row,
-                            payload: payload,
-                            submission: matched,
-                            newState: subChanges.finalState ?? subResp.state
-                        )
-                        return
-                    }
+                        normalizedMessageId: messageId
+                    )
+                    gathered.submissionState = changes.finalState ?? fetched.state
                 }
             } catch let error as JMAPError where isCannotCalculateChanges(error) {
-                // Fall through to Email/changes + fallback query below.
+                // The history stays incomplete.
             }
         }
 
-        // 2. Check `Email/changes` from preRequestState (or secondary fallback `Email/query`) for the email by Message-ID,
-        //    fetching `mailboxIds` and `keywords` as well so we can prove whether it was already sent!
-        let emailProofProps = [
-            EmailProperty.id,
-            EmailProperty.messageId,
-            EmailProperty.threadId,
-            EmailProperty.mailboxIds,
-            EmailProperty.keywords,
-        ]
-        let foundEmail: (email: Email, state: String?)?
+        // 2. The email, and whatever submissions the server still has for it.
+        let mailboxes = (sent: payload.sentMailboxId, scheduled: payload.scheduledMailboxId)
         if let existingId = payload.existingServerEmailId {
-            let getResp = try await fetchEmailsChunked(ids: [existingId], properties: emailProofProps)
-            foundEmail = getResp.list.first.map { ($0, getResp.state) }
-        } else {
-            foundEmail = try await findServerEmail(
-                messageId: normalizedMsgId,
-                sinceEmailState: snapshot.state(for: .email)
-            )
+            let response = try await fetchEmailsChunked(ids: [existingId], properties: Self.emailProofProperties)
+            gathered.email = response.list.first
+            gathered.emailState = response.state
+        } else if let found = try await findServerEmail(
+            messageId: messageId,
+            sinceEmailState: snapshot.state(for: .email),
+            preferring: [mailboxes.sent] + [mailboxes.scheduled].compactMap { $0 }
+        ) {
+            gathered.email = found.email
+            gathered.emailState = found.state
         }
-
-        if let foundEmail {
-            // Check whether an active EmailSubmission already exists for this server emailId!
-            let subQuery = try await client.queryEmailSubmissions(
+        if let email = gathered.email {
+            let query = try await client.queryEmailSubmissions(
                 accountId: accountId,
-                filter: .condition(EmailSubmissionFilterCondition(emailIds: [foundEmail.email.id])),
+                filter: .condition(EmailSubmissionFilterCondition(emailIds: [email.id])),
                 limit: 10
             )
-            if !subQuery.ids.isEmpty {
-                let subGet = try await fetchSubmissionsChunked(ids: subQuery.ids)
-                if let matched = subGet.list.first {
-                    try await handleReconciledMatchedSubmission(
-                        row: row,
-                        payload: payload,
-                        submission: matched,
-                        newState: subGet.state
-                    )
-                    return
+            if !query.ids.isEmpty {
+                let fetched = try await fetchSubmissionsChunked(ids: query.ids)
+                destroyedIds.formUnion(fetched.notFound)
+                matched += fetched.list
+                gathered.submissionState = fetched.state
+            }
+            gathered.evidence.place = Self.place(of: email, payload: payload)
+            let trashId = try await database.reader.read { [accountId] db in
+                try Self.mailboxId(accountId: accountId, role: StorageConstants.MailboxRole.trash, in: db)
+            }
+            gathered.isTrashed = trashId.map { email.mailboxIds?[$0] == true } ?? false
+        }
+        gathered.live = matched.first { $0.undoStatus != .canceled }
+        gathered.canceled = matched.first { $0.undoStatus == .canceled }
+        gathered.evidence.hasLiveSubmission = gathered.live != nil
+        gathered.evidence.hasCanceledSubmission = gathered.canceled != nil
+
+        // 3. What the destroyed ones were.
+        let ourEmailIds = Set([gathered.email?.id, payload.existingServerEmailId].compactMap { $0 })
+        let known = try await knownSubmissions(
+            ids: destroyedIds.union(newSubmissions.map(\.id)),
+            row: row,
+            creationId: payload.emailCreationId,
+            messageId: messageId,
+            emailIds: ourEmailIds
+        )
+        let destroyedOurs = destroyedIds.filter { known.ours[$0] != nil || $0 == payload.serverSubmissionId }
+        // The server's ID on the row means it accepted the send.
+        if payload.serverSubmissionId != nil || !destroyedOurs.isEmpty {
+            let isFinal = payload.sendMode == .immediate || destroyedOurs.contains { known.ours[$0] == .final }
+            gathered.evidence.gone = isFinal ? .final : .held
+        }
+        if destroyedOurs.contains(where: { known.ours[$0] == .canceled }) {
+            gathered.evidence.hasCanceledSubmission = true
+        }
+        var mayHaveHadSubmission = destroyedIds.contains { !known.others.contains($0) && !destroyedOurs.contains($0) }
+        if !mayHaveHadSubmission, gathered.email == nil {
+            mayHaveHadSubmission = try await hasOrphanedSubmission(
+                among: newSubmissions.filter { !known.others.contains($0.id) }, recipients: payload.rcptTo
+            )
+        }
+        gathered.evidence.mayHaveHadSubmission = mayHaveHadSubmission
+        return gathered
+    }
+
+    private static let emailProofProperties = [
+        EmailProperty.id,
+        EmailProperty.messageId,
+        EmailProperty.threadId,
+        EmailProperty.mailboxIds,
+        EmailProperty.keywords,
+    ]
+
+    private static func place(of email: Email, payload: SubmitEmailPayload) -> SendEvidence.Place {
+        let inMailbox = { (id: String) in email.mailboxIds?[id] == true }
+        let isDraft = email.keywords?[EmailKeyword.draft] == true
+        if inMailbox(payload.sentMailboxId) || payload.scheduledMailboxId.map(inMailbox) == true {
+            return .sentOrScheduled
+        }
+        if inMailbox(payload.draftsMailboxId) { return isDraft ? .plainDraft : .elsewhere }
+        return isDraft ? .elsewhere : .leftDrafts
+    }
+
+    /// Submissions whose owner is known. "Others" are only those positively tied to another send or email;
+    /// ours come with the last status seen, `.pending` if none was.
+    private func knownSubmissions(
+        ids: Set<String>,
+        row: PendingMutationRecord,
+        creationId: String,
+        messageId: String,
+        emailIds: Set<String>
+    ) async throws -> (others: Set<String>, ours: [String: SubmissionUndoStatus]) {
+        try await database.reader.read { [accountId] db in
+            var others = try Set(String.fetchAll(
+                db,
+                sql: """
+                    SELECT json_extract(payloadJson, '$.serverSubmissionId') FROM pending_mutations
+                    WHERE accountId = ? AND mutationType = ? AND id != ?
+                        AND json_extract(payloadJson, '$.serverSubmissionId') IS NOT NULL
+                """,
+                arguments: [accountId, MutationType.submitEmail.rawValue, row.id]
+            ))
+            var ours: [String: SubmissionUndoStatus] = [:]
+            let idsJson = StorageJSON.encode(Array(ids))
+            // Remembered for every send of this phone, long after the submission and its row are gone.
+            for mapping in try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT clientId, serverId FROM id_mappings
+                    WHERE accountId = ? AND entityType = ? AND serverId IN (SELECT value FROM json_each(?))
+                """,
+                arguments: [accountId, IDMappingEntityType.emailSubmission.rawValue, idsJson]
+            ) {
+                if mapping["clientId"] == creationId {
+                    ours[mapping["serverId"]] = .pending
+                } else {
+                    others.insert(mapping["serverId"])
                 }
             }
-
-            // RFC 8621 allows servers to delete EmailSubmission objects once final.
-            // Check email mailboxIds/keywords AND destroyed submissions for proof it was already submitted!
-            let mbMap = foundEmail.email.mailboxIds ?? [:]
-            let kwMap = foundEmail.email.keywords ?? [:]
-            let inSent = mbMap[payload.sentMailboxId] == true
-            let inScheduled = payload.scheduledMailboxId.map { mbMap[$0] == true } ?? false
-            let hasDraftKeyword = kwMap[EmailKeyword.draft] == true
-            let inDrafts = mbMap[payload.draftsMailboxId] == true
-
-            if inSent || inScheduled || !hasDraftKeyword || sawDestroyedSubmissions {
-                // Email was already submitted (moved to Sent/Scheduled, cleared $draft, or submission destroyed).
-                // Ack without resubmitting — ZERO double-sends!
-                try await recordReconciledEmailAlreadySubmitted(
-                    row,
-                    payload: payload,
-                    serverEmailId: foundEmail.email.id,
-                    newState: foundEmail.state
-                )
-                return
+            let records = try EmailSubmissionRecord.fetchAll(
+                db,
+                sql: """
+                    SELECT * FROM email_submissions
+                    WHERE accountId = ? AND id IN (SELECT value FROM json_each(?))
+                """,
+                arguments: [accountId, idsJson]
+            )
+            for record in records where !record.emailId.isEmpty {
+                if emailIds.contains(record.emailId) {
+                    ours[record.id] = record.parsedUndoStatus
+                } else if !emailIds.isEmpty {
+                    others.insert(record.id)
+                } else if let email = try EmailRecord.fetchOne(accountId: accountId, id: record.emailId, in: db),
+                          let header = email.messageIdHeader,
+                          header.caseInsensitiveCompare(messageId) != .orderedSame {
+                    others.insert(record.id)
+                }
             }
-
-            guard inDrafts && hasDraftKeyword else {
-                // Defensive: if not clearly a draft in Drafts, do not risk double-sending.
-                try await recordReconciledEmailAlreadySubmitted(
-                    row,
-                    payload: payload,
-                    serverEmailId: foundEmail.email.id,
-                    newState: foundEmail.state
-                )
-                return
-            }
-
-            // Email was created in Drafts on the server, but submission never happened!
-            try await requeueUnsentSubmit(row, serverEmailId: foundEmail.email.id)
-            return
+            return (others, ours)
         }
+    }
 
-        // Neither submission nor email exists on server.
-        try await requeueUnsentSubmit(row, serverEmailId: nil)
+    static func rememberSubmission(
+        _ submissionId: String, of creationId: String, accountId: String, now: Double, in db: Database
+    ) throws {
+        try IDMappingRecord(
+            accountId: accountId,
+            entityType: IDMappingEntityType.emailSubmission.rawValue,
+            clientId: creationId,
+            serverId: submissionId,
+            createdAt: now
+        ).save(db)
+    }
+
+    /// Whether one of `submissions`, to these recipients, is for an email since deleted: it may have been
+    /// this send, delivered and its copy removed.
+    private func hasOrphanedSubmission(among submissions: [EmailSubmission], recipients: [String]) async throws -> Bool {
+        let recipients = Set(recipients.map { $0.lowercased() })
+        let emailIds = submissions.filter { submission in
+            submission.envelope.map { Set($0.rcptTo.map { $0.email.lowercased() }) == recipients } != false
+        }.compactMap(\.emailId)
+        guard !emailIds.isEmpty else { return false }
+        let found = try await fetchEmailsChunked(ids: emailIds, properties: [EmailProperty.id])
+        return !Set(emailIds).isSubset(of: found.list.map(\.id))
+    }
+
+    /// Ends a send that is not to be repeated and may not have gone out, keeping its draft.
+    /// - Parameters:
+    ///   - outcome: `nil` if it can't be told whether it was sent.
+    ///   - plainDraftId: The server's copy, if it is still a draft in Drafts. Any other is left alone.
+    private func keepUnsettledDraft(
+        _ row: PendingMutationRecord,
+        outcome: OutboxFailure.UndoOutcome?,
+        plainDraftId: String?
+    ) async throws {
+        let now = configuration.now().timeIntervalSince1970
+        let restored = try await Self.runUninterruptible { [database, accountId] in
+            try await database.writer.write { db -> String? in
+                guard var current = try Self.current(row, in: db),
+                      var payload = StorageJSON.decode(SubmitEmailPayload.self, from: current.payloadJson)
+                else { return nil }
+                // Outlasts the marker, so that a later Undo can't call it canceled.
+                payload.isUnconfirmed = outcome == nil ? true : nil
+                current.payloadJson = StorageJSON.encode(payload)
+                current.state = PendingMutationState.failed.rawValue
+                current.attemptId = outcome?.rawValue ?? Self.unconfirmedSendMarker
+                current.inFlightSince = nil
+                current.nextAttemptAt = nil
+                current.updatedAt = now
+                try current.update(db)
+                return try Self.restoreUndoneDraft(
+                    accountId: accountId, payload: payload, serverEmailId: plainDraftId,
+                    onlyThatCopy: true, idleDelay: 0, now: now, in: db
+                )
+            }
+        }
+        if let restored {
+            setRetired(false, draft: restored)
+        }
+    }
+
+    /// Canceled and deleted elsewhere: nothing to give back.
+    private func discardCanceledSend(_ row: PendingMutationRecord) async throws {
+        let now = configuration.now().timeIntervalSince1970
+        try await Self.runUninterruptible { [database, accountId] in
+            try await database.writer.write { db in
+                guard var current = try Self.current(row, in: db),
+                      let payload = StorageJSON.decode(SubmitEmailPayload.self, from: current.payloadJson)
+                else { return }
+                current.state = PendingMutationState.failed.rawValue
+                current.attemptId = nil
+                current.inFlightSince = nil
+                current.nextAttemptAt = nil
+                current.updatedAt = now
+                try current.update(db)
+                if let draftId = payload.localDraftId {
+                    try db.execute(
+                        sql: "DELETE FROM local_drafts WHERE accountId = ? AND clientId = ?",
+                        arguments: [accountId, draftId]
+                    )
+                    try Self.supersedeDraftUploads(accountId: accountId, localDraftId: draftId, in: db)
+                }
+            }
+        }
+    }
+
+    /// An undone send whose accepted submission has gone without confirming a cancel. Usually it was
+    /// released, but another client may have canceled it, so the email is looked at.
+    private func settleVanishedSubmission(mutationId: String) async throws -> CancelSubmissionResult? {
+        guard let row = try await database.reader.read({ [accountId] db in
+            try PendingMutationRecord.fetchOne(
+                db,
+                sql: "SELECT * FROM pending_mutations WHERE accountId = ? AND id = ?",
+                arguments: [accountId, mutationId]
+            )
+        }), let payload = StorageJSON.decode(SubmitEmailPayload.self, from: row.payloadJson)
+        else { return nil }
+        let found = try await gatherSendEvidence(row, payload: payload)
+        switch found.evidence.verdict {
+        case .canceled:
+            try await keepUnsettledDraft(row, outcome: .canceled, plainDraftId: found.plainDraftId)
+            return .canceledOffline
+        case .unknown:
+            try await keepUnsettledDraft(row, outcome: nil, plainDraftId: found.plainDraftId)
+            return .unconfirmed
+        case .sent, .notSent:
+            // The row has the server's ID for it, so it was at least accepted.
+            try await recordUndoRefused(mutationId: mutationId, outcome: .alreadySent)
+            return .alreadySent
+        }
     }
 
     /// A lookup showed the send never happened: queue it again, or drop it if the user has undone it.
@@ -2011,12 +2254,11 @@ public actor MutationOutbox {
             // A confirmed cancel finishes the row itself (`recordConfirmedCancel`).
             let result = try await submissions.cancelSubmission(submissionId: submissionId)
             if case .canceled = result { return result }
+            if case .noLongerScheduled = result { return try await settleVanishedSubmission(mutationId: mutationId) }
             try await recordUndoRefused(mutationId: mutationId, outcome: .alreadySent)
             return .alreadySent
         } catch SyncEngineError.submissionNotFound(_) {
-            // Gone without ever confirming a cancel: it was not canceled.
-            try await recordUndoRefused(mutationId: mutationId, outcome: .alreadySent)
-            return .alreadySent
+            return try await settleVanishedSubmission(mutationId: mutationId)
         } catch where error is SyncEngineError || Self.verdict(on: error) == .refused {
             // Asking again would get the same answer.
             try await recordUndoRefused(mutationId: mutationId, outcome: .cancelFailed)
@@ -2149,21 +2391,22 @@ public actor MutationOutbox {
     private func recordReconciledEmailAlreadySubmitted(
         _ row: PendingMutationRecord,
         payload: SubmitEmailPayload,
-        serverEmailId: String,
+        serverEmailId: String?,
         newState: String?
     ) async throws {
         let now = configuration.now().timeIntervalSince1970
         try await Self.runUninterruptible { [database, accountId] in
             try await database.writer.write { db in
                 guard var current = try Self.current(row, in: db) else { return }
-                let emailMapping = IDMappingRecord(
-                    accountId: accountId,
-                    entityType: IDMappingEntityType.email.rawValue,
-                    clientId: payload.emailCreationId,
-                    serverId: serverEmailId,
-                    createdAt: now
-                )
-                try emailMapping.save(db)
+                if let serverEmailId {
+                    try IDMappingRecord(
+                        accountId: accountId,
+                        entityType: IDMappingEntityType.email.rawValue,
+                        clientId: payload.emailCreationId,
+                        serverId: serverEmailId,
+                        createdAt: now
+                    ).save(db)
+                }
 
                 if let localDraftId = payload.localDraftId {
                     try db.execute(
@@ -2194,15 +2437,10 @@ public actor MutationOutbox {
 
     private func findServerEmail(
         messageId normalizedMessageId: String,
-        sinceEmailState: String?
+        sinceEmailState: String?,
+        preferring mailboxIds: [String] = []
     ) async throws -> (email: Email, state: String?)? {
-        let properties = [
-            EmailProperty.id,
-            EmailProperty.messageId,
-            EmailProperty.threadId,
-            EmailProperty.mailboxIds,
-            EmailProperty.keywords,
-        ]
+        let properties = Self.emailProofProperties
 
         // Primary: Email/changes from preRequestState.
         if let sinceEmailState, !sinceEmailState.isEmpty {
@@ -2211,7 +2449,7 @@ public actor MutationOutbox {
                 let candidateIds = Array(Set(changes.created + changes.updated))
                 if !candidateIds.isEmpty {
                     let fetched = try await fetchEmailsChunked(ids: candidateIds, properties: properties)
-                    if let matched = fetched.list.first(where: { emailMatchesMessageId($0, normalizedMessageId) }) {
+                    if let matched = copy(of: normalizedMessageId, preferring: mailboxIds, in: fetched.list) {
                         return (matched, changes.finalState ?? fetched.state)
                     }
                 }
@@ -2233,23 +2471,33 @@ public actor MutationOutbox {
         )
         guard !queryResp.ids.isEmpty else { return nil }
         let fetched = try await fetchEmailsChunked(ids: queryResp.ids, properties: properties)
-        if let matched = fetched.list.first(where: { emailMatchesMessageId($0, normalizedMessageId) }) {
+        if let matched = copy(of: normalizedMessageId, preferring: mailboxIds, in: fetched.list) {
             return (matched, fetched.state)
         }
         return nil
     }
 
-    private func matchSubmission(
-        submissions: [EmailSubmission],
+    /// The email with this Message-ID. A copy that shows the send went out comes first: one in
+    /// `mailboxIds`, else one that isn't a draft.
+    private func copy(of normalizedMessageId: String, preferring mailboxIds: [String], in emails: [Email]) -> Email? {
+        let copies = emails.filter { emailMatchesMessageId($0, normalizedMessageId) }
+        return copies.first { email in mailboxIds.contains { email.mailboxIds?[$0] == true } }
+            ?? copies.first { $0.keywords?[EmailKeyword.draft] != true }
+            ?? copies.first
+    }
+
+    /// Those of `submissions` that are for the email sought.
+    private func matchSubmissions(
+        _ submissions: [EmailSubmission],
         expectedEmailId: String?,
         normalizedMessageId: String
-    ) async throws -> EmailSubmission? {
-        if let expectedEmailId,
-           let direct = submissions.first(where: { $0.emailId == expectedEmailId }) {
-            return direct
+    ) async throws -> [EmailSubmission] {
+        if let expectedEmailId {
+            let direct = submissions.filter { $0.emailId == expectedEmailId }
+            if !direct.isEmpty { return direct }
         }
         let emailIds = Array(Set(submissions.compactMap(\.emailId)))
-        guard !emailIds.isEmpty else { return nil }
+        guard !emailIds.isEmpty else { return [] }
         let emailsResp = try await fetchEmailsChunked(
             ids: emailIds,
             properties: [EmailProperty.id, EmailProperty.messageId]
@@ -2259,10 +2507,7 @@ public actor MutationOutbox {
                 .filter { emailMatchesMessageId($0, normalizedMessageId) }
                 .map(\.id)
         )
-        return submissions.first { sub in
-            guard let eid = sub.emailId else { return false }
-            return matchingEmailIds.contains(eid)
-        }
+        return submissions.filter { $0.emailId.map(matchingEmailIds.contains) == true }
     }
 
     private func emailMatchesMessageId(_ email: Email, _ normalizedTarget: String) -> Bool {
@@ -3428,6 +3673,33 @@ public actor MutationOutbox {
                 .filter { !emailTypes.contains($0.mutationType) }
                 .map { OutboxFailure(ids: [$0.id], isUnsentEmail: false, draftId: nil, isLocalOnly: false) }
 
+            let unconfirmed = try PendingMutationRecord.fetchAll(
+                db,
+                sql: "SELECT * FROM pending_mutations WHERE accountId = ? AND state = ? AND attemptId = ? ORDER BY rowid",
+                arguments: [accountId, PendingMutationState.failed.rawValue, Self.unconfirmedSendMarker]
+            )
+            for row in unconfirmed {
+                let target = row.targetId ?? row.id
+                // Not in Drafts until it has been uploaded.
+                if try Self.isSendOrUploadPending(target: target, accountId: accountId, in: db) { continue }
+                guard let draft = try LocalDraftRecord.fetchOne(
+                    db,
+                    sql: "SELECT * FROM local_drafts WHERE accountId = ? AND clientId = ?",
+                    arguments: [accountId, target]
+                ) else {
+                    // Sent or discarded since.
+                    try Self.markReported(ids: [row.id], accountId: accountId, in: db)
+                    continue
+                }
+                failures.append(OutboxFailure(
+                    ids: [row.id],
+                    isUnsentEmail: false,
+                    draftId: target,
+                    isLocalOnly: draft.serverEmailId?.isEmpty != false,
+                    unconfirmedSubject: draft.subject
+                ))
+            }
+
             let emailRows = Dictionary(grouping: rows.filter { emailTypes.contains($0.mutationType) }) { $0.targetId ?? $0.id }
             for (target, group) in emailRows {
                 if try Self.isSendOrUploadPending(target: target, accountId: accountId, in: db) { continue }
@@ -3849,6 +4121,10 @@ public actor MutationOutbox {
 
                 let record = SyncRecordMapper.submissionRecord(from: submission, accountId: accountId, now: now)
                 try record.save(db)
+                try Self.rememberSubmission(
+                    submission.id, of: payload.emailCreationId,
+                    accountId: accountId, now: now.timeIntervalSince1970, in: db
+                )
 
                 if let emailId = submission.emailId, !emailId.isEmpty {
                     let emailMapping = IDMappingRecord(

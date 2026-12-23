@@ -51,6 +51,8 @@ public enum CancelSubmissionResult: Sendable, Equatable {
     /// The send may already have reached the server. The cancel is recorded, and `unreportedFailures`
     /// later says whether it was canceled or had already been sent.
     case cancelPending
+    /// It can't be told whether it was sent. The draft is kept, and `unreportedFailures` says so.
+    case unconfirmed
     /// Server returned `cannotUnsend`; message was already released and left untouched.
     case alreadySent
     /// Server no longer has the submission, so there is nothing to cancel. It was most likely sent, but may have
@@ -534,6 +536,10 @@ public actor ComposeSubmissionManager {
                         storedPayload.serverSubmissionId = resolvedSub.id
                         let subRecord = SyncRecordMapper.submissionRecord(from: resolvedSub, accountId: accountId, now: now)
                         try subRecord.save(db)
+                        try MutationOutbox.rememberSubmission(
+                            resolvedSub.id, of: emailCreationId,
+                            accountId: accountId, now: now.timeIntervalSince1970, in: db
+                        )
 
                         let finalMailboxId: String
                         let finalKeywords: [String: Bool]
@@ -863,11 +869,13 @@ public actor ComposeSubmissionManager {
                 let result = try await outbox.cancelAcceptedSend(mutationId: mutationId, submissionId: serverSubmissionId)
                 guard let result else { return .cancelPending }
                 // Told by the return value, so there is nothing left to report.
-                try await outbox.acknowledgeFailures(ids: [mutationId])
+                if result != .unconfirmed { try await outbox.acknowledgeFailures(ids: [mutationId]) }
                 return result
             } catch {
                 return .cancelPending
             }
+        case .unconfirmed:
+            return .unconfirmed
         case .notFoundOrFinal:
             return .alreadySent
         }

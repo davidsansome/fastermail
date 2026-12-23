@@ -68,7 +68,7 @@ public struct UndoToastView: View {
                 Text(message)
                     .font(Typography.toastMessage)
                     .foregroundStyle(ThemePalette.toastText)
-                    .lineLimit(2)
+                    .lineLimit(4)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.vertical, DesignMetrics.spacingSM)
                     .accessibilityIdentifier("\(accessibilityID).message")

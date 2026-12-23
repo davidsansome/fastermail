@@ -152,6 +152,10 @@ public enum SubmitSendMode: Codable, Sendable, Equatable {
     /// Scheduled send at `sendAt` UTC timestamp (`HOLDUNTIL`, clamped to `maxDelayedSend`).
     case scheduled(sendAt: Date)
 
+    var isScheduled: Bool {
+        if case .scheduled = self { true } else { false }
+    }
+
     /// When a held send is released. For an undo send that is later than the Undo offer ends, leaving time
     /// to cancel a late tap.
     var releaseAt: Date? {
@@ -186,6 +190,8 @@ public struct SubmitEmailPayload: Codable, Sendable, Equatable {
     var requestStarted: Bool?
     /// The draft as it was sent, to give back if the send is undone.
     var draft: LocalDraftRecord?
+    /// Set when a lookup could not tell whether it was sent.
+    var isUnconfirmed: Bool?
 
     public var isCancelRequested: Bool {
         cancelRequested == true
@@ -249,6 +255,7 @@ extension SubmitEmailPayload {
         )
         payload.requestStarted = requestStarted
         payload.draft = draft
+        payload.isUnconfirmed = isUnconfirmed
         return payload
     }
 }
@@ -298,6 +305,8 @@ public struct OutboxFailure: Sendable, Equatable {
     public let isLocalOnly: Bool
     /// Set when this is not a failure but how an undone send turned out.
     public var undo: UndoOutcome? = nil
+    /// Set for a send that may or may not have gone out: its subject.
+    public var unconfirmedSubject: String? = nil
 }
 
 /// Summary returned after flushing the mutation outbox.
