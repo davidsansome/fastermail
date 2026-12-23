@@ -491,12 +491,12 @@ public struct RootNavigationView: View {
             var pin = true
             await router.perform("change the pin", engine: engine, write: { outbox in
                 pin = try await !environment.database.reader.read { db -> Bool in
-                    let emails = try EmailRecord.fetchAll(
+                    let keywords = try String.fetchAll(
                         db,
-                        sql: "SELECT * FROM emails WHERE accountId = ? AND threadId = ?",
+                        sql: "SELECT keywordsJson FROM emails WHERE accountId = ? AND threadId = ?",
                         arguments: [accountId, threadId]
-                    )
-                    return emails.contains(where: \.isPinned)
+                    ).map(StorageJSON.parseKeywords)
+                    return keywords.contains { $0["$flagged"] == true || $0["$pinned"] == true }
                 }
                 return [try await outbox.setThreadPinned(threadId: threadId, isPinned: pin)]
             }) {

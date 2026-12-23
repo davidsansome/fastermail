@@ -10,6 +10,9 @@ public struct EmailFlags: Equatable, Sendable, FetchableRecord {
     public private(set) var keywordsJson: String
     public private(set) var mailboxIdsJson: String
 
+    public var keywords: [String: Bool] { StorageJSON.parseKeywords(from: keywordsJson) }
+    public var mailboxIds: Set<String> { StorageJSON.parseMailboxIDs(from: mailboxIdsJson) }
+
     public init(row: Row) {
         id = row["id"]
         threadId = row["threadId"]
@@ -20,13 +23,12 @@ public struct EmailFlags: Equatable, Sendable, FetchableRecord {
 
     /// Those of `ids` that are stored.
     public static func fetch(accountId: String, ids: [String], in db: Database) throws -> [EmailFlags] {
-        try fetchAll(
-            db,
-            sql: """
-                SELECT id, threadId, receivedAt, keywordsJson, mailboxIdsJson FROM emails
-                WHERE accountId = ? AND id IN (SELECT value FROM json_each(?))
-            """,
-            arguments: [accountId, String(decoding: JSONEncoder().encode(ids), as: UTF8.self)]
+        let statement = try db.cachedStatement(sql: """
+            SELECT id, threadId, receivedAt, keywordsJson, mailboxIdsJson FROM emails
+            WHERE accountId = ? AND id IN (SELECT value FROM json_each(?))
+        """)
+        return try fetchAll(
+            statement, arguments: [accountId, String(decoding: JSONEncoder().encode(ids), as: UTF8.self)]
         )
     }
 
@@ -37,16 +39,15 @@ public struct EmailFlags: Equatable, Sendable, FetchableRecord {
         accountId: String,
         in db: Database
     ) throws -> Bool {
-        let mailboxesChanged = StorageJSON.parseMailboxIDs(from: mailboxIdsJson) != mailboxIds
-        guard mailboxesChanged || StorageJSON.parseKeywords(from: keywordsJson) != keywords else { return false }
+        let mailboxesChanged = self.mailboxIds != mailboxIds
+        guard mailboxesChanged || self.keywords != keywords else { return false }
         keywordsJson = StorageJSON.encode(keywords)
         if mailboxesChanged {
             mailboxIdsJson = StorageJSON.encode(Dictionary(uniqueKeysWithValues: mailboxIds.map { ($0, true) }))
         }
-        try db.execute(
-            sql: "UPDATE emails SET keywordsJson = ?, mailboxIdsJson = ? WHERE accountId = ? AND id = ?",
-            arguments: [keywordsJson, mailboxIdsJson, accountId, id]
-        )
+        try db.cachedStatement(
+            sql: "UPDATE emails SET keywordsJson = ?, mailboxIdsJson = ? WHERE accountId = ? AND id = ?"
+        ).execute(arguments: [keywordsJson, mailboxIdsJson, accountId, id])
         if mailboxesChanged {
             try EmailRecord.syncEmailMailboxes(
                 accountId: accountId, emailId: id, mailboxIds: mailboxIds, receivedAt: receivedAt, in: db

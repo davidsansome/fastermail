@@ -249,34 +249,34 @@ struct ThreadLabelMoveSheet: View {
             var applied = Set<String>()
             if !target.threadIds.isEmpty {
                 let placeholders = Array(repeating: "?", count: target.threadIds.count).joined(separator: ", ")
-                let emails: [EmailRecord]
+                let filedIn: [Set<String>]
                 if target.isTrashOrJunk, let currentId = target.currentMailboxId {
                     var args: [any DatabaseValueConvertible] = [accountId]
                     args.append(contentsOf: target.threadIds)
                     args.append(currentId)
-                    emails = try EmailRecord.fetchAll(
+                    filedIn = try String.fetchAll(
                         db,
                         sql: """
-                            SELECT DISTINCT e.*
+                            SELECT e.mailboxIdsJson
                             FROM emails e
                             JOIN email_mailboxes em
                               ON em.accountId = e.accountId AND em.emailId = e.id
                             WHERE e.accountId = ? AND e.threadId IN (\(placeholders)) AND em.mailboxId = ?
                         """,
                         arguments: StatementArguments(args)
-                    )
+                    ).map(StorageJSON.parseMailboxIDs)
                 } else {
                     var args: [any DatabaseValueConvertible] = [accountId]
                     args.append(contentsOf: target.threadIds)
-                    emails = try EmailRecord.fetchAll(
+                    filedIn = try String.fetchAll(
                         db,
-                        sql: "SELECT * FROM emails WHERE accountId = ? AND threadId IN (\(placeholders))",
+                        sql: "SELECT mailboxIdsJson FROM emails WHERE accountId = ? AND threadId IN (\(placeholders))",
                         arguments: StatementArguments(args)
-                    ).filter { $0.parsedMailboxIds.isDisjoint(with: trashOrJunkIds) }
+                    ).map(StorageJSON.parseMailboxIDs).filter { $0.isDisjoint(with: trashOrJunkIds) }
                 }
                 let userIdSet = Set(user.map(\.id))
-                for email in emails {
-                    applied.formUnion(email.parsedMailboxIds.intersection(userIdSet))
+                for mailboxIds in filedIn {
+                    applied.formUnion(mailboxIds.intersection(userIdSet))
                 }
             }
             return (system, user, applied)

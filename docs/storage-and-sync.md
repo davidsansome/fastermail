@@ -84,6 +84,8 @@ Why maintain `thread_mailbox_summaries` instead of running `GROUP BY threadId` q
 ### Offline Mutation Outbox & Crash-Safe Send (`MutationOutbox.swift`, `ComposeSubmissionManager.swift`, `DraftSyncManager.swift`)
 Every user action (archive, delete, mark read/unread, pin, add/remove label, move, report spam, label CRUD, draft save, send, undo send, reschedule) writes **optimistically to SQLite first** and enqueues a row in `pending_mutations`.
 
+A change to keywords or mailboxes (the action, and its re-application at each rebase) goes through `EmailFlags`: it reads no body, writes only those two columns, and writes nothing if they already match. SQLite still rewrites the whole row, body pages included, when the row's size changes; splitting bodies into their own table was measured and not judged worth the migration.
+
 Key reliability guarantees hardened during Claude code review (`23fe001`, `3674d1c`):
 - **Mailbox-Scoped Actions:** Archive, Move, and Delete properly scope mailbox membership changes (preserving other labels in Labels mode, moving all thread messages to Trash on Delete, and permanently destroying only from Trash/Spam).
 - **Permanent deletion (Empty Trash/Spam, Delete Forever, discarding a draft):** destroying can't be undone, and the row may run long after the tap, so it names the mailboxes the user saw the mail in (`fromMailboxIds`). Every caller of `deletePermanently` passes a `DeletionSource` (one mailbox; Trash and Spam for a conversation or search result; Drafts for a discard); it is never read off where the mail is now. Older rows fall back to a Trash or Spam mailbox named in `targetId`, else Trash, Spam and Drafts.

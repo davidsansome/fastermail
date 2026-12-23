@@ -2379,8 +2379,7 @@ public struct ThreadDetailView: View {
         var records: [PendingMutationRecord?] = []
         for item in snapshots {
             let currentMailboxes = try await environment.database.reader.read { db -> Set<String> in
-                let rec = try EmailRecord.fetchOne(accountId: accountId, id: item.emailId, in: db)
-                return rec?.parsedMailboxIds ?? []
+                try EmailFlags.fetch(accountId: accountId, ids: [item.emailId], in: db).first?.mailboxIds ?? []
             }
 
             var patch = PatchObject()

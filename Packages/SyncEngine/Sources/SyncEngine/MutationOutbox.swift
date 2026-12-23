@@ -202,18 +202,15 @@ public actor MutationOutbox {
             var removeInboxOnlyIds: [String] = []
             var affectedThreads = Set<String>()
 
-            for emailId in emailIds {
-                guard let email = try EmailRecord.fetchOne(accountId: accountId, id: emailId, in: db) else {
-                    continue
-                }
-                let remaining = email.parsedMailboxIds.subtracting([inboxId])
+            for email in try Self.storedFlags(accountId: accountId, ids: emailIds, in: db) {
+                let remaining = email.mailboxIds.subtracting([inboxId])
                 if remaining.isEmpty {
                     guard archiveId != nil else {
                         throw SyncEngineError.mailboxNotFound(StorageConstants.MailboxRole.archive)
                     }
-                    needsArchiveIds.append(emailId)
+                    needsArchiveIds.append(email.id)
                 } else {
-                    removeInboxOnlyIds.append(emailId)
+                    removeInboxOnlyIds.append(email.id)
                 }
                 affectedThreads.insert(email.threadId)
             }
@@ -435,18 +432,15 @@ public actor MutationOutbox {
 
             // Group emails with identical patch sets for compact batching.
             var grouped: [PatchObject: [String]] = [:]
-            for emailId in emailIds {
-                guard let email = try EmailRecord.fetchOne(accountId: accountId, id: emailId, in: db) else {
-                    continue
-                }
+            for email in try Self.storedFlags(accountId: accountId, ids: emailIds, in: db) {
                 var patch = PatchObject()
-                for existingMb in email.parsedMailboxIds where existingMb != junkId {
+                for existingMb in email.mailboxIds where existingMb != junkId {
                     patch.setMailbox(existingMb, included: false)
                 }
                 patch.setMailbox(junkId, included: true)
                 patch.setKeyword(EmailKeyword.junk, present: true)
                 patch.setKeyword(EmailKeyword.notJunk, present: false)
-                grouped[patch, default: []].append(emailId)
+                grouped[patch, default: []].append(email.id)
                 affectedThreads.insert(email.threadId)
             }
 
@@ -530,18 +524,15 @@ public actor MutationOutbox {
             var simpleRemoveIds: [String] = []
             var affectedThreads = Set<String>()
 
-            for emailId in emailIds {
-                guard let email = try EmailRecord.fetchOne(accountId: accountId, id: emailId, in: db) else {
-                    continue
-                }
-                let remaining = email.parsedMailboxIds.subtracting([mailboxId])
+            for email in try Self.storedFlags(accountId: accountId, ids: emailIds, in: db) {
+                let remaining = email.mailboxIds.subtracting([mailboxId])
                 if remaining.isEmpty {
                     guard let archiveId, archiveId != mailboxId else {
                         throw SyncEngineError.mailboxNotFound(StorageConstants.MailboxRole.archive)
                     }
-                    needsArchiveIds.append(emailId)
+                    needsArchiveIds.append(email.id)
                 } else {
-                    simpleRemoveIds.append(emailId)
+                    simpleRemoveIds.append(email.id)
                 }
                 affectedThreads.insert(email.threadId)
             }
@@ -623,16 +614,13 @@ public actor MutationOutbox {
             var grouped: [PatchObject: [String]] = [:]
             var affectedThreads = Set<String>()
 
-            for emailId in emailIds {
-                guard let email = try EmailRecord.fetchOne(accountId: accountId, id: emailId, in: db) else {
-                    continue
-                }
+            for email in try Self.storedFlags(accountId: accountId, ids: emailIds, in: db) {
                 var patch = PatchObject()
-                for currentMb in email.parsedMailboxIds where currentMb != toMailboxId {
+                for currentMb in email.mailboxIds where currentMb != toMailboxId {
                     patch.setMailbox(currentMb, included: false)
                 }
                 patch.setMailbox(toMailboxId, included: true)
-                grouped[patch, default: []].append(emailId)
+                grouped[patch, default: []].append(email.id)
                 affectedThreads.insert(email.threadId)
             }
 
@@ -2234,8 +2222,11 @@ public actor MutationOutbox {
                     ours[record.id] = record.parsedUndoStatus
                 } else if !emailIds.isEmpty {
                     others.insert(record.id)
-                } else if let email = try EmailRecord.fetchOne(accountId: accountId, id: record.emailId, in: db),
-                          let header = email.messageIdHeader,
+                } else if let header = try String.fetchOne(
+                    db,
+                    sql: "SELECT messageIdHeader FROM emails WHERE accountId = ? AND id = ?",
+                    arguments: [accountId, record.emailId]
+                ),
                           header.caseInsensitiveCompare(messageId) != .orderedSame {
                     others.insert(record.id)
                 }
@@ -3806,14 +3797,14 @@ public actor MutationOutbox {
                         arguments: [accountId, payload.clientId]
                     )
                     var affectedThreads = Set<String>()
-                    for emailId in affectedEmailIds {
-                        if var email = try EmailRecord.fetchOne(accountId: accountId, id: emailId, in: db) {
-                            var mbMap = StorageJSON.parseKeywords(from: email.mailboxIdsJson)
-                            if mbMap.removeValue(forKey: payload.clientId) != nil {
-                                email.mailboxIdsJson = StorageJSON.encode(mbMap)
-                                try email.upsert(in: db, preserveFetchedBody: true, syncMailboxIndex: true)
-                                affectedThreads.insert(email.threadId)
-                            }
+                    for var email in try EmailFlags.fetch(accountId: accountId, ids: affectedEmailIds, in: db) {
+                        if try email.update(
+                            keywords: email.keywords,
+                            mailboxIds: email.mailboxIds.subtracting([payload.clientId]),
+                            accountId: accountId,
+                            in: db
+                        ) {
+                            affectedThreads.insert(email.threadId)
                         }
                     }
                     if !affectedThreads.isEmpty {
@@ -4221,8 +4212,12 @@ public actor MutationOutbox {
                 guard try isCurrent(db, responseState) else { return false }
                 var affectedThreads = Set<String>()
                 for record in records {
-                    if let existing = try EmailRecord.fetchOne(accountId: accountId, id: record.id, in: db) {
-                        affectedThreads.insert(existing.threadId)
+                    if let threadId = try String.fetchOne(
+                        db,
+                        sql: "SELECT threadId FROM emails WHERE accountId = ? AND id = ?",
+                        arguments: [accountId, record.id]
+                    ) {
+                        affectedThreads.insert(threadId)
                     }
                     try record.upsert(in: db, preserveFetchedBody: true, syncMailboxIndex: true)
                     affectedThreads.insert(record.threadId)
@@ -4341,15 +4336,12 @@ public actor MutationOutbox {
                 arguments: [accountId, clientId]
             )
             var affectedThreads = Set<String>()
-            for emailId in affectedEmailIds {
-                if var email = try EmailRecord.fetchOne(accountId: accountId, id: emailId, in: db) {
-                    var mbMap = StorageJSON.parseKeywords(from: email.mailboxIdsJson)
-                    if mbMap.removeValue(forKey: clientId) != nil {
-                        mbMap[serverId] = true
-                        email.mailboxIdsJson = StorageJSON.encode(mbMap)
-                        try email.upsert(in: db, preserveFetchedBody: true, syncMailboxIndex: true)
-                        affectedThreads.insert(email.threadId)
-                    }
+            for var email in try EmailFlags.fetch(accountId: accountId, ids: affectedEmailIds, in: db) {
+                var mailboxIds = email.mailboxIds
+                guard mailboxIds.remove(clientId) != nil else { continue }
+                mailboxIds.insert(serverId)
+                if try email.update(keywords: email.keywords, mailboxIds: mailboxIds, accountId: accountId, in: db) {
+                    affectedThreads.insert(email.threadId)
                 }
             }
             if !affectedThreads.isEmpty {
@@ -4653,17 +4645,14 @@ public actor MutationOutbox {
                     patches: payload.patches,
                     in: db
                 )
-                for rawId in payload.emailIds {
-                    let emailId = try resolveMappedId(accountId: accountId, entityType: .email, id: rawId, in: db)
-                    if let threadId = try applyPatchLocally(
-                        accountId: accountId,
-                        emailId: emailId,
-                        patch: resolvedPatch,
-                        in: db
-                    ) {
-                        affectedThreads.insert(threadId)
-                    }
-                }
+                affectedThreads.formUnion(try applyPatchLocally(
+                    accountId: accountId,
+                    emailIds: resolveMappedIds(
+                        accountId: accountId, entityType: .email, ids: payload.emailIds, in: db
+                    ),
+                    patch: resolvedPatch,
+                    in: db
+                ))
 
             case .emailDestroy:
                 guard let payload = StorageJSON.decode(EmailDestroyPayload.self, from: row.payloadJson) else { continue }
@@ -4759,14 +4748,7 @@ public actor MutationOutbox {
             patches: patch.patches,
             in: db
         )
-        for emailId in emailIds {
-            _ = try applyPatchLocally(
-                accountId: accountId,
-                emailId: emailId,
-                patch: resolvedPatch,
-                in: db
-            )
-        }
+        try applyPatchLocally(accountId: accountId, emailIds: emailIds, patch: resolvedPatch, in: db)
 
         let payload = EmailPatchPayload(emailIds: emailIds, patches: patch.patches)
         let record = PendingMutationRecord(
@@ -4783,62 +4765,50 @@ public actor MutationOutbox {
         return record
     }
 
-    /// Applies RFC 6901 JSON Pointer patch paths (`keywords/<k>`, `mailboxIds/<id>`) to a local `EmailRecord`.
+    /// Applies RFC 6901 JSON Pointer patch paths (`keywords/<k>`, `mailboxIds/<id>`) to those of `emailIds`
+    /// that are stored, returning their thread ids. Only their flags are read, and written if they change.
     @discardableResult
     static func applyPatchLocally(
         accountId: String,
-        emailId: String,
+        emailIds: [String],
         patch: PatchObject,
         in db: Database
-    ) throws -> String? {
-        guard var email = try EmailRecord.fetchOne(accountId: accountId, id: emailId, in: db) else {
-            return nil
-        }
-
-        var keywords = email.parsedKeywords
-        var mailboxMap: [String: Bool] = [:]
-        for mbId in email.parsedMailboxIds {
-            mailboxMap[mbId] = true
-        }
-        var mailboxesChanged = false
-        var keywordsChanged = false
-
+    ) throws -> Set<String> {
+        var keywordChanges: [String: Bool] = [:]
+        var mailboxChanges: [String: Bool] = [:]
         for (rawPath, value) in patch.patches {
             let segments = rawPath.split(separator: "/", omittingEmptySubsequences: false).map {
                 unescapeJSONPointer(String($0))
             }
             guard segments.count == 2 else { continue }
-            let root = segments[0]
-            let key = segments[1]
-
-            if root == "keywords" {
-                keywordsChanged = true
-                if value == .bool(true) {
-                    keywords[key] = true
-                } else {
-                    keywords.removeValue(forKey: key)
-                }
-            } else if root == "mailboxIds" {
-                mailboxesChanged = true
-                if value == .bool(true) {
-                    mailboxMap[key] = true
-                } else {
-                    mailboxMap.removeValue(forKey: key)
-                }
+            if segments[0] == "keywords" {
+                keywordChanges[segments[1]] = value == .bool(true)
+            } else if segments[0] == "mailboxIds" {
+                mailboxChanges[segments[1]] = value == .bool(true)
             }
         }
 
-        if keywordsChanged {
-            email.keywordsJson = StorageJSON.encode(keywords)
+        var threadIds = Set<String>()
+        for var email in try EmailFlags.fetch(accountId: accountId, ids: emailIds, in: db) {
+            var keywords = email.keywords
+            for (keyword, isSet) in keywordChanges {
+                keywords[keyword] = isSet ? true : nil
+            }
+            var mailboxIds = email.mailboxIds
+            for (mailboxId, isSet) in mailboxChanges {
+                if isSet { mailboxIds.insert(mailboxId) } else { mailboxIds.remove(mailboxId) }
+            }
+            _ = try email.update(keywords: keywords, mailboxIds: mailboxIds, accountId: accountId, in: db)
+            threadIds.insert(email.threadId)
         }
-        if mailboxesChanged {
-            email.mailboxIdsJson = StorageJSON.encode(mailboxMap)
-        }
+        return threadIds
+    }
 
-        if keywordsChanged || mailboxesChanged {
-            try email.upsert(in: db, preserveFetchedBody: true, syncMailboxIndex: mailboxesChanged)
-        }
-        return email.threadId
+    /// The flags of those of `ids` that are stored, in the order of `ids`.
+    private static func storedFlags(accountId: String, ids: [String], in db: Database) throws -> [EmailFlags] {
+        let stored = try EmailFlags.fetch(accountId: accountId, ids: ids, in: db)
+        let byId = Dictionary(uniqueKeysWithValues: stored.map { ($0.id, $0) })
+        return ids.compactMap { byId[$0] }
     }
 
     static func resolvePatchObjectMailboxIds(
@@ -4908,13 +4878,12 @@ public actor MutationOutbox {
 
     static func fetchThreadIds(accountId: String, emailIds: [String], in db: Database) throws -> Set<String> {
         guard !emailIds.isEmpty else { return [] }
-        let placeholders = Array(repeating: "?", count: emailIds.count).joined(separator: ", ")
-        var args: [any DatabaseValueConvertible] = [accountId]
-        args.append(contentsOf: emailIds)
+        // No `DISTINCT`: for a long list of ids it makes SQLite walk the account's thread index instead,
+        // reading every stored email.
         let threads = try String.fetchAll(
             db,
-            sql: "SELECT DISTINCT threadId FROM emails WHERE accountId = ? AND id IN (\(placeholders))",
-            arguments: StatementArguments(args)
+            sql: "SELECT threadId FROM emails WHERE accountId = ? AND id IN (SELECT value FROM json_each(?))",
+            arguments: [accountId, StorageJSON.encode(emailIds)]
         )
         return Set(threads)
     }

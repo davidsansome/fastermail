@@ -385,7 +385,8 @@ public actor DeltaSyncCoordinator {
                     return try await database.writer.write { [accountId, projector] db in
                         guard try isCurrent(db, response.state) else { return false }
                         var affectedThreads = Set<String>()
-                        for record in records where try EmailRecord.fetchOne(accountId: accountId, id: record.id, in: db) == nil {
+                        let cached = try Set(Self.filterCachedEmailIds(accountId: accountId, ids: records.map(\.id), in: db))
+                        for record in records where !cached.contains(record.id) {
                             try record.upsert(in: db, preserveFetchedBody: true, syncMailboxIndex: true)
                             affectedThreads.insert(record.threadId)
                         }
@@ -598,7 +599,8 @@ public actor DeltaSyncCoordinator {
                     if !records.isEmpty {
                         guard try isCurrent(db, emailState) else { return (false, false) }
                         var affectedThreads = Set<String>()
-                        for record in records where try EmailRecord.fetchOne(accountId: accountId, id: record.id, in: db) == nil {
+                        let cached = try Set(Self.filterCachedEmailIds(accountId: accountId, ids: records.map(\.id), in: db))
+                        for record in records where !cached.contains(record.id) {
                             try record.upsert(in: db, preserveFetchedBody: true, syncMailboxIndex: true)
                             affectedThreads.insert(record.threadId)
                         }
@@ -1342,8 +1344,12 @@ public actor DeltaSyncCoordinator {
 
                 for record in immutableRecordsToUpsert + cachedOldRecords {
                     // Capture previous threadId if email moved threads (rare) + new threadId.
-                    if let existing = try EmailRecord.fetchOne(accountId: accountId, id: record.id, in: db) {
-                        affectedThreads.insert(existing.threadId)
+                    if let threadId = try String.fetchOne(
+                        db,
+                        sql: "SELECT threadId FROM emails WHERE accountId = ? AND id = ?",
+                        arguments: [accountId, record.id]
+                    ) {
+                        affectedThreads.insert(threadId)
                     } else {
                         newToThread.insert(record.threadId)
                     }
@@ -1727,11 +1733,11 @@ public actor DeltaSyncCoordinator {
                     // Check if a scheduled submission transitioned to `undoStatus == "final"`.
                     if sub.undoStatus == .final, let emailId = sub.emailId, !emailId.isEmpty, let sentId {
                         let wasPending = existing?.parsedUndoStatus == .pending
-                        let email = try EmailRecord.fetchOne(accountId: accountId, id: emailId, in: db)
-                        let inScheduled = scheduledId.map { email?.parsedMailboxIds.contains($0) == true } ?? false
-                        let inDrafts = draftsId.map { email?.parsedMailboxIds.contains($0) == true } ?? false
-                        let isDraftKeyword = email?.parsedKeywords[EmailKeyword.draft] == true
-                        let notYetSent = email?.parsedMailboxIds.contains(sentId) != true
+                        let email = try EmailFlags.fetch(accountId: accountId, ids: [emailId], in: db).first
+                        let inScheduled = scheduledId.map { email?.mailboxIds.contains($0) == true } ?? false
+                        let inDrafts = draftsId.map { email?.mailboxIds.contains($0) == true } ?? false
+                        let isDraftKeyword = email?.keywords[EmailKeyword.draft] == true
+                        let notYetSent = email?.mailboxIds.contains(sentId) != true
 
                         if wasPending || inScheduled || (inDrafts && isDraftKeyword && notYetSent) {
                             // Only enqueue if email still needs moving out of scheduled/drafts into sent or clearing $draft.
@@ -2284,7 +2290,7 @@ public actor DeltaSyncCoordinator {
         try record.save(db)
     }
 
-    private static func filterCachedEmailIds(
+    static func filterCachedEmailIds(
         accountId: String,
         ids: [String],
         in db: Database

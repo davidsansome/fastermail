@@ -1677,7 +1677,7 @@ public actor SyncEngine {
         try await deltaSync.markThreadComplete(threadId, emailIds: emailIds, since: stateBefore, responseState: threadResp.state)
 
         let cachedCount = try await database.reader.read { [accountId] db in
-            try emailIds.filter { try EmailRecord.fetchOne(accountId: accountId, id: $0, in: db) != nil }.count
+            try DeltaSyncCoordinator.filterCachedEmailIds(accountId: accountId, ids: emailIds, in: db).count
         }
         guard cachedCount > 0 else {
             throw SyncEngineError.invalidOperation("No emails returned for thread '\(threadId)'.")
