@@ -926,6 +926,46 @@ struct PushAndNSETests {
         #expect(pendingCount >= 3)
     }
 
+    @Test("Only notifications whose email has been read are removed")
+    @MainActor
+    func readMailNotificationsAreRemoved() async throws {
+        let db = try AppGroupDatabase.openInMemory()
+        try await db.writer.write { grdb in
+            try AccountRecord(accountId: "acc-1", displayName: "Test", email: "t@example.com").insert(grdb)
+            for (id, keywords) in [("read", #"{"$seen":true}"#), ("unread", "{}")] {
+                try EmailRecord(
+                    accountId: "acc-1",
+                    id: id,
+                    threadId: "thread",
+                    receivedAt: 1_750_000_000,
+                    subject: "Test",
+                    keywordsJson: keywords,
+                    mailboxIdsJson: #"{"mb-inbox":true}"#
+                ).upsert(in: grdb)
+            }
+        }
+
+        let shown = Mutex([("acc-1", "read"), ("acc-1", "unread"), ("acc-1", "unsynced"), ("acc-2", "read")].map {
+            DeliveredNotificationCleaner.DeliveredEmail(
+                requestIdentifier: "\($0.0)/\($0.1)", accountId: $0.0, emailId: $0.1
+            )
+        })
+        let cleaner = DeliveredNotificationCleaner(
+            fetchDelivered: { shown.withLock { $0 } },
+            removeDelivered: { ids in shown.withLock { $0.removeAll { ids.contains($0.requestIdentifier) } } }
+        )
+
+        await cleaner.removeNotificationsForReadMail(in: db.reader)
+        #expect(shown.withLock { $0.map(\.requestIdentifier) } == ["acc-1/unread", "acc-1/unsynced", "acc-2/read"])
+
+        // Read later, e.g. on another device.
+        try await db.writer.write { grdb in
+            try grdb.execute(sql: #"UPDATE emails SET keywordsJson = '{"$seen":true}' WHERE id = 'unread'"#)
+        }
+        await cleaner.removeNotificationsForReadMail(in: db.reader)
+        #expect(shown.withLock { $0.map(\.requestIdentifier) } == ["acc-1/unsynced", "acc-2/read"])
+    }
+
     // MARK: 4. NSESyncHelper Expiration & Schema-Version-Mismatch Fallback
 
     @Test("NSESyncHelper handleExpiration cancels work and posts Database.suspendNotification (0xdead10cc safe)")

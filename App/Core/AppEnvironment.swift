@@ -553,6 +553,7 @@ public final class AppEnvironment {
     private func applyLocalMetrics(_ snapshot: LocalMetricsSnapshot) {
         unreadCount = snapshot.unread
         Self.setAppIconBadge(snapshot.unread)
+        Task { await pushCoordinator.removeNotificationsForReadMail() }
         queuedOutboxCount = snapshot.queued
         lastSuccessfulNSEWriteAt = snapshot.nseAt.map { Date(timeIntervalSince1970: $0) }
         if router.selectedDestination == nil, let inboxId = snapshot.inboxId {
