@@ -118,9 +118,11 @@ struct BodyVersionTests {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("version-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }
         let url = directory.appendingPathComponent("db.sqlite")
-        let app = try AppGroupDatabase.openMainApp(at: url, observesDarwinChanges: false)
+        let app = try AppGroupDatabase.openMainApp(
+            at: url, observesSuspensionNotifications: false, observesDarwinChanges: false
+        )
         try app.writer.write { db in _ = try record().upsert(in: db) }
-        let nse = try AppGroupDatabase.openForExtension(at: url)
+        let nse = try AppGroupDatabase.openForExtension(at: url, owner: ExtensionOwner(notificationCenter: NotificationCenter()))
         try nse.writer.write { db in _ = try record(html: "<p>Jello</p>").upsert(in: db) }
         let version = try app.reader.read { try Int.fetchOne($0, sql: "SELECT version FROM email_body_versions") }
         #expect(version == 1)

@@ -116,7 +116,9 @@ struct SignOutTests {
             return nil
         }
 
-        let helper = NSESyncHelper(accountId: "acc-test", client: fixture.client)
+        let helper = NSESyncHelper(
+            accountId: "acc-test", client: fixture.client, notificationCenter: NotificationCenter()
+        )
         let result = try await helper.syncNewInboxMessages(databaseURL: fixture.databaseURL)
 
         #expect(result.fetchedEmails.isEmpty)

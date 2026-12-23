@@ -22,14 +22,8 @@ public final class AppGroupDatabase: Sendable {
         case inMemory
     }
 
-    /// Process-wide reference count of active `withExtensionAccess` scopes so overlapping
-    /// NSE `didReceive` invocations never prematurely post `Database.suspendNotification`
-    /// while another request is still writing.
-    private static let activeExtensionAccessCount = Mutex(0)
-
     private struct LifecycleState {
         var isSuspended = false
-        var isTerminallyExpired = false
         var pendingExternalChange = false
         var darwinToken: DarwinNotificationToken?
     }
@@ -41,7 +35,8 @@ public final class AppGroupDatabase: Sendable {
     public let writer: any DatabaseWriter
     public let reader: any DatabaseReader
 
-    private let notificationCenter: NotificationCenter
+    private let owner: ExtensionOwner
+    private var notificationCenter: NotificationCenter { owner.notificationCenter }
     private let darwinNotifier: DarwinNotifier
     private let darwinNotificationName: String
     private let lifecycle = Mutex(LifecycleState())
@@ -57,7 +52,7 @@ public final class AppGroupDatabase: Sendable {
         queue: DatabaseQueue?,
         writer: any DatabaseWriter,
         reader: any DatabaseReader,
-        notificationCenter: NotificationCenter,
+        owner: ExtensionOwner,
         darwinNotifier: DarwinNotifier,
         darwinNotificationName: String
     ) {
@@ -67,7 +62,7 @@ public final class AppGroupDatabase: Sendable {
         self.queue = queue
         self.writer = writer
         self.reader = reader
-        self.notificationCenter = notificationCenter
+        self.owner = owner
         self.darwinNotifier = darwinNotifier
         self.darwinNotificationName = darwinNotificationName
     }
@@ -175,7 +170,7 @@ public final class AppGroupDatabase: Sendable {
             queue: nil,
             writer: pool,
             reader: pool,
-            notificationCenter: .default,
+            owner: ExtensionOwner(),
             darwinNotifier: darwinNotifier,
             darwinNotificationName: darwinNotificationName
         )
@@ -194,14 +189,16 @@ public final class AppGroupDatabase: Sendable {
         appGroupIdentifier: String = StorageConstants.appGroupIdentifier,
         expectedSchemaVersion: Int = Migrations.currentSchemaVersion,
         darwinNotificationName: String = StorageConstants.dbDidChangeNotificationName,
-        configuration baseConfiguration: Configuration? = nil
+        configuration baseConfiguration: Configuration? = nil,
+        owner: ExtensionOwner = ExtensionOwner()
     ) throws -> AppGroupDatabase {
         let url = try defaultDatabaseURL(appGroupIdentifier: appGroupIdentifier)
         return try openForExtension(
             at: url,
             expectedSchemaVersion: expectedSchemaVersion,
             darwinNotificationName: darwinNotificationName,
-            configuration: baseConfiguration
+            configuration: baseConfiguration,
+            owner: owner
         )
     }
 
@@ -211,19 +208,23 @@ public final class AppGroupDatabase: Sendable {
     /// - Never creates a brand-new unmigrated database file if one does not yet exist.
     /// - Verifies `PRAGMA user_version == expectedSchemaVersion`, throwing
     ///   `StorageError.schemaVersionMismatch(expected:found:)` on mismatch.
+    /// - Returns it suspended, which leaves it readable, unless another push is using the database: writes go
+    ///   through ``withExtensionAccess(postDarwinNotificationOnSuccess:_:)``.
+    /// - Throws `StorageError.databaseTerminallyExpired` if the time of `owner` has run out, also while opening.
     public static func openForExtension(
         at databaseURL: URL,
         expectedSchemaVersion: Int = Migrations.currentSchemaVersion,
         darwinNotificationName: String = StorageConstants.dbDidChangeNotificationName,
         configuration baseConfiguration: Configuration? = nil,
-        darwinNotifier: DarwinNotifier = .shared
+        darwinNotifier: DarwinNotifier = .shared,
+        owner: ExtensionOwner = ExtensionOwner()
     ) throws -> AppGroupDatabase {
         guard FileManager.default.fileExists(atPath: databaseURL.path) else {
             throw StorageError.schemaVersionMismatch(expected: expectedSchemaVersion, found: 0)
         }
 
         var configuration = baseConfiguration ?? Configuration()
-        configuration.observesSuspensionNotifications = true
+        configuration.observesSuspensionNotifications = owner.notificationCenter === NotificationCenter.default
         configuration.foreignKeysEnabled = true
         configuration.journalMode = .wal
         if case .immediateError = configuration.busyMode {
@@ -235,36 +236,33 @@ public final class AppGroupDatabase: Sendable {
             try db.execute(sql: "PRAGMA cache_size = -1024")
         }
 
-        let queue = try DatabaseQueue(path: databaseURL.path, configuration: configuration)
-        let foundVersion: Int
-        do {
-            foundVersion = try queue.read { db in
-                try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
+        return try owner.use(nil) {
+            let queue = try DatabaseQueue(path: databaseURL.path, configuration: configuration)
+            do {
+                // It listens for suspensions only now, so it missed one posted while it was being made.
+                guard !owner.isExpired else { throw StorageError.databaseTerminallyExpired }
+                let foundVersion = try queue.read { db in
+                    try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
+                }
+                guard foundVersion == expectedSchemaVersion else {
+                    throw StorageError.schemaVersionMismatch(expected: expectedSchemaVersion, found: foundVersion)
+                }
+            } catch {
+                try? queue.close()
+                throw error
             }
-        } catch {
-            try? queue.close()
-            throw error
-        }
-
-        guard foundVersion == expectedSchemaVersion else {
-            try? queue.close()
-            throw StorageError.schemaVersionMismatch(
-                expected: expectedSchemaVersion,
-                found: foundVersion
+            return AppGroupDatabase(
+                mode: .extension,
+                databaseURL: databaseURL,
+                pool: nil,
+                queue: queue,
+                writer: queue,
+                reader: queue,
+                owner: owner,
+                darwinNotifier: darwinNotifier,
+                darwinNotificationName: darwinNotificationName
             )
         }
-
-        return AppGroupDatabase(
-            mode: .extension,
-            databaseURL: databaseURL,
-            pool: nil,
-            queue: queue,
-            writer: queue,
-            reader: queue,
-            notificationCenter: .default,
-            darwinNotifier: darwinNotifier,
-            darwinNotificationName: darwinNotificationName
-        )
     }
 
     // MARK: - In-Memory Mode (Tests)
@@ -295,7 +293,7 @@ public final class AppGroupDatabase: Sendable {
             queue: queue,
             writer: queue,
             reader: queue,
-            notificationCenter: notificationCenter,
+            owner: ExtensionOwner(notificationCenter: notificationCenter),
             darwinNotifier: .shared,
             darwinNotificationName: StorageConstants.dbDidChangeNotificationName
         )
@@ -303,21 +301,17 @@ public final class AppGroupDatabase: Sendable {
 
     // MARK: - Suspension & Extension Lifecycle
 
-    /// True once ``markTerminallyExpired()`` has been called on this instance.
-    public var isTerminallyExpired: Bool {
-        lifecycle.withLock { $0.isTerminallyExpired }
-    }
+    /// True once ``markTerminallyExpired()`` has been called, or the owner's time has run out.
+    public var isTerminallyExpired: Bool { owner.isExpired }
 
     /// Permanently marks this database instance as expired (intended for NSE
-    /// `serviceExtensionTimeWillExpire`) and immediately suspends SQLite connections.
+    /// `serviceExtensionTimeWillExpire`) and immediately suspends SQLite connections, unless another push is
+    /// using the database: then only this one's work is interrupted, and the last to finish suspends.
     /// Once marked terminally expired, ``resume()`` becomes a permanent no-op and
     /// ``withExtensionAccess(postDarwinNotificationOnSuccess:_:)`` refuses to open WAL locks.
     public func markTerminallyExpired() {
-        lifecycle.withLock { state in
-            state.isTerminallyExpired = true
-            state.isSuspended = true
-        }
-        notificationCenter.post(name: Database.suspendNotification, object: self)
+        lifecycle.withLock { $0.isSuspended = true }
+        owner.expire()
     }
 
     /// Suspends SQLite connections by posting `Database.suspendNotification` so iOS
@@ -333,7 +327,7 @@ public final class AppGroupDatabase: Sendable {
     /// Refuses to resume once ``markTerminallyExpired()`` has been called.
     public func resume() {
         let outcome = lifecycle.withLock { state -> (allowed: Bool, needsReplay: Bool) in
-            if state.isTerminallyExpired {
+            if owner.isExpired {
                 return (false, false)
             }
             state.isSuspended = false
@@ -357,8 +351,7 @@ public final class AppGroupDatabase: Sendable {
     ///
     /// Overlapping NSE requests in the same process safely share the process-wide
     /// `Database.resumeNotification` / `Database.suspendNotification` lifecycle:
-    /// `resume()` is posted when the first request enters, and `suspend()` is posted
-    /// only when the last active request finishes (or on `serviceExtensionTimeWillExpire`).
+    /// the first request to enter resumes, and the last to finish or run out of time suspends.
     /// If ``markTerminallyExpired()`` has been called, throws ``StorageError/databaseTerminallyExpired``
     /// without resuming or acquiring WAL locks.
     @discardableResult
@@ -366,38 +359,17 @@ public final class AppGroupDatabase: Sendable {
         postDarwinNotificationOnSuccess: Bool = true,
         _ body: (any DatabaseWriter) throws -> T
     ) throws -> T {
-        guard !isTerminallyExpired else {
-            throw StorageError.databaseTerminallyExpired
-        }
-
-        // Counting and posting are one step: otherwise an access that is ending can suspend the database
-        // after another has begun. The observers (GRDB's) only set a flag and interrupt, so they can't
-        // come back for this lock.
-        Self.activeExtensionAccessCount.withLock { count in
-            count += 1
-            if count == 1 {
-                resume()
+        try owner.use(writer) {
+            guard !isTerminallyExpired else {
+                throw StorageError.databaseTerminallyExpired
             }
-        }
 
-        defer {
-            Self.activeExtensionAccessCount.withLock { count in
-                count = max(0, count - 1)
-                if count == 0 {
-                    suspend()
-                }
+            let result = try body(writer)
+            if postDarwinNotificationOnSuccess {
+                postCrossProcessChangeNotification()
             }
+            return result
         }
-
-        guard !isTerminallyExpired else {
-            throw StorageError.databaseTerminallyExpired
-        }
-
-        let result = try body(writer)
-        if postDarwinNotificationOnSuccess {
-            postCrossProcessChangeNotification()
-        }
-        return result
     }
 
     // MARK: - Cross-Process Change Notifications

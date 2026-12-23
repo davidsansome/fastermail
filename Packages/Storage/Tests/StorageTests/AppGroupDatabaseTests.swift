@@ -445,9 +445,11 @@ struct AppGroupDatabaseTests {
         #expect(observedCounts.value.first == 0)
 
         // Write from a separate NSE DatabaseQueue connection and post Darwin notification.
+        // As from its own process: its suspensions don't reach the app's database.
         let nseDB = try AppGroupDatabase.openForExtension(
             at: dbURL,
-            darwinNotificationName: notifName
+            darwinNotificationName: notifName,
+            owner: ExtensionOwner(notificationCenter: NotificationCenter())
         )
         defer { try? nseDB.close() }
 
@@ -655,6 +657,231 @@ struct AppGroupDatabaseTests {
         }
         #expect(acc1Draft?.subject == "Draft acc-1")
         #expect(acc2Draft?.subject == "Draft acc-2")
+    }
+
+    @Test("An access on one notification centre leaves those on another alone")
+    func accessesAreCountedByNotificationCenter() throws {
+        let posts = Mutex<[Notification.Name]>([])
+        let center = NotificationCenter()
+        let observers = [Database.resumeNotification, Database.suspendNotification].map { name in
+            center.addObserver(forName: name, object: nil, queue: nil) { _ in posts.withLock { $0.append(name) } }
+        }
+        defer { observers.forEach(center.removeObserver) }
+        let db = try AppGroupDatabase.openInMemory(notificationCenter: center)
+        let other = try AppGroupDatabase.openInMemory(notificationCenter: NotificationCenter())
+
+        try other.withExtensionAccess(postDarwinNotificationOnSuccess: false) { _ in
+            try db.withExtensionAccess(postDarwinNotificationOnSuccess: false) { _ in }
+        }
+
+        #expect(posts.withLock { $0 } == [Database.resumeNotification, Database.suspendNotification])
+    }
+
+    @Test("A push that runs out of time doesn't suspend the database under another")
+    func expiryLeavesOtherAccessesRunning() throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let dbURL = dir.appendingPathComponent("expiry.sqlite")
+        try AppGroupDatabase.openMainApp(at: dbURL, observesDarwinChanges: false).close()
+        let expiring = try AppGroupDatabase.openForExtension(at: dbURL)
+        let running = try AppGroupDatabase.openForExtension(at: dbURL)
+        let last = try AppGroupDatabase.openForExtension(at: dbURL)
+        defer { [expiring, running, last].forEach { try? $0.close() } }
+        func store(_ id: String, in writer: any DatabaseWriter) throws {
+            try writer.write { try AccountRecord(accountId: id, email: "\(id)@fastermail.test").save($0) }
+        }
+
+        try running.withExtensionAccess(postDarwinNotificationOnSuccess: false) { writer in
+            try expiring.withExtensionAccess(postDarwinNotificationOnSuccess: false) { _ in
+                expiring.markTerminallyExpired()
+                try store("during", in: writer)
+            }
+            try store("after", in: writer)
+
+            // One that begins after it.
+            try last.withExtensionAccess(postDarwinNotificationOnSuccess: false) { try store("later", in: $0) }
+
+            // With nobody left, it is suspended at once.
+            running.markTerminallyExpired()
+            #expect(throws: DatabaseError.self) { try store("too late", in: writer) }
+        }
+
+        let stored = try DatabaseQueue(path: dbURL.path).read { try String.fetchSet($0, sql: "SELECT accountId FROM accounts") }
+        #expect(stored == ["during", "after", "later"])
+    }
+
+    @Test("A database opened and not used yet is suspended, but readable")
+    func openedDatabaseIsSuspended() throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let dbURL = dir.appendingPathComponent("opened.sqlite")
+        try AppGroupDatabase.openMainApp(at: dbURL, observesDarwinChanges: false).close()
+        let db = try AppGroupDatabase.openForExtension(at: dbURL)
+        defer { try? db.close() }
+
+        #expect(try db.schemaVersion() == Migrations.currentSchemaVersion)
+        #expect(throws: DatabaseError.self) {
+            try db.writer.write { try AccountRecord(accountId: "a", email: "a@fastermail.test").save($0) }
+        }
+        try db.withExtensionAccess(postDarwinNotificationOnSuccess: false) { writer in
+            try writer.write { try AccountRecord(accountId: "a", email: "a@fastermail.test").save($0) }
+        }
+    }
+
+    /// Whether the databases listening to `center` are suspended; `nil` until something is posted.
+    private final class Suspension: Sendable {
+        let center = NotificationCenter()
+        private let state = Mutex<Bool?>(nil)
+        var isSuspended: Bool? { state.withLock { $0 } }
+
+        init() {
+            for (name, value) in [(Database.suspendNotification, true), (Database.resumeNotification, false)] {
+                center.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+                    self?.state.withLock { $0 = value }
+                }
+            }
+        }
+    }
+
+    /// An opening or an access on its own thread, held halfway until told to finish.
+    private final class HeldUse: Sendable {
+        private let arrived = DispatchSemaphore(value: 0), leave = DispatchSemaphore(value: 0)
+        private let done = DispatchSemaphore(value: 0)
+        private let state = Mutex<(isInside: Bool, opened: AppGroupDatabase?)>((false, nil))
+        var isInside: Bool { state.withLock { $0.isInside } }
+
+        init(_ work: @escaping @Sendable (_ hold: @escaping @Sendable () -> Void) throws -> AppGroupDatabase?) {
+            Thread.detachNewThread { [self] in
+                let opened = try? work {
+                    self.state.withLock { $0.isInside = true }
+                    self.arrived.signal()
+                    self.leave.wait()
+                }
+                state.withLock { $0 = (false, opened) }
+                arrived.signal()
+                done.signal()
+            }
+            arrived.wait()
+        }
+
+        func finish() -> AppGroupDatabase? {
+            leave.signal()
+            done.wait()
+            return state.withLock { $0.opened }
+        }
+    }
+
+    @Test("The extension's databases are suspended exactly when none is in use, whatever overlaps", arguments: 0..<20)
+    func suspendedExactlyWhenUnused(seed: Int) throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let dbURL = dir.appendingPathComponent("model.sqlite")
+        try AppGroupDatabase.openMainApp(at: dbURL, observesSuspensionNotifications: false, observesDarwinChanges: false).close()
+
+        var state = UInt64(seed) &* 0x9E37_79B9_7F4A_7C15 &+ 1
+        func random(_ bound: Int) -> Int {
+            state ^= state << 13
+            state ^= state >> 7
+            state ^= state << 17
+            return Int(state % UInt64(bound))
+        }
+        let suspension = Suspension()
+        // One owner per push. It may open several databases, one after another or at once.
+        var owners: [ExtensionOwner] = []
+        var expired = Set<Int>()
+        var databases: [(database: AppGroupDatabase, owner: Int)] = []
+        var uses: [(held: HeldUse, owner: Int)] = []
+        var history: [String] = []
+
+        func finish(_ index: Int) {
+            let (held, owner) = uses.remove(at: index)
+            guard let opened = held.finish() else { return }
+            #expect(!expired.contains(owner), "opened though expired, after \(history.joined(separator: ", "))")
+            databases.append((opened, owner))
+        }
+        func check() {
+            guard suspension.isSuspended != nil else { return }
+            let isInUse = uses.contains { !expired.contains($0.owner) }
+            #expect(suspension.isSuspended == !isInUse, "after \(history.joined(separator: ", "))")
+        }
+        func begin(_ held: HeldUse, by owner: Int) {
+            #expect(held.isInside == !expired.contains(owner), "after \(history.joined(separator: ", "))")
+            if held.isInside { uses.append((held, owner)) }
+        }
+
+        for _ in 0..<60 {
+            switch random(8) {
+            case 0, 1:
+                guard uses.count < 4 else { continue }
+                if owners.isEmpty || random(2) == 0 { owners.append(ExtensionOwner(notificationCenter: suspension.center)) }
+                let index = max(0, owners.count - 1 - random(3))
+                let owner = owners[index]
+                // One in three is refused at the end.
+                let version = Migrations.currentSchemaVersion + (random(3) == 0 ? 1 : 0)
+                history.append("open \(version) by \(index)")
+                begin(HeldUse { hold in
+                    var configuration = Configuration()
+                    configuration.prepareDatabase { _ in hold() }
+                    return try AppGroupDatabase.openForExtension(
+                        at: dbURL, expectedSchemaVersion: version, configuration: configuration, owner: owner
+                    )
+                }, by: index)
+            case 2, 3, 4:
+                guard uses.count < 4, !databases.isEmpty else { continue }
+                let (database, owner) = databases[random(databases.count)]
+                history.append("use by \(owner)")
+                begin(HeldUse { hold in
+                    try database.withExtensionAccess(postDarwinNotificationOnSuccess: false) { _ in hold() }
+                    return nil
+                }, by: owner)
+            case 5, 6:
+                guard !uses.isEmpty else { continue }
+                let index = random(uses.count)
+                history.append("end \(index)")
+                finish(index)
+            default:
+                guard !owners.isEmpty else { continue }
+                // Whatever it is doing: nothing yet, opening, or using what it opened.
+                let index = max(0, owners.count - 1 - random(3))
+                history.append("expire \(index)")
+                expired.insert(index)
+                if let own = databases.first(where: { $0.owner == index }), random(2) == 0 {
+                    own.database.markTerminallyExpired()
+                } else {
+                    owners[index].expire()
+                }
+            }
+            check()
+        }
+        while !uses.isEmpty {
+            history.append("end 0")
+            finish(0)
+            check()
+        }
+    }
+
+    @Test("Once an expiry returns, the database is suspended, though its access was just ending")
+    func expiryAsAnAccessEnds() throws {
+        for _ in 0..<2000 {
+            let suspension = Suspension()
+            let db = try AppGroupDatabase.openInMemory(runMigrations: false, notificationCenter: suspension.center)
+            let inside = DispatchSemaphore(value: 0), done = DispatchSemaphore(value: 0)
+            let thread = Thread {
+                _ = try? db.withExtensionAccess(postDarwinNotificationOnSuccess: false) { _ in inside.signal() }
+                done.signal()
+            }
+            // Slow, for the expiry to get in between its steps.
+            thread.qualityOfService = .background
+            thread.start()
+            inside.wait()
+            // From before the access ends to after.
+            for _ in 0..<Int.random(in: 0...600) { _ = db.isTerminallyExpired }
+            db.markTerminallyExpired()
+            let isSuspended = suspension.isSuspended
+            #expect(isSuspended == true)
+            done.wait()
+            #expect(suspension.isSuspended == true)
+        }
     }
 
     @Test("markTerminallyExpired permanently blocks resume and withExtensionAccess in NSE mode")

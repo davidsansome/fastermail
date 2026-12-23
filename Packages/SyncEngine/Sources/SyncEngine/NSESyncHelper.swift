@@ -58,6 +58,8 @@ public final class NSESyncHelper: Sendable {
     public let client: JMAPClient
     public let configuration: SyncEngineConfiguration
     public let darwinNotifier: DarwinNotifier
+    /// Of the databases opened here. One helper serves one push.
+    private let owner: ExtensionOwner
 
     private struct RuntimeState {
         var activeDatabase: AppGroupDatabase?
@@ -74,16 +76,19 @@ public final class NSESyncHelper: Sendable {
     private let runtime = Mutex(RuntimeState())
     private let projector = ThreadSummaryProjector()
 
+    /// A test passes a `notificationCenter` of its own: see `ExtensionOwner`.
     public init(
         accountId: String,
         client: JMAPClient,
         configuration: SyncEngineConfiguration = .default,
-        darwinNotifier: DarwinNotifier = .shared
+        darwinNotifier: DarwinNotifier = .shared,
+        notificationCenter: NotificationCenter = .default
     ) {
         self.accountId = accountId
         self.client = client
         self.configuration = configuration
         self.darwinNotifier = darwinNotifier
+        owner = ExtensionOwner(notificationCenter: notificationCenter)
     }
 
     /// Opens the App Group database in extension mode (at `databaseURL` or default App Group container),
@@ -97,17 +102,23 @@ public final class NSESyncHelper: Sendable {
     ) async throws -> NSESyncResult {
         guard !runtime.withLock({ $0.expired }) else { throw CancellationError() }
         let db: AppGroupDatabase
-        if let databaseURL {
-            db = try AppGroupDatabase.openForExtension(
-                at: databaseURL,
-                expectedSchemaVersion: expectedSchemaVersion,
-                darwinNotifier: darwinNotifier
-            )
-        } else {
-            db = try AppGroupDatabase.openForExtension(
-                appGroupIdentifier: appGroupIdentifier,
-                expectedSchemaVersion: expectedSchemaVersion
-            )
+        do {
+            if let databaseURL {
+                db = try AppGroupDatabase.openForExtension(
+                    at: databaseURL,
+                    expectedSchemaVersion: expectedSchemaVersion,
+                    darwinNotifier: darwinNotifier,
+                    owner: owner
+                )
+            } else {
+                db = try AppGroupDatabase.openForExtension(
+                    appGroupIdentifier: appGroupIdentifier,
+                    expectedSchemaVersion: expectedSchemaVersion,
+                    owner: owner
+                )
+            }
+        } catch StorageError.databaseTerminallyExpired {
+            throw CancellationError()
         }
 
         defer {
@@ -197,7 +208,9 @@ public final class NSESyncHelper: Sendable {
         var shortWait = Configuration()
         shortWait.busyMode = .timeout(0.2)
         let reopened = url.flatMap {
-            try? AppGroupDatabase.openForExtension(at: $0, configuration: shortWait, darwinNotifier: darwinNotifier)
+            try? AppGroupDatabase.openForExtension(
+                at: $0, configuration: shortWait, darwinNotifier: darwinNotifier, owner: owner
+            )
         }
         defer { try? reopened?.close() }
         guard let database = reopened ?? inMemory else { return }
@@ -224,6 +237,9 @@ public final class NSESyncHelper: Sendable {
             return (state.activeTask, state.activeDatabase)
         }
         task?.cancel()
+        // Whatever stage the work is in: a database may still be being opened.
+        owner.expire()
+        // One opened by the caller has an owner of its own.
         db?.markTerminallyExpired()
     }
 

@@ -986,14 +986,15 @@ struct PushAndNSETests {
         }
 
         let suspendCount = Mutex(0)
-        let suspendObs = NotificationCenter.default.addObserver(
+        let center = NotificationCenter()
+        let suspendObs = center.addObserver(
             forName: Database.suspendNotification,
             object: nil,
             queue: nil
         ) { _ in
             suspendCount.withLock { $0 += 1 }
         }
-        defer { NotificationCenter.default.removeObserver(suspendObs) }
+        defer { center.removeObserver(suspendObs) }
 
         let session = PushTestURLProtocol.makeSession()
         let client = JMAPClient(
@@ -1001,7 +1002,7 @@ struct PushAndNSETests {
             bearerToken: "tok",
             urlSession: session
         )
-        let helper = NSESyncHelper(accountId: "acc-exp", client: client)
+        let helper = NSESyncHelper(accountId: "acc-exp", client: client, notificationCenter: center)
 
         let syncTask = Task {
             try await helper.syncNewInboxMessages(databaseURL: dbURL)
@@ -1138,7 +1139,7 @@ struct PushAndNSETests {
             bearerToken: "tok",
             urlSession: session
         )
-        let helper = NSESyncHelper(accountId: "acc-mm", client: client)
+        let helper = NSESyncHelper(accountId: "acc-mm", client: client, notificationCenter: NotificationCenter())
 
         // 1. NSESyncHelper refuses to migrate and throws StorageError.schemaVersionMismatch
         var sawMismatch = false
@@ -2236,7 +2237,7 @@ struct PushAndNSETests {
             bearerToken: "tok-nse",
             urlSession: PushTestURLProtocol.makeSession()
         )
-        let helper = NSESyncHelper(accountId: "acc-nse", client: client)
+        let helper = NSESyncHelper(accountId: "acc-nse", client: client, notificationCenter: NotificationCenter())
         let result = try await helper.syncNewInboxMessages(databaseURL: dbURL)
         #expect(result.wroteToDatabase == true)
         #expect(result.fetchedEmails.count == 3)

@@ -1,4 +1,5 @@
 import Foundation
+import GRDB
 import JMAPClient
 import Storage
 import Synchronization
@@ -492,22 +493,23 @@ struct ComposeAndSearchAndNSETests {
 
         // Observe resumeNotification & suspendNotification during NSE run.
         let notifState = Mutex<(resumes: Int, suspends: Int)>((0, 0))
-        let resumeToken = NotificationCenter.default.addObserver(
+        let center = NotificationCenter()
+        let resumeToken = center.addObserver(
             forName: Database.resumeNotification,
             object: nil,
             queue: nil
         ) { _ in notifState.withLock { $0.resumes += 1 } }
-        let suspendToken = NotificationCenter.default.addObserver(
+        let suspendToken = center.addObserver(
             forName: Database.suspendNotification,
             object: nil,
             queue: nil
         ) { _ in notifState.withLock { $0.suspends += 1 } }
         defer {
-            NotificationCenter.default.removeObserver(resumeToken)
-            NotificationCenter.default.removeObserver(suspendToken)
+            center.removeObserver(resumeToken)
+            center.removeObserver(suspendToken)
         }
 
-        let nseHelper = NSESyncHelper(accountId: "acc-test", client: client, configuration: config)
+        let nseHelper = NSESyncHelper(accountId: "acc-test", client: client, configuration: config, notificationCenter: center)
         let nseResult = try await nseHelper.syncNewInboxMessages(databaseURL: dbURL)
 
         #expect(nseResult.wroteToDatabase == true)
@@ -518,7 +520,7 @@ struct ComposeAndSearchAndNSETests {
         // Verify resumeNotification & suspendNotification were balanced!
         let counts = notifState.withLock { $0 }
         #expect(counts.resumes >= 1)
-        #expect(counts.suspends >= 1)
+        #expect(counts.suspends == counts.resumes)
 
         // Verify batched metadata request with limit=5, #ids back-reference, and maxBodyValueBytes=2048,
         // followed by the full body of the newest email even though its size is unknown.
@@ -865,27 +867,73 @@ struct ComposeAndSearchAndNSETests {
 
         // NSE runs: even though `em-sse-race` is ALREADY in SQLite, `receivedAt > lastNotifiedReceivedAt`,
         // so NSE MUST still return it in `fetchedEmails` and advance `lastNotifiedReceivedAt`!
-        let nseHelper = NSESyncHelper(accountId: "acc-test", client: client, configuration: config)
+        let nseHelper = NSESyncHelper(
+            accountId: "acc-test", client: client, configuration: config, notificationCenter: NotificationCenter()
+        )
         let res1 = try await nseHelper.syncNewInboxMessages(databaseURL: dbURL)
         #expect(res1.fetchedEmails.map(\.id) == ["em-sse-race"])
         #expect(res1.wroteToDatabase == false)
 
         // Second push with no newer mail -> watermark already advanced, so returns empty!
-        let nseHelper2 = NSESyncHelper(accountId: "acc-test", client: client, configuration: config)
+        let nseHelper2 = NSESyncHelper(
+            accountId: "acc-test", client: client, configuration: config, notificationCenter: NotificationCenter()
+        )
         let res2 = try await nseHelper2.syncNewInboxMessages(databaseURL: dbURL)
         #expect(res2.fetchedEmails.isEmpty)
 
         // Terminal expiration guard: calling handleExpiration() before sync prevents reopening DB!
-        // On a notification centre of its own: expiring suspends every database on the default one, other
-        // tests' too.
         let nseDB = try AppGroupDatabase.openInMemory(notificationCenter: NotificationCenter())
         defer { try? nseDB.close() }
-        let expiringHelper = NSESyncHelper(accountId: "acc-test", client: client, configuration: config)
+        let expiringHelper = NSESyncHelper(
+            accountId: "acc-test", client: client, configuration: config, notificationCenter: NotificationCenter()
+        )
         expiringHelper.handleExpiration()
         await #expect(throws: CancellationError.self) {
             _ = try await expiringHelper.syncNewInboxMessages(using: nseDB)
         }
         #expect(nseDB.isTerminallyExpired)
+    }
+
+    @Test("A push that expires while its database is being opened suspends at once")
+    func expiryWhileOpening() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("opening-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("mail.sqlite")
+        try AppGroupDatabase.openMainApp(at: url, observesDarwinChanges: false).close()
+        // Locks out even readers, so opening waits.
+        var lasting = Configuration()
+        lasting.allowsUnsafeTransactions = true
+        let locker = try DatabaseQueue(path: url.path, configuration: lasting)
+        try await locker.writeWithoutTransaction { db in
+            try db.execute(sql: "PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; CREATE TABLE lock (id)")
+        }
+
+        let center = NotificationCenter()
+        let isSuspended = Mutex<Bool?>(nil)
+        let observers = [(Database.resumeNotification, false), (Database.suspendNotification, true)].map { name, value in
+            center.addObserver(forName: name, object: nil, queue: nil) { _ in isSuspended.withLock { $0 = value } }
+        }
+        defer { observers.forEach(center.removeObserver) }
+        let backend = MockJMAPBackend()
+        let helper = NSESyncHelper(
+            accountId: "acc-test", client: await backend.makeClient(), notificationCenter: center
+        )
+        defer { Task { await backend.teardown() } }
+        let isDone = Mutex(false)
+        let sync = Task.detached {
+            defer { isDone.withLock { $0 = true } }
+            _ = try await helper.syncNewInboxMessages(databaseURL: url)
+        }
+        while isSuspended.withLock({ $0 }) == nil { try await Task.sleep(for: .milliseconds(1)) }
+
+        helper.handleExpiration()
+        #expect(isSuspended.withLock { $0 } == true)
+        #expect(!isDone.withLock { $0 })
+
+        try locker.close()
+        await #expect(throws: CancellationError.self) { try await sync.value }
+        #expect(isSuspended.withLock { $0 } == true)
     }
 
     @Test("NSESyncHelper caches the newest email's body despite a large attachment and when the main app stored the metadata first")
@@ -946,7 +994,9 @@ struct ComposeAndSearchAndNSETests {
                 .upsert(in: db, preserveFetchedBody: true, syncMailboxIndex: true)
         }
 
-        let helper = NSESyncHelper(accountId: "acc-test", client: client, configuration: config)
+        let helper = NSESyncHelper(
+            accountId: "acc-test", client: client, configuration: config, notificationCenter: NotificationCenter()
+        )
         let result = try await helper.syncNewInboxMessages(databaseURL: dbURL)
         #expect(result.fetchedEmails.map(\.id) == ["em-photo"])
         #expect(result.wroteToDatabase)

@@ -23,6 +23,8 @@ Current package suites include:
 - `Storage` (**23 tests**): App Group WAL, migrations v1→v2, FTS5 `rowid` stability, thread summary projection, disk cache, Keychain
 - `SyncEngine` (**30 tests**): bootstrap, delta sync, `MutationOutbox` commit-then-drop reconciliation, compose/drafts, hybrid search, NSE helper, FakeJMAPServer integration
 
+A test that opens an extension database (`AppGroupDatabase.openForExtension`, `NSESyncHelper`) passes a `NotificationCenter` of its own (to `openForExtension` in an `ExtensionOwner`). On the default one, ending the access suspends every database that other tests running in the same process opened for the extension.
+
 ### B. Fake JMAP Server Tests (Node 22+, zero npm deps)
 ```bash
 node --experimental-strip-types --test Tools/FakeJMAPServer/test/*.test.ts

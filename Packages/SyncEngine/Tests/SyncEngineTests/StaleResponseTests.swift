@@ -89,7 +89,7 @@ struct StaleResponseTests {
         let backend = MockJMAPBackend()
         await backend.seedDefaultMailboxes()
         for email in emails { await backend.putEmail(email) }
-        let db = try AppGroupDatabase.openInMemory()
+        let db = try AppGroupDatabase.openInMemory(notificationCenter: NotificationCenter())
         let client = await backend.makeClient()
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: SyncEngineConfiguration(now: { now }))
         await engine.setPrefetchEnvironmentOverride(PrefetchEnvironmentSnapshot(isLowPowerMode: true, isConstrained: false, isExpensive: false))

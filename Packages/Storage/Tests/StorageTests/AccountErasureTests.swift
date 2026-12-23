@@ -61,7 +61,9 @@ extension AppGroupDatabaseTests {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("erase-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }
         let url = directory.appendingPathComponent("test.sqlite")
-        let database = try AppGroupDatabase.openMainApp(at: url, observesDarwinChanges: false)
+        let database = try AppGroupDatabase.openMainApp(
+            at: url, observesSuspensionNotifications: false, observesDarwinChanges: false
+        )
         try await body(database, url)
         try database.close()
     }

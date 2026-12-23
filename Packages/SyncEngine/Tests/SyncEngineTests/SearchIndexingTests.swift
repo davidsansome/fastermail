@@ -231,8 +231,7 @@ struct SearchIndexingTests {
         await engine.indexAllPendingSearchEntries()
 
         // As the Notification Service Extension writes: on a connection of its own.
-        let other = try AppGroupDatabase.openForExtension(at: url)
-        // Inside an access, so that no other test's extension suspends it.
+        let other = try AppGroupDatabase.openForExtension(at: url, owner: ExtensionOwner(notificationCenter: NotificationCenter()))
         try other.withExtensionAccess(postDarwinNotificationOnSuccess: false) { writer in
             try writer.write { db in
                 _ = try EmailRecord(
