@@ -1,5 +1,6 @@
 import Foundation
 import GRDB
+import Synchronization
 import Testing
 @testable import Storage
 
@@ -521,6 +522,44 @@ struct AppGroupDatabaseTests {
             try await Task.sleep(for: .milliseconds(15))
         }
         #expect(observedCounts.value.last == 1)
+    }
+
+    @Test("An access ending as another begins never leaves that one suspended")
+    func concurrentExtensionAccessNeverRunsSuspended() throws {
+        // Its own center: what is checked is the order of the posts, and other tests' databases stay up.
+        let center = NotificationCenter()
+        let db = try AppGroupDatabase.openInMemory(notificationCenter: center)
+        defer { try? db.close() }
+        let isSuspended = Mutex(false)
+        let observers = [
+            center.addObserver(forName: Database.suspendNotification, object: nil, queue: nil) { _ in
+                // Slow to take effect, which widens the gap an overlapping access could slip into.
+                usleep(50)
+                isSuspended.withLock { $0 = true }
+            },
+            center.addObserver(forName: Database.resumeNotification, object: nil, queue: nil) { _ in
+                isSuspended.withLock { $0 = false }
+            },
+        ]
+        defer { observers.forEach(center.removeObserver) }
+        let ranSuspended = Mutex(0)
+
+        // Few threads with pauses between, so that the count keeps reaching zero.
+        DispatchQueue.concurrentPerform(iterations: 4) { _ in
+            for _ in 0..<200 {
+                usleep(UInt32.random(in: 0...400))
+                _ = try? db.withExtensionAccess(postDarwinNotificationOnSuccess: false) { _ in
+                    // Longer than a suspension takes to land.
+                    usleep(100)
+                    if isSuspended.withLock({ $0 }) {
+                        ranSuspended.withLock { $0 += 1 }
+                    }
+                }
+            }
+        }
+
+        #expect(ranSuspended.withLock { $0 } == 0)
+        #expect(isSuspended.withLock { $0 }, "The last access out suspends")
     }
 
     @Test("Overlapping NSE withExtensionAccess scopes do not prematurely suspend active writes")

@@ -366,21 +366,22 @@ public final class AppGroupDatabase: Sendable {
             throw StorageError.databaseTerminallyExpired
         }
 
-        let shouldResume = Self.activeExtensionAccessCount.withLock { count -> Bool in
+        // Counting and posting are one step: otherwise an access that is ending can suspend the database
+        // after another has begun. The observers (GRDB's) only set a flag and interrupt, so they can't
+        // come back for this lock.
+        Self.activeExtensionAccessCount.withLock { count in
             count += 1
-            return count == 1
-        }
-        if shouldResume {
-            resume()
+            if count == 1 {
+                resume()
+            }
         }
 
         defer {
-            let shouldSuspend = Self.activeExtensionAccessCount.withLock { count -> Bool in
+            Self.activeExtensionAccessCount.withLock { count in
                 count = max(0, count - 1)
-                return count == 0
-            }
-            if shouldSuspend {
-                suspend()
+                if count == 0 {
+                    suspend()
+                }
             }
         }
 
