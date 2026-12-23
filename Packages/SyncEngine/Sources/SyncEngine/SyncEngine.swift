@@ -321,8 +321,13 @@ public actor SyncEngine {
         if let previous, !previous.isCancelled {
             return try await previous.value
         }
+        // A delta sync already under way (a background task's, say) goes first: the two never overlap.
+        let syncing = activeSyncTask
         let task = Task {
             _ = await previous?.result
+            if let syncing {
+                await Self.wait(unlessCancelledFor: syncing)
+            }
             try Task.checkCancellation()
             return try await self.runInitialSync(quietly: quietly, onProgress: onProgress)
         }
@@ -398,8 +403,15 @@ public actor SyncEngine {
             return try await awaitSync(previous)
         }
 
+        // A delta sync waits for a first sync under way, which is still storing what it would read and
+        // write. Each of the two waits only for one started before it, so neither can wait for itself.
+        let bootstrapping = initialSync
         let task = Task<DeltaSyncResult, Error> {
             _ = await previous?.result
+            if let bootstrapping {
+                await Self.wait(unlessCancelledFor: bootstrapping)
+                try Task.checkCancellation()
+            }
             return try await self.runSerializedSyncLoop(quietly: quietly, onProgress: onProgress)
         }
         activeSyncTask = task
@@ -410,6 +422,18 @@ public actor SyncEngine {
             }
         }
         return try await awaitSync(task)
+    }
+
+    /// Returns when `task` ends, or when the caller is cancelled, which leaves `task` running: it is
+    /// someone else's.
+    private static func wait<T: Sendable>(unlessCancelledFor task: Task<T, any Error>) async {
+        // Unlike `task.result`, iterating a stream ends when the caller is cancelled.
+        let (ended, end) = AsyncStream.makeStream(of: Never.self)
+        Task {
+            _ = await task.result
+            end.finish()
+        }
+        for await _ in ended {}
     }
 
     /// Waits for a sync that others may share: it is cancelled once every caller has been.

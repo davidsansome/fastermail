@@ -156,6 +156,7 @@ actor MockJMAPBackend {
     func setMaxDelayedSend(_ value: Int) { maxDelayedSend = value }
     func setMaxQueryLimit(_ value: Int) { maxQueryLimit = value }
     func setMaxObjectsInGet(_ value: Int) { maxObjectsInGet = value }
+    func setMaxCallsInRequest(_ value: Int) { maxCallsInRequest = value }
     func setCommitThenDropNext(_ value: Bool) { commitThenDropNextRequest = value }
     func setResponseGate(_ gate: (@Sendable (JMAPRequest) async throws -> Void)?) { responseGate = gate }
     func setDropNextBeforeCommit(_ value: Bool) { dropNextRequestBeforeCommit = value }
@@ -168,12 +169,22 @@ actor MockJMAPBackend {
         scriptedChanges[method, default: [:]][sinceState] = response
     }
     func putEmail(_ email: Email) { emails[email.id] = email }
+    func setContacts(_ count: Int) {
+        for i in 0..<count {
+            contacts["ct-\(i)"] = ContactCard(
+                id: "ct-\(i)",
+                name: ContactName(full: "Contact \(i)"),
+                emails: ["e": ContactEmail(address: "contact\(i)@example.com")]
+            )
+        }
+    }
     func emails(_ ids: Set<String>) -> [Email] { ids.compactMap { emails[$0] } }
     func destroyEmail(_ id: String) { emails.removeValue(forKey: id) }
     func putMailbox(_ mb: Mailbox) { mailboxes[mb.id] = mb }
     func removeMailbox(_ id: String) { mailboxes.removeValue(forKey: id) }
     func putIdentity(_ identity: Identity) { identities[identity.id] = identity }
     func putSubmission(_ sub: EmailSubmission) { submissions[sub.id] = sub }
+    func removeContact(_ id: String) { contacts.removeValue(forKey: id) }
     func removeSubmission(_ id: String) { submissions.removeValue(forKey: id) }
     func putBlob(_ id: String, data: Data) { blobs[id] = data }
     func setEmailState(_ state: String) { emailState = state }
@@ -313,7 +324,12 @@ actor MockJMAPBackend {
         var callOutputs: [String: InvocationResponse] = [:]
 
         for rawCall in request.methodCalls {
-            let resolvedCall = resolveBackReferences(rawCall, callOutputs: callOutputs, createdIds: createdIds)
+            guard let resolvedCall = resolveBackReferences(rawCall, callOutputs: callOutputs) else {
+                let error = InvocationResponse(name: "error", arguments: ["type": .string("invalidResultReference")], callId: rawCall.callId)
+                responses.append(error)
+                callOutputs[rawCall.callId] = error
+                continue
+            }
 
             if let custom = customMethodHandler, let customResp = try await custom(resolvedCall, self) {
                 responses.append(customResp)
@@ -333,22 +349,20 @@ actor MockJMAPBackend {
         )
     }
 
+    /// `nil` if a reference can't be resolved. Paths are a single property, which is all the app uses.
     private func resolveBackReferences(
         _ call: MethodInvocation,
-        callOutputs: [String: InvocationResponse],
-        createdIds: [String: String]
-    ) -> MethodInvocation {
+        callOutputs: [String: InvocationResponse]
+    ) -> MethodInvocation? {
         var args = call.arguments
         for (key, value) in call.arguments where key.hasPrefix("#") {
-            let targetKey = String(key.dropFirst())
-            if let resultOf = value["resultOf"]?.stringValue,
-               let path = value["path"]?.stringValue,
-               let prev = callOutputs[resultOf] {
-                if path == "/ids", let ids = prev.arguments["ids"] {
-                    args.removeValue(forKey: key)
-                    args[targetKey] = ids
-                }
-            }
+            guard let resultOf = value["resultOf"]?.stringValue,
+                  let path = value["path"]?.stringValue,
+                  let previous = callOutputs[resultOf], previous.name == value["name"]?.stringValue,
+                  let result = previous.arguments[String(path.dropFirst())]
+            else { return nil }
+            args.removeValue(forKey: key)
+            args[String(key.dropFirst())] = result
         }
         return MethodInvocation(name: call.name, arguments: args, callId: call.callId)
     }
@@ -363,6 +377,10 @@ actor MockJMAPBackend {
                 arguments: ["type": .string("cannotCalculateChanges")],
                 callId: call.callId
             )
+        }
+
+        if call.name.hasSuffix("/get"), let ids = call.arguments["ids"]?.arrayValue, ids.count > maxObjectsInGet {
+            return InvocationResponse(name: "error", arguments: ["type": .string("requestTooLarge")], callId: call.callId)
         }
 
         if let scripted = scriptedChanges[call.name],
@@ -388,7 +406,7 @@ actor MockJMAPBackend {
                 "accountId": .string(accountId),
                 "state": .string(mailboxState),
                 "list": try JSONValue.from(list),
-                "notFound": .array([]),
+                "notFound": .array((ids ?? []).filter { mailboxes[$0] == nil }.map { .string($0) }),
             ])
 
         case "Mailbox/changes":
@@ -758,11 +776,12 @@ actor MockJMAPBackend {
             ])
 
         case "Identity/get":
+            let ids = call.arguments["ids"]?.arrayValue?.compactMap(\.stringValue)
             return try makeResponse(call, payload: [
                 "accountId": .string(accountId),
                 "state": .string(identityState),
-                "list": try JSONValue.from(Array(identities.values)),
-                "notFound": .array([]),
+                "list": try JSONValue.from(ids.map { $0.compactMap { identities[$0] } } ?? Array(identities.values)),
+                "notFound": .array((ids ?? []).filter { identities[$0] == nil }.map { .string($0) }),
             ])
 
         case "Identity/changes":
@@ -778,11 +797,12 @@ actor MockJMAPBackend {
             ])
 
         case "ContactCard/get":
+            let ids = call.arguments["ids"]?.arrayValue?.compactMap(\.stringValue)
             return try makeResponse(call, payload: [
                 "accountId": .string(accountId),
                 "state": .string(contactState),
-                "list": try JSONValue.from(Array(contacts.values)),
-                "notFound": .array([]),
+                "list": try JSONValue.from(ids.map { $0.compactMap { contacts[$0] } } ?? Array(contacts.values)),
+                "notFound": .array((ids ?? []).filter { contacts[$0] == nil }.map { .string($0) }),
             ])
 
         case "ContactCard/changes":
