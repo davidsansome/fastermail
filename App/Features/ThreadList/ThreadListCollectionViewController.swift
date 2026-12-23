@@ -7,8 +7,8 @@ import UIKit
 struct ThreadListCollectionCallbacks {
     let onSelectThread: (String) -> Void
     let onToggleMultiSelect: (String) -> Void
-    /// Returns `true` when the swipe action executed immediately, or `false` when a confirmation dialog is pending.
-    let onSwipeAction: (SwipeAction, ThreadRowModel) -> Bool
+    /// Archives a thread, then reports whether it worked.
+    let onArchive: (String, @escaping @MainActor (Bool) -> Void) -> Void
     let onPullToRefresh: (@escaping @MainActor () -> Void) -> Void
     let onReachBottom: () -> Void
     /// The threads on screen, top to bottom, followed by the next few below them.
@@ -16,7 +16,7 @@ struct ThreadListCollectionCallbacks {
 }
 
 /// Pure UIKit 120Hz `UICollectionView` controller using `UICollectionLayoutListConfiguration`
-/// + `UICollectionViewDiffableDataSource` with sticky Pinned section headers and configurable swipes.
+/// + `UICollectionViewDiffableDataSource` with sticky Pinned section headers and swipe to archive.
 final class ThreadListCollectionViewController: UIViewController, UICollectionViewDelegate {
     private var collectionView: UICollectionView!
     private var dataSource: UICollectionViewDiffableDataSource<ThreadListSection, String>!
@@ -30,13 +30,14 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
     private var activeThreadId: String?
     private var isMultiSelectMode: Bool = false
     private var selectedThreadIds: Set<String> = []
-    private var swipeConfig = ThreadListSwipeConfig(
-        leading: .toggleRead,
-        trailingPrimary: .archive,
-        trailingSecondary: .delete,
-        isTrashOrJunk: false,
-        canArchive: true
-    )
+    private var archiveSwipe: ArchiveSwipeController!
+    private var canArchive: Bool = false
+    /// Threads hidden as soon as they are swiped away, until the list data catches up.
+    private var archivingThreadIds: Set<String> = []
+    /// Applies the last state again, for when `archivingThreadIds` changes.
+    private var reapplyState: (() -> Void)?
+    private var isCollapsingArchivedRow = false
+    private static let archiveCollapseDuration: TimeInterval = 0.15
     private var hasNotifiedBottomForCurrentCount: Int = -1
     private var wasLoadingOlderRemote: Bool = false
     private var lastDestinationKey: String = ""
@@ -109,14 +110,6 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
                 return updated
             }
 
-            listConfig.leadingSwipeActionsConfigurationProvider = { [weak self] indexPath in
-                self?.makeLeadingSwipeConfiguration(for: indexPath)
-            }
-
-            listConfig.trailingSwipeActionsConfigurationProvider = { [weak self] indexPath in
-                self?.makeTrailingSwipeConfiguration(for: indexPath)
-            }
-
             let section = NSCollectionLayoutSection.list(using: listConfig, layoutEnvironment: layoutEnvironment)
             // Keep Pinned / Messages section headers sticky while scrolling!
             if hasPinned {
@@ -140,6 +133,12 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
         refreshControl.addTarget(self, action: #selector(handlePullToRefresh), for: .valueChanged)
         collectionView.refreshControl = refreshControl
 
+        archiveSwipe = ArchiveSwipeController(collectionView: collectionView)
+        archiveSwipe.isEnabled = canArchive && !isMultiSelectMode
+        archiveSwipe.onArchive = { [weak self] threadId in
+            self?.archive(threadId)
+        }
+
         view.addSubview(collectionView)
         NSLayoutConstraint.activate([
             collectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -162,6 +161,14 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
                 isMultiSelectMode: self.isMultiSelectMode,
                 isMultiSelected: self.isMultiSelectMode && self.selectedThreadIds.contains(threadId)
             )
+            // Stands in for the swipe with VoiceOver and Switch Control.
+            cell.accessibilityCustomActions = self.canArchive && !self.isMultiSelectMode
+                ? [UIAccessibilityCustomAction(name: "Archive") { [weak self] _ in
+                    guard let self else { return false }
+                    archive(threadId)
+                    return true
+                }]
+                : nil
         }
 
         let headerRegistration = UICollectionView.SupplementaryRegistration<ThreadSectionHeaderView>(
@@ -203,10 +210,27 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
         selectedThreadIds: Set<String>,
         isLoadingOlderRemote: Bool,
         destinationKey: String,
-        swipeConfig: ThreadListSwipeConfig,
+        canArchive: Bool,
         callbacks: ThreadListCollectionCallbacks
     ) {
         self.callbacks = callbacks
+        reapplyState = { [weak self] in
+            self?.applyState(
+                pinned: pinned,
+                regular: regular,
+                activeThreadId: activeThreadId,
+                isMultiSelectMode: isMultiSelectMode,
+                selectedThreadIds: selectedThreadIds,
+                isLoadingOlderRemote: isLoadingOlderRemote,
+                destinationKey: destinationKey,
+                canArchive: canArchive,
+                callbacks: callbacks
+            )
+        }
+        if !archivingThreadIds.isEmpty {
+            // Once the data drops a thread there is nothing left to hide, and Undo can bring it back.
+            archivingThreadIds.formIntersection((pinned + regular).map(\.threadId))
+        }
 
         let previousModels = self.rowModelsById
         let previousActive = self.activeThreadId
@@ -222,13 +246,13 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
         var nextRegularIds: [String] = []
         nextRegularIds.reserveCapacity(regular.count)
 
-        for row in pinned {
+        for row in pinned where !archivingThreadIds.contains(row.threadId) {
             if nextMap[row.threadId] == nil {
                 nextMap[row.threadId] = row
                 nextPinnedIds.append(row.threadId)
             }
         }
-        for row in regular {
+        for row in regular where !archivingThreadIds.contains(row.threadId) {
             if nextMap[row.threadId] == nil {
                 nextMap[row.threadId] = row
                 nextRegularIds.append(row.threadId)
@@ -252,7 +276,8 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
         self.activeThreadId = activeThreadId
         self.isMultiSelectMode = isMultiSelectMode
         self.selectedThreadIds = selectedThreadIds
-        self.swipeConfig = swipeConfig
+        self.canArchive = canArchive
+        archiveSwipe?.isEnabled = canArchive && !isMultiSelectMode
 
         guard dataSource != nil else { return }
 
@@ -306,7 +331,14 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
             && !oldSet.isEmpty
             && UIView.areAnimationsEnabled
             && previousHadPinned == nextHadPinned
-        dataSource.apply(newSnapshot, animatingDifferences: animate)
+        if animate, isCollapsingArchivedRow {
+            // The collection view's own spring takes on this shorter one. A plain duration would cut its spring short, with a jump.
+            UIView.animate(springDuration: Self.archiveCollapseDuration, bounce: 0, options: [.allowUserInteraction]) {
+                self.dataSource.apply(newSnapshot, animatingDifferences: true)
+            }
+        } else {
+            dataSource.apply(newSnapshot, animatingDifferences: animate)
+        }
         // Also covers rows that stay on screen but gained a message, which don't get `willDisplay`.
         if destinationChanged || !itemsToReconfigure.isEmpty || newSnapshot.itemIdentifiers != oldSnapshot.itemIdentifiers {
             scheduleVisibleThreadsReport()
@@ -347,6 +379,33 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
     }
 
     // MARK: - Actions & Delegate
+
+    /// Collapses the thread's row right away, without waiting for the archive to be saved and the list reloaded.
+    private func archive(_ threadId: String) {
+        guard let callbacks else { return }
+        archivingThreadIds.insert(threadId)
+        isCollapsingArchivedRow = true
+        reapplyState?()
+        isCollapsingArchivedRow = false
+
+        callbacks.onArchive(threadId) { [weak self] didArchive in
+            guard didArchive else {
+                self?.stopHiding(threadId)
+                return
+            }
+            // The data normally drops the thread right away. Show it again if it stayed,
+            // for example because a new reply arrived.
+            Task {
+                try? await Task.sleep(for: .seconds(1.5))
+                self?.stopHiding(threadId)
+            }
+        }
+    }
+
+    private func stopHiding(_ threadId: String) {
+        guard archivingThreadIds.remove(threadId) != nil else { return }
+        reapplyState?()
+    }
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         pendingScrollToTop = false
@@ -414,112 +473,6 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
         let upcomingIds = allIds.firstIndex(of: lastVisibleId).map { allIds[($0 + 1)...].prefix(4) } ?? []
         callbacks?.onVisibleThreadsChanged(visibleIds + upcomingIds)
     }
-
-    // MARK: - Configurable Swipe Actions
-
-    private func isSwipeActionAvailable(_ action: SwipeAction) -> Bool {
-        switch action {
-        case .none:
-            return false
-        case .archive:
-            return swipeConfig.canArchive
-        default:
-            return true
-        }
-    }
-
-    private func makeLeadingSwipeConfiguration(for indexPath: IndexPath) -> UISwipeActionsConfiguration? {
-        guard !isMultiSelectMode,
-              isSwipeActionAvailable(swipeConfig.leading),
-              let threadId = dataSource.itemIdentifier(for: indexPath),
-              let model = rowModelsById[threadId]
-        else { return nil }
-
-        let action = makeContextualAction(for: swipeConfig.leading, model: model)
-        let config = UISwipeActionsConfiguration(actions: [action])
-        config.performsFirstActionWithFullSwipe = swipeConfig.leading != .move
-        return config
-    }
-
-    private func makeTrailingSwipeConfiguration(for indexPath: IndexPath) -> UISwipeActionsConfiguration? {
-        guard !isMultiSelectMode,
-              let threadId = dataSource.itemIdentifier(for: indexPath),
-              let model = rowModelsById[threadId]
-        else { return nil }
-
-        var actions: [UIContextualAction] = []
-        var firstAction: SwipeAction?
-        if isSwipeActionAvailable(swipeConfig.trailingPrimary) {
-            actions.append(makeContextualAction(for: swipeConfig.trailingPrimary, model: model))
-            firstAction = swipeConfig.trailingPrimary
-        }
-        if isSwipeActionAvailable(swipeConfig.trailingSecondary)
-            && swipeConfig.trailingSecondary != swipeConfig.trailingPrimary
-        {
-            actions.append(makeContextualAction(for: swipeConfig.trailingSecondary, model: model))
-            if firstAction == nil {
-                firstAction = swipeConfig.trailingSecondary
-            }
-        }
-        guard !actions.isEmpty else { return nil }
-
-        let config = UISwipeActionsConfiguration(actions: actions)
-        config.performsFirstActionWithFullSwipe = firstAction != .move && !(firstAction == .delete && swipeConfig.isTrashOrJunk)
-        return config
-    }
-
-    private func makeContextualAction(for swipeAction: SwipeAction, model: ThreadRowModel) -> UIContextualAction {
-        let style: UIContextualAction.Style = (swipeAction == .delete && swipeConfig.isTrashOrJunk)
-            ? .destructive
-            : .normal
-
-        let title: String
-        let symbolName: String
-        let backgroundColor: UIColor
-
-        switch swipeAction {
-        case .archive:
-            title = "Archive"
-            symbolName = "archivebox.fill"
-            backgroundColor = ThemePalette.UIKit.swipeArchive
-        case .delete:
-            title = swipeConfig.isTrashOrJunk ? "Delete Forever" : "Delete"
-            symbolName = "trash.fill"
-            backgroundColor = ThemePalette.UIKit.swipeDelete
-        case .toggleRead:
-            title = model.isUnread ? "Read" : "Unread"
-            symbolName = model.isUnread ? "envelope.open.fill" : "envelope.badge.fill"
-            backgroundColor = ThemePalette.UIKit.swipeRead
-        case .togglePin:
-            title = model.isPinned ? "Unpin" : "Pin"
-            symbolName = model.isPinned ? "pin.slash.fill" : "pin.fill"
-            backgroundColor = ThemePalette.UIKit.swipePin
-        case .move:
-            title = "Move"
-            symbolName = "folder.fill"
-            backgroundColor = ThemePalette.UIKit.swipeMove
-        case .none:
-            title = ""
-            symbolName = "minus"
-            backgroundColor = ThemePalette.UIKit.backgroundSecondary
-        }
-
-        let threadId = model.threadId
-        let action = UIContextualAction(style: style, title: title) { [weak self] _, _, completion in
-            guard let self, let latestModel = self.rowModelsById[threadId] else {
-                completion(false)
-                return
-            }
-            let performed = self.callbacks?.onSwipeAction(swipeAction, latestModel) ?? false
-            completion(performed)
-        }
-        action.backgroundColor = backgroundColor
-        action.image = UIImage(systemName: symbolName)?.withTintColor(
-            ThemePalette.UIKit.onSwipeAction,
-            renderingMode: .alwaysOriginal
-        )
-        return action
-    }
 }
 
 /// SwiftUI bridge hosting `ThreadListCollectionViewController`.
@@ -531,7 +484,7 @@ struct ThreadListCollectionViewRepresentable: UIViewControllerRepresentable {
     let selectedThreadIds: Set<String>
     let isLoadingOlderRemote: Bool
     let destinationKey: String
-    let swipeConfig: ThreadListSwipeConfig
+    let canArchive: Bool
     let avatarStore: AvatarStore
     let callbacks: ThreadListCollectionCallbacks
 
@@ -548,7 +501,7 @@ struct ThreadListCollectionViewRepresentable: UIViewControllerRepresentable {
             selectedThreadIds: selectedThreadIds,
             isLoadingOlderRemote: isLoadingOlderRemote,
             destinationKey: destinationKey,
-            swipeConfig: swipeConfig,
+            canArchive: canArchive,
             callbacks: callbacks
         )
     }

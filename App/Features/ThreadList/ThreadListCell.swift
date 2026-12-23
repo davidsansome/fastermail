@@ -16,6 +16,17 @@ final class ThreadListCell: UICollectionViewListCell {
 
     // MARK: - Subviews
 
+    /// Holds the whole row, so that a swipe can slide it off `swipeRevealView`.
+    private let slidingView: UIView = {
+        let v = UIView()
+        v.translatesAutoresizingMaskIntoConstraints = false
+        return v
+    }()
+
+    private let swipeRevealView = ArchiveSwipeRevealView()
+    /// Whether the row has been swiped off screen and is waiting to be removed from the list.
+    private(set) var isSwipedAway = false
+
     private let unreadDotView: UIView = {
         let v = UIView()
         v.translatesAutoresizingMaskIntoConstraints = false
@@ -216,6 +227,8 @@ final class ThreadListCell: UICollectionViewListCell {
     override init(frame: CGRect) {
         super.init(frame: frame)
         setupHierarchy()
+        // One VoiceOver stop per row, so that its Archive action can be reached.
+        isAccessibilityElement = true
         avatarInitialsLabel.font = Self.avatarInitialsFont(compatibleWith: traitCollection)
         registerForTraitChanges([
             UITraitUserInterfaceStyle.self,
@@ -273,18 +286,25 @@ final class ThreadListCell: UICollectionViewListCell {
         avatarContainer.addSubview(avatarCircleView)
         avatarContainer.addSubview(selectionBadgeView)
 
-        contentView.addSubview(unreadDotView)
-        contentView.addSubview(avatarContainer)
-        contentView.addSubview(textColumnStack)
+        contentView.addSubview(swipeRevealView)
+        contentView.addSubview(slidingView)
+        slidingView.addSubview(unreadDotView)
+        slidingView.addSubview(avatarContainer)
+        slidingView.addSubview(textColumnStack)
 
         let avatarBottomGuard = avatarContainer.bottomAnchor.constraint(
-            lessThanOrEqualTo: contentView.bottomAnchor,
+            lessThanOrEqualTo: slidingView.bottomAnchor,
             constant: -11
         )
         avatarBottomGuard.priority = .defaultHigh
 
         NSLayoutConstraint.activate([
-            unreadDotView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 5),
+            slidingView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+            slidingView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+            slidingView.topAnchor.constraint(equalTo: contentView.topAnchor),
+            slidingView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+
+            unreadDotView.leadingAnchor.constraint(equalTo: slidingView.leadingAnchor, constant: 5),
             unreadDotView.centerYAnchor.constraint(equalTo: avatarContainer.centerYAnchor),
             unreadDotView.widthAnchor.constraint(equalToConstant: Self.unreadDotDiameter),
             unreadDotView.heightAnchor.constraint(equalToConstant: Self.unreadDotDiameter),
@@ -320,10 +340,84 @@ final class ThreadListCell: UICollectionViewListCell {
             selectionCheckmarkImageView.heightAnchor.constraint(equalToConstant: 18),
 
             textColumnStack.leadingAnchor.constraint(equalTo: avatarContainer.trailingAnchor, constant: 12),
-            textColumnStack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -16),
-            textColumnStack.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 11),
-            textColumnStack.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -11),
+            textColumnStack.trailingAnchor.constraint(equalTo: slidingView.trailingAnchor, constant: -16),
+            textColumnStack.topAnchor.constraint(equalTo: slidingView.topAnchor, constant: 11),
+            textColumnStack.bottomAnchor.constraint(equalTo: slidingView.bottomAnchor, constant: -11),
         ])
+    }
+
+    // MARK: - Archive Swipe
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        swipeRevealView.frame = contentView.bounds
+    }
+
+    var threadId: String? { configuredThreadId }
+
+    /// How far the row has been moved sideways. Positive is right.
+    var swipeOffset: CGFloat { slidingView.transform.tx }
+
+    func setSwipeOffset(_ offset: CGFloat) {
+        swipeRevealView.isHidden = false
+        if offset != 0 {
+            swipeRevealView.isOnLeft = offset > 0
+        }
+        slidingView.transform = CGAffineTransform(translationX: offset, y: 0)
+    }
+
+    func setSwipeArmed(_ isArmed: Bool) {
+        swipeRevealView.setArmed(isArmed, animated: true)
+    }
+
+    /// Stops the row where it is on screen, and returns its offset.
+    func grabSwipe() -> CGFloat {
+        let offset = slidingView.layer.presentation()?.affineTransform().tx ?? swipeOffset
+        slidingView.layer.removeAllAnimations()
+        setSwipeOffset(offset)
+        return offset
+    }
+
+    func slideBack(velocity: CGFloat) {
+        let offset = swipeOffset
+        guard offset != 0 else {
+            resetSwipe()
+            return
+        }
+        UIView.animate(
+            springDuration: 0.35,
+            bounce: 0,
+            initialSpringVelocity: -velocity / offset,
+            options: [.allowUserInteraction]
+        ) {
+            self.slidingView.transform = .identity
+        } completion: { finished in
+            // Unfinished means the row was grabbed again.
+            if finished, self.swipeOffset == 0 {
+                self.resetSwipe()
+            }
+        }
+    }
+
+    func slideAway(velocity: CGFloat, completion: @escaping () -> Void) {
+        isSwipedAway = true
+        let target = swipeOffset < 0 ? -bounds.width : bounds.width
+        // Carry on at the finger's speed, within limits.
+        let remaining = abs(target - swipeOffset)
+        let duration = min(0.18, max(0.1, remaining / max(abs(velocity), 1)))
+        UIView.animate(withDuration: duration, delay: 0, options: [.curveLinear]) {
+            self.slidingView.transform = CGAffineTransform(translationX: target, y: 0)
+        } completion: { _ in
+            completion()
+        }
+    }
+
+    private func resetSwipe() {
+        isSwipedAway = false
+        slidingView.layer.removeAllAnimations()
+        slidingView.transform = .identity
+        swipeRevealView.isHidden = true
+        swipeRevealView.setArmed(false, animated: false)
     }
 
     // MARK: - Configuration
@@ -409,10 +503,12 @@ final class ThreadListCell: UICollectionViewListCell {
             bg.backgroundColor = ThemePalette.UIKit.backgroundPrimary
         }
         backgroundConfiguration = bg
+        slidingView.backgroundColor = bg.backgroundColor
     }
 
     override func prepareForReuse() {
         super.prepareForReuse()
+        resetSwipe()
         currentModel = nil
         configuredThreadId = nil
         isActiveRow = false

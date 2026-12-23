@@ -12,7 +12,7 @@
   - Supports both Fastmail's Labels and Folders modes, nested labels (respecting hidden labels from Fastmail web), pinning, Smart Views (Unread, Pinned, Has Attachments), Undo Send, and Scheduled Send.
   - Plain-text and Markdown compose with live preview, alias & wildcard sending addresses, offline recipient autocomplete, and automatic draft saving.
   - Instant offline search combined with server-side Fastmail search (`from:`, `to:`, `in:`, `has:attachment`, `is:unread`, etc.) and Saved Searches.
-- **Smooth Native Experience** — Built for iPhone and iPad with swipe actions, multi-select batch actions, sender avatars, and a multi-column split view on iPad.
+- **Smooth Native Experience** — Built for iPhone and iPad with swipe to archive, multi-select batch actions, sender avatars, and a multi-column split view on iPad.
 - **Built-In Attachment Viewers** — Read PDFs (with text search), view Word and Excel files (`.doc`, `.docx`, `.xls`, `.xlsx`) read-only in-app, zoom into images, and open `.eml` attachments as full email views—even offline.
 - **Privacy & Security** — Strips tracking pixels and known email trackers (with a summary in message Details), proxies remote images privately, supports per-message Light/Dark mode, warns on suspicious lookalike links, and supports one-click unsubscribe.
 - **Push Notifications** — Real-time encrypted push notifications powered by a lightweight relay that never sees your Fastmail credentials or email contents.

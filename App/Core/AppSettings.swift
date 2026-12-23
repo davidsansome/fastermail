@@ -41,40 +41,6 @@ public enum AppearanceMode: String, CaseIterable, Codable, Identifiable, Hashabl
     #endif
 }
 
-/// Configurable swipe gestures supported by the thread list.
-public enum SwipeAction: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
-    case archive
-    case delete
-    case toggleRead
-    case togglePin
-    case move
-    case none
-
-    public var id: String { rawValue }
-
-    public var title: String {
-        switch self {
-        case .archive: "Archive"
-        case .delete: "Delete"
-        case .toggleRead: "Mark Read / Unread"
-        case .togglePin: "Pin / Unpin"
-        case .move: "Move"
-        case .none: "None"
-        }
-    }
-
-    public var systemImage: String {
-        switch self {
-        case .archive: "archivebox"
-        case .delete: "trash"
-        case .toggleRead: "envelope.open"
-        case .togglePin: "pin"
-        case .move: "folder"
-        case .none: "minus.circle"
-        }
-    }
-}
-
 /// User preferences persisted in the shared App Group `UserDefaults`.
 @Observable
 @MainActor
@@ -82,9 +48,6 @@ public final class AppSettings {
     public enum Keys {
         public static let mailboxMode = "settings.mailboxMode"
         public static let hasManualMailboxModeOverride = "settings.mailboxMode.manualOverride"
-        public static let leadingSwipeAction = "settings.leadingSwipeAction"
-        public static let trailingSwipeAction = "settings.trailingSwipeAction"
-        public static let trailingSecondarySwipeAction = "settings.trailingSecondarySwipeAction"
         public static let undoSendDelaySeconds = "settings.undoSendDelaySeconds"
         public static let trackerBlockingEnabled = "settings.trackerBlockingEnabled"
         public static let imageProxyEnabled = "settings.imageProxyEnabled"
@@ -119,18 +82,6 @@ public final class AppSettings {
                 defaults.set(true, forKey: Keys.hasManualMailboxModeOverride)
             }
         }
-    }
-
-    public var leadingSwipeAction: SwipeAction {
-        didSet { defaults.set(leadingSwipeAction.rawValue, forKey: Keys.leadingSwipeAction) }
-    }
-
-    public var trailingSwipeAction: SwipeAction {
-        didSet { defaults.set(trailingSwipeAction.rawValue, forKey: Keys.trailingSwipeAction) }
-    }
-
-    public var trailingSecondarySwipeAction: SwipeAction {
-        didSet { defaults.set(trailingSecondarySwipeAction.rawValue, forKey: Keys.trailingSecondarySwipeAction) }
     }
 
     public var undoSendDelaySeconds: Int {
@@ -204,12 +155,6 @@ public final class AppSettings {
         self.hasManualMailboxModeOverride = resolvedDefaults.bool(forKey: Keys.hasManualMailboxModeOverride)
         self.mailboxMode = resolvedDefaults.string(forKey: Keys.mailboxMode)
             .flatMap(MailboxMode.init(rawValue:)) ?? .labels
-        self.leadingSwipeAction = resolvedDefaults.string(forKey: Keys.leadingSwipeAction)
-            .flatMap(SwipeAction.init(rawValue:)) ?? .toggleRead
-        self.trailingSwipeAction = resolvedDefaults.string(forKey: Keys.trailingSwipeAction)
-            .flatMap(SwipeAction.init(rawValue:)) ?? .archive
-        self.trailingSecondarySwipeAction = resolvedDefaults.string(forKey: Keys.trailingSecondarySwipeAction)
-            .flatMap(SwipeAction.init(rawValue:)) ?? .delete
 
         let storedUndo = resolvedDefaults.object(forKey: Keys.undoSendDelaySeconds) as? Int
             ?? Self.defaultUndoSendDelaySeconds
@@ -290,9 +235,6 @@ public final class AppSettings {
         hasManualMailboxModeOverride = false
         defaults.removeObject(forKey: Keys.hasManualMailboxModeOverride)
 
-        leadingSwipeAction = .toggleRead
-        trailingSwipeAction = .archive
-        trailingSecondarySwipeAction = .delete
         undoSendDelaySeconds = Self.defaultUndoSendDelaySeconds
         trackerBlockingEnabled = true
         imageProxyEnabled = true

@@ -198,15 +198,6 @@ enum ThreadSenderAvatar {
     }
 }
 
-/// Swipe configuration snapshot passed from `AppSettings` into the UIKit collection controller.
-struct ThreadListSwipeConfig: Equatable, Sendable {
-    let leading: SwipeAction
-    let trailingPrimary: SwipeAction
-    let trailingSecondary: SwipeAction
-    let isTrashOrJunk: Bool
-    let canArchive: Bool
-}
-
 /// Resolved metadata for the currently selected `SidebarDestination`.
 struct ResolvedDestinationInfo: Equatable, Sendable {
     let title: String

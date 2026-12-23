@@ -90,15 +90,11 @@ struct AppShellCoreTests {
         #expect(settings.undoSendDelaySeconds == 20)
 
         settings.mailboxMode = .folders
-        settings.leadingSwipeAction = .togglePin
-        settings.trailingSwipeAction = .delete
         settings.trackerBlockingEnabled = false
 
         let reloaded = AppSettings(defaults: defaults)
         #expect(reloaded.undoSendDelaySeconds == 20)
         #expect(reloaded.mailboxMode == .folders)
-        #expect(reloaded.leadingSwipeAction == .togglePin)
-        #expect(reloaded.trailingSwipeAction == .delete)
         #expect(reloaded.trackerBlockingEnabled == false)
     }
 
