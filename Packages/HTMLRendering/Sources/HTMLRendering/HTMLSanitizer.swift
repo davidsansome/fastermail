@@ -525,7 +525,7 @@ public struct HTMLSanitizer: Sendable, Equatable {
     }
 
     /// `foundForbidden` says whether anything was removed that isn't harmless in itself.
-    private static func cleaningCSS(_ rawCSS: String) -> (css: String, foundForbidden: Bool) {
+    private static func cleaningCSS(_ rawCSS: String, isSheet: Bool = false) -> (css: String, foundForbidden: Bool) {
         // Nothing to remove takes a comment, an `@`, a `(`, a property name or an escape, and most
         // style attributes have none of them.
         guard !rawCSS.isAllASCII
@@ -533,12 +533,14 @@ public struct HTMLSanitizer: Sendable, Equatable {
             || rawCSS.containsBytes("/*")
             || rawCSS.containsBytes("-moz-binding", ignoringASCIICase: true)
             || rawCSS.containsBytes("behavior", ignoringASCIICase: true)
+            || (isSheet && (rawCSS.containsBytes("<!--") || rawCSS.containsBytes("-->")))
         else { return (rawCSS, false) }
 
         let tokens = CSSTokenizer.tokenize(rawCSS)
         let bytes = Array(rawCSS.utf8)
         // Only functions ask anything of their blocks.
         let blocks = tokens.contains { $0.kind == .function } ? blocks(of: tokens) : []
+        let ignoredMarkers = isSheet && tokens.contains { $0.kind == .htmlComment } ? ignoredMarkers(in: tokens) : []
         // What is kept is copied a run at a time, when something after it goes. Most CSS loses nothing.
         var out: [UInt8] = []
         var copied = 0
@@ -586,6 +588,15 @@ public struct HTMLSanitizer: Sendable, Equatable {
             switch token.kind {
             case .comment:
                 remove(to: i + 1, isHarmless: true)
+                continue
+            case .htmlComment where ignoredMarkers.contains(i):
+                remove(to: i + 1, isHarmless: true)
+                continue
+            case .htmlComment where isSheet && bytes[token.range.lowerBound] == UInt8(ascii: "<"):
+                // Part of a rule, which it makes invalid. A `-->` does the same without a `<`.
+                remove(to: i + 1, isHarmless: true)
+                keep(.htmlComment, as: i - 1)
+                out.append(contentsOf: "-->".utf8)
                 continue
             case .atKeyword where token.name == "import":
                 remove(to: end(ofStatementFrom: i + 1, in: tokens))
@@ -641,6 +652,37 @@ public struct HTMLSanitizer: Sendable, Equatable {
         guard copied > 0 else { return (rawCSS, false) }
         out.append(contentsOf: bytes[copied...])
         return (String(decoding: out, as: UTF8.self), foundForbidden)
+    }
+
+    /// The `<!--` and `-->` that CSS passes over: those between the rules of a sheet, not of a block in it
+    /// (CSS Syntax 3 §5.4.1). Old mail tools, Word and Outlook among them, wrap whole sheets in a pair.
+    private static func ignoredMarkers(in tokens: [CSSToken]) -> Set<Int> {
+        var markers: Set<Int> = []
+        var i = 0
+        while i < tokens.count {
+            switch tokens[i].kind {
+            case .whitespace, .comment: i += 1
+            case .htmlComment:
+                markers.insert(i)
+                i += 1
+            default:
+                // A rule, which ends with its block, or an at-rule with a `;` too.
+                let isAtRule = tokens[i].kind == .atKeyword
+                rule: while i < tokens.count {
+                    switch tokens[i].kind {
+                    case .delim("{"):
+                        i = tokens.end(ofBlockAt: i)
+                        break rule
+                    case .delim(";") where isAtRule:
+                        i += 1
+                        break rule
+                    case .function, .delim("("), .delim("["): i = tokens.end(ofBlockAt: i)
+                    default: i += 1
+                    }
+                }
+            }
+        }
+        return markers
     }
 
     private static func folded(_ name: String) -> String {
@@ -747,8 +789,9 @@ public struct HTMLSanitizer: Sendable, Equatable {
     /// Sanitizes raw text for a `<style>` element, enforcing the raw-text HTML breakout barrier.
     /// Returns `nil` if the `<style>` block must be dropped entirely.
     private static func sanitizeStyleElementCSS(_ rawCSS: String) -> String? {
-        let sanitized = sanitizeCSS(rawCSS)
-        // Also inspect with escapes decoded so obfuscated `</style` or `<!--` payloads are dropped.
+        // No `<!--` is left: one between rules goes, one in a rule is replaced, and a sheet with one in a
+        // string or URL is dropped. Escaped `</style` or `<!--` payloads are, too.
+        let sanitized = cleaningCSS(rawCSS, isSheet: true).css
         for text in [sanitized, CSSTokenizer.decodingEscapes(sanitized)]
         where text.containsBytes("</style", ignoringASCIICase: true) || text.containsBytes("<!--") {
             return nil
@@ -756,7 +799,7 @@ public struct HTMLSanitizer: Sendable, Equatable {
         // Neutralize any remaining literal `<` so HTML parsing can never break out of `<style>`. That
         // changes how the CSS reads (`\<` becomes an escaped `\`), so it is sanitized again.
         if sanitized.unicodeScalars.contains("<") {
-            return sanitizeCSS(sanitized.replacingOccurrences(of: "<", with: "\\3c ", options: .literal))
+            return cleaningCSS(sanitized.replacingOccurrences(of: "<", with: "\\3c ", options: .literal), isSheet: true).css
         }
         return sanitized
     }

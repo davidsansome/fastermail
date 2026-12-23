@@ -83,6 +83,11 @@ private struct Generator {
 
     mutating func attribute() -> String { escaped(css()) }
 
+    /// What hid style sheets from browsers that had none, and Outlook's conditions.
+    mutating func marker() -> String {
+        pick(["<!--", "<!--", "-->", "-->", "--!>", "<!-->", "<!--->", "<!--[if mso]>", "<![endif]-->", "<!--<![endif]-->", "<!--[if !mso]><!-->", "/*<![CDATA[*/", "/*]]>*/", "]]>", "\\3c !--", "<", "<!", "--", ">", "}", ";", ""])
+    }
+
     func escaped(_ value: String) -> String {
         value.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "\"", with: "&quot;")
     }
@@ -134,7 +139,8 @@ private struct Generator {
             case 5...8: element()
             case 9, 10: live()
             case 0, 1: "<p style=\"\(attribute())\">hi</p>"
-            case 2, 3: "<style>\(css())</style><p>hi</p>"
+            case 2: "<style>\(css())</style><p>hi</p>"
+            case 3: "<style>\(marker())\(css())\(marker())p{\(css())}\(marker())p{background:\(call())}\(marker())</style><p>hi</p>"
             default: "<body bgcolor=\"\(attribute())\" text=\"\(attribute())\" style=\"\(attribute())\">hi</body>"
             }
         }.joined()
@@ -350,6 +356,9 @@ struct FinishedDocumentTests {
         "@supports (display:grid){p{width:calc(100% - (2*10px));color:var(--c,#333)}} .body{color:#000} BODY{background:#FFF}",
         "@import url('https://fonts.example/css?family=A'); @font-face{font-family:A;src:local('A'),url(data:font/woff;base64,AA==) format('woff')} p{color:#333}",
         "@media yahoo{*{overflow:visible!important}.y-overflow-hidden{overflow:hidden!important}} #outlook a{padding:0} .ExternalClass *{line-height:100%} u+#body a{color:inherit!important}",
+        "<!--\n/* Font Definitions */\n@font-face\n\t{font-family:Calibri;\n\tpanose-1:2 15 5 2 2 2 4 3 2 4;}\np.MsoNormal, li.MsoNormal\n\t{margin:0in;\n\tfont-size:11.0pt;\n\tcolor:#333333;}\n@page WordSection1\n\t{size:8.5in 11.0in;}\ndiv.WordSection1\n\t{page:WordSection1;}\n-->",
+        "<!--[if mso]> .a{color:#333333} <![endif]--> .b{color:#333333} <!--[if !mso]><!--> .c{background:#ffffff url(a.png)} <!--<![endif]--> .d{color:#333333}",
+        "/*<![CDATA[*/ <!-- p{color:#333333/*x*/!important} --> /*]]>*/ @media screen{ <!-- p{color:rgb(1,2,3)} --> .b{color:#333333} }",
         "/* a */ @media /* b */ screen /* c */ and (min-width:1px) /* d */ { /* e */ p /* f */ { /* g */ color /* h */ : /* i */ #333 /* j */ ! /* k */ important /* l */ ; } }",
     ]
 
@@ -373,6 +382,75 @@ struct FinishedDocumentTests {
                 #expect(fragment.components(separatedBy: " style=").count == before.components(separatedBy: " style=").count)
             }
         }
+    }
+
+    /// A style element's content, after sanitizing and with each run of whitespace as one space.
+    private func sanitized(sheet: String) -> String? {
+        for token in HTMLTokenizer.tokenize(HTMLSanitizer().sanitize("<style>\(sheet)</style>")) {
+            if case .rawTextElement("style", _, let css) = token {
+                return css.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            }
+        }
+        return nil
+    }
+
+    @Test("Comment markers around the rules of a style sheet go, and the rules stay", arguments: [
+        ("<!-- p{color:red} -->", "p{color:red}"),
+        ("<!--p{color:red}--><!--b{color:red}-->", "p{color:red}b{color:red}"),
+        ("<!-- p{color:red}", "p{color:red}"),
+        ("p{color:red} -->", "p{color:red}"),
+        ("/*<![CDATA[*/<!-- p{color:red} -->/*]]>*/", "p{color:red}"),
+        ("<!-- @import url(https://evil.example/a); --> p{color:red}", "p{color:red}"),
+        ("@charset \"a\"; <!-- @media screen{p{color:red}} -->", "@charset \"a\"; @media screen{p{color:red}}"),
+        ("p{content:\"-->\"}", "p{content:\"-->\"}"),
+    ])
+    func markersBetweenRules(css: String, expected: String) {
+        #expect(sanitized(sheet: css) == expected)
+    }
+
+    // Taking the marker away would make a rule valid that isn't, and one Outlook alone is to see is one.
+    @Test("A comment marker inside a rule still makes it invalid", arguments: [
+        ("p --> b{color:red} i{color:red}", "p --> b{color:red} i{color:red}"),
+        ("p <!-- b{color:red} i{color:red}", "p --> b{color:red} i{color:red}"),
+        ("@media screen{<!-- p{color:red} -->}", "@media screen{--> p{color:red} -->}"),
+        ("<!--[if mso]> p{color:red} <![endif]--> b{color:red} i{color:red}", "[if mso]> p{color:red} \\3c ![endif]--> b{color:red} i{color:red}"),
+        ("<!--> p{color:red} i{color:red}", "> p{color:red} i{color:red}"),
+        ("p<!--b{color:red} i{color:red}", "p/**/-->b{color:red} i{color:red}"),
+        ("--!> p{color:red} i{color:red}", "--!> p{color:red} i{color:red}"),
+    ])
+    func markersInsideRules(css: String, expected: String) {
+        let once = sanitized(sheet: css)
+        #expect(once == expected)
+        #expect(once.flatMap { sanitized(sheet: $0) } == once)
+    }
+
+    @Test("No comment marker opens in a finished document, whatever hides it", arguments: [
+        "p{content:\"<!--\"}", "p{background:url(<!--)}", "p{content:\"\\3c !--\"}", "\\<!-- p{}", "<!<!---- p{}", "<!-- </sty\\6c e> -->", "p{a:<!--}",
+    ])
+    func hiddenMarkers(css: String) {
+        for isDarkMode in [false, true] {
+            let html = HTMLRenderingPipeline().render("<style>\(css)</style><p>hi</p>", options: HTMLRenderOptions(isDarkMode: isDarkMode)).html
+            #expect(!html.contains("<!--"))
+            #expect(html.contains("<p>hi</p>"))
+        }
+    }
+
+    @Test("Word's and Outlook's styles apply, and adapt to dark mode")
+    func outlookMessage() {
+        let html = """
+            <html><head><!--[if gte mso 9]><xml><o:x/></xml><![endif]--><!--[if !mso]><style>v\\:* {behavior:url(#default#VML);}</style><![endif]--><style><!--
+            /* Style Definitions */
+            p.MsoNormal {margin:0in; color:#333333;}
+            --></style></head><body><!--[if mso]><table><tr><td>Outlook only</td></tr></table><![endif]-->\
+            <!--[if !mso]><!--><p class="MsoNormal">All others</p><!--<![endif]--></body></html>
+            """
+        let light = HTMLRenderingPipeline().render(html).html
+        #expect(light.contains("p.MsoNormal {margin:0in; color:#333333;}"))
+        #expect(light.contains("All others") && !light.contains("Outlook only"))
+        let dark = HTMLRenderingPipeline().render(html, options: HTMLRenderOptions(isDarkMode: true)).html
+        #expect(dark.contains("p.MsoNormal {margin: 0in; color: #"))
+        #expect(!dark.contains("#333333"))
+        #expect(HTMLRenderingPipeline.extractShadowRootFragment(from: dark, isDarkMode: true, forceLightMode: false).contains("p.MsoNormal {margin: 0in"))
     }
 
     @Test("A comment before !important doesn't keep dark mode from the colour", arguments: [
