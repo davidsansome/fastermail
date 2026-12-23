@@ -24,7 +24,7 @@
 ### Requirements
 
 - **Xcode 26+** (targeting iOS 26 on iPhone and iPad)
-- A **Fastmail API token** with Mail access (create one in Fastmail under *Settings → Privacy & Security → Integrations → API tokens*)
+- A **Fastmail API token** with Mail access, and Contacts access for autocomplete and contact photos (create one in Fastmail under *Settings → Privacy & Security → Integrations → API tokens*)
 
 ### Install on Your iPhone or iPad
 

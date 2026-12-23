@@ -49,6 +49,8 @@ public enum EmailProperty: Sendable {
     /// Prefer `headerAuthenticationResultsAll` for trust decisions so the top-most MX header (index 0) is inspected.
     public static let headerAuthenticationResults = "header:Authentication-Results"
     public static let headerAuthenticationResultsAll = "header:Authentication-Results:all"
+    /// Base64 SVG logo of a sender that passed BIMI, added by the receiving server.
+    public static let headerBIMIIndicator = "header:BIMI-Indicator"
     /// Note: Prefer `headerDKIMSignatureAll` so all DKIM signatures (top-most first) are inspected.
     public static let headerDKIMSignature = "header:DKIM-Signature"
     public static let headerDKIMSignatureAll = "header:DKIM-Signature:all"

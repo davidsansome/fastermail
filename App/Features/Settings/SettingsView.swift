@@ -533,6 +533,23 @@ public struct SettingsView: View {
             .listRowBackground(ThemePalette.backgroundElevated)
             .accessibilityIdentifier("settings.imageProxyToggle")
 
+            Toggle(isOn: $bindableSettings.senderPictureLookupEnabled) {
+                VStack(alignment: .leading, spacing: DesignMetrics.spacingXXS) {
+                    Text("Look Up Sender Pictures")
+                        .font(.subheadline)
+                        .foregroundStyle(ThemePalette.textPrimary)
+                    Text("Checks Gravatar and the sender’s website when there is no verified logo or contact photo.")
+                        .font(Typography.previewSnippet)
+                        .foregroundStyle(ThemePalette.textSecondary)
+                }
+            }
+            .tint(ThemePalette.accent)
+            .onChange(of: settings.senderPictureLookupEnabled) { _, _ in
+                environment.avatarStore.resetLookups()
+            }
+            .listRowBackground(ThemePalette.backgroundElevated)
+            .accessibilityIdentifier("settings.senderPictureLookupToggle")
+
             Toggle(isOn: $bindableSettings.confirmBeforeDelete) {
                 VStack(alignment: .leading, spacing: DesignMetrics.spacingXXS) {
                     Text("Confirm Before Delete")

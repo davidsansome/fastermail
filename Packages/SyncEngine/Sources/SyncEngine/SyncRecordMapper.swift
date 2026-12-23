@@ -257,7 +257,7 @@ public enum SyncRecordMapper: Sendable {
                 displayName: displayName,
                 email: contactEmail.address,
                 normalizedEmail: contactEmail.address.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-                avatarUrl: nil,
+                photoBlobId: card.photoBlobId,
                 frequency: 0,
                 lastUsedAt: nil,
                 updatedAt: timestamp

@@ -9,11 +9,11 @@ Fastermail's core performance invariant is that **the UI reads exclusively from 
 - **Location:** App Group container `group.com.davidsansome.fastermail` → `fastermail.sqlite` (configured in `AppGroupDatabase.swift` + `StorageConstants.swift`).
 - **Concurrency Mode:** GRDB `DatabasePool` with SQLite **WAL mode** (`journal_mode = WAL`) so the main app and Notification Service Extension (NSE) can read concurrently and write safely without blocking UI reads.
 - **Multi-Account Scoping:** Every table is strictly partitioned by `accountId` in its primary/unique keys so multiple accounts never collide and sign-out cleanup is exact.
-- **Schema Versioning (`Migrations.currentSchemaVersion = 4`):**
+- **Schema Versioning (`Migrations.currentSchemaVersion = 5`):**
   - Every migration explicitly sets `PRAGMA user_version`.
   - **Why:** The NSE opens the shared database **without** running migrations (preventing migration lock contention and `0xdead10cc` watchdog crashes). Before writing, the NSE checks `PRAGMA user_version == Migrations.currentSchemaVersion`; on mismatch it skips DB writes and falls back to its DB-free notification fetch path.
 
-### Schema Tables (v4 — 14 Tables)
+### Schema Tables (v5 — 14 Tables)
 
 | # | Table | Purpose & Key Invariants |
 | --- | --- | --- |
@@ -25,7 +25,7 @@ Fastermail's core performance invariant is that **the UI reads exclusively from 
 | 6 | `thread_mailbox_summaries` | **Pre-projected UI read model** keyed by `(accountId, mailboxId, threadId)` (including virtual `smart:unread`, `smart:pinned`, `smart:attachments` mailboxes!). Indexed on `(accountId, mailboxId, isPinned DESC, latestReceivedAt DESC, threadId DESC)` for O(1) keyset pagination and 120 Hz list rendering |
 | 7 | `emails_fts` | Contentless FTS5 virtual table (`content=''`, `contentless_delete=1`, `unicode61 remove_diacritics 2`) keyed by `emails.rowid`, with an `AFTER DELETE ON emails` trigger so deleted emails are always purged from the index |
 | 8 | `identities` | JMAP `Identity` records (including wildcard `*@domain` identities, `replyTo`, `bcc`, text/HTML signatures) |
-| 9 | `contacts_cache` | Locally harvested + JMAP Contacts (`ContactCard`) recipient cache ranked by `(frequency DESC, lastUsedAt DESC)` for instant offline compose autocomplete |
+| 9 | `contacts_cache` | Locally harvested + JMAP Contacts (`ContactCard`) recipient cache ranked by `(frequency DESC, lastUsedAt DESC)` for instant offline compose autocomplete, and `photoBlobId` (v5) for sender pictures |
 | 10 | `email_submissions` | Tracks `EmailSubmission` records (`sendAt`, `undoStatus`: `pending` / `final` / `canceled`, `deliveryStatusJson`) powering the Scheduled view and Undo Send |
 | 11 | `local_drafts` | Offline-first drafts keyed by `clientId` with optional `serverEmailId`, `fromEmail` (v2), `bodyMarkdown`, `bodyHtml`, attachments, and `scheduledSendAt` |
 | 12 | `id_mappings` | Maps offline `clientId`s to server-assigned IDs (`Email`, `Mailbox`, `EmailSubmission`) so chained offline mutations resolve cleanly |

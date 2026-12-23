@@ -148,8 +148,18 @@ public struct ImageProxyRewriter: Sendable, Equatable {
         return buildProxyEndpointURL(pathSuffix: "/unsub", u: u, exp: exp, sig: sig)
     }
 
+    /// Builds a signed URL for the icon of the website at `domain` (`GET /icon`).
+    public func siteIconURL(forDomain domain: String, now: Date = Date()) -> URL? {
+        let u = Base64URL.encode(Data(domain.utf8))
+        let exp = Self.nextWeekBucketEnd(for: now)
+        let key = SymmetricKey(data: deviceKeyData)
+        let mac = HMAC<SHA256>.authenticationCode(for: Data("v1|icon|\(u)|\(exp)".utf8), using: key)
+        return buildProxyEndpointURL(pathSuffix: "/icon", u: u, exp: exp, sig: Base64URL.encode(Data(mac)))
+    }
+
     /// Rewrites all remaining safe `http://`/`https://` `<img src>`, `<input src>`, `<source src>`,
-    /// `srcset` (`<img>`/`<source>`), `background`, and `poster` attributes in the HTML to signed proxy URLs.
+    /// `srcset` (`<img>`/`<source>`), `background`, and `poster` attributes, and CSS `url()` values, in the
+    /// HTML to signed proxy URLs.
     ///
     /// Tracker URLs and malformed/tracker inbound `/img` URLs are stripped instead of proxied or passed through.
     public func rewriteHTML(
@@ -171,6 +181,9 @@ public struct ImageProxyRewriter: Sendable, Equatable {
                     trackerStripper: trackerStripper
                 )
                 rewritten.append(.startTag(name: name, attributes: newAttrs, selfClosing: selfClosing))
+            case .rawTextElement(let name, let attributes, let content) where name == "style":
+                let newCSS = rewriteCSS(content, now: now, trackerStripper: trackerStripper)
+                rewritten.append(.rawTextElement(name: name, attributes: attributes, content: newCSS))
             default:
                 rewritten.append(token)
             }
@@ -226,6 +239,10 @@ public struct ImageProxyRewriter: Sendable, Equatable {
                     continue
                 }
 
+            case "style":
+                let css = attr.value.map { rewriteCSS($0, now: now, trackerStripper: trackerStripper) }
+                result.append(HTMLAttribute(name: attr.name, value: css))
+
             case "srcset":
                 if let raw = attr.value {
                     let candidates = HTMLSanitizer.parseSrcset(raw)
@@ -261,6 +278,30 @@ public struct ImageProxyRewriter: Sendable, Equatable {
             }
         }
 
+        return result
+    }
+
+    private static let cssRemoteURLRegex = try? NSRegularExpression(
+        pattern: #"url\(\s*(["']?)((?:https?:)?//[^"'()\\\s]+)\1\s*\)"#,
+        options: .caseInsensitive
+    )
+
+    /// Rewrites remote `url(...)` values, such as background images. URLs written with CSS escapes are left
+    /// alone, so the content rules block them.
+    private func rewriteCSS(_ css: String, now: Date, trackerStripper: TrackerStripper?) -> String {
+        guard css.contains("//"), let regex = Self.cssRemoteURLRegex else { return css }
+        var result = css
+        for match in regex.matches(in: css, range: NSRange(css.startIndex..., in: css)).reversed() {
+            guard let fullRange = Range(match.range, in: css),
+                  let urlRange = Range(match.range(at: 2), in: css) else { continue }
+            let replacement: String
+            switch rewriteSingleURLString(String(css[urlRange]), now: now, trackerStripper: trackerStripper) {
+            case .rewritten(let proxied): replacement = "url(\"\(proxied)\")"
+            case .strip: replacement = "none"
+            case .keepOriginal: continue
+            }
+            result.replaceSubrange(fullRange, with: replacement)
+        }
         return result
     }
 

@@ -34,15 +34,17 @@ Lightweight Cloudflare Worker + Durable Objects service powering push relay, sta
 | `POST /push/alert/:channelId` | Unguessable channel ID | Fastmail alert webhook (`apns-push-type: alert`, `apns-priority: 10`, `mutable-content: 1`, 10/min rate cap), only for Inbox mail |
 | `POST /push/sync/:channelId` | Unguessable channel ID | Fastmail sync webhook (`apns-push-type: background`, `apns-priority: 5`, `content-available: 1`, 2-min trailing-edge `alarm()` coalescing) |
 | `GET /img?did=&u=&exp=&sig=` | Per-device HMAC (`v1\|u\|exp`) | SSRF-hardened raster-only image proxy with 10 MB streaming cap & `caches.default` |
+| `GET /icon?did=&u=&exp=&sig=` | Per-device HMAC (`v1\|icon\|u\|exp`) | Icon of the website at an email sender's domain, for a sender picture. Cached for a week, or a day if there is none (404) |
 | `POST /unsub` | Per-device HMAC (`v1\|unsub\|u\|exp`) | SSRF-hardened RFC 8058 one-click unsubscribe proxy (`List-Unsubscribe=One-Click`) |
 
 ### Proxy HMAC Signature Format
 
 - `deviceKey` = 32-byte raw output of `HMAC-SHA256(UTF8(FASTERMAIL_MASTER_SECRET), UTF8(deviceId))`, returned as unpadded base64url from `POST /push/register`.
-- `u` = unpadded base64url-encoded UTF-8 target URL.
+- `u` = unpadded base64url-encoded UTF-8 target URL, or for `/icon` the bare domain.
 - `exp` = integer Unix timestamp in seconds (must satisfy `now <= exp <= now + 14 days`).
 - `sig` = unpadded base64url (canonical 43 chars; 64-char hex also accepted) of:
   - `/img`: `HMAC-SHA256(deviceKey, "v1|" + u + "|" + exp)`
+  - `/icon`: `HMAC-SHA256(deviceKey, "v1|icon|" + u + "|" + exp)`
   - `/unsub`: `HMAC-SHA256(deviceKey, "v1|unsub|" + u + "|" + exp)`
 
 ## Configuration & Secrets

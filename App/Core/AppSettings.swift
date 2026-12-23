@@ -89,6 +89,7 @@ public final class AppSettings {
         public static let trackerBlockingEnabled = "settings.trackerBlockingEnabled"
         public static let imageProxyEnabled = "settings.imageProxyEnabled"
         public static let loadRemoteImagesAutomatically = "settings.loadRemoteImagesAutomatically"
+        public static let senderPictureLookupEnabled = "settings.senderPictureLookupEnabled"
         public static let attachmentCacheLimitMB = "settings.attachmentCacheLimitMB"
         public static let workerBaseURL = "settings.workerBaseURL"
         /// Legacy UserDefaults key purged on init/reset; the HMAC secret lives strictly in Keychain (`PushKeychainKey.workerDeviceKey`).
@@ -155,6 +156,10 @@ public final class AppSettings {
         didSet { defaults.set(loadRemoteImagesAutomatically, forKey: Keys.loadRemoteImagesAutomatically) }
     }
 
+    public var senderPictureLookupEnabled: Bool {
+        didSet { defaults.set(senderPictureLookupEnabled, forKey: Keys.senderPictureLookupEnabled) }
+    }
+
     public var attachmentCacheLimitMB: Int {
         didSet {
             let clamped = Self.clamp(attachmentCacheLimitMB, to: Self.attachmentCacheLimitRangeMB)
@@ -213,6 +218,8 @@ public final class AppSettings {
         self.trackerBlockingEnabled = resolvedDefaults.object(forKey: Keys.trackerBlockingEnabled) as? Bool ?? true
         self.imageProxyEnabled = resolvedDefaults.object(forKey: Keys.imageProxyEnabled) as? Bool ?? true
         self.loadRemoteImagesAutomatically = resolvedDefaults.object(forKey: Keys.loadRemoteImagesAutomatically) as? Bool ?? true
+
+        self.senderPictureLookupEnabled = resolvedDefaults.object(forKey: Keys.senderPictureLookupEnabled) as? Bool ?? true
 
         let storedCacheMB = resolvedDefaults.object(forKey: Keys.attachmentCacheLimitMB) as? Int
             ?? Self.defaultAttachmentCacheLimitMB
@@ -290,6 +297,7 @@ public final class AppSettings {
         trackerBlockingEnabled = true
         imageProxyEnabled = true
         loadRemoteImagesAutomatically = true
+        senderPictureLookupEnabled = true
         attachmentCacheLimitMB = Self.defaultAttachmentCacheLimitMB
         workerBaseURLString = Self.defaultWorkerBaseURLString
         deviceProxyKey = ""

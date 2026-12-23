@@ -471,6 +471,64 @@ describe("Stateless Per-Device Signed Image Proxy (GET /img)", () => {
     }
   });
 
+  it("serves mislabelled raster images using the type found in their bytes", async () => {
+    const { env } = createTestEnv({ apnsPrivateKeyPem: apnsKey.pkcs8Pem });
+    const cases: Array<[string | null, Uint8Array, string]> = [
+      ["image/jpg", MAGIC_JPEG, "image/jpeg"],
+      ["image/png", MAGIC_JPEG, "image/jpeg"],
+      ["application/octet-stream", MAGIC_PNG, "image/png"],
+      [null, MAGIC_GIF, "image/gif"],
+    ];
+    for (const [declared, bytes, expected] of cases) {
+      const req = await makeSignedImgRequest({
+        masterSecret: env.FASTERMAIL_MASTER_SECRET,
+        did: "dev-mislabelled",
+        targetUrl: "https://cdn.example.com/pic",
+      });
+      const res = await handleImageProxy(req, env, undefined, {
+        fetchFn: async () =>
+          new Response(bytes, declared ? { headers: { "content-type": declared } } : undefined),
+        cache: null,
+        rateLimiter: new SlidingWindowRateLimiter(),
+        nowMs: () => BASE_NOW_MS,
+      });
+      expect(res.status, `declared ${declared}`).toBe(200);
+      expect(res.headers.get("content-type")).toBe(expected);
+    }
+  });
+
+  it("does not rate limit cached images, and passes a missing image through as 404", async () => {
+    const { env } = createTestEnv({
+      apnsPrivateKeyPem: apnsKey.pkcs8Pem,
+      overrides: { IMG_RATE_LIMIT_PER_MIN: "1" },
+    });
+    const rateLimiter = new SlidingWindowRateLimiter();
+    const cache = {
+      match: async () => new Response(MAGIC_PNG, { headers: { "content-type": "image/png" } }),
+    } as unknown as Cache;
+    const send = async (cacheOverride: Cache | null) =>
+      handleImageProxy(
+        await makeSignedImgRequest({
+          masterSecret: env.FASTERMAIL_MASTER_SECRET,
+          did: "dev-cached",
+          targetUrl: "https://cdn.example.com/pic",
+        }),
+        env,
+        undefined,
+        {
+          fetchFn: async () => new Response("gone", { status: 404 }),
+          cache: cacheOverride,
+          rateLimiter,
+          nowMs: () => BASE_NOW_MS,
+        },
+      );
+    for (let i = 0; i < 5; i++) {
+      expect((await send(cache)).status).toBe(200);
+    }
+    expect((await send(null)).status).toBe(404);
+    expect((await send(null)).status).toBe(429);
+  });
+
   it("enforces hard 10 MB streaming byte cap via counting TransformStream even when Content-Length lies", async () => {
     const { env } = createTestEnv({ apnsPrivateKeyPem: apnsKey.pkcs8Pem });
 

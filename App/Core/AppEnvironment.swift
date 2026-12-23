@@ -8,6 +8,7 @@ import OSLog
 import Storage
 import SwiftUI
 import SyncEngine
+import UserNotifications
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -54,6 +55,7 @@ public final class AppEnvironment {
     public let router: AppRouter
     public let launchConfiguration: LaunchConfiguration
     public let pushCoordinator: PushAndBackgroundCoordinator
+    let avatarStore = AvatarStore()
 
     public private(set) var jmapClient: JMAPClient?
     public private(set) var syncEngine: SyncEngine?
@@ -125,6 +127,20 @@ public final class AppEnvironment {
         self.pushCoordinator = pushCoordinator ?? PushAndBackgroundCoordinator()
         self.fatalStorageErrorMessage = fatalStorageErrorMessage
         self.jmapURLSession = jmapURLSession
+
+        self.webViewPool.fallbackRuleListCompiler = { [weak self] in
+            guard let self else { throw CancellationError() }
+            return try await self.makeContentRuleListBuilder().compile()
+        }
+        avatarStore.isLookupEnabled = { [settings = self.settings] in settings.senderPictureLookupEnabled }
+        avatarStore.proxiedURL = { [weak self] url in
+            guard let self else { return nil }
+            guard let rewriter = ThreadProxyFactory.makeRewriter(environment: self) else { return url }
+            return rewriter.proxiedURL(for: url, trackerStripper: nil)
+        }
+        avatarStore.siteIconURL = { [weak self] domain in
+            self.flatMap(ThreadProxyFactory.makeRewriter)?.siteIconURL(forDomain: domain)
+        }
     }
 
     /// Creates the default production/simulator environment backed by the App Group container.
@@ -293,6 +309,8 @@ public final class AppEnvironment {
         initialSyncStatusText = "Syncing messages…"
         syncStatus = .idle
         unreadCount = 0
+        Self.setAppIconBadge(0)
+        avatarStore.signOut()
         queuedOutboxCount = 0
         lastSuccessfulNSEWriteAt = nil
         authErrorMessage = nil
@@ -445,15 +463,7 @@ public final class AppEnvironment {
         let generation = contentRuleGeneration
         contentRuleTask?.cancel()
 
-        let hasProxyRewriter = ThreadProxyFactory.makeRewriter(environment: self) != nil
-        let proxyURL = hasProxyRewriter ? settings.workerBaseURL : nil
-        let allowProxiedImages = hasProxyRewriter
-        let allowDirectHTTPSImages = !hasProxyRewriter
-        let builder = ContentRuleListBuilder(
-            proxyBaseURL: proxyURL,
-            allowProxiedImages: allowProxiedImages,
-            allowDirectHTTPSImages: allowDirectHTTPSImages
-        )
+        let builder = makeContentRuleListBuilder()
 
         let task = Task { @MainActor [weak self] in
             do {
@@ -475,6 +485,15 @@ public final class AppEnvironment {
         }
         contentRuleTask = task
         await task.value
+    }
+
+    private func makeContentRuleListBuilder() -> ContentRuleListBuilder {
+        let hasProxyRewriter = ThreadProxyFactory.makeRewriter(environment: self) != nil
+        return ContentRuleListBuilder(
+            proxyBaseURL: hasProxyRewriter ? settings.workerBaseURL : nil,
+            allowProxiedImages: hasProxyRewriter,
+            allowDirectHTTPSImages: !hasProxyRewriter
+        )
     }
 
     private struct LocalMetricsSnapshot: Sendable {
@@ -512,7 +531,7 @@ public final class AppEnvironment {
                 hasInboxThread = false
             }
             return LocalMetricsSnapshot(
-                unread: inbox?.unreadThreads ?? 0,
+                unread: try MailboxRecord.inboxUnreadCount(accountId: accountId, in: db) ?? 0,
                 queued: queued,
                 nseAt: nseTimestamp,
                 inboxId: inbox?.id,
@@ -525,8 +544,15 @@ public final class AppEnvironment {
         }
     }
 
+    private static func setAppIconBadge(_ count: Int) {
+        // Always set it, as the notification extension may have changed it since. Fails harmlessly
+        // when the user hasn't allowed badges.
+        UNUserNotificationCenter.current().setBadgeCount(count) { _ in }
+    }
+
     private func applyLocalMetrics(_ snapshot: LocalMetricsSnapshot) {
         unreadCount = snapshot.unread
+        Self.setAppIconBadge(snapshot.unread)
         queuedOutboxCount = snapshot.queued
         lastSuccessfulNSEWriteAt = snapshot.nseAt.map { Date(timeIntervalSince1970: $0) }
         if router.selectedDestination == nil, let inboxId = snapshot.inboxId {
@@ -861,6 +887,7 @@ public final class AppEnvironment {
         self.accountEmail = email
         self.accountDisplayName = displayName
         self.jmapClient = client
+        avatarStore.activate(.init(id: accountId, client: client, reader: database.reader))
 
         let rollingWindowSeconds: TimeInterval
         #if DEBUG
@@ -1105,7 +1132,7 @@ public final class AppEnvironment {
                 arguments: [accountId]
             )
             let snapshot = LocalMetricsSnapshot(
-                unread: inbox?.unreadThreads ?? 0,
+                unread: try MailboxRecord.inboxUnreadCount(accountId: accountId, in: db) ?? 0,
                 queued: queued,
                 nseAt: nseAt,
                 inboxId: inbox?.id,
@@ -1229,6 +1256,7 @@ public final class AppEnvironment {
         try? SharedKeychain(accessGroup: nil).deleteAll()
 
         let fm = FileManager.default
+        try? fm.removeItem(at: AvatarStore.defaultDirectory)
         if let container = try? AppGroupDatabase.appGroupContainerURL() {
             try? fm.removeItem(at: container.appendingPathComponent("Database", isDirectory: true))
             try? fm.removeItem(at: container.appendingPathComponent("AttachmentCache", isDirectory: true))

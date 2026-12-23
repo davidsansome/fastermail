@@ -53,6 +53,20 @@ final class ThreadListCell: UICollectionViewListCell {
         return lbl
     }()
 
+    /// The sender's picture, covering the initials when there is one.
+    private let avatarImageView: UIImageView = {
+        let iv = UIImageView()
+        iv.translatesAutoresizingMaskIntoConstraints = false
+        iv.contentMode = .scaleAspectFill
+        iv.clipsToBounds = true
+        iv.layer.cornerRadius = avatarSize / 2
+        iv.isHidden = true
+        iv.isAccessibilityElement = false
+        return iv
+    }()
+    private var avatarRequest: AvatarRequest?
+    private var avatarTask: Task<Void, Never>?
+
     private let selectionBadgeView: UIView = {
         let v = UIView()
         v.translatesAutoresizingMaskIntoConstraints = false
@@ -254,6 +268,7 @@ final class ThreadListCell: UICollectionViewListCell {
         textColumnStack.setCustomSpacing(6, after: previewLabel)
 
         avatarCircleView.addSubview(avatarInitialsLabel)
+        avatarCircleView.addSubview(avatarImageView)
         selectionBadgeView.addSubview(selectionCheckmarkImageView)
         avatarContainer.addSubview(avatarCircleView)
         avatarContainer.addSubview(selectionBadgeView)
@@ -285,6 +300,11 @@ final class ThreadListCell: UICollectionViewListCell {
             avatarCircleView.topAnchor.constraint(equalTo: avatarContainer.topAnchor),
             avatarCircleView.bottomAnchor.constraint(equalTo: avatarContainer.bottomAnchor),
 
+            avatarImageView.leadingAnchor.constraint(equalTo: avatarCircleView.leadingAnchor),
+            avatarImageView.trailingAnchor.constraint(equalTo: avatarCircleView.trailingAnchor),
+            avatarImageView.topAnchor.constraint(equalTo: avatarCircleView.topAnchor),
+            avatarImageView.bottomAnchor.constraint(equalTo: avatarCircleView.bottomAnchor),
+
             avatarInitialsLabel.leadingAnchor.constraint(equalTo: avatarCircleView.leadingAnchor, constant: 3),
             avatarInitialsLabel.trailingAnchor.constraint(equalTo: avatarCircleView.trailingAnchor, constant: -3),
             avatarInitialsLabel.centerYAnchor.constraint(equalTo: avatarCircleView.centerYAnchor),
@@ -310,6 +330,7 @@ final class ThreadListCell: UICollectionViewListCell {
 
     func configure(
         with model: ThreadRowModel,
+        avatarStore: AvatarStore,
         isActiveThread: Bool,
         isMultiSelectMode: Bool,
         isMultiSelected: Bool
@@ -328,6 +349,7 @@ final class ThreadListCell: UICollectionViewListCell {
             isMultiSelected: isMultiSelected,
             animated: isInPlaceUpdate && UIView.areAnimationsEnabled
         )
+        loadAvatarPicture(for: model.avatarRequest, from: avatarStore)
 
         // Unread indicator
         unreadDotView.alpha = model.isUnread ? 1.0 : 0.0
@@ -407,6 +429,9 @@ final class ThreadListCell: UICollectionViewListCell {
         renderedAvatarColorToken = nil
         renderedMultiSelectMode = nil
         renderedMultiSelected = nil
+        showAvatarPicture(nil)
+        avatarRequest = nil
+        avatarTask?.cancel()
         avatarContainer.isHidden = true
         avatarCircleView.isHidden = true
         avatarInitialsLabel.text = nil
@@ -429,6 +454,27 @@ final class ThreadListCell: UICollectionViewListCell {
     }
 
     // MARK: - Avatar & Selection Badge
+
+    private func loadAvatarPicture(for request: AvatarRequest?, from store: AvatarStore) {
+        let cached = request.flatMap(store.cachedPicture)
+        // Keep the current picture while the same sender's next message is looked up, to avoid a flicker.
+        if cached != nil || avatarRequest?.sender != request?.sender {
+            showAvatarPicture(cached)
+        }
+        avatarRequest = request
+        avatarTask?.cancel()
+        guard let request, cached == nil else { return }
+        avatarTask = Task { [weak self] in
+            let picture = await store.picture(for: request)
+            guard !Task.isCancelled, let self, self.avatarRequest == request else { return }
+            self.showAvatarPicture(picture)
+        }
+    }
+
+    private func showAvatarPicture(_ picture: SenderPicture?) {
+        avatarImageView.image = picture?.image
+        avatarImageView.isHidden = picture == nil
+    }
 
     private func configureAvatar(
         initials: String,

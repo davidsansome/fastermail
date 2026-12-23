@@ -520,6 +520,7 @@ public struct ThreadDetailView: View {
                     terminationRetryCount = 0
                     performInitialAutoScrollIfNeeded(for: threadId)
                     scheduleLazyCollapsedHydration()
+                    showSenderPictures()
                 },
                 onNeedsRebuild: {
                     handleWebContentTerminationRecovery()
@@ -1077,6 +1078,16 @@ public struct ThreadDetailView: View {
 
                 // Brief yield between collapsed messages so scrolling stays smooth.
                 try? await Task.sleep(for: .milliseconds(35))
+            }
+        }
+    }
+
+    private func showSenderPictures() {
+        for email in emails {
+            let request = AvatarRequest(emailId: email.id, sender: email.primarySender)
+            Task {
+                guard let picture = await environment.avatarStore.picture(for: request) else { return }
+                webViewController.showAvatar(emailId: email.id, pngData: picture.pngData)
             }
         }
     }

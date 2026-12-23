@@ -839,7 +839,7 @@ public struct ContactCacheRecord: Codable, Equatable, Sendable, FetchableRecord,
     public var displayName: String
     public var email: String
     public var normalizedEmail: String
-    public var avatarUrl: String?
+    public var photoBlobId: String?
     public var frequency: Int
     public var lastUsedAt: Double?
     public var updatedAt: Double
@@ -850,7 +850,7 @@ public struct ContactCacheRecord: Codable, Equatable, Sendable, FetchableRecord,
         displayName: String = "",
         email: String,
         normalizedEmail: String? = nil,
-        avatarUrl: String? = nil,
+        photoBlobId: String? = nil,
         frequency: Int = 0,
         lastUsedAt: Double? = nil,
         updatedAt: Double = Date().timeIntervalSince1970
@@ -860,10 +860,34 @@ public struct ContactCacheRecord: Codable, Equatable, Sendable, FetchableRecord,
         self.displayName = displayName
         self.email = email
         self.normalizedEmail = normalizedEmail ?? email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        self.avatarUrl = avatarUrl
+        self.photoBlobId = photoBlobId
         self.frequency = frequency
         self.lastUsedAt = lastUsedAt
         self.updatedAt = updatedAt
+    }
+}
+
+extension MailboxRecord {
+    /// Unread conversations in the Inbox, as shown on the app icon and in the sidebar. Counted from the
+    /// local summaries, which change as soon as a message is read, unlike the server's `unreadThreads`.
+    /// Returns nil if the Inbox hasn't been synced yet.
+    public static func inboxUnreadCount(accountId: String, in db: Database) throws -> Int? {
+        guard let inbox = try MailboxRecord.fetchOne(
+            db,
+            sql: "SELECT * FROM mailboxes WHERE accountId = ? AND LOWER(role) = ? LIMIT 1",
+            arguments: [accountId, StorageConstants.MailboxRole.inbox]
+        ) else { return nil }
+        let hasSummaries = try Bool.fetchOne(
+            db,
+            sql: "SELECT EXISTS(SELECT 1 FROM thread_mailbox_summaries WHERE accountId = ?)",
+            arguments: [accountId]
+        ) ?? false
+        guard hasSummaries else { return inbox.unreadThreads }
+        return try Int.fetchOne(
+            db,
+            sql: "SELECT COUNT(*) FROM thread_mailbox_summaries WHERE accountId = ? AND mailboxId = ? AND isUnread = 1",
+            arguments: [accountId, inbox.id]
+        )
     }
 }
 

@@ -11,12 +11,12 @@ export function jsonResponse(
 }
 
 /**
- * Streams a request body up to `maxBytes` without buffering unbounded memory.
+ * Streams a request or response body up to `maxBytes` without buffering unbounded memory.
  * Rejects early if `Content-Length` already exceeds `maxBytes`.
  * Returns `null` if the payload exceeds `maxBytes`.
  */
 export async function readBoundedBytes(
-  request: Request,
+  request: Request | Response,
   maxBytes: number,
 ): Promise<Uint8Array | null> {
   const contentLength = request.headers.get("content-length");

@@ -174,6 +174,7 @@ export interface ContactCard {
   emails?: Record<string, { address: string; contexts?: Record<string, boolean> }>;
   organizations?: Record<string, { name: string }>;
   nicknames?: Record<string, { name: string }>;
+  media?: Record<string, { "@type"?: string; kind: string; blobId?: string; mediaType?: string }>;
 }
 
 export interface PushSubscription {

@@ -22,6 +22,7 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
     private var dataSource: UICollectionViewDiffableDataSource<ThreadListSection, String>!
     private let refreshControl = UIRefreshControl()
 
+    private let avatarStore: AvatarStore
     private var callbacks: ThreadListCollectionCallbacks?
     private var rowModelsById: [String: ThreadRowModel] = [:]
     private var pinnedIds: [String] = []
@@ -41,6 +42,16 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
     private var lastDestinationKey: String = ""
     private var pendingScrollToTop: Bool = false
     private var isVisibleThreadsReportScheduled = false
+
+    init(avatarStore: AvatarStore) {
+        self.avatarStore = avatarStore
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -146,6 +157,7 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
             }
             cell.configure(
                 with: model,
+                avatarStore: self.avatarStore,
                 isActiveThread: !self.isMultiSelectMode && self.activeThreadId == threadId,
                 isMultiSelectMode: self.isMultiSelectMode,
                 isMultiSelected: self.isMultiSelectMode && self.selectedThreadIds.contains(threadId)
@@ -520,10 +532,11 @@ struct ThreadListCollectionViewRepresentable: UIViewControllerRepresentable {
     let isLoadingOlderRemote: Bool
     let destinationKey: String
     let swipeConfig: ThreadListSwipeConfig
+    let avatarStore: AvatarStore
     let callbacks: ThreadListCollectionCallbacks
 
     func makeUIViewController(context: Context) -> ThreadListCollectionViewController {
-        ThreadListCollectionViewController()
+        ThreadListCollectionViewController(avatarStore: avatarStore)
     }
 
     func updateUIViewController(_ uiViewController: ThreadListCollectionViewController, context: Context) {

@@ -418,6 +418,8 @@ public enum ThemePalette: Sendable {
         )
         public static let accentSubtle = ColorToken(lightHex: 0xE2F2F5, darkHex: 0x15313A)
         public static let onAccent = ColorToken(lightHex: 0xFFFFFF, darkHex: 0x081A1F)
+        /// Behind sender pictures in both modes, as logos with transparent areas expect white.
+        public static let senderPictureBackground = ColorToken(lightHex: 0xFFFFFF, darkHex: 0xFFFFFF)
         public static let unreadIndicator = ColorToken(
             lightHex: 0x0F6B7E, darkHex: 0x38B2C8,
             highContrastLightHex: 0x0A5161, highContrastDarkHex: 0x5CD0E6
@@ -547,6 +549,7 @@ public enum ThemePalette: Sendable {
         public static let accent: UIColor = Tokens.accent.uiColor
         public static let accentSubtle: UIColor = Tokens.accentSubtle.uiColor
         public static let onAccent: UIColor = Tokens.onAccent.uiColor
+        public static let senderPictureBackground: UIColor = Tokens.senderPictureBackground.uiColor
         public static let unreadIndicator: UIColor = Tokens.unreadIndicator.uiColor
         public static let pinHighlight: UIColor = Tokens.pinHighlight.uiColor
         public static let pinBackground: UIColor = Tokens.pinBackground.uiColor

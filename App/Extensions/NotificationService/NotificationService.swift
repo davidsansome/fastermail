@@ -363,24 +363,8 @@ public final class NotificationService: UNNotificationServiceExtension, @uncheck
             try? db.close()
         }
         return try? db.withExtensionAccess(postDarwinNotificationOnSuccess: false) { writer in
-            try writer.read { db -> Int? in
-                guard let inbox = try MailboxRecord.fetchOne(
-                    db,
-                    sql: "SELECT * FROM mailboxes WHERE accountId = ? AND LOWER(role) = ? LIMIT 1",
-                    arguments: [accountId, StorageConstants.MailboxRole.inbox]
-                ) else {
-                    return nil
-                }
-                let summaryUnread = try Int.fetchOne(
-                    db,
-                    sql: """
-                        SELECT COUNT(*)
-                        FROM thread_mailbox_summaries
-                        WHERE accountId = ? AND mailboxId = ? AND isUnread = 1
-                    """,
-                    arguments: [accountId, inbox.id]
-                )
-                return summaryUnread ?? inbox.unreadThreads
+            try writer.read { db in
+                try MailboxRecord.inboxUnreadCount(accountId: accountId, in: db)
             }
         }
     }

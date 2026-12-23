@@ -10,7 +10,7 @@ import GRDB
 public enum Migrations: Sendable {
     /// Current `PRAGMA user_version` expected by both the main app and the NSE.
     /// Increment this whenever a new migration is registered.
-    public static let currentSchemaVersion: Int = 4
+    public static let currentSchemaVersion: Int = 5
 
     public static var migrator: DatabaseMigrator {
         var migrator = DatabaseMigrator()
@@ -386,6 +386,13 @@ public enum Migrations: Sendable {
                 WHERE bodyFetched = 0
             """)
             try db.execute(sql: "PRAGMA user_version = 4")
+        }
+
+        // Forgetting the contacts' sync state makes the next sync download them again, with their photos.
+        migrator.registerMigration("v5_contact_photos") { db in
+            try db.execute(sql: "ALTER TABLE contacts_cache RENAME COLUMN avatarUrl TO photoBlobId")
+            try db.execute(sql: "DELETE FROM sync_states WHERE dataType = 'ContactCard'")
+            try db.execute(sql: "PRAGMA user_version = 5")
         }
 
         return migrator

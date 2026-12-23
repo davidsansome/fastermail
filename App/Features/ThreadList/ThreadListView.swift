@@ -292,6 +292,7 @@ public struct ThreadListView: View {
                         isLoadingOlderRemote: isLoadingOlderRemote,
                         destinationKey: destinationKey,
                         swipeConfig: swipeConfig,
+                        avatarStore: environment.avatarStore,
                         callbacks: ThreadListCollectionCallbacks(
                             onSelectThread: { threadId in
                                 ThreadPerfLogger.markTap(threadId: threadId, source: "threadList")

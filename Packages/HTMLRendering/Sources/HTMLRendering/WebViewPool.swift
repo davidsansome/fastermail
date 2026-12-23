@@ -188,7 +188,10 @@ public final class WebViewPool {
     private var idlePool: [PooledWebView] = []
     private var checkedOut: [UUID: PooledWebView] = [:]
     private var defaultRuleCompileTask: Task<WKContentRuleList, Error>?
-    private let fallbackRuleListCompiler: @MainActor () async throws -> WKContentRuleList
+    /// Compiles the rule list when a WebView needs one before `updateContentRuleList` was called.
+    /// Documents aren't reloaded when the rules change later, so this must return the app's real rules:
+    /// stricter ones would leave a document loaded at launch without its images.
+    public var fallbackRuleListCompiler: @MainActor () async throws -> WKContentRuleList
 
     /// Number of idle pre-warmed WebViews currently waiting in the pool.
     public var availableCount: Int { idlePool.count }

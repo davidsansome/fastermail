@@ -59,7 +59,14 @@ Control endpoints (`/push/register`, `/push/verification/:channelId`, `/push/act
 - **`GET /img?did=&u=&exp=&sig=`**:
   - Verifies `HMAC-SHA256(deviceKey, "v1|" + u + "|" + exp)` (canonical 43-char unpadded base64url; 64-char hex fallback) and `now <= exp <= now + 14 days`.
   - **SSRF protection (`ssrf.ts`):** Blocks private/loopback/link-local/CGNAT/IPv6-mapped IP ranges, non-HTTP(S) schemes, credentials in URLs, redirect loops, and self-requests to `WORKER_HOSTNAMES`.
-  - Enforces **raster-image MIME types only** (rejecting SVG/HTML/JS), streams with a **10 MB cap**, strips upstream cookies/tracking headers, and caches in Cloudflare `caches.default`.
+  - Serves **raster images only** (rejecting SVG/HTML/JS), going by the data itself because senders often mislabel images. Passes on a 404 as a 404 and reports other upstream failures as 502.
+  - Allows each device 1,000 uncached images a minute. Cached images don't count.
+  - Streams with a **10 MB cap**, strips upstream cookies/tracking headers, and caches in Cloudflare `caches.default`.
+- **`GET /icon?did=&u=&exp=&sig=`** (`src/siteIcon.ts`):
+  - Finds the website icon for an email sender's domain. `u` is the domain, and the signature covers `"v1|icon|" + u + "|" + exp`.
+  - Uses the registered domain (`example.com` for `email.example.com`), and refuses personal mail providers such as Gmail.
+  - Tries the icons the home page declares, then `/apple-touch-icon.png` and `/favicon.ico`, with the same SSRF checks on every URL and redirect.
+  - Caches an icon for a week and a 404 for a day.
 - **`POST /unsub`**:
   - Verifies `HMAC-SHA256(deviceKey, "v1|unsub|" + u + "|" + exp)` and SSRF guards, then sends an RFC 8058 `POST` (`List-Unsubscribe=One-Click`) on the user's behalf so the user's IP address is never leaked to senders.
 
@@ -77,7 +84,7 @@ Control endpoints (`/push/register`, `/push/verification/:channelId`, `/push/act
 
 ### Critical NSE Safety Mechanisms
 1. **RFC 8291 Decryption:** Decrypts the opaque ciphertext from APNs `userInfo` using keys from `SharedKeychain`. Undecryptable/malformed payloads are safely ignored.
-2. **Short Delta Sync + Rich Content:** Uses `NSESyncHelper` to fetch the new email's sender, subject, and preview directly from Fastmail JMAP, writes to SQLite WAL (only if `PRAGMA user_version == Migrations.currentSchemaVersion`), updates `accounts.lastNotifiedReceivedAt`, posts `com.davidsansome.fastermail.dbDidChange`, and populates the rich `UNMutableNotificationContent`.
+2. **Short Delta Sync + Rich Content:** Uses `NSESyncHelper` to fetch the new email's sender, subject, and preview directly from Fastmail JMAP, writes to SQLite WAL (only if `PRAGMA user_version == Migrations.currentSchemaVersion`), updates `accounts.lastNotifiedReceivedAt`, posts `com.davidsansome.fastermail.dbDidChange`, and populates the rich `UNMutableNotificationContent`. It sets the badge from `MailboxRecord.inboxUnreadCount`, the same count that `AppEnvironment.applyLocalMetrics` sets whenever the database changes. Mail read on another device updates the badge at the next sync, as the Worker only pushes for new Inbox mail.
 3. **DB-Free Fallback:** If SQLite schema version mismatches (e.g. during an app upgrade before main app launches) or DB open fails, `NSESyncHelper` still fetches the email over JMAP and delivers the rich notification without touching SQLite!
 4. **`0xdead10cc` Watchdog Protection:** When iOS calls `serviceExtensionTimeWillExpire()`, `NSESyncHelper.handleExpiration()` immediately cancels in-flight work and posts GRDB's `Database.suspendNotification` so SQLite releases all file locks before the OS suspends the extension (preventing `0xdead10cc` termination).
 5. **Body Preload:** The NSE also downloads the newest email's full body (each body value capped at 256 KB, attachments never downloaded), plus other new emails up to 256 KB within a 512 KB budget, so opening the notification needs no network. Truncated bodies are discarded. A body is stored even when the silent sync push made the main app write the metadata row first.

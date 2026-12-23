@@ -450,10 +450,57 @@ struct TrackerStripperTests {
     }
 }
 
+@Suite("Images that must not be mistaken for trackers")
+struct TrackerFalsePositiveTests {
+    @Test("Keeps pictures hosted by email platforms and in innocently named folders", arguments: [
+        "https://cdn.mcauto-images-production.sendgrid.net/abc/def/600x200.png",
+        "https://files.constantcontact.com/abc/hero.jpg",
+        "https://i1.cmail20.com/ei/j/AB/hero.png",
+        "https://img.createsend1.com/ei/logo.jpg",
+        "https://store.example.com/pixel/pixel-9.jpg",
+        "https://www.example.com/open/banner.webp",
+    ])
+    func keepsContentImages(url: String) {
+        let result = TrackerStripper().strip("<img src=\"\(url)\" width=\"600\">")
+        #expect(result.html.contains(url))
+        #expect(result.blockedTrackerCount == 0)
+    }
+
+    @Test("Still strips trackers served from content hosts", arguments: [
+        "<img src=\"https://cdn.example.sendgrid.net/wf/open?u=1\">",
+        "<img src=\"https://files.constantcontact.com/a.png\" width=\"1\" height=\"1\">",
+        "<img src=\"https://example.com/track/1x1.png\">",
+    ])
+    func stripsTrackersOnContentHosts(html: String) {
+        #expect(TrackerStripper().strip(html).blockedTrackerCount == 1)
+    }
+}
+
 // MARK: - 4. ImageProxyRewriter Tests
 
 @Suite("ImageProxyRewriter")
 struct ImageProxyRewriterTests {
+    @Test("Proxies CSS background images and drops CSS trackers")
+    func rewritesCSSBackgrounds() throws {
+        let rewriter = ImageProxyRewriter(
+            proxyBaseURL: try #require(URL(string: "https://proxy.example")),
+            deviceId: "d",
+            deviceKey: Data(repeating: 1, count: 32)
+        )
+        let html = """
+        <style>.a { background: url(https://cdn.example.com/a.png?x=1&y=2) no-repeat }</style>
+        <td style="background-image:url('https://cdn.example.com/b.png')">x</td>
+        <td style="background:url(https://u1.ct.sendgrid.net/wf/open)">y</td>
+        <td style="background:url(fastermail-cid://logo)">z</td>
+        """
+        let result = rewriter.rewriteHTML(html)
+        #expect(result.components(separatedBy: "https://proxy.example/img?").count == 3)
+        #expect(!result.contains("cdn.example.com"))
+        #expect(!result.contains("sendgrid"))
+        #expect(result.contains("fastermail-cid://logo"))
+        #expect(result.contains("u=" + Base64URL.encode(Data("https://cdn.example.com/a.png?x=1&y=2".utf8))))
+    }
+
     @Test("Computes exact HMAC-SHA256 v1|u|exp unpadded base64url signature vector")
     func verifiesHMACVectorAndTamperDetection() throws {
         let proxyBase = try #require(URL(string: "https://proxy.fastermail.app"))

@@ -561,6 +561,9 @@ export function buildSeedData(
       },
       emails: { e1: { address: "alice@fastermail.test", contexts: { work: true } } },
       organizations: { o1: { name: "Fastermail Engineering" } },
+      media: {
+        m1: { "@type": "Media", kind: "photo", blobId: "blob-fixture-sample-photo.png", mediaType: "image/png" },
+      },
     },
     {
       id: "cc-2",

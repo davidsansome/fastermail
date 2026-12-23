@@ -547,4 +547,29 @@ struct EmailProjectionAndSearchTests {
             #expect(try indexer.search(accountId: "acc-1", query: "jsToken", in: db).isEmpty)
         }
     }
+
+    @Test("The Inbox unread count follows local reads, not the server's stale count")
+    func inboxUnreadCount() async throws {
+        let database = try AppGroupDatabase.openInMemory()
+        try await database.writer.write { db in
+            #expect(try MailboxRecord.inboxUnreadCount(accountId: "acc", in: db) == nil)
+            try AccountRecord(accountId: "acc", displayName: "Test", email: "t@example.com").insert(db)
+            try MailboxRecord(accountId: "acc", id: "in", name: "Inbox", role: "inbox", unreadThreads: 7).insert(db)
+            #expect(try MailboxRecord.inboxUnreadCount(accountId: "acc", in: db) == 7)
+
+            func save(_ id: String, isRead: Bool) throws {
+                try EmailRecord(
+                    accountId: "acc", id: id, threadId: "t-\(id)", receivedAt: 1, subject: id,
+                    keywordsJson: isRead ? #"{"$seen":true}"# : "{}", mailboxIdsJson: #"{"in":true}"#
+                ).upsert(in: db)
+                try projector.recompute(accountId: "acc", threadIds: ["t-\(id)"], in: db)
+            }
+            try save("a", isRead: false)
+            try save("b", isRead: false)
+            #expect(try MailboxRecord.inboxUnreadCount(accountId: "acc", in: db) == 2)
+            try save("a", isRead: true)
+            try save("b", isRead: true)
+            #expect(try MailboxRecord.inboxUnreadCount(accountId: "acc", in: db) == 0)
+        }
+    }
 }
