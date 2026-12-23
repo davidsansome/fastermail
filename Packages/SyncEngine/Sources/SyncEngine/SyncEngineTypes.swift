@@ -19,6 +19,14 @@ public enum SyncEngineError: Error, Sendable, Equatable {
     case jmapError(JMAPError)
 }
 
+/// Why an email that was asked for is still without its body.
+public enum MissingBodyReason: Sendable, Hashable {
+    /// The request failed, or the body that came was cut off.
+    case failed
+    /// The server no longer has the email; the next sync removes it here too.
+    case notFound
+}
+
 /// JMAP data type identifiers stored in `sync_states.dataType` and matched in `StateChange`.
 public enum SyncDataType: String, CaseIterable, Codable, Sendable, Hashable {
     case mailbox = "Mailbox"

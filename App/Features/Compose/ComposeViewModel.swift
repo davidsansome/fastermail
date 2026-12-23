@@ -74,15 +74,22 @@ final class ComposeViewModel {
 
     // MARK: - Status & Lifecycle
 
-    private(set) var isLoaded: Bool = false
+    /// Only a `ready` message can be typed in, sent, scheduled or saved.
+    private(set) var phase: ComposePhase = .loading
+    var isReady: Bool { phase == .ready }
     private(set) var isDirty: Bool = false
     private(set) var isSending: Bool = false
     private(set) var isPreparingSend: Bool = false
     private(set) var draftSaveStatus: DraftSaveStatus = .idle
     var validationError: String?
+    /// Counts the attempts to fill in the message. An overtaken one changes nothing.
+    private var loadAttempt = 0
+    /// The connection came back while loading, so if that fails it is worth another request.
+    private var reconnectedWhileLoading = false
+    /// The headers of the message to answer are stored, so it can be answered without its body.
+    private var isOriginalKnown = false
 
     private var hasSavedDraftLocally: Bool = false
-    private var suppressDirtyTracking: Bool = true
     private var isClosed: Bool = false
     private var autoSaveDebounceTask: Task<Void, Never>?
     private var autoSaveGeneration: UInt64 = 0
@@ -187,19 +194,21 @@ final class ComposeViewModel {
     }
 
     func handleEditorContentChange(_ snapshot: SquireSnapshot, environment: AppEnvironment) {
+        guard isReady else { return }
         bodyHTMLInner = snapshot.html
         isBodyEmpty = snapshot.isEmpty
         updateBodyMarkdown(snapshot.plainText, environment: environment)
     }
 
     func refreshFromEditorSnapshot() async {
+        guard isReady else { return }
         if let snapshot = await editorController.captureSnapshot() {
             let didChange = snapshot.html != bodyHTMLInner || snapshot.plainText != bodyMarkdown
             bodyHTMLInner = snapshot.html
             isBodyEmpty = snapshot.isEmpty
             bodyMarkdown = snapshot.plainText
             editorController.recordKnownHTML(snapshot.html)
-            if didChange && !suppressDirtyTracking && !isClosed {
+            if didChange && !isClosed {
                 isDirty = true
             }
         }
@@ -230,13 +239,13 @@ final class ComposeViewModel {
     }
 
     var canSend: Bool {
-        !isSending && !isPreparingSend && !isClosed && !hasUploadingAttachments
+        isReady && !isSending && !isPreparingSend && !isClosed && !hasUploadingAttachments
     }
 
     /// Synchronously claims the send/schedule critical section BEFORE awaiting `refreshFromEditorSnapshot()`
     /// so rapid double-taps cannot spawn concurrent sends.
     func beginSendPreparation() -> Bool {
-        guard !isSending, !isPreparingSend, !isClosed else { return false }
+        guard isReady, !isSending, !isPreparingSend, !isClosed else { return false }
         isPreparingSend = true
         return true
     }
@@ -247,85 +256,149 @@ final class ComposeViewModel {
 
     // MARK: - Initial Load
 
+    /// What the sender row and limits come from.
+    private struct Account: Sendable {
+        var identities: [IdentityRecord] = []
+        var maxDelayedSend: Int?
+        var maxSizeUpload: Int64?
+        var maxSizeAttachments: Int64?
+    }
+
+    /// Everything that fills in the message, so that it can be filled in without waiting for anything.
+    private enum Content {
+        /// What `context` says, or an empty draft.
+        case context
+        case answer(EmailRecord, QuoteHydrationMode, quoting: Bool, sentMailboxId: String?, ComposeThreadingContext)
+        case localDraft(LocalDraftRecord, serverCopy: EmailRecord?, RestoredThreading)
+        case serverDraft(EmailRecord, RestoredThreading)
+    }
+
+    private struct RestoredThreading {
+        /// `nil` if the draft has none.
+        var context: ComposeThreadingContext?
+        var parentId: String?
+    }
+
     func loadInitialData(environment: AppEnvironment) async {
-        guard !isLoaded else { return }
-        suppressDirtyTracking = true
-        defer {
-            suppressDirtyTracking = false
-            isLoaded = true
+        await load(environment: environment)
+        await loadContacts(environment: environment)
+    }
+
+    /// Asks again for what couldn't be loaded.
+    func retry(environment: AppEnvironment) async {
+        guard case .missing = phase else { return }
+        await load(environment: environment)
+    }
+
+    /// Loads what is missing once back online, and says so once offline.
+    func connectionChanged(environment: AppEnvironment) async {
+        switch phase {
+        case .ready, .missing(.notFound):
+            break
+        case .loading:
+            reconnectedWhileLoading = !environment.isOffline
+        case .missing(.failed), .missing(.offline):
+            await load(environment: environment)
         }
+    }
+
+    var canReplyWithoutQuoting: Bool {
+        switch context.mode {
+        case .reply, .replyAll: !isReady && isOriginalKnown
+        default: false
+        }
+    }
+
+    /// Answers a message whose body isn't here. Doesn't wait for a download under way.
+    func replyWithoutQuoting(environment: AppEnvironment) async {
+        guard canReplyWithoutQuoting else { return }
+        await load(quoting: false, environment: environment)
+    }
+
+    /// Gathers what the mode calls for, and then fills in the message and makes it `ready` in one step.
+    private func load(quoting: Bool = true, environment: AppEnvironment) async {
+        guard !isReady else { return }
+        loadAttempt += 1
+        let attempt = loadAttempt
+        phase = .loading
+        reconnectedWhileLoading = false
 
         guard let accountId = environment.accountId else {
-            applyFallbackContextOnly()
+            if context.mode.needsStoredMessage {
+                phase = .missing(.failed)
+            } else {
+                applyPrepopulatedContextFields()
+                phase = .ready
+            }
             return
         }
 
-        // Load identities, account limits, and offline autocomplete index in one fast read transaction.
-        let snapshot = try? await environment.database.reader.read {
-            db -> (
-                identities: [IdentityRecord],
-                maxDelayedSend: Int?,
-                maxSizeUpload: Int64?,
-                maxSizeAttachments: Int64?,
-                contacts: [ComposeContactSuggestion]
-            ) in
-            let ids = try IdentityRecord.fetchAll(
+        let account = await readAccount(accountId, environment: environment)
+        guard attempt == loadAttempt else { return }
+        var result: Result<Content, MissingOriginal>
+        repeat {
+            reconnectedWhileLoading = false
+            result = await gatherContent(
+                quoting: quoting, attempt: attempt, accountId: accountId, environment: environment
+            )
+            guard attempt == loadAttempt else { return }
+        } while reconnectedWhileLoading && result.isWorthAnotherRequest
+
+        switch result {
+        case .failure(let reason):
+            phase = .missing(reason)
+        case .success(let content):
+            apply(account, environment: environment)
+            apply(content, environment: environment)
+            phase = .ready
+        }
+    }
+
+    private func readAccount(_ accountId: String, environment: AppEnvironment) async -> Account {
+        var account = (try? await environment.database.reader.read { db in
+            var account = Account()
+            account.identities = try IdentityRecord.fetchAll(
                 db,
                 sql: "SELECT * FROM identities WHERE accountId = ? ORDER BY mayDelete ASC, id ASC",
                 arguments: [accountId]
             )
-
-            var dbMaxDelayed: Int?
-            var dbMaxUpload: Int64?
-            var dbMaxAttach: Int64?
             if let limitsJson = try String.fetchOne(
                 db,
                 sql: "SELECT limitsJson FROM accounts WHERE accountId = ?",
                 arguments: [accountId]
             ),
                let limits = StorageJSON.decode([String: Int64].self, from: limitsJson) {
-                if let val = limits["maxDelayedSend"] {
-                    dbMaxDelayed = Int(val)
-                }
-                if let val = limits["maxSizeUpload"], val > 0 {
-                    dbMaxUpload = val
-                }
-                if let val = limits["maxSizeAttachmentsPerEmail"], val > 0 {
-                    dbMaxAttach = val
-                }
+                account.maxDelayedSend = limits["maxDelayedSend"].map { Int($0) }
+                account.maxSizeUpload = limits["maxSizeUpload"].flatMap { $0 > 0 ? $0 : nil }
+                account.maxSizeAttachments = limits["maxSizeAttachmentsPerEmail"].flatMap { $0 > 0 ? $0 : nil }
             }
-
-            let mergedContacts = try Self.buildMergedContacts(accountId: accountId, in: db)
-            return (ids, dbMaxDelayed, dbMaxUpload, dbMaxAttach, mergedContacts)
-        }
-
-        if let snapshot {
-            identities = snapshot.identities
-            contactIndex = snapshot.contacts
-            if let dbMax = snapshot.maxDelayedSend {
-                maxDelayedSendSeconds = dbMax
-                supportsDelayedSend = dbMax > 0
-            }
-            if let dbMaxUpload = snapshot.maxSizeUpload {
-                maxSizeUploadBytes = dbMaxUpload
-            }
-            if let dbMaxAttach = snapshot.maxSizeAttachments {
-                maxSizeAttachmentsPerEmailBytes = dbMaxAttach
-            }
-        }
+            return account
+        }) ?? Account()
 
         // Prefer live cached JMAPSession limits if available
-        if let client = environment.jmapClient,
-           let session = await client.currentSession() {
-            let sessionMax = session.maxDelayedSend(for: accountId)
-            maxDelayedSendSeconds = sessionMax
-            supportsDelayedSend = sessionMax > 0
+        if let session = await environment.jmapClient?.currentSession() {
+            account.maxDelayedSend = session.maxDelayedSend(for: accountId)
             if session.maxSizeUpload > 0 {
-                maxSizeUploadBytes = session.maxSizeUpload
+                account.maxSizeUpload = session.maxSizeUpload
             }
             if let mailCap = session.mailCapability(for: accountId), mailCap.maxSizeAttachmentsPerEmail > 0 {
-                maxSizeAttachmentsPerEmailBytes = mailCap.maxSizeAttachmentsPerEmail
+                account.maxSizeAttachments = mailCap.maxSizeAttachmentsPerEmail
             }
+        }
+        return account
+    }
+
+    private func apply(_ account: Account, environment: AppEnvironment) {
+        identities = account.identities
+        if let maxDelayedSend = account.maxDelayedSend {
+            maxDelayedSendSeconds = maxDelayedSend
+            supportsDelayedSend = maxDelayedSend > 0
+        }
+        if let maxSizeUpload = account.maxSizeUpload {
+            maxSizeUploadBytes = maxSizeUpload
+        }
+        if let maxSizeAttachments = account.maxSizeAttachments {
+            maxSizeAttachmentsPerEmailBytes = maxSizeAttachments
         }
 
         // Ensure sensible default identity
@@ -334,42 +407,208 @@ final class ComposeViewModel {
         if let defaultIdentity, ComposeHelpers.isWildcard(defaultIdentity) {
             wildcardLocalPart = defaultWildcardLocalPart(accountEmail: environment.accountEmail)
         }
+    }
 
-        // Hydrate mode-specific content
-        switch context.mode {
-        case .new:
-            applyPrepopulatedContextFields()
-            insertInitialSignatureIfPresent()
+    /// The offline autocomplete index. Large, so the message doesn't wait for it.
+    private func loadContacts(environment: AppEnvironment) async {
+        guard let accountId = environment.accountId else { return }
+        if let contacts = try? await environment.database.reader.read({ db in
+            try Self.buildMergedContacts(accountId: accountId, in: db)
+        }) {
+            contactIndex = contacts
+        }
+    }
 
-        case .mailto:
-            applyPrepopulatedContextFields()
-            insertInitialSignatureIfPresent()
+    /// Reads, and downloads if need be, what the message is filled in from. Changes none of its fields.
+    private func gatherContent(
+        quoting: Bool,
+        attempt: Int,
+        accountId: String,
+        environment: AppEnvironment
+    ) async -> Result<Content, MissingOriginal> {
+        do {
+            switch context.mode {
+            case .new, .mailto:
+                return .success(.context)
+            case .reply(let emailId):
+                return try await gatherAnswer(
+                    to: emailId, mode: .reply, quoting: quoting, attempt: attempt,
+                    accountId: accountId, environment: environment
+                )
+            case .replyAll(let emailId):
+                return try await gatherAnswer(
+                    to: emailId, mode: .replyAll, quoting: quoting, attempt: attempt,
+                    accountId: accountId, environment: environment
+                )
+            case .forward(let emailId):
+                return try await gatherAnswer(
+                    to: emailId, mode: .forward, quoting: quoting, attempt: attempt,
+                    accountId: accountId, environment: environment
+                )
+            case .editDraft(let localDraftId, let serverEmailId):
+                return try await gatherDraft(
+                    localDraftId: localDraftId, serverEmailId: serverEmailId,
+                    accountId: accountId, environment: environment
+                )
+            }
+        } catch {
+            return .failure(.failed)
+        }
+    }
 
-        case .reply(let emailId):
-            await hydrateReplyOrForward(emailId: emailId, mode: .reply, environment: environment)
+    private func gatherAnswer(
+        to emailId: String,
+        mode: QuoteHydrationMode,
+        quoting: Bool,
+        attempt: Int,
+        accountId: String,
+        environment: AppEnvironment
+    ) async throws -> Result<Content, MissingOriginal> {
+        let stored = try await readEmail(emailId, accountId: accountId, environment: environment)
+        if attempt == loadAttempt {
+            isOriginalKnown = stored != nil
+        }
+        let source: EmailRecord
+        if let stored, stored.bodyFetched || !quoting {
+            source = stored
+        } else {
+            switch await downloadEmail(emailId, environment: environment) {
+            case .success(let email): source = email
+            case .failure(let reason): return .failure(reason)
+            }
+        }
 
-        case .replyAll(let emailId):
-            await hydrateReplyOrForward(emailId: emailId, mode: .replyAll, environment: environment)
-
-        case .forward(let emailId):
-            await hydrateReplyOrForward(emailId: emailId, mode: .forward, environment: environment)
-
-        case .editDraft(let draftId, let emailId):
-            await hydrateDraft(
-                localDraftId: draftId,
-                serverEmailId: emailId,
-                environment: environment
+        let sentMailboxId = try? await environment.database.reader.read { db in
+            try String.fetchOne(
+                db,
+                sql: "SELECT id FROM mailboxes WHERE accountId = ? AND LOWER(role) = ? LIMIT 1",
+                arguments: [accountId, StorageConstants.MailboxRole.sent]
             )
+        }
+        let threading = mode == .forward
+            ? ComposeThreadingContext()
+            : await loadThreadingContext(for: source, accountId: accountId, environment: environment)
+        return .success(.answer(source, mode, quoting: quoting, sentMailboxId: sentMailboxId, threading))
+    }
+
+    private func gatherDraft(
+        localDraftId requestedLocalId: String?,
+        serverEmailId requestedServerId: String?,
+        accountId: String,
+        environment: AppEnvironment
+    ) async throws -> Result<Content, MissingOriginal> {
+        // 1. Try loading from `local_drafts` first (by localDraftId, or by serverEmailId)
+        let localDraft: LocalDraftRecord? = try await environment.database.reader.read { db in
+            if let requestedLocalId,
+               let found = try LocalDraftRecord.fetchOne(
+                   db,
+                   sql: "SELECT * FROM local_drafts WHERE accountId = ? AND clientId = ?",
+                   arguments: [accountId, requestedLocalId]
+               ) {
+                return found
+            }
+            if let requestedServerId,
+               let found = try LocalDraftRecord.fetchOne(
+                   db,
+                   sql: "SELECT * FROM local_drafts WHERE accountId = ? AND serverEmailId = ? ORDER BY updatedAt DESC LIMIT 1",
+                   arguments: [accountId, requestedServerId]
+               ) {
+                return found
+            }
+            return nil
+        }
+        if let localDraft {
+            var serverCopy: EmailRecord?
+            if let serverId = localDraft.serverEmailId ?? requestedServerId {
+                serverCopy = try? await readEmail(serverId, accountId: accountId, environment: environment)
+            }
+            var threading = RestoredThreading()
+            if let parentId = localDraft.inReplyToEmailId {
+                if let parent = try? await readEmail(parentId, accountId: accountId, environment: environment) {
+                    threading.context = await loadThreadingContext(
+                        for: parent, accountId: accountId, environment: environment
+                    )
+                }
+            } else if let serverCopy {
+                threading = await restoredThreading(of: serverCopy, accountId: accountId, environment: environment)
+            }
+            return .success(.localDraft(localDraft, serverCopy: serverCopy, threading))
+        }
+
+        // 2. Fall back to loading server draft `EmailRecord` (e.g., opened from Drafts mailbox or Undo Send restore)
+        guard let requestedServerId else { return .success(.context) }
+        let draft: EmailRecord
+        if let stored = try await readEmail(requestedServerId, accountId: accountId, environment: environment),
+           stored.bodyFetched {
+            draft = stored
+        } else {
+            switch await downloadEmail(requestedServerId, environment: environment) {
+            case .success(let email): draft = email
+            case .failure(let reason): return .failure(reason)
+            }
+        }
+        // Restore RFC 5322 In-Reply-To & References from the server draft so reply drafts
+        // started on another client preserve conversation threading when synced/sent.
+        return .success(.serverDraft(
+            draft, await restoredThreading(of: draft, accountId: accountId, environment: environment)
+        ))
+    }
+
+    private func readEmail(
+        _ emailId: String, accountId: String, environment: AppEnvironment
+    ) async throws -> EmailRecord? {
+        try await environment.database.reader.read { db in
+            try EmailRecord.fetchOne(accountId: accountId, id: emailId, in: db)
+        }
+    }
+
+    /// The email with its whole body: a part of it must not be quoted as the whole, or saved over the whole.
+    private func downloadEmail(
+        _ emailId: String, environment: AppEnvironment
+    ) async -> Result<EmailRecord, MissingOriginal> {
+        guard !environment.isOffline else { return .failure(.offline) }
+        guard let engine = environment.syncEngine else { return .failure(.failed) }
+        do {
+            let email = try await engine.fetchEmailBody(emailId: emailId)
+            // A body that the server cut off isn't stored.
+            return email.bodyFetched ? .success(email) : .failure(.failed)
+        } catch SyncEngineError.emailNotFound {
+            return .failure(.notFound)
+        } catch {
+            return .failure(environment.isOffline ? .offline : .failed)
+        }
+    }
+
+    private func apply(_ content: Content, environment: AppEnvironment) {
+        switch content {
+        case .context:
+            if case .editDraft = context.mode {
+                insertInitialSignatureIfPresent()
+            } else {
+                applyPrepopulatedContextFields()
+                insertInitialSignatureIfPresent()
+            }
+        case .answer(let source, let mode, let quoting, let sentMailboxId, let threading):
+            applyAnswer(
+                to: source, mode: mode, quoting: quoting, sentMailboxId: sentMailboxId,
+                threading: threading, environment: environment
+            )
+        case .localDraft(let draft, let serverCopy, let threading):
+            applyLocalDraft(draft, serverCopy: serverCopy, threading: threading, environment: environment)
+        case .serverDraft(let draft, let threading):
+            applyServerDraft(draft, threading: threading, environment: environment)
+        }
+
+        if case .editDraft = context.mode {
             // Recognised so that switching From swaps them; nothing is added to a draft on opening.
             identityBccKeys = Set(bccRecipients.map { $0.email.lowercased() })
                 .intersection(identityBcc.map { $0.email.lowercased() })
-            return
-        }
-
-        followsIdentityBcc = true
-        applyIdentityBcc()
-        if case .mailto = context.mode {
-            isDirty = hasAnyContent
+        } else {
+            followsIdentityBcc = true
+            applyIdentityBcc()
+            if case .mailto = context.mode {
+                isDirty = hasAnyContent
+            }
         }
     }
 
@@ -391,10 +630,6 @@ final class ComposeViewModel {
         }
     }
 
-    private func applyFallbackContextOnly() {
-        applyPrepopulatedContextFields()
-    }
-
     private func applyPrepopulatedContextFields() {
         toRecipients = deduplicateAddresses(context.to.compactMap(ComposeHelpers.parseAddressInput))
         ccRecipients = deduplicateAddresses(context.cc.compactMap(ComposeHelpers.parseAddressInput))
@@ -407,8 +642,8 @@ final class ComposeViewModel {
         if !context.body.isEmpty {
             bodyHTMLInner = Self.escapePlainTextToHTML(context.body)
             isBodyEmpty = false
-            editorController.setHTML(bodyHTMLInner, moveCursorToStart: false)
         }
+        editorController.setHTML(bodyHTMLInner, moveCursorToStart: false)
     }
 
     private func resolveDefaultIdentity(accountEmail: String?) -> IdentityRecord? {
@@ -465,43 +700,18 @@ final class ComposeViewModel {
         case forward
     }
 
-    private func hydrateReplyOrForward(
-        emailId: String,
+    private func applyAnswer(
+        to source: EmailRecord,
         mode: QuoteHydrationMode,
+        quoting: Bool,
+        sentMailboxId: String?,
+        threading: ComposeThreadingContext,
         environment: AppEnvironment
-    ) async {
-        guard let accountId = environment.accountId else { return }
-
-        var email = try? await environment.database.reader.read { db in
-            try EmailRecord.fetchOne(accountId: accountId, id: emailId, in: db)
-        }
-
-        // Fetch full body on demand if not yet cached locally and we're online
-        if let existing = email, !existing.bodyFetched, !environment.isOffline,
-           let engine = environment.syncEngine {
-            if let fetched = try? await engine.fetchEmailBody(emailId: emailId) {
-                email = fetched
-            }
-        } else if email == nil, !environment.isOffline, let engine = environment.syncEngine {
-            email = try? await engine.fetchEmailBody(emailId: emailId)
-        }
-
-        guard let source = email else {
-            applyPrepopulatedContextFields()
-            insertInitialSignatureIfPresent()
-            return
-        }
-
+    ) {
         threadId = source.threadId
+        threadingContext = threading
 
         // Determine if this message is the user's own sent mail (belongs to Sent mailbox OR sent from an exact identity).
-        let sentMailboxId = try? await environment.database.reader.read { db in
-            try String.fetchOne(
-                db,
-                sql: "SELECT id FROM mailboxes WHERE accountId = ? AND LOWER(role) = ? LIMIT 1",
-                arguments: [accountId, StorageConstants.MailboxRole.sent]
-            )
-        }
         let exactOwnEmails = Set(
             ([environment.accountEmail].compactMap { $0 } + identities.filter { !ComposeHelpers.isWildcard($0) }.map(\.email))
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
@@ -554,7 +764,6 @@ final class ComposeViewModel {
         switch mode {
         case .reply:
             inReplyToEmailId = source.id
-            threadingContext = await loadThreadingContext(for: source, accountId: accountId, environment: environment)
 
             let primaryTargets: [EmailAddressValue]
             if !replyToAddrs.isEmpty {
@@ -568,14 +777,10 @@ final class ComposeViewModel {
             toRecipients = deduplicateAddresses(primaryTargets)
             subject = prefixSubject(source.subject, with: "Re:")
 
-            let bodyText = extractReadableBody(from: source)
-            let quotedBlock = formatQuotedReply(source: source, bodyText: bodyText)
-            let quotedHTML = Self.formatQuotedReplyHTML(source: source, plainBodyText: bodyText)
-            setInitialBodyWithSignature(trailingBlock: quotedBlock, trailingHTML: quotedHTML)
+            setReplyBody(to: source, quoting: quoting)
 
         case .replyAll:
             inReplyToEmailId = source.id
-            threadingContext = await loadThreadingContext(for: source, accountId: accountId, environment: environment)
 
             let primaryTargets: [EmailAddressValue]
             if !replyToAddrs.isEmpty {
@@ -606,14 +811,10 @@ final class ComposeViewModel {
 
             subject = prefixSubject(source.subject, with: "Re:")
 
-            let bodyText = extractReadableBody(from: source)
-            let quotedBlock = formatQuotedReply(source: source, bodyText: bodyText)
-            let quotedHTML = Self.formatQuotedReplyHTML(source: source, plainBodyText: bodyText)
-            setInitialBodyWithSignature(trailingBlock: quotedBlock, trailingHTML: quotedHTML)
+            setReplyBody(to: source, quoting: quoting)
 
         case .forward:
             inReplyToEmailId = nil
-            threadingContext = ComposeThreadingContext()
             subject = prefixSubject(source.subject, with: "Fwd:")
 
             let bodyText = extractReadableBody(from: source)
@@ -642,6 +843,19 @@ final class ComposeViewModel {
         }
     }
 
+    /// Without a quote if the original's body isn't here.
+    private func setReplyBody(to source: EmailRecord, quoting: Bool) {
+        guard quoting else {
+            insertInitialSignatureIfPresent()
+            return
+        }
+        let bodyText = extractReadableBody(from: source)
+        setInitialBodyWithSignature(
+            trailingBlock: formatQuotedReply(source: source, bodyText: bodyText),
+            trailingHTML: Self.formatQuotedReplyHTML(source: source, plainBodyText: bodyText)
+        )
+    }
+
     private func setInitialBodyWithSignature(trailingBlock: String, trailingHTML: String) {
         let sig = selectedIdentity?.textSignature.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let sigHTML = Self.signatureHTML(for: selectedIdentity)
@@ -663,130 +877,85 @@ final class ComposeViewModel {
 
     // MARK: - Edit Draft Hydration
 
-    private func hydrateDraft(
-        localDraftId requestedLocalId: String?,
-        serverEmailId requestedServerId: String?,
+    private func applyLocalDraft(
+        _ draft: LocalDraftRecord,
+        serverCopy: EmailRecord?,
+        threading: RestoredThreading,
         environment: AppEnvironment
-    ) async {
-        guard let accountId = environment.accountId else { return }
-
-        // 1. Try loading from `local_drafts` first (by localDraftId, or by serverEmailId)
-        let localDraft: LocalDraftRecord? = try? await environment.database.reader.read { db in
-            if let requestedLocalId,
-               let found = try LocalDraftRecord.fetchOne(
-                   db,
-                   sql: "SELECT * FROM local_drafts WHERE accountId = ? AND clientId = ?",
-                   arguments: [accountId, requestedLocalId]
-               ) {
-                return found
-            }
-            if let requestedServerId,
-               let found = try LocalDraftRecord.fetchOne(
-                   db,
-                   sql: "SELECT * FROM local_drafts WHERE accountId = ? AND serverEmailId = ? ORDER BY updatedAt DESC LIMIT 1",
-                   arguments: [accountId, requestedServerId]
-               ) {
-                return found
-            }
-            return nil
+    ) {
+        localDraftId = draft.clientId
+        serverEmailId = draft.serverEmailId ?? serverEmailId
+        threadId = draft.threadId
+        inReplyToEmailId = draft.inReplyToEmailId
+        if let id = draft.identityId, identities.contains(where: { $0.id == id }) {
+            selectedIdentityId = id
         }
+        toRecipients = deduplicateAddresses(StorageJSON.parseAddresses(from: draft.toJson))
+        ccRecipients = deduplicateAddresses(StorageJSON.parseAddresses(from: draft.ccJson))
+        bccRecipients = deduplicateAddresses(StorageJSON.parseAddresses(from: draft.bccJson))
+        draftReplyToJson = draft.replyToJson
+        if !ccRecipients.isEmpty || !bccRecipients.isEmpty {
+            showCcBcc = true
+        }
+        subject = draft.subject
+        bodyMarkdown = draft.bodyMarkdown
+        if let existingHTML = draft.bodyHtml, !existingHTML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            bodyHTMLInner = Self.sanitizeAndExtractBodyHTML(existingHTML)
+            isBodyEmpty = false
+        } else if !draft.bodyMarkdown.isEmpty {
+            bodyHTMLInner = Self.escapePlainTextToHTML(draft.bodyMarkdown)
+            isBodyEmpty = false
+        } else {
+            bodyHTMLInner = ""
+            isBodyEmpty = true
+        }
+        editorController.setHTML(bodyHTMLInner, moveCursorToStart: true)
+        let storedAtts = StorageJSON.decode([EmailAttachmentValue].self, from: draft.attachmentsJson) ?? []
+        attachments = storedAtts.map { att in
+            ComposeAttachmentItem(
+                filename: ComposeHelpers.sanitizeAttachmentFilename(att.name ?? "attachment"),
+                mimeType: att.type,
+                byteCount: att.size,
+                state: .uploaded(blobId: att.blobId),
+                cid: att.cid,
+                disposition: att.disposition ?? "attachment"
+            )
+        }
+        detectExistingSignature()
+        hasSavedDraftLocally = true
+        draftSaveStatus = draft.serverEmailId != nil ? .syncedRemote : .savedLocal
 
-        if let draft = localDraft {
-            localDraftId = draft.clientId
-            serverEmailId = draft.serverEmailId ?? requestedServerId
-            threadId = draft.threadId
-            inReplyToEmailId = draft.inReplyToEmailId
-            if let id = draft.identityId, identities.contains(where: { $0.id == id }) {
-                selectedIdentityId = id
-            }
-            toRecipients = deduplicateAddresses(StorageJSON.parseAddresses(from: draft.toJson))
-            ccRecipients = deduplicateAddresses(StorageJSON.parseAddresses(from: draft.ccJson))
-            bccRecipients = deduplicateAddresses(StorageJSON.parseAddresses(from: draft.bccJson))
-            draftReplyToJson = draft.replyToJson
-            if !ccRecipients.isEmpty || !bccRecipients.isEmpty {
-                showCcBcc = true
-            }
-            subject = draft.subject
-            bodyMarkdown = draft.bodyMarkdown
-            if let existingHTML = draft.bodyHtml, !existingHTML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                bodyHTMLInner = Self.sanitizeAndExtractBodyHTML(existingHTML)
-                isBodyEmpty = false
-            } else if !draft.bodyMarkdown.isEmpty {
-                bodyHTMLInner = Self.escapePlainTextToHTML(draft.bodyMarkdown)
-                isBodyEmpty = false
-            } else {
-                bodyHTMLInner = ""
-                isBodyEmpty = true
-            }
-            editorController.setHTML(bodyHTMLInner, moveCursorToStart: true)
-            let storedAtts = StorageJSON.decode([EmailAttachmentValue].self, from: draft.attachmentsJson) ?? []
-            attachments = storedAtts.map { att in
-                ComposeAttachmentItem(
-                    filename: ComposeHelpers.sanitizeAttachmentFilename(att.name ?? "attachment"),
-                    mimeType: att.type,
-                    byteCount: att.size,
-                    state: .uploaded(blobId: att.blobId),
-                    cid: att.cid,
-                    disposition: att.disposition ?? "attachment"
-                )
-            }
-            detectExistingSignature()
-            hasSavedDraftLocally = true
-            draftSaveStatus = draft.serverEmailId != nil ? .syncedRemote : .savedLocal
-
-            // Restore wildcard local part from persisted `local_drafts.fromEmail` first,
-            // falling back to server email (strictly rejecting `*` or invalid local parts).
-            if let identity = selectedIdentity, ComposeHelpers.isWildcard(identity) {
-                if let persistedFrom = draft.fromEmail,
-                   ComposeHelpers.matches(identity, emailAddress: persistedFrom) {
-                    let local = ComposeHelpers.localPart(of: persistedFrom)
-                    if ComposeHelpers.isValidWildcardLocalPart(local) {
-                        wildcardLocalPart = local
-                    }
-                }
-                if wildcardLocalPart.isEmpty, let sId = serverEmailId {
-                    await restoreWildcardLocalPartFromServerEmail(emailId: sId, accountId: accountId, environment: environment)
-                }
-                if !ComposeHelpers.isValidWildcardLocalPart(wildcardLocalPart) {
-                    wildcardLocalPart = defaultWildcardLocalPart(accountEmail: environment.accountEmail)
+        // Restore wildcard local part from persisted `local_drafts.fromEmail` first,
+        // falling back to server email (strictly rejecting `*` or invalid local parts).
+        if let identity = selectedIdentity, ComposeHelpers.isWildcard(identity) {
+            if let persistedFrom = draft.fromEmail,
+               ComposeHelpers.matches(identity, emailAddress: persistedFrom) {
+                let local = ComposeHelpers.localPart(of: persistedFrom)
+                if ComposeHelpers.isValidWildcardLocalPart(local) {
+                    wildcardLocalPart = local
                 }
             }
-
-            if let replyId = inReplyToEmailId {
-                if let parent = try? await environment.database.reader.read({ db in
-                    try EmailRecord.fetchOne(accountId: accountId, id: replyId, in: db)
-                }) {
-                    threadingContext = await loadThreadingContext(for: parent, accountId: accountId, environment: environment)
+            if wildcardLocalPart.isEmpty,
+               let from = serverCopy?.parsedFrom.first,
+               ComposeHelpers.matches(identity, emailAddress: from.email) {
+                let local = ComposeHelpers.localPart(of: from.email)
+                if ComposeHelpers.isValidWildcardLocalPart(local) {
+                    wildcardLocalPart = local
                 }
-            } else if let sId = serverEmailId {
-                await restoreThreadingFromServerDraft(emailId: sId, accountId: accountId, environment: environment)
             }
-            return
-        }
-
-        // 2. Fall back to loading server draft `EmailRecord` (e.g., opened from Drafts mailbox or Undo Send restore)
-        guard let requestedServerId else {
-            insertInitialSignatureIfPresent()
-            return
-        }
-
-        var serverEmail = try? await environment.database.reader.read { db in
-            try EmailRecord.fetchOne(accountId: accountId, id: requestedServerId, in: db)
-        }
-        if let existing = serverEmail, !existing.bodyFetched, !environment.isOffline,
-           let engine = environment.syncEngine {
-            if let fetched = try? await engine.fetchEmailBody(emailId: requestedServerId) {
-                serverEmail = fetched
+            if !ComposeHelpers.isValidWildcardLocalPart(wildcardLocalPart) {
+                wildcardLocalPart = defaultWildcardLocalPart(accountEmail: environment.accountEmail)
             }
-        } else if serverEmail == nil, !environment.isOffline, let engine = environment.syncEngine {
-            serverEmail = try? await engine.fetchEmailBody(emailId: requestedServerId)
         }
 
-        guard let draftEmail = serverEmail else {
-            insertInitialSignatureIfPresent()
-            return
-        }
+        apply(threading)
+    }
 
+    private func applyServerDraft(
+        _ draftEmail: EmailRecord,
+        threading: RestoredThreading,
+        environment: AppEnvironment
+    ) {
         serverEmailId = draftEmail.id
         threadId = draftEmail.threadId
         toRecipients = deduplicateAddresses(draftEmail.parsedTo)
@@ -823,9 +992,7 @@ final class ComposeViewModel {
 
         draftReplyToJson = ComposeHelpers.chosenReplyTo(draftEmail.replyToJson, identity: selectedIdentity)
 
-        // Restore RFC 5322 In-Reply-To & References from the server draft so reply drafts
-        // started on another client preserve conversation threading when synced/sent.
-        await applyRestoredThreading(from: draftEmail, accountId: accountId, environment: environment)
+        apply(threading)
 
         let storedAtts = StorageJSON.decode([EmailAttachmentValue].self, from: draftEmail.attachmentsJson) ?? []
         attachments = storedAtts
@@ -844,41 +1011,20 @@ final class ComposeViewModel {
         draftSaveStatus = .syncedRemote
     }
 
-    private func restoreWildcardLocalPartFromServerEmail(
-        emailId: String,
-        accountId: String,
-        environment: AppEnvironment
-    ) async {
-        guard isSelectedIdentityWildcard, wildcardLocalPart.isEmpty else { return }
-        if let email = try? await environment.database.reader.read({ db in
-            try EmailRecord.fetchOne(accountId: accountId, id: emailId, in: db)
-        }),
-           let fromAddr = email.parsedFrom.first,
-           let identity = selectedIdentity,
-           ComposeHelpers.matches(identity, emailAddress: fromAddr.email) {
-            let local = ComposeHelpers.localPart(of: fromAddr.email)
-            if ComposeHelpers.isValidWildcardLocalPart(local) {
-                wildcardLocalPart = local
-            }
+    private func apply(_ threading: RestoredThreading) {
+        if let context = threading.context {
+            threadingContext = context
+        }
+        if let parentId = threading.parentId {
+            inReplyToEmailId = parentId
         }
     }
 
-    private func restoreThreadingFromServerDraft(
-        emailId: String,
+    private func restoredThreading(
+        of draftEmail: EmailRecord,
         accountId: String,
         environment: AppEnvironment
-    ) async {
-        guard let draftEmail = try? await environment.database.reader.read({ db in
-            try EmailRecord.fetchOne(accountId: accountId, id: emailId, in: db)
-        }) else { return }
-        await applyRestoredThreading(from: draftEmail, accountId: accountId, environment: environment)
-    }
-
-    private func applyRestoredThreading(
-        from draftEmail: EmailRecord,
-        accountId: String,
-        environment: AppEnvironment
-    ) async {
+    ) async -> RestoredThreading {
         let restoredInReplyTo = draftEmail.parsedInReplyTo
             .map { SyncRecordMapper.normalizeMessageID($0) }
             .filter { !$0.isEmpty }
@@ -886,16 +1032,17 @@ final class ComposeViewModel {
             .map { SyncRecordMapper.normalizeMessageID($0) }
             .filter { !$0.isEmpty }
 
-        guard !restoredInReplyTo.isEmpty || !restoredRefs.isEmpty else { return }
+        guard !restoredInReplyTo.isEmpty || !restoredRefs.isEmpty else { return RestoredThreading() }
 
-        threadingContext = ComposeThreadingContext(
+        var threading = RestoredThreading()
+        threading.context = ComposeThreadingContext(
             inReplyTo: restoredInReplyTo,
             references: restoredRefs
         )
 
         // Best-effort locate the parent email row locally so `inReplyToEmailId` is populated too.
         if let parentMsgId = restoredInReplyTo.first {
-            let parentId = try? await environment.database.reader.read { db in
+            threading.parentId = try? await environment.database.reader.read { db in
                 try String.fetchOne(
                     db,
                     sql: """
@@ -907,10 +1054,8 @@ final class ComposeViewModel {
                     arguments: [accountId, parentMsgId, "<\(parentMsgId)>"]
                 )
             }
-            if let parentId {
-                inReplyToEmailId = parentId
-            }
         }
+        return threading
     }
 
     private func detectExistingSignature() {
@@ -1136,6 +1281,7 @@ final class ComposeViewModel {
         environment: AppEnvironment,
         triggerAutoSave: Bool = true
     ) {
+        guard isReady else { return }
         for field in ComposeRecipientFieldKind.allCases {
             commitInput(for: field, environment: environment, triggerAutoSave: triggerAutoSave)
         }
@@ -1264,6 +1410,7 @@ final class ComposeViewModel {
     }
 
     func attachFiles(urls: [URL], environment: AppEnvironment) {
+        guard isReady else { return }
         let maxSingle = maxSizeUploadBytes
         let maxTotal = maxSizeAttachmentsPerEmailBytes
 
@@ -1396,6 +1543,7 @@ final class ComposeViewModel {
     }
 
     func attachPhotoItems(_ items: [PhotosPickerItem], environment: AppEnvironment) {
+        guard isReady else { return }
         let maxSingle = maxSizeUploadBytes
         let maxTotal = maxSizeAttachmentsPerEmailBytes
 
@@ -1602,7 +1750,7 @@ final class ComposeViewModel {
     // MARK: - Local-First Draft Auto-Save
 
     func markDirtyAndScheduleAutoSave(environment: AppEnvironment) {
-        guard !suppressDirtyTracking, !isClosed else { return }
+        guard isReady, !isClosed else { return }
         isDirty = true
         // Closing an empty message asks nothing, so don't create a draft of one. A draft that already
         // exists is still saved when emptied.
@@ -1645,6 +1793,7 @@ final class ComposeViewModel {
     }
 
     func saveDraftAndSyncNow(environment: AppEnvironment) async {
+        guard isReady else { return }
         commitAllPendingRecipientInputs(environment: environment, triggerAutoSave: false)
         await refreshFromEditorSnapshot()
         autoSaveDebounceTask?.cancel()
@@ -1675,6 +1824,7 @@ final class ComposeViewModel {
     }
 
     func discardDraft(environment: AppEnvironment) async {
+        guard isReady else { return }
         isClosed = true
         autoSaveDebounceTask?.cancel()
         autoSaveDebounceTask = nil
@@ -1791,7 +1941,7 @@ final class ComposeViewModel {
         router: AppRouter,
         dismiss: DismissAction
     ) {
-        guard !isSending, !isClosed else {
+        guard isReady, !isSending, !isClosed else {
             endSendPreparation()
             return
         }
@@ -1907,7 +2057,7 @@ final class ComposeViewModel {
         router: AppRouter,
         dismiss: DismissAction
     ) {
-        guard !isSending, !isClosed else {
+        guard isReady, !isSending, !isClosed else {
             endSendPreparation()
             return
         }
@@ -2253,7 +2403,7 @@ final class ComposeViewModel {
                 return fallback
             }
         }
-        return email.preview
+        return ""
     }
 
     private func formatQuotedReply(source: EmailRecord, bodyText: String) -> String {

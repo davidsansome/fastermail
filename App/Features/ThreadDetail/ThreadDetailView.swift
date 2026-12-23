@@ -49,7 +49,7 @@ public struct ThreadDetailView: View {
     @State private var retargetsScrollOnLoad = false
     @State private var userInteractedWithExpansion = false
     @State private var autoRead = AutoReadState()
-    @State private var fetchingBodyIds: Set<String> = []
+    @State private var bodyVisit = MessageBodyVisit()
     @State private var unsubscribedEmailIds: Set<String> = []
     @State private var forceLightModeEmailIds: Set<String> = []
 
@@ -62,8 +62,6 @@ public struct ThreadDetailView: View {
     @State private var inFlightRenderTask: Task<Void, Never>?
     @State private var inFlightRenderToken: UUID?
     @State private var lazyHydrationTask: Task<Void, Never>?
-    @State private var collapsedBackfillTask: Task<Void, Never>?
-    @State private var backfillingCollapsedIds: Set<String> = []
     @State private var observingKey: ObservationKey?
     @State private var inPlaceUpdateGenerationByEmailId: [String: Int] = [:]
     @State private var inPlaceUpdateTasksByEmailId: [String: Task<Void, Never>] = [:]
@@ -133,7 +131,8 @@ public struct ThreadDetailView: View {
             quotedOpenIds: quotedOpenEmailIds,
             recipientsOpenIds: recipientsOpenEmailIds,
             forceLightModeIds: forceLightModeEmailIds,
-            fetchingBodyIds: fetchingBodyIds,
+            bodyFetches: bodyVisit.fetches,
+            isOffline: environment.isOffline,
             loadRemoteImagesIds: loadRemoteImagesEmailIds,
             directImagesIds: directImagesEmailIds,
             reloadGeneration: webViewReloadGeneration,
@@ -426,8 +425,15 @@ public struct ThreadDetailView: View {
         }
         // A body that failed to load is asked for again on reconnecting and on returning to the app.
         .onChange(of: !environment.isOffline && scenePhase == .active) { _, canRetry in
-            if canRetry {
-                triggerMissingBodyFetches(for: emails)
+            if canRetry, loader.isOpen {
+                bodyVisit.fetches.reconnected()
+                askForMissingBodies(of: emails, retryingFailed: true)
+            }
+        }
+        // What a message without its body says depends on it.
+        .onChange(of: environment.isOffline) {
+            for email in emails where [.failed, .offline].contains(bodyStatus(of: email)) {
+                updateSingleMessageBodyInPlace(for: email)
             }
         }
         .task(id: documentBuildKey) {
@@ -452,10 +458,11 @@ public struct ThreadDetailView: View {
             inFlightRenderToken = nil
             lazyHydrationTask?.cancel()
             lazyHydrationTask = nil
-            collapsedBackfillTask?.cancel()
-            collapsedBackfillTask = nil
-            backfillingCollapsedIds = []
-            cancelAllInPlaceUpdates()
+            // How the bodies stand is still on screen on coming back.
+            startBodyVisit(continuing: bodyVisit.fetches)
+            // In-place updates go on: the page is still there on coming back, and wouldn't get them again.
+            renderCacheWarmTask?.cancel()
+            renderCacheWarmTask = nil
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("threadDetail.root")
@@ -628,7 +635,7 @@ public struct ThreadDetailView: View {
         Set(
             emails
                 .filter { email in
-                    expandedEmailIds.contains(email.id) && (email.bodyFetched || digest(for: email).hasText)
+                    expandedEmailIds.contains(email.id) && email.bodyFetched
                 }
                 .map(\.id)
         )
@@ -654,11 +661,10 @@ public struct ThreadDetailView: View {
             }
         )
         cancelInFlightRender()
-        webViewRenderFailure = nil
-        renderedDocument = cached
-        renderedDocumentKey = documentBuildKey
-        renderedBodySignatures = signatures
-        hydratedBodyEmailIds = initialHydratedIdsForCurrentExpanded()
+        showDocument(
+            cached, key: documentBuildKey, signatures: signatures,
+            hydratedIds: initialHydratedIdsForCurrentExpanded()
+        )
         ThreadPerfLogger.log(
             threadId: threadId,
             stage: "cache_lookup",
@@ -666,6 +672,27 @@ public struct ThreadDetailView: View {
             details: "path=frame0 result=HIT htmlBytes=\(cached.html.utf8.count)"
         )
         return true
+    }
+
+    /// The one way a document goes up or comes down: with everything that belongs to it, and with the
+    /// updates of the one before stopped, as they don't.
+    private func showDocument(
+        _ document: RenderedThreadDocument?,
+        key: ThreadRenderState.BuildKey? = nil,
+        signatures: [String: BodyContentSignature] = [:],
+        hydratedIds: Set<String> = []
+    ) {
+        cancelAllInPlaceUpdates()
+        lazyHydrationTask?.cancel()
+        lazyHydrationTask = nil
+        if document != nil {
+            webViewRenderFailure = nil
+        }
+        renderedDocument = document
+        renderedDocumentKey = key
+        renderedBodySignatures = signatures
+        hydratedBodyEmailIds = hydratedIds
+        webViewController.showDocument(nonce: document?.actionNonce)
     }
 
     private func cancelInFlightRender() {
@@ -679,10 +706,7 @@ public struct ThreadDetailView: View {
     private func rebuildThreadDocumentOffMainThread(isOutdated: Bool = false) async {
         guard let prepared = makeDocumentRenderInput() else {
             cancelInFlightRender()
-            renderedDocument = nil
-            renderedDocumentKey = nil
-            renderedBodySignatures = [:]
-            hydratedBodyEmailIds = []
+            showDocument(nil)
             return
         }
         if !isOutdated, renderedDocument != nil, renderedDocumentKey == prepared.buildKey {
@@ -697,11 +721,10 @@ public struct ThreadDetailView: View {
                 details: "path=async_rebuild result=HIT htmlBytes=\(cached.html.utf8.count)"
             )
             cancelInFlightRender()
-            webViewRenderFailure = nil
-            renderedDocument = cached
-            renderedDocumentKey = prepared.buildKey
-            renderedBodySignatures = prepared.signatures
-            hydratedBodyEmailIds = initialHydratedIdsForCurrentExpanded()
+            showDocument(
+                cached, key: prepared.buildKey, signatures: prepared.signatures,
+                hydratedIds: initialHydratedIdsForCurrentExpanded()
+            )
             return
         }
 
@@ -743,14 +766,9 @@ public struct ThreadDetailView: View {
             // on screen, and either way the current state is rendered next.
             let isCurrent = currentRenderCacheKey() == cacheKey
             if isCurrent || renderedDocument == nil {
-                cancelAllInPlaceUpdates()
-                lazyHydrationTask?.cancel()
-                lazyHydrationTask = nil
-                webViewRenderFailure = nil
-                renderedDocument = doc
-                renderedDocumentKey = prepared.buildKey
-                renderedBodySignatures = prepared.signatures
-                hydratedBodyEmailIds = builtHydratedIds
+                showDocument(
+                    doc, key: prepared.buildKey, signatures: prepared.signatures, hydratedIds: builtHydratedIds
+                )
             }
             ThreadPerfLogger.log(
                 threadId: targetThreadId,
@@ -781,7 +799,7 @@ public struct ThreadDetailView: View {
         renderCacheWarmTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(600))
             guard !Task.isCancelled, self.threadId == targetThreadId,
-                  self.fetchingBodyIds.isEmpty,
+                  self.bodyVisit.fetches.isIdle, !self.bodyVisit.fetches.hasMissing,
                   let prepared = self.makeDocumentRenderInput() else { return }
             let cacheKey = self.currentRenderCacheKey()
             if ThreadDocumentRenderCache.shared.document(for: cacheKey) != nil { return }
@@ -836,7 +854,8 @@ public struct ThreadDetailView: View {
         let isForceLightCard = isDarkMode && forceLightModeEmailIds.contains(emailId)
         let showQuoted = quotedOpenEmailIds.contains(emailId)
         let isBodyLoading = ThreadHTMLDocumentBuilder.isAwaitingFullBody(item)
-        if !isBodyLoading {
+        // Not a preview: opening the message again is then one more try at its body.
+        if email.bodyFetched {
             hydratedBodyEmailIds.insert(emailId)
         }
         var bannersInnerHTML: String? = nil
@@ -851,13 +870,11 @@ public struct ThreadDetailView: View {
                 messageMeta: updatedMeta
             )
             bannersInnerHTML = ThreadHTMLDocumentBuilder.renderBannersInnerHTML(
-                emailId: emailId,
+                for: item,
                 actionNonce: existing.actionNonce,
                 meta: entry.meta,
-                loadRemoteImages: item.loadRemoteImages,
                 imageProxy: renderSettings.imageProxy,
-                isDarkMode: isDarkMode,
-                forceLightMode: forceLightModeEmailIds.contains(emailId)
+                isDarkMode: isDarkMode
             )
             trackerChipInnerHTML = ThreadHTMLDocumentBuilder.renderTrackerChipInnerHTML(
                 emailId: emailId,
@@ -970,7 +987,7 @@ public struct ThreadDetailView: View {
                         format: "email=%@ workerMs=%.1f bodyFetched=%@ mainShadowBytes=%d setExpanded=%@",
                         ThreadPerfLogger.shortId(emailId),
                         workerMs,
-                        item.bodyFetched ? "true" : "false",
+                        email.bodyFetched ? "true" : "false",
                         entry.mainShadowHTML.utf8.count,
                         setExpandedOnComplete.map { String($0) } ?? "nil"
                     )
@@ -1152,6 +1169,10 @@ public struct ThreadDetailView: View {
             } else {
                 loadImages(of: email) { loadRemoteImagesEmailIds.insert(email.id) }
             }
+
+        case .retryBody(let emailId):
+            guard let email = emails.first(where: { $0.id == emailId }) else { return }
+            retryBody(of: email)
 
         case .showTrackers(let emailId):
             if let meta = renderedDocument?.messageMeta[emailId], meta.blockedTrackerCount > 0 {
@@ -1701,6 +1722,7 @@ public struct ThreadDetailView: View {
             facts = ThreadFacts(emails: [], mailboxes: [])
             shownAccountId = nil
             shownThreadId = nil
+            startBodyVisit()
             showsOpeningHeader = false
             expandedEmailIds = []
             quotedOpenEmailIds = []
@@ -1714,19 +1736,13 @@ public struct ThreadDetailView: View {
             userInteractedWithExpansion = false
             autoRead.reset()
             forceLightModeEmailIds = []
-            renderedDocument = nil
-            renderedDocumentKey = nil
-            renderedBodySignatures = [:]
-            hydratedBodyEmailIds = []
+            showDocument(nil)
             inFlightRenderTask?.cancel()
             inFlightRenderTask = nil
             inFlightRenderKey = nil
             inFlightRenderToken = nil
             lazyHydrationTask?.cancel()
             lazyHydrationTask = nil
-            collapsedBackfillTask?.cancel()
-            collapsedBackfillTask = nil
-            backfillingCollapsedIds = []
             terminationRetryCount = 0
             terminationRetryTask?.cancel()
             terminationRetryTask = nil
@@ -1741,6 +1757,7 @@ public struct ThreadDetailView: View {
         if shownThreadId != threadId || shownAccountId != accountId {
             shownThreadId = threadId
             shownAccountId = accountId
+            startBodyVisit()
             // Nothing of the last thread may be shown, or acted on, while this one loads.
             emails = []
             mailboxes = []
@@ -1760,21 +1777,14 @@ public struct ThreadDetailView: View {
             webViewController.hasUserScrolled = false
             userInteractedWithExpansion = false
             autoRead.reset()
-            fetchingBodyIds = []
             forceLightModeEmailIds = []
-            renderedDocument = nil
-            renderedDocumentKey = nil
-            renderedBodySignatures = [:]
-            hydratedBodyEmailIds = []
+            showDocument(nil)
             inFlightRenderTask?.cancel()
             inFlightRenderTask = nil
             inFlightRenderKey = nil
             inFlightRenderToken = nil
             lazyHydrationTask?.cancel()
             lazyHydrationTask = nil
-            collapsedBackfillTask?.cancel()
-            collapsedBackfillTask = nil
-            backfillingCollapsedIds = []
             terminationRetryCount = 0
             terminationRetryTask?.cancel()
             terminationRetryTask = nil
@@ -1812,10 +1822,9 @@ public struct ThreadDetailView: View {
         }
         if let prepared {
             applyLoadedSnapshot(prepared, threadId: threadId, source: "prepared_\(source)")
-        } else {
-            // Coming back to a thread already shown, which the load won't repeat if nothing changed.
-            triggerMissingBodyFetches(for: emails)
         }
+        // Opening the thread, or coming back to it, is one more try.
+        askForMissingBodies(of: emails, retryingFailed: true)
         ThreadPerfLogger.log(
             threadId: threadId,
             stage: "main_open",
@@ -1840,6 +1849,9 @@ public struct ThreadDetailView: View {
         #endif
 
         self.emails = loadedEmails
+        for email in loadedEmails where email.bodyFetched {
+            bodyVisit.fetches.arrived(email.id)
+        }
         self.digests = thread.digests
         var priorsMap: [String: [PriorThreadMessage]] = Dictionary(minimumCapacity: loadedEmails.count)
         var runningPriors: [PriorThreadMessage] = []
@@ -1932,7 +1944,7 @@ public struct ThreadDetailView: View {
         }
 
         // 3. Kick off non-blocking batched background body fetch for any message with `bodyFetched == false`.
-        triggerMissingBodyFetches(for: loadedEmails)
+        askForMissingBodies(of: loadedEmails)
 
         // 3b. Prefetch inline CID images & small attachments for hydrated messages at utility priority.
         triggerAttachmentPrefetchIfNeeded(for: loadedEmails)
@@ -1993,103 +2005,103 @@ public struct ThreadDetailView: View {
         }
     }
 
-    private func triggerMissingBodyFetches(for loadedEmails: [EmailRecord]) {
-        guard let engine = environment.syncEngine else { return }
+    private func startBodyVisit(continuing fetches: MessageBodyFetches = MessageBodyFetches()) {
+        bodyVisit.end()
+        bodyVisit = MessageBodyVisit(continuing: fetches)
+    }
 
-        let uncached = loadedEmails.filter { !$0.bodyFetched && !fetchingBodyIds.contains($0.id) }
-        guard !uncached.isEmpty else { return }
-
-        let missingExpandedEmails = uncached
-            .filter { expandedEmailIds.contains($0.id) }
-            .sorted { $0.receivedAt > $1.receivedAt }
-        let missingExpandedIds = missingExpandedEmails.map(\.id)
-
-        let collapsedOrder = ThreadLazyHydrationOrder.orderedCollapsedIds(
-            emailIds: loadedEmails.map(\.id),
-            expandedIds: expandedEmailIds
-        )
-        let uncachedSet = Set(uncached.map(\.id))
-        let missingCollapsedIds = collapsedOrder.filter { uncachedSet.contains($0) }
-
-        let fetchThreadId = threadId
-        ThreadPerfLogger.log(
-            threadId: fetchThreadId,
-            stage: "body_fetch_start",
-            details: "missingTotal=\(uncached.count) missingExpanded=\(missingExpandedIds.count) missingCollapsed=\(missingCollapsedIds.count)"
-        )
-
-        if !missingExpandedIds.isEmpty {
-            fetchingBodyIds.formUnion(missingExpandedIds)
-            // Track expanded emails lacking actual body content so a failed or offline fetch
-            // always clears any pulsing `is-body-loading` skeleton without depending on
-            // `fetchingBodyIds` mutation order.
-            let skeletonIds = Set(
-                missingExpandedEmails
-                    .filter { email in
-                        let hasHTML = !(email.htmlBody?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-                        let hasText = !(email.textBody?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-                        return !hasHTML && !hasText
-                    }
-                    .map(\.id)
-            )
-            let fetchStartNs = ThreadPerfLogger.nowNs()
-
-            Task(priority: .userInitiated) {
-                var fetchFailed = false
-                do {
-                    try await engine.fetchEmailBodies(emailIds: missingExpandedIds)
-                } catch {
-                    fetchFailed = true
-                }
-                let fetchMs = ThreadPerfLogger.elapsedMs(since: fetchStartNs)
-                ThreadPerfLogger.log(
-                    threadId: fetchThreadId,
-                    stage: "body_fetch_done",
-                    durationMs: fetchMs,
-                    details: "phase=expanded count=\(missingExpandedIds.count) failed=\(fetchFailed)"
-                )
-                await MainActor.run {
-                    fetchingBodyIds.subtract(missingExpandedIds)
-                    guard self.threadId == fetchThreadId else { return }
-                    if fetchFailed || environment.isOffline {
-                        for email in emails where skeletonIds.contains(email.id) && !email.bodyFetched {
-                            updateSingleMessageBodyInPlace(for: email)
-                        }
-                    } else if !missingCollapsedIds.isEmpty {
-                        scheduleCollapsedBodyBackfill(ids: missingCollapsedIds, for: fetchThreadId)
-                    }
-                }
+    /// Downloads the bodies that aren't stored: first those of expanded messages, and then the others.
+    /// - Parameter retryingFailed: for the events that call for another try, unlike a change to the thread.
+    private func askForMissingBodies(of candidates: [EmailRecord], retryingFailed: Bool = false) {
+        let expandedIds = candidates
+            .filter { email in
+                !email.bodyFetched && expandedEmailIds.contains(email.id)
+                    && bodyVisit.fetches.shouldAsk(for: email.id, .shown, retryingFailed: retryingFailed)
             }
-        } else if !missingCollapsedIds.isEmpty {
-            scheduleCollapsedBodyBackfill(ids: missingCollapsedIds, for: fetchThreadId)
+            .sorted { $0.receivedAt > $1.receivedAt }
+            .map(\.id)
+        guard !expandedIds.isEmpty else {
+            askForCollapsedBodies(of: candidates, retryingFailed: retryingFailed)
+            return
+        }
+        askForBodies(expandedIds, .shown) {
+            askForCollapsedBodies(of: candidates, retryingFailed: retryingFailed)
         }
     }
 
-    private func scheduleCollapsedBodyBackfill(ids: [String], for targetThreadId: String?) {
-        guard let engine = environment.syncEngine, !ids.isEmpty else { return }
-        let toFetch = ids.filter { !fetchingBodyIds.contains($0) && !backfillingCollapsedIds.contains($0) }
-        guard !toFetch.isEmpty else { return }
+    private func askForCollapsedBodies(of candidates: [EmailRecord], retryingFailed: Bool) {
+        // Those the user is looking at come first, and if they fail, so would these.
+        let isExpandedWaiting = emails.contains {
+            expandedEmailIds.contains($0.id) && ![.complete, .notFound].contains(bodyStatus(of: $0))
+        }
+        guard !isExpandedWaiting else { return }
+        let missingIds = Set(candidates.filter { email in
+            !email.bodyFetched && bodyVisit.fetches.shouldAsk(for: email.id, .collapsed, retryingFailed: retryingFailed)
+        }.map(\.id))
+        let ids = ThreadLazyHydrationOrder.orderedCollapsedIds(
+            emailIds: candidates.map(\.id),
+            expandedIds: expandedEmailIds
+        ).filter(missingIds.contains)
+        guard !ids.isEmpty else { return }
+        askForBodies(ids, .collapsed) {}
+    }
 
-        backfillingCollapsedIds.formUnion(toFetch)
-        let fetchStartNs = ThreadPerfLogger.nowNs()
-        collapsedBackfillTask?.cancel()
-        collapsedBackfillTask = Task(priority: .utility) {
-            var fetchFailed = false
-            do {
-                try await engine.fetchEmailBodies(emailIds: toFetch)
-            } catch {
-                fetchFailed = true
-            }
-            let fetchMs = ThreadPerfLogger.elapsedMs(since: fetchStartNs)
+    private func askForBodies(
+        _ ids: [String],
+        _ kind: MessageBodyFetches.Kind,
+        then next: @escaping @MainActor () -> Void
+    ) {
+        guard let engine = environment.syncEngine else { return }
+        let visit = bodyVisit
+        let visitThreadId = threadId
+        let startNs = ThreadPerfLogger.nowNs()
+        ThreadPerfLogger.log(threadId: visitThreadId, stage: "body_fetch_start", details: "kind=\(kind) count=\(ids.count)")
+        visit.fetches.begin(ids, kind)
+        // Those that failed before now say that they are loading.
+        for email in emails where ids.contains(email.id) && bodyStatus(of: email) == .retrying {
+            updateSingleMessageBodyInPlace(for: email)
+        }
+        visit.run(priority: kind == .shown ? .userInitiated : .utility) {
+            await engine.loadBodies(emailIds: ids)
+        } finish: { reasons in
             ThreadPerfLogger.log(
-                threadId: targetThreadId,
+                threadId: visitThreadId,
                 stage: "body_fetch_done",
-                durationMs: fetchMs,
-                details: "phase=collapsed count=\(toFetch.count) failed=\(fetchFailed)"
+                durationMs: ThreadPerfLogger.elapsedMs(since: startNs),
+                details: "kind=\(kind) count=\(ids.count) missing=\(reasons.count)"
             )
-            await MainActor.run {
-                backfillingCollapsedIds.subtract(toFetch)
+            // It may have arrived some other way since.
+            let there = Set(emails.filter(\.bodyFetched).map(\.id))
+            let missing = reasons.filter { !there.contains($0.key) }
+            let askAgain = visit.fetches.finish(ids, kind, missing: missing)
+            for email in emails where missing[email.id] != nil && expandedEmailIds.contains(email.id) {
+                updateSingleMessageBodyInPlace(for: email)
             }
+            announceRetryOutcome(for: ids, missing: missing)
+            if askAgain.isEmpty {
+                next()
+            } else {
+                askForMissingBodies(of: emails.filter { askAgain.contains($0.id) }, retryingFailed: true)
+            }
+        }
+    }
+
+    private func bodyStatus(of email: EmailRecord) -> MessageBodyStatus {
+        bodyVisit.fetches.status(id: email.id, bodyFetched: email.bodyFetched, isOffline: environment.isOffline)
+    }
+
+    private func retryBody(of email: EmailRecord) {
+        guard !email.bodyFetched, expandedEmailIds.contains(email.id) else { return }
+        bodyVisit.announcedRetryIds.insert(email.id)
+        askForMissingBodies(of: [email], retryingFailed: true)
+    }
+
+    /// The page changes in place, which VoiceOver doesn't mention, so the user who asked is told.
+    private func announceRetryOutcome(for ids: [String], missing: [String: MissingBodyReason]) {
+        for id in ids where bodyVisit.announcedRetryIds.remove(id) != nil {
+            guard let email = emails.first(where: { $0.id == id }) else { continue }
+            let note = missing[id] == nil ? nil : renderState.renderItem(for: email).bodyNote
+            AccessibilityNotification.Announcement(note ?? "Message loaded").post()
         }
     }
 
@@ -2126,9 +2138,12 @@ public struct ThreadDetailView: View {
             webViewController.toggleMessageExpanded(emailId: email.id, expanded: true)
         } else if email.bodyFetched {
             updateSingleMessageBodyInPlace(for: email, setExpandedOnComplete: true)
+        } else if bodyStatus(of: email) == .notFound {
+            updateSingleMessageBodyInPlace(for: email, setExpandedOnComplete: true)
         } else {
+            bodyVisit.fetches.forgetFailure(of: email.id)
             webViewController.toggleMessageExpanded(emailId: email.id, expanded: true, isBodyLoading: true)
-            triggerMissingBodyFetches(for: [email])
+            askForMissingBodies(of: [email])
         }
     }
 

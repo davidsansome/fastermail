@@ -620,4 +620,55 @@ struct PrefetchAndBatchingTests {
             _ = try await engine.fetchEmailBody(emailId: "em-vanished")
         }
     }
+
+    @Test("Loading bodies says which are still missing and why, and a later try gets them")
+    func loadBodiesReportsMissing() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+        // Two requests' worth: the first 20 fail, and the rest succeed.
+        let failing = (0..<20).map { String(format: "a-%02d", $0) }
+        for id in failing + ["b-fine", "b-gone", "b-cut"] {
+            await backend.putEmail(makeEmail(id: id, threadId: "t", receivedAt: now))
+        }
+        let db = try AppGroupDatabase.openInMemory()
+        defer { try? db.close() }
+        defer { Task { await backend.teardown() } }
+        let engine = try await makeEngineWithoutBodies(backend: backend, database: db, now: now)
+        let ids = failing + ["b-fine", "b-gone", "b-cut"]
+
+        await backend.setCustomMethodHandler { call, _ in
+            guard call.name == "Email/get" else { return nil }
+            let asked = call.arguments["ids"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            if asked.contains("a-00") { throw URLError(.networkConnectionLost) }
+            let cut = Email(
+                id: "b-cut",
+                bodyValues: ["t1": EmailBodyValue(value: "Cut off", isTruncated: true)],
+                textBody: [EmailBodyPart(partId: "t1", type: "text/plain")]
+            )
+            let fine = Email(
+                id: "b-fine",
+                bodyValues: ["t1": EmailBodyValue(value: "Whole")],
+                textBody: [EmailBodyPart(partId: "t1", type: "text/plain")]
+            )
+            return InvocationResponse(
+                name: "Email/get",
+                arguments: [
+                    "accountId": .string("acc-test"), "state": .string("e1"),
+                    "list": try JSONValue.from([cut, fine]), "notFound": .array([.string("b-gone")]),
+                ],
+                callId: call.callId
+            )
+        }
+        var expected = Dictionary(uniqueKeysWithValues: failing.map { ($0, MissingBodyReason.failed) })
+        expected["b-gone"] = .notFound
+        expected["b-cut"] = .failed
+        #expect(await engine.loadBodies(emailIds: ids + ["never-stored"]) == expected)
+        let cut = try await db.reader.read { try EmailRecord.fetchOne(accountId: "acc-test", id: "b-cut", in: $0) }
+        #expect(cut?.textBody == nil)
+
+        await backend.setCustomMethodHandler(nil)
+        #expect(await engine.loadBodies(emailIds: ids) == [:])
+        #expect(try await cachedIds(db) == ids.sorted())
+    }
 }

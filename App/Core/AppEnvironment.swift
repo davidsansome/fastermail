@@ -1545,22 +1545,25 @@ public final class AppEnvironment {
         monitor.pathUpdateHandler = { [weak self] path in
             let offline = path.status != .satisfied
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                let cameOnline = self.isOffline && !offline
-                self.isOffline = offline
-                if cameOnline {
-                    Task { await self.pushCoordinator.fetchProxyKeyIfNeeded(.cameOnline) }
-                }
-                // The engine syncs and reconnects by itself when the network returns.
-                self.updateEngineReachability()
-                if offline {
-                    self.syncStatus = .offline
-                    self.isAwaitingInitialInboxLoad = false
-                }
+                self?.networkDidChange(isOffline: offline)
             }
         }
         monitor.start(queue: pathMonitorQueue)
         pathMonitor = monitor
+    }
+
+    func networkDidChange(isOffline offline: Bool) {
+        let cameOnline = isOffline && !offline
+        isOffline = offline
+        if cameOnline {
+            Task { await pushCoordinator.fetchProxyKeyIfNeeded(.cameOnline) }
+        }
+        // The engine syncs and reconnects by itself when the network returns.
+        updateEngineReachability()
+        if offline {
+            syncStatus = .offline
+            isAwaitingInitialInboxLoad = false
+        }
     }
 
     // MARK: - Resilient Storage Helpers

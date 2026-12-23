@@ -30,74 +30,32 @@ public struct ComposeSheetView: View {
 
     public var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                if let errorMessage = viewModel.validationError {
-                    validationBanner(message: errorMessage)
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                }
-
-                // Recipient Header Fields (To, collapsible Cc/Bcc)
-                RecipientSectionView(
-                    viewModel: viewModel,
-                    focusedField: $focusedField
-                )
-
-                // Content Area with Floating Autocomplete Dropdown Overlay
-                ZStack(alignment: .top) {
-                    VStack(spacing: 0) {
-                        IdentityPickerRow(
-                            viewModel: viewModel,
-                            focusedField: $focusedField
-                        )
-
-                        subjectRow
-
-                        if !viewModel.attachments.isEmpty {
-                            attachmentsStrip
-                        }
-
-                        // Rich Text Editor (fastmail/Squire + DOMPurify)
-                        SquireEditorView(
-                            viewModel: viewModel,
-                            onEditorFocus: {
-                                focusedField = .body
-                            }
-                        )
-                    }
-
-                    if let activeField = RecipientSectionView.activeAutocompleteField(
-                        viewModel: viewModel,
-                        focusedField: focusedField
-                    ) {
-                        let suggestions = viewModel.autocompleteSuggestions(for: activeField)
-                        if !suggestions.isEmpty {
-                            RecipientAutocompleteList(
-                                suggestions: suggestions,
-                                onSelect: { suggestion in
-                                    viewModel.selectSuggestion(
-                                        suggestion,
-                                        for: activeField,
-                                        environment: environment
-                                    )
-                                }
-                            )
-                            .transition(.opacity.combined(with: .move(edge: .top)))
-                        }
-                    }
+            ZStack {
+                // There from the start, so that a new message opens at once and the editor is warm.
+                editor
+                    .opacity(showsEditor ? 1 : 0)
+                    .accessibilityHidden(!showsEditor)
+                    .allowsHitTesting(viewModel.isReady)
+                    .disabled(!viewModel.isReady)
+                if !showsEditor {
+                    ComposeWaitingView(viewModel: viewModel)
                 }
             }
             .background(ThemePalette.backgroundPrimary)
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                ComposeFormattingBar(
-                    formatState: viewModel.editorController.formatState,
-                    selectedPhotoItems: $selectedPhotoItems,
-                    onFormat: { action in
-                        handleFormatAction(action)
-                    },
-                    onAttachFile: {
-                        isFileImporterPresented = true
-                    }
-                )
+                if showsEditor {
+                    ComposeFormattingBar(
+                        formatState: viewModel.editorController.formatState,
+                        selectedPhotoItems: $selectedPhotoItems,
+                        onFormat: { action in
+                            handleFormatAction(action)
+                        },
+                        onAttachFile: {
+                            isFileImporterPresented = true
+                        }
+                    )
+                    .allowsHitTesting(viewModel.isReady)
+                }
             }
             .alert("Insert Link", isPresented: $isLinkAlertPresented) {
                 TextField("https://example.com", text: $linkURLInput)
@@ -252,6 +210,9 @@ public struct ComposeSheetView: View {
             .task {
                 await viewModel.loadInitialData(environment: environment)
             }
+            .onChange(of: environment.isOffline) {
+                Task { await viewModel.connectionChanged(environment: environment) }
+            }
         }
         .animation(.easeInOut(duration: 0.18), value: viewModel.validationError)
         .accessibilityElement(children: .contain)
@@ -259,6 +220,70 @@ public struct ComposeSheetView: View {
     }
 
     // MARK: - Subviews
+
+    /// A new message is empty until it is ready anyway. Another would show empty fields before its own.
+    private var showsEditor: Bool {
+        viewModel.isReady || !context.mode.needsStoredMessage
+    }
+
+    private var editor: some View {
+        VStack(spacing: 0) {
+            if let errorMessage = viewModel.validationError {
+                validationBanner(message: errorMessage)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+
+            // Recipient Header Fields (To, collapsible Cc/Bcc)
+            RecipientSectionView(
+                viewModel: viewModel,
+                focusedField: $focusedField
+            )
+
+            // Content Area with Floating Autocomplete Dropdown Overlay
+            ZStack(alignment: .top) {
+                VStack(spacing: 0) {
+                    IdentityPickerRow(
+                        viewModel: viewModel,
+                        focusedField: $focusedField
+                    )
+
+                    subjectRow
+
+                    if !viewModel.attachments.isEmpty {
+                        attachmentsStrip
+                    }
+
+                    // Rich Text Editor (fastmail/Squire + DOMPurify)
+                    SquireEditorView(
+                        viewModel: viewModel,
+                        onEditorFocus: {
+                            focusedField = .body
+                        }
+                    )
+                }
+
+                if let activeField = RecipientSectionView.activeAutocompleteField(
+                    viewModel: viewModel,
+                    focusedField: focusedField
+                ) {
+                    let suggestions = viewModel.autocompleteSuggestions(for: activeField)
+                    if !suggestions.isEmpty {
+                        RecipientAutocompleteList(
+                            suggestions: suggestions,
+                            onSelect: { suggestion in
+                                viewModel.selectSuggestion(
+                                    suggestion,
+                                    for: activeField,
+                                    environment: environment
+                                )
+                            }
+                        )
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                    }
+                }
+            }
+        }
+    }
 
     private var subjectRow: some View {
         VStack(spacing: 0) {
@@ -417,6 +442,75 @@ public struct ComposeSheetView: View {
             return nil
         }
         return urlString
+    }
+}
+
+// MARK: - Waiting
+
+/// In place of the editor until the message to quote, or the draft to edit, is all here.
+private struct ComposeWaitingView: View {
+    @Environment(AppEnvironment.self) private var environment
+
+    let viewModel: ComposeViewModel
+
+    @State private var isSlow = false
+
+    private var isDraft: Bool {
+        if case .editDraft = viewModel.context.mode { true } else { false }
+    }
+
+    var body: some View {
+        // Scrolls once large text no longer fits.
+        ScrollView {
+            VStack(spacing: 0) {
+                if case .missing(let missing) = viewModel.phase {
+                    EmptyMailboxView(
+                        systemImage: missing.systemImage,
+                        title: missing.title(isDraft: isDraft),
+                        message: missing.message(isDraft: isDraft),
+                        actionTitle: missing == .failed ? "Try Again" : nil,
+                        accessibilityIdentifier: "compose.missingOriginal",
+                        onAction: {
+                            Task { await viewModel.retry(environment: environment) }
+                        }
+                    )
+                    replyWithoutQuotingButton
+                } else if isSlow {
+                    ProgressView {
+                        Text(isDraft ? "Loading the draft…" : "Loading the original message…")
+                            .font(Typography.emptyStateBody)
+                            .foregroundStyle(ThemePalette.textSecondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .padding(DesignMetrics.spacingXL)
+                    replyWithoutQuotingButton
+                }
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .defaultScrollAnchor(.center, for: .alignment)
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // What is stored is there before anything needs to be said.
+        .task(id: viewModel.phase) {
+            isSlow = false
+            guard viewModel.phase == .loading else { return }
+            try? await Task.sleep(for: .milliseconds(500))
+            isSlow = !Task.isCancelled
+        }
+    }
+
+    @ViewBuilder
+    private var replyWithoutQuotingButton: some View {
+        if viewModel.canReplyWithoutQuoting {
+            Button("Reply Without Quoting") {
+                Task { await viewModel.replyWithoutQuoting(environment: environment) }
+            }
+            .font(Typography.buttonLabel)
+            .foregroundStyle(ThemePalette.accent)
+            .frame(minHeight: DesignMetrics.minimumTapTarget)
+            .accessibilityIdentifier("compose.replyWithoutQuoting")
+        }
     }
 }
 

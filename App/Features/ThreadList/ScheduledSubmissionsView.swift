@@ -509,9 +509,16 @@ struct ScheduledSubmissionsView: View {
         }
     }
 
+    /// The text of a draft rebuilt from `email`, or `nil` if its body isn't stored: a preview saved as the
+    /// draft would take the place of the whole message.
+    static func restoredBody(of email: EmailRecord) -> (markdown: String, html: String?)? {
+        guard email.bodyFetched else { return nil }
+        return (email.textBody ?? email.plainTextExtracted ?? "", email.htmlBody)
+    }
+
     /// Reconstructs a `LocalDraftRecord`, concrete `fromEmailOverride` (preserving wildcard aliases),
     /// Bcc recipients (reconstructed from `submission.envelopeJson` when stripped from headers),
-    /// and RFC 5322 `inReplyTo`/`references` threading headers.
+    /// and RFC 5322 `inReplyTo`/`references` threading headers. `nil` if the message isn't all here.
     private func buildRestoredDraft(
         accountId: String,
         restoredEmailId: String,
@@ -610,7 +617,7 @@ struct ScheduledSubmissionsView: View {
             )
         }
 
-        guard let source else { return nil }
+        guard let source, let body = Self.restoredBody(of: source) else { return nil }
 
         let identities = (try? await environment.database.reader.read { db in
             try IdentityRecord.fetchAll(db, sql: "SELECT * FROM identities WHERE accountId = ?", arguments: [accountId])
@@ -634,8 +641,8 @@ struct ScheduledSubmissionsView: View {
             toJson: source.toJson,
             ccJson: source.ccJson,
             bccJson: reconstructedBccJson,
-            bodyMarkdown: source.textBody ?? source.plainTextExtracted ?? source.preview,
-            bodyHtml: source.htmlBody,
+            bodyMarkdown: body.markdown,
+            bodyHtml: body.html,
             attachmentsJson: source.attachmentsJson,
             scheduledSendAt: scheduledSendAt?.timeIntervalSince1970,
             updatedAt: Date().timeIntervalSince1970,

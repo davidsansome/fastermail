@@ -37,6 +37,76 @@ enum ComposeRecipientFieldKind: String, CaseIterable, Hashable, Sendable {
     }
 }
 
+// MARK: - Phase
+
+enum ComposePhase: Hashable, Sendable {
+    /// What the message starts from is being read or downloaded.
+    case loading
+    case missing(MissingOriginal)
+    /// Filled in, and the user's from here on.
+    case ready
+}
+
+/// Why there is no message to quote, or no draft to edit.
+enum MissingOriginal: Error, Hashable, Sendable {
+    case failed
+    /// It is asked for again on reconnecting.
+    case offline
+    case notFound
+
+    func title(isDraft: Bool) -> String {
+        switch self {
+        case .failed: isDraft ? "Couldn’t load the draft" : "Couldn’t load the original message"
+        case .offline: "You’re offline"
+        case .notFound: isDraft ? "Draft no longer on the server" : "Message no longer on the server"
+        }
+    }
+
+    func message(isDraft: Bool) -> String {
+        switch self {
+        case .failed:
+            isDraft
+                ? "It can’t be edited until all of it is on this device."
+                : "It can’t be quoted until all of it is on this device."
+        case .offline:
+            isDraft
+                ? "This draft isn’t on this device. It will load when you’re back online."
+                : "The original message isn’t on this device. It will load when you’re back online."
+        case .notFound:
+            isDraft
+                ? "It may have been sent or deleted elsewhere."
+                : "Its text can’t be loaded, so it can’t be quoted."
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .failed: "exclamationmark.triangle"
+        case .offline: "wifi.slash"
+        case .notFound: "questionmark.folder"
+        }
+    }
+}
+
+extension Result where Failure == MissingOriginal {
+    var isWorthAnotherRequest: Bool {
+        switch self {
+        case .success, .failure(.notFound): false
+        case .failure(.failed), .failure(.offline): true
+        }
+    }
+}
+
+extension ComposeMode {
+    /// Starts from a stored message, not from nothing.
+    var needsStoredMessage: Bool {
+        switch self {
+        case .new, .mailto: false
+        case .reply, .replyAll, .forward, .editDraft: true
+        }
+    }
+}
+
 // MARK: - Offline Contact Autocomplete Models
 
 enum ComposeContactSource: String, Hashable, Sendable {

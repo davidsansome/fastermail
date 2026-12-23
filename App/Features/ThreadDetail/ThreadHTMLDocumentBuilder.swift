@@ -13,6 +13,7 @@ enum ThreadWebAction: Sendable, Equatable {
     case reply(emailId: String)
     case menu(emailId: String)
     case loadImages(emailId: String)
+    case retryBody(emailId: String)
     case showTrackers(emailId: String)
     case toggleLightMode(emailId: String)
     case attachment(emailId: String, blobId: String)
@@ -54,8 +55,7 @@ struct ThreadMessageRenderItem: Sendable, Equatable {
     let isPinned: Bool
     let isExpanded: Bool
     let canCollapse: Bool
-    let isLoadingBody: Bool
-    let bodyFetched: Bool
+    let bodyStatus: MessageBodyStatus
     let forceLightMode: Bool
     let showQuotedText: Bool
     let loadRemoteImages: Bool
@@ -67,6 +67,10 @@ struct ThreadMessageRenderItem: Sendable, Equatable {
     let attachments: [ThreadAttachmentItem]
     var isRecipientsOpen: Bool = false
     var isDraft: Bool = false
+
+    var bodyNote: String? {
+        bodyStatus.note(hasPreview: !preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
 }
 
 struct ThreadDocumentRenderInput: Sendable, Equatable {
@@ -254,7 +258,7 @@ enum ThreadHTMLDocumentBuilder {
         let html = """
         <!DOCTYPE html>
         <html>
-        <head>\(cspMetaTag)<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"><meta name="color-scheme" content="\(colorScheme)"><style id="fastermail-thread-chrome">\(chromeCSS)</style></head>
+        <head>\(cspMetaTag)<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"><meta name="color-scheme" content="\(colorScheme)"><meta name="fm-document" content="\(actionNonce)"><style id="fastermail-thread-chrome">\(chromeCSS)</style></head>
         <body>
           <main class="\(rootClass)">
             \(headerHTML)
@@ -317,9 +321,9 @@ enum ThreadHTMLDocumentBuilder {
     /// Returns `true` when the message's full body is still being fetched from the server and no
     /// actual HTML/text body exists yet. In this state we suppress the unformatted `preview`
     /// fallback so opening an uncached message never flashes plain-text preview that snaps into
-    /// formatted HTML moments later.
+    /// formatted HTML moments later. After a failure the preview is shown, with a note (`bodyNote`).
     static func isAwaitingFullBody(_ item: ThreadMessageRenderItem) -> Bool {
-        !item.bodyFetched && item.isLoadingBody && !hasActualBodyContent(item)
+        item.bodyStatus == .loading && !hasActualBodyContent(item)
     }
 
     /// Renders a single message's Shadow DOM main & quoted bodies plus metadata (for both initial build
@@ -331,7 +335,10 @@ enum ThreadHTMLDocumentBuilder {
         trackerBlockingEnabled: Bool,
         imageProxy: ImageProxy
     ) -> (mainShadowHTML: String, quotedShadowHTML: String?, meta: RenderedThreadMessageMeta) {
-        if isAwaitingFullBody(item) {
+        // Only a message that is all there may say that it has no content.
+        let hasNothingToShow = item.bodyStatus != .complete && !hasActualBodyContent(item)
+            && item.preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if isAwaitingFullBody(item) || hasNothingToShow {
             let emptyMeta = RenderedThreadMessageMeta(
                 emailId: item.emailId,
                 hasQuotedText: false,
@@ -411,6 +418,9 @@ enum ThreadHTMLDocumentBuilder {
         case "load-images":
             guard let id = args.first, !id.isEmpty else { return nil }
             return .loadImages(emailId: id)
+        case "retry-body":
+            guard let id = args.first, !id.isEmpty else { return nil }
+            return .retryBody(emailId: id)
         case "show-trackers":
             guard let id = args.first, !id.isEmpty else { return nil }
             return .showTrackers(emailId: id)
@@ -486,19 +496,25 @@ enum ThreadHTMLDocumentBuilder {
         """
     }
 
-    /// Renders the inner HTML for `.fm-banners` (remote-images banner and force-light pill;
-    /// the tracker-blocked chip now lives inside the expandable Details drawer).
+    /// Renders the inner HTML for `.fm-banners` (what is missing of the body, remote-images banner and
+    /// force-light pill; the tracker-blocked chip now lives inside the expandable Details drawer).
+    /// Outside the email's shadow root and with the document's nonce, so an email can't stand in for it.
     static func renderBannersInnerHTML(
-        emailId: String,
+        for item: ThreadMessageRenderItem,
         actionNonce: String,
         meta: RenderedThreadMessageMeta,
-        loadRemoteImages: Bool,
         imageProxy: ImageProxy,
-        isDarkMode: Bool,
-        forceLightMode: Bool
+        isDarkMode: Bool
     ) -> String {
-        let encodedId = encodeActionSegment(emailId)
+        let encodedId = encodeActionSegment(item.emailId)
+        let loadRemoteImages = item.loadRemoteImages
         var banners: [String] = []
+        if let note = item.bodyNote {
+            let retry = item.bodyStatus.offersRetry
+                ? "<a class=\"fm-banner-action\" role=\"button\" href=\"\(actionScheme)://\(actionNonce)/retry-body/\(encodedId)\">Try Again</a>"
+                : ""
+            banners.append("<div class=\"fm-banner fm-body-note\"><span>\(escapeHTML(note))</span>\(retry)</div>")
+        }
         if meta.hasRemoteImages && !loadRemoteImages {
             let isUnavailable = imageProxy == .unavailable
             banners.append("""
@@ -511,7 +527,7 @@ enum ThreadHTMLDocumentBuilder {
             // Holds the banner's line, so the message doesn't move up once the user has chosen.
             banners.append("<div class=\"fm-banner\"><span>Images loaded directly</span></div>")
         }
-        if isDarkMode && forceLightMode {
+        if isDarkMode && item.forceLightMode {
             let pill = "<a class=\"fm-status-pill\" href=\"\(actionScheme)://\(actionNonce)/toggle-light-mode/\(encodedId)\">\(Self.sunIconSVG)<span>Light mode · Switch to dark</span></a>"
             banners.append("<div class=\"fm-status-pills\">\(pill)</div>")
         }
@@ -626,6 +642,13 @@ enum ThreadHTMLDocumentBuilder {
         (function() {
           var el = document.querySelector('[data-fm-email-id="' + CSS.escape(\(idLit)) + '"]');
           if (!el) return false;
+          // What is at the top of the screen stays there, whatever happens to the height of messages above.
+          var sections = document.querySelectorAll('[data-fm-email-id]');
+          var anchor = null;
+          for (var i = 0; i < sections.length && !anchor; i++) {
+            if (sections[i].getBoundingClientRect().bottom > 0) { anchor = sections[i]; }
+          }
+          var anchorTop = anchor ? anchor.getBoundingClientRect().top : 0;
           var wasLoading = el.classList.contains('is-body-loading');
           var wasExpanded = el.classList.contains('is-expanded');
           var mainHost = el.querySelector('.fm-body-host-main');
@@ -655,6 +678,8 @@ enum ThreadHTMLDocumentBuilder {
           var loader = el.querySelector('.fm-body-loading');
           if (loader) loader.style.display = 'none';
           \(setExpandedSnippet)
+          var moved = anchor ? anchor.getBoundingClientRect().top - anchorTop : 0;
+          if (Math.abs(moved) > 1) { window.scrollBy(0, moved); }
           return true;
         })();
         """
@@ -816,13 +841,11 @@ enum ThreadHTMLDocumentBuilder {
 
         // Status banners container (always present so `updateMessageBodyJS` can refresh in place)
         let bannersInner = renderBannersInnerHTML(
-            emailId: item.emailId,
+            for: item,
             actionNonce: actionNonce,
             meta: meta,
-            loadRemoteImages: item.loadRemoteImages,
             imageProxy: imageProxy,
-            isDarkMode: isDarkMode,
-            forceLightMode: item.forceLightMode
+            isDarkMode: isDarkMode
         )
         let bannersHTML = "<div class=\"fm-banners\">\(bannersInner)</div>"
 
@@ -1248,6 +1271,17 @@ enum ThreadHTMLDocumentBuilder {
           color: \(textSecondary);
         }
         .fm-banner-action { color: \(accent); font-weight: 600; }
+        /* Follows the text size setting, and wraps when that is large. */
+        .fm-body-note { font: -apple-system-footnote; flex-wrap: wrap; gap: 0 12px; min-height: 44px; }
+        .fm-body-note span { flex: 1 1 12em; }
+        .fm-body-note .fm-banner-action {
+          display: inline-flex;
+          align-items: center;
+          min-height: 44px;
+          margin: -8px 0;
+        }
+        /* A message opened again after a failure starts afresh. */
+        .fm-msg.is-body-loading .fm-body-note { display: none; }
         .fm-status-pills { display: flex; flex-wrap: wrap; gap: 6px; }
         .fm-body-skeleton { display: none; }
         .fm-msg.is-body-loading .fm-body-host-main { display: none; }

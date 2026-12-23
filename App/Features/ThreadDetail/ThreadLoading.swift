@@ -9,16 +9,11 @@ struct EmailDigest: Equatable, Sendable {
     let bodyHash: UInt64
     let attachmentsHash: UInt64
     let visibleBlobIds: [String]
-    /// Has a body worth showing: not just whitespace.
-    let hasText: Bool
 
     init(_ email: EmailRecord) {
         bodyHash = ThreadContentHash.bodyHash(html: email.htmlBody, text: email.textBody)
         attachmentsHash = ThreadContentHash.fnv1a64(email.attachmentsJson)
         visibleBlobIds = email.visibleAttachments.map(\.blobId)
-        hasText = [email.htmlBody, email.textBody].contains { body in
-            body?.unicodeScalars.contains { !CharacterSet.whitespacesAndNewlines.contains($0) } ?? false
-        }
     }
 }
 

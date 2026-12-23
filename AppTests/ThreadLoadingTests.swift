@@ -11,7 +11,7 @@ private extension ThreadRenderState.CacheKey {
     init(_ key: Self, accountId: String) {
         self.init(
             build: key.build, expanded: key.expanded, quotedOpen: key.quotedOpen,
-            recipientsOpen: key.recipientsOpen, forceLight: key.forceLight, loadingBodies: key.loadingBodies,
+            recipientsOpen: key.recipientsOpen, forceLight: key.forceLight, missingBodies: key.missingBodies,
             loadRemoteImages: key.loadRemoteImages, directImages: key.directImages, accountId: accountId,
             accountEmail: key.accountEmail, emailStates: key.emailStates
         )

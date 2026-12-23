@@ -282,7 +282,8 @@ struct ThreadRenderState: Sendable {
         let quotedOpen: [String]
         let recipientsOpen: [String]
         let forceLight: [String]
-        let loadingBodies: [String]
+        /// How each message without its body stands, so that no document outlives that.
+        let missingBodies: [String]
         let loadRemoteImages: [String]
         let directImages: [String]
         let accountId: String?
@@ -299,7 +300,8 @@ struct ThreadRenderState: Sendable {
     var quotedOpenIds: Set<String> = []
     var recipientsOpenIds: Set<String> = []
     var forceLightModeIds: Set<String> = []
-    var fetchingBodyIds: Set<String> = []
+    var bodyFetches = MessageBodyFetches()
+    var isOffline = false
     var loadRemoteImagesIds: Set<String> = []
     /// Messages the user chose to load without the proxy while it was unavailable.
     var directImagesIds: Set<String> = []
@@ -332,6 +334,10 @@ struct ThreadRenderState: Sendable {
         digests[email.id] ?? EmailDigest(email)
     }
 
+    func bodyStatus(of email: EmailRecord) -> MessageBodyStatus {
+        bodyFetches.status(id: email.id, bodyFetched: email.bodyFetched, isOffline: isOffline)
+    }
+
     static func attachmentKey(for digest: EmailDigest, attachmentCache: AttachmentDiskCache) -> String {
         guard !digest.visibleBlobIds.isEmpty else { return "\(digest.attachmentsHash)" }
         let cachedFlags = digest.visibleBlobIds
@@ -362,7 +368,7 @@ struct ThreadRenderState: Sendable {
             quotedOpen: quotedOpenIds.sorted(),
             recipientsOpen: recipientsOpenIds.sorted(),
             forceLight: forceLightModeIds.sorted(),
-            loadingBodies: fetchingBodyIds.sorted(),
+            missingBodies: emails.filter { !$0.bodyFetched }.map { "\($0.id):\(bodyStatus(of: $0))" },
             loadRemoteImages: loadRemoteImagesIds.sorted(),
             directImages: directImagesIds.sorted(),
             accountId: settings.accountId,
@@ -410,8 +416,7 @@ struct ThreadRenderState: Sendable {
             isPinned: email.isPinned,
             isExpanded: expandedIds.contains(email.id),
             canCollapse: emails.count > 1,
-            isLoadingBody: fetchingBodyIds.contains(email.id) && !email.bodyFetched,
-            bodyFetched: email.bodyFetched,
+            bodyStatus: bodyStatus(of: email),
             forceLightMode: forceLightModeIds.contains(email.id),
             showQuotedText: quotedOpenIds.contains(email.id),
             loadRemoteImages: settings.imageProxy.loads(

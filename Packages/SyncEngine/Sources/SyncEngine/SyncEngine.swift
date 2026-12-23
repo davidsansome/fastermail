@@ -1131,12 +1131,44 @@ public actor SyncEngine {
         )
     }
 
+    /// Downloads the bodies of `emailIds`, for showing them, and returns those that are still not
+    /// stored, with the reason. That includes a body which the server cut off, as it isn't stored.
+    /// An email that is no longer stored at all is left out.
+    public func loadBodies(emailIds: [String]) async -> [String: MissingBodyReason] {
+        let notFound = (try? await fetchEmailBodiesReportingEach(
+            emailIds: emailIds,
+            maxBodyValueBytes: nil,
+            priority: .foreground
+        ))?.notFound ?? []
+        // What is stored decides: a request can fail for some of them, or succeed without a whole body.
+        let missing = (try? await database.reader.read { [accountId] db in
+            try BodyCacheQueries.uncachedIds(accountId: accountId, among: emailIds, in: db)
+        }) ?? Set(emailIds)
+        return Dictionary(uniqueKeysWithValues: missing.map { ($0, notFound.contains($0) ? .notFound : .failed) })
+    }
+
+    /// Throws if any of the requests failed.
     @discardableResult
     private func fetchEmailBodiesInternal(
         emailIds: [String],
         maxBodyValueBytes: Int?,
         priority: BodyFetchPriority
     ) async throws -> Set<String> {
+        let result = try await fetchEmailBodiesReportingEach(
+            emailIds: emailIds, maxBodyValueBytes: maxBodyValueBytes, priority: priority
+        )
+        if let error = result.error {
+            throw error
+        }
+        return result.notFound
+    }
+
+    /// Returns the emails that the server doesn't have, and the first error of any request that failed.
+    private func fetchEmailBodiesReportingEach(
+        emailIds: [String],
+        maxBodyValueBytes: Int?,
+        priority: BodyFetchPriority
+    ) async throws -> (notFound: Set<String>, error: Error?) {
         guard !isShutDown else { throw CancellationError() }
         let tStart = SyncPerfLogger.now()
         // Deduplicate preserving order and dropping empty IDs.
@@ -1148,7 +1180,7 @@ public actor SyncEngine {
                 uniqueIds.append(id)
             }
         }
-        guard !uniqueIds.isEmpty else { return [] }
+        guard !uniqueIds.isEmpty else { return ([], nil) }
         let immutableIds = uniqueIds
 
         // Filter out emails already cached with `bodyFetched == 1` in local SQLite.
@@ -1173,7 +1205,7 @@ public actor SyncEngine {
             SyncPerfLogger.log(
                 "[ThreadPerf] SyncEngine.fetchEmailBodies requested=\(immutableIds.count) uncached=0 cacheCheckMs=\(SyncPerfLogger.formatMs(cacheCheckMs)) totalMs=\(SyncPerfLogger.formatMs(SyncPerfLogger.elapsedMs(since: tStart)))"
             )
-            return []
+            return ([], nil)
         }
 
         if priority > .backfill {
@@ -1382,10 +1414,7 @@ public actor SyncEngine {
         SyncPerfLogger.log(
             "[ThreadPerf] SyncEngine.fetchEmailBodies.done requested=\(immutableIds.count) uncached=\(uncachedIds.count) chunks=\(plannedChunks) failed=\(firstError != nil) totalMs=\(SyncPerfLogger.formatMs(totalMs))"
         )
-        if let firstError {
-            throw firstError
-        }
-        return combinedNotFound
+        return (combinedNotFound, firstError)
     }
 
     private func clearInFlightBodyFetches(ids: [String], token: UUID) {

@@ -69,10 +69,14 @@ final class SquireEditorController {
     private var pendingHTML: (html: String, moveCursorToStart: Bool)?
     private var pendingTheme: ThemeColorScheme?
     private var pendingFocus: Bool = false
+    private var hasText = false
 
+    /// The page can't be seen or touched until it has its text. What is typed into it before that would
+    /// be reported as the whole body, and the text would then replace it.
     func attach(_ webView: WKWebView) {
         self.webView = webView
         self.isReady = false
+        webView.alpha = 0
     }
 
     func detach() {
@@ -82,6 +86,7 @@ final class SquireEditorController {
 
     func markNotReady() {
         isReady = false
+        webView?.alpha = 0
     }
 
     func recordKnownHTML(_ html: String) {
@@ -97,7 +102,7 @@ final class SquireEditorController {
         if let queued = pendingHTML {
             pendingHTML = nil
             setHTML(queued.html, moveCursorToStart: queued.moveCursorToStart)
-        } else if !lastKnownHTML.isEmpty {
+        } else if hasText {
             setHTML(lastKnownHTML, moveCursorToStart: false)
         }
         if pendingFocus {
@@ -125,6 +130,7 @@ final class SquireEditorController {
 
     func setHTML(_ html: String, moveCursorToStart: Bool = true) {
         lastKnownHTML = html
+        hasText = true
         guard isReady, let webView else {
             pendingHTML = (html, moveCursorToStart)
             return
@@ -133,7 +139,10 @@ final class SquireEditorController {
         let moveFlag = moveCursorToStart ? "true" : "false"
         webView.evaluateJavaScript(
             "window.FastermailEditor && window.FastermailEditor.setHTML(\(htmlLiteral), \(moveFlag));"
-        )
+        ) { [weak self] _, _ in
+            guard let self, self.isReady else { return }
+            self.webView?.alpha = 1
+        }
     }
 
     func replaceSignature(_ sigHTML: String) {

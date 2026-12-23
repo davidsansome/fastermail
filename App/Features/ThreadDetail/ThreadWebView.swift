@@ -15,33 +15,66 @@ final class ThreadWebViewController {
     /// Whether the user has dragged the conversation, after which it must not be moved for them.
     var hasUserScrolled = false
 
+    fileprivate struct Update {
+        let js: String
+        /// How long the page's layout takes to settle, if the native menu buttons have to follow it.
+        let menuSyncDelayMs: Int?
+    }
+
+    /// The nonce of the document that updates are for.
+    private var documentNonce: String?
+    /// Updates that the page can't take yet, as it isn't there or hasn't loaded the document.
+    private var waitingUpdates: [Update] = []
+
+    /// From now on updates are for this document, which already shows what earlier ones did.
+    func showDocument(nonce: String?) {
+        documentNonce = nonce
+        waitingUpdates = []
+    }
+
+    private func send(_ js: String, menuSyncDelayMs: Int?) {
+        // Without a document there is nothing to update: the next one is made from the current state.
+        guard documentNonce != nil else { return }
+        waitingUpdates.append(Update(js: js, menuSyncDelayMs: menuSyncDelayMs))
+        deliverUpdates()
+    }
+
+    /// Also called by the page once it has loaded a document.
+    fileprivate func deliverUpdates() {
+        guard !waitingUpdates.isEmpty, let coordinator, let documentNonce,
+              coordinator.hasLoadedDocument(nonce: documentNonce) else { return }
+        let updates = waitingUpdates
+        waitingUpdates = []
+        coordinator.evaluate(updates)
+    }
+
     /// Returns once the page is on screen, which is some frames after it reports being loaded.
     func waitForPaint() async {
         await coordinator?.waitForPaint()
     }
 
     func toggleMessageExpanded(emailId: String, expanded: Bool, isBodyLoading: Bool? = nil) {
-        coordinator?.evaluateAndSyncMenus(
+        send(
             ThreadHTMLDocumentBuilder.toggleMessageExpandedJS(
                 emailId: emailId,
                 expanded: expanded,
                 isBodyLoading: isBodyLoading
             ),
-            syncDelayMs: 320
+            menuSyncDelayMs: 320
         )
     }
 
     func toggleQuoted(emailId: String, expanded: Bool) {
-        coordinator?.evaluateAndSyncMenus(
+        send(
             ThreadHTMLDocumentBuilder.toggleQuotedJS(emailId: emailId, expanded: expanded),
-            syncDelayMs: 320
+            menuSyncDelayMs: 320
         )
     }
 
     func toggleRecipients(emailId: String, expanded: Bool) {
-        coordinator?.evaluateAndSyncMenus(
+        send(
             ThreadHTMLDocumentBuilder.toggleRecipientsJS(emailId: emailId, expanded: expanded),
-            syncDelayMs: 320
+            menuSyncDelayMs: 320
         )
     }
 
@@ -71,12 +104,13 @@ final class ThreadWebViewController {
             isBodyLoading: isBodyLoading,
             setExpanded: setExpanded
         )
-        coordinator?.evaluateAndSyncMenus(js, syncDelayMs: setExpanded != nil ? 320 : 120)
+        send(js, menuSyncDelayMs: setExpanded != nil ? 320 : 120)
     }
 
     func scrollToMessage(emailId: String, animated: Bool = false) {
-        coordinator?.evaluateScript(
-            ThreadHTMLDocumentBuilder.scrollToMessageJS(emailId: emailId, animated: animated)
+        send(
+            ThreadHTMLDocumentBuilder.scrollToMessageJS(emailId: emailId, animated: animated),
+            menuSyncDelayMs: nil
         )
     }
 
@@ -191,6 +225,7 @@ struct ThreadWebView: UIViewRepresentable {
         private var lastLoadedThreadId: String?
         private var lastLoadedKey: AnyHashable?
         private var lastLoadedHTML: String?
+        private var lastLoadedNonce: String?
         private var lastInlineParts: [EmailAttachmentValue] = []
         private var loadingObservation: NSKeyValueObservation?
         private var progressObservation: NSKeyValueObservation?
@@ -203,7 +238,6 @@ struct ThreadWebView: UIViewRepresentable {
         private var scrollCaptureTask: Task<Void, Never>?
         private var menuSyncTask: Task<Void, Never>?
         private var isReloadPending: Bool = false
-        private var pendingEvaluations: [(js: String, syncDelayMs: Int?)] = []
         private var terminationRetryCount: Int = 0
         private var tapRecognizer: UITapGestureRecognizer?
         private var lastTapPointInWebView: CGPoint?
@@ -311,6 +345,7 @@ struct ThreadWebView: UIViewRepresentable {
                 lastLoadedThreadId = nextThreadId
                 lastLoadedKey = nextKey
                 lastLoadedHTML = nextHTML
+                lastLoadedNonce = parent.actionNonce
                 terminationRetryCount = 0
                 isReloadPending = true
                 let loadNum = ThreadPerfLogger.nextWebViewLoadIndex(for: nextThreadId)
@@ -338,7 +373,6 @@ struct ThreadWebView: UIViewRepresentable {
                     }
                 } else {
                     pendingScrollAnchor = nil
-                    pendingEvaluations.removeAll()
                     activeLoadStartNs = ThreadPerfLogger.nowNs()
                     didLogCommitForActiveLoad = false
                     ThreadPerfLogger.log(
@@ -369,7 +403,6 @@ struct ThreadWebView: UIViewRepresentable {
             lastObservedContentHeight = 0
             pendingScrollAnchor = nil
             isReloadPending = false
-            pendingEvaluations.removeAll()
             removeAllMenuButtons()
 
             if let pooled {
@@ -387,6 +420,7 @@ struct ThreadWebView: UIViewRepresentable {
             lastLoadedThreadId = nil
             lastLoadedKey = nil
             lastLoadedHTML = nil
+            lastLoadedNonce = nil
             terminationRetryCount = 0
             if parent.controller.coordinator === self {
                 parent.controller.coordinator = nil
@@ -403,50 +437,30 @@ struct ThreadWebView: UIViewRepresentable {
             )
         }
 
-        func evaluateScript(_ js: String) {
-            guard let webView = pooled?.webView else { return }
-            if isReloadPending || webView.isLoading {
-                pendingEvaluations.append((js: js, syncDelayMs: nil))
-                return
-            }
-            let start = ThreadPerfLogger.nowNs()
-            let tid = parent.threadId
-            webView.evaluateJavaScript(js, in: nil, in: .defaultClient) { _ in
-                let ms = ThreadPerfLogger.elapsedMs(since: start)
-                ThreadPerfLogger.log(threadId: tid, stage: "js_eval_script", durationMs: ms, details: "jsBytes=\(js.utf8.count)")
-            }
+        func hasLoadedDocument(nonce: String) -> Bool {
+            guard let webView = pooled?.webView else { return false }
+            return lastLoadedNonce == nonce && !isReloadPending && !webView.isLoading
         }
 
-        func evaluateAndSyncMenus(_ js: String, syncDelayMs: Int) {
+        fileprivate func evaluate(_ updates: [ThreadWebViewController.Update]) {
             guard let webView = pooled?.webView else { return }
-            if isReloadPending || webView.isLoading {
-                pendingEvaluations.append((js: js, syncDelayMs: syncDelayMs))
-                return
-            }
             let start = ThreadPerfLogger.nowNs()
             let tid = parent.threadId
-            webView.evaluateJavaScript(js, in: nil, in: .defaultClient) { [weak self] _ in
-                let ms = ThreadPerfLogger.elapsedMs(since: start)
-                ThreadPerfLogger.log(threadId: tid, stage: "js_eval_and_sync", durationMs: ms, details: "jsBytes=\(js.utf8.count)")
-                Task { @MainActor [weak self] in
-                    self?.scheduleMenuButtonSync(delayMs: syncDelayMs)
+            let syncDelayMs = updates.compactMap(\.menuSyncDelayMs).max()
+            for (index, update) in updates.enumerated() {
+                let isLast = index == updates.count - 1
+                webView.evaluateJavaScript(update.js, in: nil, in: .defaultClient) { [weak self] _ in
+                    ThreadPerfLogger.log(
+                        threadId: tid,
+                        stage: "js_eval",
+                        durationMs: ThreadPerfLogger.elapsedMs(since: start),
+                        details: "jsBytes=\(update.js.utf8.count)"
+                    )
+                    guard isLast, let syncDelayMs else { return }
+                    Task { @MainActor [weak self] in
+                        self?.scheduleMenuButtonSync(delayMs: syncDelayMs)
+                    }
                 }
-            }
-        }
-
-        private func flushPendingEvaluations(in webView: WKWebView) {
-            guard !pendingEvaluations.isEmpty else { return }
-            let queued = pendingEvaluations
-            pendingEvaluations.removeAll()
-            var maxSyncDelay: Int? = nil
-            for item in queued {
-                if let delay = item.syncDelayMs {
-                    maxSyncDelay = max(maxSyncDelay ?? 0, delay)
-                }
-                webView.evaluateJavaScript(item.js, in: nil, in: .defaultClient) { _ in }
-            }
-            if let delay = maxSyncDelay {
-                scheduleMenuButtonSync(delayMs: delay)
             }
         }
 
@@ -683,13 +697,13 @@ struct ThreadWebView: UIViewRepresentable {
             loadingObservation = webView.observe(\.isLoading, options: [.new]) { [weak self] _, change in
                 guard let isLoading = change.newValue, !isLoading else { return }
                 Task { @MainActor [weak self] in
-                    // A blank page finishing as the next load starts, or while the real one is held for
-                    // its rule list, isn't this document loading.
-                    guard let self,
+                    guard let self, self.pooled?.webView === webView, !webView.isLoading else { return }
+                    // Another page may be the one that finished: a blank one, or the previous document,
+                    // which can do so even after this one's load was asked for. So the page is asked.
+                    let nonce = await self.nonceOfDocument(in: webView)
+                    guard let nonce, nonce == self.lastLoadedNonce,
                           self.pooled?.webView === webView,
-                          !webView.isLoading,
-                          self.pooled?.pendingHTML == nil,
-                          self.lastLoadedHTML != nil else { return }
+                          !webView.isLoading else { return }
                     let loadDurMs: Double? = self.activeLoadStartNs > 0
                         ? ThreadPerfLogger.elapsedMs(since: self.activeLoadStartNs)
                         : nil
@@ -699,7 +713,7 @@ struct ThreadWebView: UIViewRepresentable {
                         threadId: self.parent.threadId,
                         stage: "webview_did_finish",
                         durationMs: loadDurMs,
-                        details: "loadNum=\(self.activeLoadNumber) hadAnchor=\(hadAnchor) queuedJS=\(self.pendingEvaluations.count) contentHeight=\(Int(webView.scrollView.contentSize.height))"
+                        details: "loadNum=\(self.activeLoadNumber) hadAnchor=\(hadAnchor) contentHeight=\(Int(webView.scrollView.contentSize.height))"
                     )
                     if let anchor = self.pendingScrollAnchor {
                         self.pendingScrollAnchor = nil
@@ -711,7 +725,7 @@ struct ThreadWebView: UIViewRepresentable {
                     }
                     // Always notify so a pending initial scroll target is never dropped by an anchor reload.
                     self.parent.onDocumentLoaded?()
-                    self.flushPendingEvaluations(in: webView)
+                    self.parent.controller.deliverUpdates()
                     self.scheduleMenuButtonSync(delayMs: 40)
                 }
             }
@@ -727,6 +741,14 @@ struct ThreadWebView: UIViewRepresentable {
                     self.scheduleMenuButtonSync(delayMs: 120)
                 }
             }
+        }
+
+        private func nonceOfDocument(in webView: WKWebView) async -> String? {
+            try? await webView.evaluateJavaScript(
+                "document.querySelector('meta[name=\"fm-document\"]')?.content ?? null",
+                in: nil,
+                contentWorld: .defaultClient
+            ) as? String
         }
 
         private func captureVisibleScrollAnchor(in webView: WKWebView) async -> (emailId: String, topOffset: Double)? {

@@ -92,6 +92,18 @@ A tap must show the conversation on the next frame or two, so the main thread ne
 - **A failed read is retried** three times, then the ordinary empty state shows; returning to the app tries again.
 - **The header stays until the page is painted** (two animation frames), which is some frames after WebKit reports it loaded.
 
+### Missing Bodies
+
+A message without its body must never pass for the whole message (`MessageBodyFetches.swift`):
+
+- **`MessageBodyStatus`** is what each message shows: loading (skeleton), or its preview under a note saying that it is only a preview, and that the rest failed to load (with **Try Again**), will load once back online, is being tried again, or is no longer on the server. Only a message whose body is stored can say "(No message content)".
+- **Try Again** asks for that message only. Bodies that failed are also asked for on opening the thread, reconnecting and returning to the app, and on nothing else: other changes to the thread don't ask again, and there is no polling. A download under way on reconnecting is repeated once if it fails. A message found to be gone is not asked for again, and going offline doesn't turn it into one that will load. Bodies that fail while collapsed say nothing until opened.
+- **Outcomes belong to one visit** (`MessageBodyVisit`): leaving the thread or switching to another ends it, so that a late download has nothing to write to. A body that arrives by any route clears its outcome.
+- **In-place updates wait for the page:** `ThreadWebViewController` holds every update (bodies, expansion, quoted text, recipients) until the web view has loaded the document it was made for, and drops those for an earlier document. `isLoading` turning false doesn't say which document finished (the previous one can, even after the next load was asked for), so the page is asked for its nonce (`<meta name="fm-document">`).
+- **The note is part of `.fm-banners`**, outside the email's shadow root, and its link carries the document's action nonce, so an email can't imitate or trigger it. Updating a message in place keeps what is at the top of the screen where it was.
+- **Caches:** `CacheKey.missingBodies` holds the status of every message without a body. `RenderedMessageBodyCache` takes only whole bodies, and `PreparedThreadCache` holds no statuses.
+- **Compose** has one state, `ComposeViewModel.phase`: `loading`, `missing(reason)` or `ready`. Everything the message is filled in from is gathered first, and only from whole bodies, then applied in one step without waiting, ending in `ready`; an attempt that was overtaken is dropped whole. Only `ready` allows typing, attaching, sending, scheduling or saving, so a draft is never saved over with less, and the editor's page is hidden until its text is in it. Until then the sheet says what is missing (a new message shows its empty fields instead). A reply can go without the quote. A canceled scheduled message is likewise rebuilt as a draft only from its body.
+
 ## Native Read-Only Attachments & Recursive `.eml` (`App/Features/Attachments/` + `Packages/MIMEParser`)
 
 - **PDF (`PDFAttachmentView.swift`):** Native `PDFKit` viewer with live in-document text search and match navigation.
