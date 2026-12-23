@@ -733,7 +733,9 @@ private final class NotificationCenterDelegateProxy: NSObject, UNUserNotificatio
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        completionHandler([.banner, .list, .sound, .badge])
+        // The extension's extra notifications of a batch go to the list only: one banner is enough.
+        let isQuiet = notification.request.content.userInfo["fmQuiet"] != nil
+        completionHandler(isQuiet ? [.list, .badge] : [.banner, .list, .sound, .badge])
     }
 
     func userNotificationCenter(
@@ -752,6 +754,10 @@ private final class NotificationCenterDelegateProxy: NSObject, UNUserNotificatio
         }
         if let accountId = rawUserInfo["accountId"] as? String, !accountId.isEmpty {
             sendableUserInfo["accountId"] = accountId
+        }
+
+        if let openInbox = rawUserInfo["openInbox"] as? String {
+            sendableUserInfo["openInbox"] = openInbox
         }
 
         let userInfo = sendableUserInfo

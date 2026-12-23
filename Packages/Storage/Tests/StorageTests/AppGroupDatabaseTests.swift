@@ -14,7 +14,7 @@ struct AppGroupDatabaseTests {
         return dir
     }
 
-    @Test("Migrations create all 17 tables and set PRAGMA user_version")
+    @Test("Migrations create all 18 tables and set PRAGMA user_version")
     func migrationsAndSchemaVersion() throws {
         let db = try AppGroupDatabase.openInMemory()
         defer { try? db.close() }
@@ -41,6 +41,7 @@ struct AppGroupDatabaseTests {
             "local_drafts",
             "mailbox_history",
             "mailboxes",
+            "notification_ledger",
             "pending_mutations",
             "saved_searches",
             "stale_emails",
@@ -209,6 +210,24 @@ struct AppGroupDatabaseTests {
         #expect(added == ["edited", "never"])
         // Saved since that attempt was made, so it goes again once the attempt is looked up.
         #expect(inDoubtRevision == 1)
+    }
+
+    @Test("Migration v11 records the mail announced just before it as announced, and nothing newer")
+    func migrationFromV10RecordsAnnouncedMail() throws {
+        let queue = try DatabaseQueue()
+        try Migrations.migrator.migrate(queue, upTo: "v10_draft_reply_to")
+        try queue.write { db in
+            try AccountRecord(accountId: "acc", email: "user@example.com", lastNotifiedReceivedAt: 10_000).insert(db)
+            for (id, receivedAt) in [("long-ago", 9_000.0), ("recent", 9_900), ("last", 10_000), ("new", 10_001)] {
+                try EmailRecord(accountId: "acc", id: id, threadId: id, receivedAt: receivedAt, subject: id)
+                    .upsert(in: db, preserveFetchedBody: false, syncMailboxIndex: false)
+            }
+        }
+        try Migrations.migrator.migrate(queue)
+        let recorded = try queue.read { db in
+            try String.fetchAll(db, sql: "SELECT emailId FROM notification_ledger WHERE isAnnounced = 1 ORDER BY receivedAt")
+        }
+        #expect(recorded == ["recent", "last"])
     }
 
     @Test("NSE openForExtension rejects missing database without creating a file")

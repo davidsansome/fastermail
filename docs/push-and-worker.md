@@ -37,7 +37,7 @@ Fastmail pushes `EmailDelivery` for every delivery, including mail that rules ar
 3. `shouldAlert` forwards the alert if any of them is in the Inbox. Per-label notification rules would go there.
 
 - **When in doubt, it forwards:** Fastmail errors, a 5-second timeout, a missing token or mail it cannot find all lead to an alert.
-- **One alert per batch:** when several pushes arrive together, the first check finds all their mail and the NSE shows the newest, so the others stay silent.
+- **One alert per batch:** when several pushes arrive together, the first check finds all their mail, and the NSE announces every new message from that one alert (see [Announcing New Mail](#announcing-new-mail)).
 - **Failed alerts are owed:** if APNs or the rate cap stops an alert for Inbox mail, the next alert goes out whatever it is about.
 - **Handover:** the app keeps a hash of the credentials it registered with and re-registers when they change, on launch or background renewal.
 
@@ -89,10 +89,21 @@ The key and the `deviceId` it was issued for are one Keychain item (`WorkerProxy
 
 ### Critical NSE Safety Mechanisms
 1. **RFC 8291 Decryption:** Decrypts the opaque ciphertext from APNs `userInfo` using keys from `SharedKeychain`. Undecryptable/malformed payloads are safely ignored.
-2. **Short Delta Sync + Rich Content:** Uses `NSESyncHelper` to fetch the new email's sender, subject, and preview directly from Fastmail JMAP, writes to SQLite WAL (only if `PRAGMA user_version == Migrations.currentSchemaVersion`), updates `accounts.lastNotifiedReceivedAt`, posts `com.davidsansome.fastermail.dbDidChange`, and populates the rich `UNMutableNotificationContent`.
+2. **Short Delta Sync + Rich Content:** Uses `NSESyncHelper` to fetch the new emails' sender, subject, and preview directly from Fastmail JMAP, writes to SQLite WAL (only if `PRAGMA user_version == Migrations.currentSchemaVersion`), claims what to announce, posts `com.davidsansome.fastermail.dbDidChange`, and populates the rich `UNMutableNotificationContent`.
 3. **DB-Free Fallback:** If SQLite schema version mismatches (e.g. during an app upgrade before main app launches) or DB open fails, `NSESyncHelper` still fetches the email over JMAP and delivers the rich notification without touching SQLite!
 4. **`0xdead10cc` Watchdog Protection:** When iOS calls `serviceExtensionTimeWillExpire()`, `NSESyncHelper.handleExpiration()` immediately cancels in-flight work and posts GRDB's `Database.suspendNotification` so SQLite releases all file locks before the OS suspends the extension (preventing `0xdead10cc` termination).
-5. **Body Preload:** The NSE also downloads the newest email's full body (each body value capped at 256 KB, attachments never downloaded), plus other new emails up to 256 KB within a 512 KB budget, so opening the notification needs no network. Truncated bodies are discarded. A body is stored even when the silent sync push made the main app write the metadata row first.
+5. **Body Preload:** The NSE also downloads the newest email's full body (each body value capped at 256 KB, attachments never downloaded), plus others of the newest five up to 256 KB within a 512 KB budget, skipping mail already announced or stored, and waiting at most 6 seconds before announcing without them, so opening the notification needs no network. Truncated bodies are discarded. A body is stored even when the silent sync push made the main app write the metadata row first.
+
+### Announcing New Mail
+The extension asks for up to 30 unread Inbox emails from `lastNotifiedReceivedAt` less 10 minutes, and announces each that `notification_ledger` doesn't record (`NotificationLedger`, `NotificationPlan`).
+- The newest becomes the push's own notification. The extension adds up to 4 more itself, oldest first, with the same content, actions, thread grouping and `userInfo`. Any beyond those become one summary ("7 more new messages", or "More new messages" when the fetch was full), which opens the Inbox.
+- Added notifications have no sound, and only go to the list when the app is in the foreground (`fmQuiet`). Their identifiers are `mail|<accountId>|<emailId>`.
+- A run claims an email before announcing it, so an overlapping run leaves it alone, and records it once posted. A claim lapses after 40 seconds. `lastNotifiedReceivedAt` follows the newest announced email but never passes one still claimed or owed, so whatever was not posted (out of time, or a failure) goes out with the next push. Owed emails are also fetched by id, as newer mail may have pushed them out of the query.
+- Mail covered by "More new messages" counts as announced for good: nothing as old as the newest email it stands for is looked at again.
+- The extension does not touch the database once iOS has said time is up or the content handler has been called (`NotificationDelivery`, `NSESyncHelper.handleExpiration`). What could not be recorded is recognised at the next push from the notifications still showing (`ShownNotifications`: an email's `emailId`, a summary's `cutoff`).
+- There is one summary at a time (`mail-more|<accountId>`); a newer one replaces it.
+- The 10-minute reach covers deliveries that become visible out of `receivedAt` order. Mail older than that when it first appears (long delayed or imported) is not announced. Mail already on the phone at the first sync, or at the upgrade that added the ledger, counts as announced. Nothing is announced until the first sync has finished.
+- Without the database (schema mismatch, between an update and the app's first launch), only the notifications still showing guard against repeats, so one the user has cleared can come back within the 5-minute window.
 
 ### Opening a Notification
 - `NotificationCenterDelegateProxy` must use the completion-handler delegate methods. Swift finishes the `async` versions on a background thread, and UIKit aborts the app when `didReceive` finishes off the main thread.

@@ -19,7 +19,7 @@ import SyncEngine
 /// 2. Verifies & decrypts RFC 8291 (`aes128gcm`) ciphertext from push `userInfo` using the shared
 ///    App Group Keychain private key + `auth` secret; downgrades cleanly to `.passive` on decryption
 ///    failure (forged push via leaked webhook URL).
-/// 3. Delegates bounded JMAP fetch (`limit: 5`, `maxBodyValueBytes: 4096`) to `SyncEngine.NSESyncHelper`
+/// 3. Delegates bounded JMAP fetch (`limit: 30`, `maxBodyValueBytes: 4096`) to `SyncEngine.NSESyncHelper`
 ///    using single-connection `AppGroupDatabase.openForExtension()` with ZERO migrations, writing
 ///    rows with `needsFtsIndex = true` without advancing `sync_states`, updating `lastSuccessfulNSEWriteAt`,
 ///    and posting `DarwinNotifier.postDatabaseDidChange()`.
@@ -27,19 +27,18 @@ import SyncEngine
 ///    read-only JMAP fetch to display the rich notification.
 /// 5. Handles non-Inbox/Spam deliveries cleanly: suppresses when Apple's filtering entitlement is
 ///    present, or downgrades to `.passive` with neutral text when absent.
+/// 6. Announces every new email: the newest as the push's own notification, the others added here, with
+///    `NotificationLedger` keeping any from being announced twice or forgotten.
 public final class NotificationService: UNNotificationServiceExtension, @unchecked Sendable {
     /// Hard internal deadline (20s) leaving 10s of headroom inside Apple's 30s NSE budget.
     private static let hardDeadline: Duration = .seconds(20)
     /// Maximum time to wait for an in-flight DB/network task to quiesce after expiration before invoking `contentHandler`.
     private static let expirationQuiesceTimeout: Duration = .milliseconds(1500)
 
-    private struct DeliveryState: @unchecked Sendable {
-        var contentHandler: ((UNNotificationContent) -> Void)?
-        var bestAttemptContent: UNMutableNotificationContent?
-        var activeHelper: NSESyncHelper?
+    private struct DeliveryState: Sendable {
+        var delivery: NotificationDelivery<UNNotificationContent>?
         var workTask: Task<Void, Never>?
         var deadlineTask: Task<Void, Never>?
-        var delivered: Bool = false
     }
 
     private let state = Mutex(DeliveryState())
@@ -58,11 +57,9 @@ public final class NotificationService: UNNotificationServiceExtension, @uncheck
         let bestAttempt = (request.content.mutableCopy() as? UNMutableNotificationContent)
             ?? UNMutableNotificationContent()
 
-        state.withLock { s in
-            s.contentHandler = contentHandler
-            s.bestAttemptContent = bestAttempt
-            s.delivered = false
-        }
+        nonisolated(unsafe) let handler = contentHandler
+        let delivery = NotificationDelivery<UNNotificationContent>(content: bestAttempt) { handler($0) }
+        state.withLock { $0.delivery = delivery }
 
         // Start 20-second hard internal deadline timer before doing any I/O or network work.
         let deadlineTask = Task { [weak self] in
@@ -185,7 +182,7 @@ public final class NotificationService: UNNotificationServiceExtension, @uncheck
         let client = JMAPClient(sessionURL: sessionURL, bearerToken: token)
         let helper = NSESyncHelper(accountId: accountId, client: client)
 
-        state.withLock { $0.activeHelper = helper }
+        delivery.setDatabaseGate { helper.handleExpiration() }
 
         let workTask = Task { [weak self] in
             guard let self else { return }
@@ -193,6 +190,7 @@ public final class NotificationService: UNNotificationServiceExtension, @uncheck
                 accountId: accountId,
                 client: client,
                 helper: helper,
+                delivery: delivery,
                 bestAttempt: bestAttempt,
                 hasFilteringEntitlement: hasFilteringEntitlement,
                 isAuthenticatedPush: isAuthenticatedPush
@@ -205,9 +203,9 @@ public final class NotificationService: UNNotificationServiceExtension, @uncheck
     public override func serviceExtensionTimeWillExpire() {
         // Cancel work & interrupt SQLite synchronously so quiesce begins immediately,
         // then await brief quiesce before invoking `contentHandler`.
-        let (workTask, fallback) = cancelAndInterruptForExpiration()
+        let workTask = cancelAndInterruptForExpiration()
         Task { [weak self] in
-            await self?.waitForQuiesceAndDeliver(workTask: workTask, fallback: fallback)
+            await self?.waitForQuiesceAndDeliver(workTask: workTask)
         }
     }
 
@@ -217,18 +215,24 @@ public final class NotificationService: UNNotificationServiceExtension, @uncheck
         accountId: String,
         client: JMAPClient,
         helper: NSESyncHelper,
+        delivery: NotificationDelivery<UNNotificationContent>,
         bestAttempt: UNMutableNotificationContent,
         hasFilteringEntitlement: Bool,
         isAuthenticatedPush: Bool
     ) async -> UNNotificationContent {
-        var fetchedEmails: [EmailRecord] = []
+        var plan = NotificationPlan(candidates: [])
         var unreadCount: Int?
+        let shown = ShownNotifications(
+            userInfos: await UNUserNotificationCenter.current().deliveredNotifications()
+                .map(\.request.content.userInfo),
+            accountId: accountId
+        )
 
         do {
-            let result = try await helper.syncNewInboxMessages()
-            try Task.checkCancellation()
-            fetchedEmails = result.fetchedEmails
-            unreadCount = Self.readInboxUnreadCountForExtension(accountId: accountId)
+            // Not abandoned if cancelled from here on: what it claimed can still be delivered.
+            let result = try await helper.syncNewInboxMessages(shown: shown)
+            plan = result.plan
+            unreadCount = result.inboxUnreadCount
         } catch is CancellationError {
             return bestAttempt
         } catch StorageError.databaseTerminallyExpired {
@@ -254,7 +258,11 @@ public final class NotificationService: UNNotificationServiceExtension, @uncheck
                     limit: helper.configuration.nseFetchLimit,
                     maxBodyValueBytes: helper.configuration.nseMaxBodyValueBytes
                 )
-                fetchedEmails = fallback.emails
+                plan = NotificationPlan.withoutLedger(
+                    fallback.emails,
+                    isTruncated: fallback.emails.count >= helper.configuration.nseFetchLimit,
+                    shown: shown
+                )
                 unreadCount = fallback.inboxUnreadCount
             } catch {
                 return bestAttempt
@@ -269,12 +277,8 @@ public final class NotificationService: UNNotificationServiceExtension, @uncheck
             }
         } catch {}
 
-        // For unauthenticated pushes, require genuinely new AND unseen Inbox mail confirmed by DB.
-        let candidateEmails = isAuthenticatedPush
-            ? fetchedEmails
-            : fetchedEmails.filter(\.isUnread)
-
-        guard let latest = candidateEmails.first else {
+        // Only unread mail confirmed by the server, and by the database where there is one, is in the plan.
+        guard let latest = plan.individual.first else {
             if !isAuthenticatedPush {
                 return NSEPayloadProcessor.downgrade(bestAttempt, neutralBody: "You may have new mail")
             }
@@ -285,40 +289,59 @@ public final class NotificationService: UNNotificationServiceExtension, @uncheck
             )
         }
 
-        return NSEPayloadProcessor.populateEmailNotification(
+        let content = NSEPayloadProcessor.populateEmailNotification(
             bestAttempt,
             email: latest,
             accountId: accountId,
             inboxUnreadCount: unreadCount
         )
+        // From now on running out of time delivers the newest email, not the placeholder. If it is too
+        // late for that, the claims lapse by themselves.
+        guard delivery.improve(to: content, record: { helper.finish(announcing: latest) }) else {
+            return content
+        }
+
+        // Posted by a run that died before recording it: the push's own notification takes its place.
+        UNUserNotificationCenter.current().removeDeliveredNotifications(
+            withIdentifiers: [NotificationPlan.identifier(emailId: latest.id, accountId: accountId)]
+        )
+
+        // The others are added here, before delivery lets iOS suspend the extension.
+        await plan.postEarlier(
+            post: { announcement in
+                try await UNUserNotificationCenter.current().add(UNNotificationRequest(
+                    identifier: NotificationPlan.identifier(of: announcement, accountId: accountId),
+                    content: NSEPayloadProcessor.addedNotification(
+                        announcement, accountId: accountId, inboxUnreadCount: unreadCount
+                    ),
+                    trigger: nil
+                ))
+            },
+            confirm: { helper.confirm($0) }
+        )
+        return content
     }
 
     // MARK: - Expiration & Delivery (0xdead10cc Safe & Overlap Safe)
 
-    private func cancelAndInterruptForExpiration() -> (Task<Void, Never>?, UNMutableNotificationContent?) {
-        let (helper, fallback, workTask, deadlineTask) = state.withLock {
-            s -> (NSESyncHelper?, UNMutableNotificationContent?, Task<Void, Never>?, Task<Void, Never>?) in
-            let current = (s.activeHelper, s.bestAttemptContent, s.workTask, s.deadlineTask)
-            s.activeHelper = nil
+    private func cancelAndInterruptForExpiration() -> Task<Void, Never>? {
+        let (delivery, workTask, deadlineTask) = state.withLock { s in
+            let current = (s.delivery, s.workTask, s.deadlineTask)
             s.workTask = nil
             s.deadlineTask = nil
             return current
         }
         deadlineTask?.cancel()
         workTask?.cancel()
-        helper?.handleExpiration()
-        return (workTask, fallback)
+        delivery?.timeIsUp()
+        return workTask
     }
 
     private func expireAndDeliverAsync() async {
-        let (workTask, fallback) = cancelAndInterruptForExpiration()
-        await waitForQuiesceAndDeliver(workTask: workTask, fallback: fallback)
+        await waitForQuiesceAndDeliver(workTask: cancelAndInterruptForExpiration())
     }
 
-    private func waitForQuiesceAndDeliver(
-        workTask: Task<Void, Never>?,
-        fallback: UNMutableNotificationContent?
-    ) async {
+    private func waitForQuiesceAndDeliver(workTask: Task<Void, Never>?) async {
         if let workTask {
             await withTaskGroup(of: Void.self) { group in
                 group.addTask {
@@ -331,67 +354,24 @@ public final class NotificationService: UNNotificationServiceExtension, @uncheck
                 group.cancelAll()
             }
         }
-        if let fallback {
-            deliver(fallback)
-        }
+        deliver(nil)
     }
 
-    private func deliver(_ content: UNNotificationContent) {
-        let (handler, workTask, deadlineTask) = state.withLock {
-            s -> (((UNNotificationContent) -> Void)?, Task<Void, Never>?, Task<Void, Never>?) in
-            guard !s.delivered else { return (nil, nil, nil) }
-            s.delivered = true
-            let h = s.contentHandler
-            let w = s.workTask
-            let d = s.deadlineTask
-            s.contentHandler = nil
-            s.activeHelper = nil
-            s.workTask = nil
-            s.deadlineTask = nil
-            return (h, w, d)
-        }
-        deadlineTask?.cancel()
-        workTask?.cancel()
+    /// `nil` delivers the best there is, which the work may have improved while quiescing.
+    private func deliver(_ content: UNNotificationContent?) {
         // NOTE: Never post raw unconditional `Database.suspendNotification` here;
         // `AppGroupDatabase.withExtensionAccess` manages process-wide ref-counted suspend/resume
         // safely across overlapping `didReceive` invocations, and `helper.handleExpiration()`
         // handles terminal expiration.
-        handler?(content)
+        let (delivery, workTask, deadlineTask) = state.withLock { s in
+            (s.delivery, s.workTask, s.deadlineTask)
+        }
+        deadlineTask?.cancel()
+        workTask?.cancel()
+        delivery?.deliver(content)
     }
 
     // MARK: - Extension-Safe Helpers
-
-    /// Reads the updated Inbox unread thread count inside a short extension-safe `withExtensionAccess` scope
-    /// (which balances `Database.resumeNotification` and `Database.suspendNotification`) and closes immediately.
-    private static func readInboxUnreadCountForExtension(accountId: String) -> Int? {
-        guard let db = try? AppGroupDatabase.openForExtension() else {
-            return nil
-        }
-        defer {
-            try? db.close()
-        }
-        return try? db.withExtensionAccess(postDarwinNotificationOnSuccess: false) { writer in
-            try writer.read { db -> Int? in
-                guard let inbox = try MailboxRecord.fetchOne(
-                    db,
-                    sql: "SELECT * FROM mailboxes WHERE accountId = ? AND LOWER(role) = ? LIMIT 1",
-                    arguments: [accountId, StorageConstants.MailboxRole.inbox]
-                ) else {
-                    return nil
-                }
-                let summaryUnread = try Int.fetchOne(
-                    db,
-                    sql: """
-                        SELECT COUNT(*)
-                        FROM thread_mailbox_summaries
-                        WHERE accountId = ? AND mailboxId = ? AND isUnread = 1
-                    """,
-                    arguments: [accountId, inbox.id]
-                )
-                return summaryUnread ?? inbox.unreadThreads
-            }
-        }
-    }
 
     private static func makeResilientKeychain() -> any KeychainStoring {
         let shared = SharedKeychain()
@@ -756,6 +736,35 @@ private enum NSEPayloadProcessor: Sendable {
         updatedUserInfo["accountId"] = accountId
         copy.userInfo = updatedUserInfo
         return copy
+    }
+
+    /// A notification the extension adds itself. No sound, and no banner of its own in the foreground
+    /// (`fmQuiet`): the push's notification alerts for the batch.
+    static func addedNotification(
+        _ announcement: NotificationPlan.Announcement,
+        accountId: String,
+        inboxUnreadCount: Int?
+    ) -> UNMutableNotificationContent {
+        let content: UNMutableNotificationContent
+        switch announcement {
+        case .email(let email):
+            content = populateEmailNotification(
+                UNMutableNotificationContent(), email: email, accountId: accountId,
+                inboxUnreadCount: inboxUnreadCount
+            )
+        case .more(let count, _, let newest):
+            content = UNMutableNotificationContent()
+            content.title = "Fastermail"
+            content.body = switch count {
+            case 1: "1 more new message"
+            case let count?: "\(count) more new messages"
+            case nil: "More new messages"
+            }
+            content.userInfo = ["accountId": accountId, "openInbox": "1", "cutoff": newest.receivedAt]
+            content.badge = inboxUnreadCount.map { NSNumber(value: max(0, $0)) }
+        }
+        content.userInfo["fmQuiet"] = "1"
+        return content
     }
 
     private static func sanitizedBaseUserInfo(from userInfo: [AnyHashable: Any]) -> [AnyHashable: Any] {

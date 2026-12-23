@@ -13,7 +13,7 @@ Fastermail's core performance invariant is that **the UI reads exclusively from 
   - Every migration explicitly sets `PRAGMA user_version`.
   - **Why:** The NSE opens the shared database **without** running migrations (preventing migration lock contention and `0xdead10cc` watchdog crashes). Before writing, the NSE checks `PRAGMA user_version == Migrations.currentSchemaVersion`; on mismatch it skips DB writes and falls back to its DB-free notification fetch path.
 
-### Schema Tables (v10 — 17 Tables)
+### Schema Tables (v11 — 18 Tables)
 
 | # | Table | Purpose & Key Invariants |
 | --- | --- | --- |
@@ -34,6 +34,7 @@ Fastermail's core performance invariant is that **the UI reads exclusively from 
 | 15 | `thread_completeness` | (v5) `(accountId, threadId, pending)`: which threads have all their emails stored (`pending = 0`) and which are queued (1 changed on the server, 2 sweep), with a partial index on the queued ones |
 | 16 | `mailbox_history` | (v6) `(accountId, mailboxId, fetchedBackTo, lastEmailId)`: how far back each mailbox is stored without gaps (`MailboxHistory`). No row means the start of the window (`oldestEagerSyncDate` of the `Email` state); a `NULL` `fetchedBackTo` means all of it |
 | 17 | `stale_emails` | (v7) `(accountId, priority, emailId)`: stored emails still to be checked against the server after changes were missed (`StaleEmails`); priority 0 is mail on show (in the window, Inbox or pinned) |
+| 18 | `notification_ledger` | (v11) `(accountId, emailId, receivedAt, isAnnounced, claimedBy, claimedAt, coversOlder)`: which new mail notifications have announced or are announcing (`NotificationLedger`, see [push-and-worker.md](push-and-worker.md#announcing-new-mail)) |
 
 ### Keychain, Cache & Cross-Process Signals
 - **`SharedKeychain.swift`**: Stores API tokens, RFC 8291 private/auth keys, App Attest key IDs, and per-device proxy `deviceKey` in the App Group Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` so the NSE and background tasks can access credentials while the device is locked after first unlock).

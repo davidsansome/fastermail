@@ -266,10 +266,14 @@ public final class AppGroupDatabase: Sendable {
     // MARK: - In-Memory Mode (Tests)
 
     /// Opens an in-memory `DatabaseQueue`, optionally running all schema migrations.
+    ///
+    /// Suspension is posted process-wide; a test that drives the extension's lifecycle passes its own
+    /// `notificationCenter` so as not to suspend other tests' databases.
     public static func openInMemory(
         runMigrations: Bool = true,
         observesSuspensionNotifications: Bool = false,
-        configuration baseConfiguration: Configuration? = nil
+        configuration baseConfiguration: Configuration? = nil,
+        notificationCenter: NotificationCenter = .default
     ) throws -> AppGroupDatabase {
         var configuration = baseConfiguration ?? Configuration()
         configuration.observesSuspensionNotifications = observesSuspensionNotifications
@@ -287,7 +291,7 @@ public final class AppGroupDatabase: Sendable {
             queue: queue,
             writer: queue,
             reader: queue,
-            notificationCenter: .default,
+            notificationCenter: notificationCenter,
             darwinNotifier: .shared,
             darwinNotificationName: StorageConstants.dbDidChangeNotificationName
         )

@@ -81,6 +81,8 @@ public struct SyncEngineConfiguration: Sendable {
     public var nseMaxBodyValueBytes: Int
     /// Maximum emails fetched per NSE wake.
     public var nseFetchLimit: Int
+    /// How long the extension waits for bodies before announcing without them.
+    public var nseBodyFetchTimeout: Duration
     /// Emails indexed for search in one write transaction. Small, so that the app's own writes don't
     /// wait long behind one.
     public var ftsBatchSize: Int
@@ -108,7 +110,8 @@ public struct SyncEngineConfiguration: Sendable {
         maxOlderEagerEmails: Int = 1000,
         bootstrapQueryPageSize: Int = 200,
         nseMaxBodyValueBytes: Int = 4096,
-        nseFetchLimit: Int = 5,
+        nseFetchLimit: Int = 30,
+        nseBodyFetchTimeout: Duration = .seconds(6),
         ftsBatchSize: Int = 10,
         draftAutoSaveDebounce: TimeInterval = 1.5,
         draftRemoteSyncIdleDelay: TimeInterval = 10.0,
@@ -125,6 +128,7 @@ public struct SyncEngineConfiguration: Sendable {
         self.bootstrapQueryPageSize = max(1, bootstrapQueryPageSize)
         self.nseMaxBodyValueBytes = max(256, nseMaxBodyValueBytes)
         self.nseFetchLimit = max(1, nseFetchLimit)
+        self.nseBodyFetchTimeout = nseBodyFetchTimeout
         self.ftsBatchSize = max(1, ftsBatchSize)
         self.draftAutoSaveDebounce = max(0, draftAutoSaveDebounce)
         self.draftRemoteSyncIdleDelay = max(0, draftRemoteSyncIdleDelay)

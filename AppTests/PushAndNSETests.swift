@@ -895,6 +895,21 @@ struct PushAndNSETests {
         )
         #expect(env.router.selectedThreadID == "th-em-1")
 
+        // The "more new messages" summary opens the Inbox, for its own account only.
+        env.router.isSettingsPresented = true
+        await env.pushCoordinator.handleNotificationResponse(
+            actionIdentifier: UNNotificationDefaultActionIdentifier,
+            userInfo: ["openInbox": "1", "accountId": "wrong-account"]
+        )
+        #expect(env.router.selectedThreadID == "th-em-1")
+        await env.pushCoordinator.handleNotificationResponse(
+            actionIdentifier: UNNotificationDefaultActionIdentifier,
+            userInfo: ["openInbox": "1", "accountId": "acc-act"]
+        )
+        #expect(env.router.selectedThreadID == nil)
+        #expect(env.router.selectedDestination == .mailbox(id: "mb-inbox"))
+        #expect(!env.router.isSettingsPresented)
+
         // Archive, Mark Read, and Delete actions with matching accountId enqueue local optimistic mutations in SQLite
         await env.pushCoordinator.handleNotificationResponse(
             actionIdentifier: EmailNotificationCategory.archiveActionIdentifier,
@@ -2208,7 +2223,10 @@ struct PushAndNSETests {
 
         let mainDB = try AppGroupDatabase.openMainApp(at: dbURL, observesDarwinChanges: false)
         try await mainDB.writer.write { db in
-            try AccountRecord(accountId: "acc-nse", email: "nse@example.com", username: "nse@example.com").save(db)
+            try AccountRecord(
+                accountId: "acc-nse", email: "nse@example.com", username: "nse@example.com",
+                lastFullSyncAt: 1_750_000_000
+            ).save(db)
             try MailboxRecord(accountId: "acc-nse", id: "mb-inbox", name: "Inbox", role: "inbox").save(db)
         }
         try mainDB.close()

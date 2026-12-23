@@ -282,6 +282,14 @@ public actor DeltaSyncCoordinator {
                 maxInboxReceivedAt = nil
             }
             let initialNotifiedAt = maxInboxReceivedAt ?? now.timeIntervalSince1970
+            let hasWatermark = try Double.fetchOne(
+                db,
+                sql: "SELECT lastNotifiedReceivedAt FROM accounts WHERE accountId = ?",
+                arguments: [accountId]
+            ) != nil
+            if !hasWatermark {
+                try NotificationLedger.recordExisting(accountId: accountId, upTo: initialNotifiedAt, in: db)
+            }
             try db.execute(
                 sql: """
                     UPDATE accounts

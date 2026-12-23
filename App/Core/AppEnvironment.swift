@@ -506,6 +506,21 @@ public final class AppEnvironment {
         router.selectedThreadID = threadId
     }
 
+    /// The "more new messages" notification was tapped. A tap that launched the app needs nothing: it
+    /// starts in the Inbox.
+    public func openInboxFromNotification(accountId payloadAccountId: String) {
+        guard payloadAccountId == accountId else { return }
+        // A tap can arrive before the scene becomes active, and the list reads the database at once.
+        lifecycle.appIsReturning()
+        router.isSettingsPresented = false
+        router.isSearchPresented = false
+        router.presentedAttachment = nil
+        router.selectedThreadID = nil
+        router.selectDestination(nil)
+        // Picks the Inbox mailbox, so that the sidebar shows it selected.
+        refreshLocalMetrics()
+    }
+
     /// Handles incoming deep-link URLs (`mailto:`) while respecting authentication state.
     @discardableResult
     public func handleIncomingURL(_ url: URL) -> Bool {

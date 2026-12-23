@@ -5,18 +5,24 @@ import Synchronization
 
 /// Result of a Notification Service Extension (NSE) bounded background fetch.
 public struct NSESyncResult: Sendable, Equatable {
-    public let fetchedEmails: [EmailRecord]
+    /// The new mail this run claimed to announce, newest first.
+    public let plan: NotificationPlan
+    public var fetchedEmails: [EmailRecord] { plan.individual + plan.summarised }
     public let wroteToDatabase: Bool
     public let postedDarwinNotification: Bool
+    /// Unread Inbox threads after the write, for the badge.
+    public let inboxUnreadCount: Int?
 
     public init(
-        fetchedEmails: [EmailRecord],
+        plan: NotificationPlan,
         wroteToDatabase: Bool,
-        postedDarwinNotification: Bool
+        postedDarwinNotification: Bool,
+        inboxUnreadCount: Int? = nil
     ) {
-        self.fetchedEmails = fetchedEmails
+        self.plan = plan
         self.wroteToDatabase = wroteToDatabase
         self.postedDarwinNotification = postedDarwinNotification
+        self.inboxUnreadCount = inboxUnreadCount
     }
 }
 
@@ -29,13 +35,16 @@ public struct NSESyncResult: Sendable, Equatable {
 ///   normal completion AND `handleExpiration()` (`serviceExtensionTimeWillExpire`) so iOS
 ///   never terminates the extension with `0xdead10cc`.
 /// - Executes a memory-bounded two-phase JMAP fetch:
-///   1) `Email/query { inMailbox: inboxId, after: maxLocalReceivedAt, limit: 5 }` back-referenced
+///   1) `Email/query { inMailbox: inboxId, notKeyword: $seen, after:, limit: 30 }` back-referenced
 ///      into `Email/get` (`SyncEmailProperties.nse`, capped at `min(configuration.nseMaxBodyValueBytes, 256 KB)`).
+///      `after` is `lastNotifiedReceivedAt` less `NotificationLedger.lateArrivalGrace`.
 ///   2) Optional second `Email/get` (`SyncEmailProperties.fullBody`, each body value capped at `256 KB`)
 ///      for the newest email whatever its size, since attachments count towards `size` but are not
-///      downloaded, plus emails with `0 < size <= 256 KB` within a `512 KB` combined per-wake budget.
+///      downloaded, plus others of the newest five with `0 < size <= 256 KB` within a `512 KB` combined
+///      per-wake budget. Bounded in time, so it can't hold up the notifications.
 ///      Marks `bodyFetched = true` only when untruncated and complete (never persisting truncated bodies).
 ///      Bodies are also stored on rows that the main app's sync wrote first without one.
+/// - Claims what to announce in `NotificationLedger`; the caller then confirms what it posted.
 /// - Writes fetched rows with `needsFtsIndex = true` **WITHOUT advancing `sync_states`**.
 /// - Records `accounts.lastSuccessfulNSEWriteAt` and posts `DarwinNotifier.postDatabaseDidChange()`.
 public final class NSESyncHelper: Sendable {
@@ -54,7 +63,13 @@ public final class NSESyncHelper: Sendable {
         var activeDatabase: AppGroupDatabase?
         var activeTask: Task<NSESyncResult, Error>?
         var expired: Bool = false
+        var databaseURL: URL?
+        /// Set instead of `databaseURL` for a database that has no file to reopen.
+        var inMemoryDatabase: AppGroupDatabase?
     }
+
+    /// Names this run's claims in `NotificationLedger`.
+    private let claim = UUID().uuidString
 
     private let runtime = Mutex(RuntimeState())
     private let projector = ThreadSummaryProjector()
@@ -77,8 +92,10 @@ public final class NSESyncHelper: Sendable {
     public func syncNewInboxMessages(
         databaseURL: URL? = nil,
         appGroupIdentifier: String = StorageConstants.appGroupIdentifier,
-        expectedSchemaVersion: Int = Migrations.currentSchemaVersion
+        expectedSchemaVersion: Int = Migrations.currentSchemaVersion,
+        shown: ShownNotifications = ShownNotifications()
     ) async throws -> NSESyncResult {
+        guard !runtime.withLock({ $0.expired }) else { throw CancellationError() }
         let db: AppGroupDatabase
         if let databaseURL {
             db = try AppGroupDatabase.openForExtension(
@@ -97,17 +114,21 @@ public final class NSESyncHelper: Sendable {
             try? db.close()
         }
 
-        return try await syncNewInboxMessages(using: db)
+        return try await syncNewInboxMessages(using: db, shown: shown)
     }
 
     /// Runs the bounded NSE sync against an already-opened extension `AppGroupDatabase`.
-    public func syncNewInboxMessages(using database: AppGroupDatabase) async throws -> NSESyncResult {
+    public func syncNewInboxMessages(
+        using database: AppGroupDatabase, shown: ShownNotifications = ShownNotifications()
+    ) async throws -> NSESyncResult {
         // Never reset `expired` if `handleExpiration()` already fired before we started!
         let alreadyExpired = runtime.withLock { state -> Bool in
             if state.expired || database.isTerminallyExpired {
                 return true
             }
             state.activeDatabase = database
+            state.databaseURL = database.databaseURL
+            state.inMemoryDatabase = database.databaseURL == nil ? database : nil
             return false
         }
         if alreadyExpired || Task.isCancelled {
@@ -116,7 +137,7 @@ public final class NSESyncHelper: Sendable {
         }
 
         let task = Task<NSESyncResult, Error> {
-            try await self.performBoundedSync(using: database)
+            try await self.performBoundedSync(using: database, shown: shown)
         }
         let cancelledDuringSetup = runtime.withLock { state -> Bool in
             if state.expired || database.isTerminallyExpired {
@@ -145,7 +166,56 @@ public final class NSESyncHelper: Sendable {
         }
     }
 
-    /// Call from `UNNotificationServiceExtension.serviceExtensionTimeWillExpire()`.
+    /// Call once a notification is posted.
+    public func confirm(_ announcement: NotificationPlan.Announcement) {
+        var newestCovered: String?
+        if case .more(nil, _, let newest) = announcement { newestCovered = newest.id }
+        withLedger { db, now in
+            try NotificationLedger.confirm(
+                announcement.emailIds, coveringOlder: newestCovered, accountId: accountId, now: now, in: db
+            )
+        }
+    }
+
+    /// Call as the push's own notification is delivered: records it, and hands whatever else was claimed
+    /// and not posted back to the next push.
+    public func finish(announcing email: EmailRecord) {
+        withLedger { db, now in
+            try NotificationLedger.confirm(
+                [email.id], coveringOlder: nil, accountId: accountId, now: now, in: db
+            )
+            try NotificationLedger.release(claim: claim, accountId: accountId, in: db)
+        }
+    }
+
+    /// Does nothing once ``handleExpiration()`` has been called. Nothing is lost by that, or by a failure:
+    /// the claim lapses, and the next push sees what is showing.
+    private func withLedger(_ body: (Database, TimeInterval) throws -> Void) {
+        let (expired, url, inMemory) = runtime.withLock { ($0.expired, $0.databaseURL, $0.inMemoryDatabase) }
+        guard !expired else { return }
+        // The notification is waiting on this, so it doesn't wait long for another writer.
+        var shortWait = Configuration()
+        shortWait.busyMode = .timeout(0.2)
+        let reopened = url.flatMap {
+            try? AppGroupDatabase.openForExtension(at: $0, configuration: shortWait, darwinNotifier: darwinNotifier)
+        }
+        defer { try? reopened?.close() }
+        guard let database = reopened ?? inMemory else { return }
+        // Where `handleExpiration()` can interrupt it.
+        let admitted = runtime.withLock { state -> Bool in
+            guard !state.expired else { return false }
+            state.activeDatabase = database
+            return true
+        }
+        guard admitted else { return }
+        defer { runtime.withLock { $0.activeDatabase = nil } }
+        _ = try? database.withExtensionAccess(postDarwinNotificationOnSuccess: false) { writer in
+            try writer.write { db in try body(db, configuration.now().timeIntervalSince1970) }
+        }
+    }
+
+    /// Call from `UNNotificationServiceExtension.serviceExtensionTimeWillExpire()`, and once the content
+    /// handler has been called: the database is not touched again.
     /// Cancels any in-flight network/DB work and marks the extension database terminally expired
     /// so SQLite releases all WAL/SHM locks immediately and can never reopen them.
     public func handleExpiration() {
@@ -248,14 +318,28 @@ public final class NSESyncHelper: Sendable {
         return selected
     }
 
-    private func performBoundedSync(using database: AppGroupDatabase) async throws -> NSESyncResult {
+    /// `nil` if the request fails or takes longer than `limit`.
+    private func execute(_ request: JMAPRequest, within limit: Duration) async -> JMAPResponse? {
+        await withTaskGroup(of: JMAPResponse?.self) { group in
+            group.addTask { [client] in try? await client.execute(request) }
+            group.addTask {
+                try? await Task.sleep(for: limit)
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+    }
+
+    private func performBoundedSync(using database: AppGroupDatabase, shown: ShownNotifications) async throws -> NSESyncResult {
         // 1. Read inboxId, maxLocalReceivedAt, and lastNotifiedReceivedAt inside a guarded extension access scope
         //    (posts Database.resumeNotification on entry, Database.suspendNotification on exit
         //    so SQLite is suspended while waiting on the network!).
-        let (inboxId, maxLocalReceivedAt, lastNotifiedReceivedAt, stateBeforeFetch) = try withGuardedExtensionAccess(
+        let (inboxId, maxLocalReceivedAt, searchStart, stateBeforeFetch, bodyNotNeeded, owedIds) = try withGuardedExtensionAccess(
             database: database,
             postDarwinNotificationOnSuccess: false
-        ) { writer -> (String, Double?, Double?, String?) in
+        ) { writer -> (String, Double?, Double?, String?, Set<String>, [String]) in
             try writer.read { db in
                 guard let inbox = try MutationOutbox.mailboxId(
                     accountId: accountId,
@@ -273,13 +357,24 @@ public final class NSESyncHelper: Sendable {
                     """,
                     arguments: [accountId, inbox]
                 )
-                let lastNotified = try Double.fetchOne(
+                let searchStart = try NotificationLedger.searchStart(accountId: accountId, in: db)
+                // Announced already, or stored: not worth downloading again.
+                let bodyNotNeeded = try String.fetchSet(
                     db,
-                    sql: "SELECT lastNotifiedReceivedAt FROM accounts WHERE accountId = ?",
-                    arguments: [accountId]
+                    sql: """
+                        SELECT emailId FROM notification_ledger WHERE accountId = ? AND isAnnounced = 1
+                        UNION
+                        SELECT id FROM emails WHERE accountId = ? AND bodyFetched = 1 AND receivedAt >= ?
+                    """,
+                    arguments: [accountId, accountId, searchStart ?? maxReceived ?? 0]
                 )
                 let state = try FetchGuard.stateToken(accountId: accountId, in: db)
-                return (inbox, maxReceived, lastNotified, state)
+                let owedIds = try String.fetchAll(
+                    db,
+                    sql: "SELECT emailId FROM notification_ledger WHERE accountId = ? AND isAnnounced = 0",
+                    arguments: [accountId]
+                )
+                return (inbox, maxReceived, searchStart, state, bodyNotNeeded, owedIds)
             }
         }
 
@@ -287,20 +382,15 @@ public final class NSESyncHelper: Sendable {
 
         // 2. Single JMAP HTTP round-trip: bounded Email/query back-referenced into Email/get
         //    with `maxBodyValueBytes` to stay strictly inside the 24 MB NSE budget.
-        //    Use `lastNotifiedReceivedAt` (when present) as the `after` boundary so even if a concurrent
+        //    Start from `NotificationLedger.searchStart` (when there is one), so even if a concurrent
         //    silent push or foreground SSE already wrote the new email to SQLite, the NSE still fetches it!
-        let queryBoundary: Double?
-        if let lastNotifiedReceivedAt, let maxLocalReceivedAt {
-            queryBoundary = min(lastNotifiedReceivedAt, maxLocalReceivedAt)
-        } else {
-            queryBoundary = lastNotifiedReceivedAt ?? maxLocalReceivedAt
-        }
-        let afterDate = queryBoundary.map { Date(timeIntervalSince1970: $0) }
+        //    Only unread mail: read mail is never announced, and the count of the rest stays honest.
+        let afterDate = (searchStart ?? maxLocalReceivedAt).map { Date(timeIntervalSince1970: $0) }
         var builder = JMAPRequestBuilder(using: [JMAPCapability.core, JMAPCapability.mail])
 
         let queryReq = EmailQueryRequest(
             accountId: accountId,
-            filter: .condition(EmailFilterCondition(inMailbox: inboxId, after: afterDate)),
+            filter: .condition(EmailFilterCondition(inMailbox: inboxId, after: afterDate, notKeyword: "$seen")),
             sort: [Comparator(property: "receivedAt", isAscending: false)],
             position: 0,
             limit: configuration.nseFetchLimit
@@ -320,6 +410,11 @@ public final class NSESyncHelper: Sendable {
             references: ["ids": idsRef]
         )
 
+        // Mail still owed a notification is asked for by id: newer mail may have pushed it out of the query.
+        var owedArgs = getArgs
+        owedArgs["ids"] = .array(owedIds.map { .string($0) })
+        let owedCallId = owedIds.isEmpty ? nil : builder.addRaw(method: "Email/get", arguments: owedArgs)
+
         let response = try await client.execute(builder.build())
         try checkNotExpiredOrCancelled(database: database)
 
@@ -334,7 +429,13 @@ public final class NSESyncHelper: Sendable {
         // 2b. Optional second Email/get (`fullBody`, body values capped at 256 KB) for the newest email
         //     and any small ones within a 512 KB combined per-wake budget, so NSE stays well inside
         //     iOS's 24 MB memory limit. Falls back cleanly to phase-1 metadata on failure.
-        let smallCandidateIds = Self.selectBodyCandidateIds(from: getResp.list)
+        //     Only the emails about to be shown on their own are candidates.
+        let individual = Set(getResp.list
+            .filter { !bodyNotNeeded.contains($0.id) && !shown.emailIds.contains($0.id) }
+            .sorted { ($0.receivedAt ?? .distantPast, $0.id) > ($1.receivedAt ?? .distantPast, $1.id) }
+            .prefix(NotificationPlan.individualLimit)
+            .map(\.id))
+        let smallCandidateIds = Self.selectBodyCandidateIds(from: getResp.list.filter { individual.contains($0.id) })
         var fullSmallEmailsById: [String: Email] = [:]
         if !smallCandidateIds.isEmpty {
             var bodyBuilder = JMAPRequestBuilder(using: [JMAPCapability.core, JMAPCapability.mail])
@@ -349,7 +450,7 @@ public final class NSESyncHelper: Sendable {
                     "maxBodyValueBytes": .int(Int64(Self.maxSmallBodyBytes)),
                 ]
             )
-            if let bodyResponse = try? await client.execute(bodyBuilder.build()),
+            if let bodyResponse = await execute(bodyBuilder.build(), within: configuration.nseBodyFetchTimeout),
                let fullGetResp: GetResponse<Email> = try? bodyResponse.decodeResponse(
                    GetResponse<Email>.self,
                    forCallId: fullGetCallId,
@@ -363,7 +464,17 @@ public final class NSESyncHelper: Sendable {
             try checkNotExpiredOrCancelled(database: database)
         }
 
-        let mappedRecords: [EmailRecord] = getResp.list.map { metadataEmail in
+        var fetched = getResp.list
+        if let owedCallId {
+            let owedResp: GetResponse<Email> = try response.decodeResponse(
+                GetResponse<Email>.self, forCallId: owedCallId, expectedMethod: "Email/get"
+            )
+            let queried = Set(fetched.map(\.id))
+            fetched += owedResp.list.filter { !queried.contains($0.id) && $0.mailboxIds?[inboxId] == true }
+        }
+        let onlyById = Set(fetched.dropFirst(getResp.list.count).map(\.id))
+
+        let mappedRecords: [EmailRecord] = fetched.map { metadataEmail in
             if let fullEmail = fullSmallEmailsById[metadataEmail.id],
                Self.shouldMarkBodyFetched(for: fullEmail)
             {
@@ -392,15 +503,12 @@ public final class NSESyncHelper: Sendable {
             return record
         }
 
-        guard !mappedRecords.isEmpty else {
-            return NSESyncResult(fetchedEmails: [], wroteToDatabase: false, postedDarwinNotification: false)
-        }
-
         // 3. Write newly arrived rows in a single guarded extension-safe transaction WITHOUT advancing `sync_states`.
-        //    Determine newness for alert display via `lastNotifiedReceivedAt` (not merely "absent from DB")
-        //    so a concurrent silent push or live SSE write never suppresses a real new-mail notification!
+        //    What to announce is decided by `NotificationLedger`, not by "absent from DB", so a concurrent
+        //    silent push or live SSE write never suppresses a real new-mail notification.
         let now = configuration.now().timeIntervalSince1970
-        let (notifiableEmails, didWrite): ([EmailRecord], Bool) = try withGuardedExtensionAccess(
+        let isTruncated = getResp.list.count >= configuration.nseFetchLimit
+        let (plan, didWrite, unreadCount): (NotificationPlan, Bool, Int?) = try withGuardedExtensionAccess(
             database: database,
             postDarwinNotificationOnSuccess: false
         ) { writer in
@@ -410,16 +518,10 @@ public final class NSESyncHelper: Sendable {
                 // Signed out during the fetch: store nothing, and announce nothing.
                 guard try MutationOutbox.mailboxId(
                     accountId: accountId, role: StorageConstants.MailboxRole.inbox, in: db
-                ) != nil else { return ([], false) }
-
-                let currentLastNotified = try Double.fetchOne(
-                    db,
-                    sql: "SELECT lastNotifiedReceivedAt FROM accounts WHERE accountId = ?",
-                    arguments: [accountId]
-                )
+                ) != nil else { return (NotificationPlan(candidates: []), false, nil) }
 
                 var written: [EmailRecord] = []
-                var notifiable: [EmailRecord] = []
+                var cachedIds = Set<String>()
                 var affectedThreads = Set<String>()
                 var storedMissingBody = false
 
@@ -435,6 +537,7 @@ public final class NSESyncHelper: Sendable {
                         arguments: [accountId, record.id]
                     )
                     let alreadyCached = cachedBodyFetched != nil
+                    if alreadyCached { cachedIds.insert(record.id) }
 
                     if cachedBodyFetched == false, record.bodyFetched {
                         // The main app's sync, woken by the simultaneous silent push, saved the metadata first.
@@ -447,22 +550,6 @@ public final class NSESyncHelper: Sendable {
                         affectedThreads.insert(record.threadId)
                         written.append(record)
                     }
-
-                    // Qualifies as genuinely new for notification if:
-                    // - It was not yet cached in DB (and arrived after or at the notification watermark), OR
-                    // - It was already cached (e.g. by silent-push/SSE race) but is unread and newer than `lastNotifiedReceivedAt`.
-                    let isNewerThanNotified: Bool
-                    if let watermark = currentLastNotified {
-                        isNewerThanNotified = record.receivedAt > watermark
-                    } else {
-                        isNewerThanNotified = !alreadyCached
-                    }
-
-                    if (!alreadyCached && (currentLastNotified == nil || record.receivedAt >= (currentLastNotified ?? 0)))
-                        || (alreadyCached && isNewerThanNotified && record.isUnread)
-                    {
-                        notifiable.append(record)
-                    }
                 }
 
                 if !written.isEmpty {
@@ -473,41 +560,33 @@ public final class NSESyncHelper: Sendable {
                     if !affectedThreads.isEmpty {
                         try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
                     }
-                }
-
-                if let maxNotifiedReceivedAt = notifiable.map(\.receivedAt).max() {
-                    let newWatermark = max(currentLastNotified ?? 0, maxNotifiedReceivedAt)
-                    if !written.isEmpty {
-                        // Record lastSuccessfulNSEWriteAt & lastNotifiedReceivedAt WITHOUT touching `sync_states`!
-                        try db.execute(
-                            sql: """
-                                UPDATE accounts
-                                SET lastSuccessfulNSEWriteAt = ?,
-                                    lastNotifiedReceivedAt = ?,
-                                    updatedAt = ?
-                                WHERE accountId = ?
-                            """,
-                            arguments: [now, newWatermark, now, accountId]
-                        )
-                    } else {
-                        try db.execute(
-                            sql: """
-                                UPDATE accounts
-                                SET lastNotifiedReceivedAt = ?,
-                                    updatedAt = ?
-                                WHERE accountId = ?
-                            """,
-                            arguments: [newWatermark, now, accountId]
-                        )
-                    }
-                } else if !written.isEmpty {
                     try db.execute(
                         sql: "UPDATE accounts SET lastSuccessfulNSEWriteAt = ?, updatedAt = ? WHERE accountId = ?",
                         arguments: [now, now, accountId]
                     )
                 }
 
-                return (notifiable, !written.isEmpty || storedMissingBody)
+                let plan = try NotificationLedger.claim(
+                    mappedRecords.filter(\.isUnread),
+                    isTruncated: isTruncated,
+                    askedById: Set(owedIds),
+                    onlyById: onlyById,
+                    cachedIds: cachedIds,
+                    shown: shown,
+                    accountId: accountId,
+                    claim: claim,
+                    now: now,
+                    in: db
+                )
+                let unreadCount = try Int.fetchOne(
+                    db,
+                    sql: """
+                        SELECT COUNT(*) FROM thread_mailbox_summaries
+                        WHERE accountId = ? AND mailboxId = ? AND isUnread = 1
+                    """,
+                    arguments: [accountId, inboxId]
+                )
+                return (plan, !written.isEmpty || storedMissingBody, unreadCount)
             }
         }
 
@@ -516,9 +595,10 @@ public final class NSESyncHelper: Sendable {
         }
 
         return NSESyncResult(
-            fetchedEmails: notifiableEmails,
+            plan: plan,
             wroteToDatabase: didWrite,
-            postedDarwinNotification: didWrite
+            postedDarwinNotification: didWrite,
+            inboxUnreadCount: unreadCount
         )
     }
 }

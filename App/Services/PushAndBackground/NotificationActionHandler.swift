@@ -54,6 +54,7 @@ public enum EmailNotificationCategory: Sendable {
 /// Parsed notification action request extracted from a `UNNotificationResponse` or `userInfo`.
 public enum EmailNotificationActionKind: Equatable, Sendable {
     case openThread(threadId: String)
+    case openInbox
     case archive(emailId: String?, threadId: String?)
     case markRead(emailId: String?, threadId: String?)
     case delete(emailId: String?, threadId: String?)
@@ -78,6 +79,9 @@ public final class NotificationActionHandler {
 
         switch actionIdentifier {
         case UNNotificationDefaultActionIdentifier:
+            if userInfo["openInbox"] != nil {
+                return .openInbox
+            }
             if let threadId {
                 return .openThread(threadId: threadId)
             }
@@ -107,6 +111,11 @@ public final class NotificationActionHandler {
 
         switch action {
         case .dismissed, .unknown:
+            return
+        case .openInbox:
+            if let payloadAccountId = userInfo["accountId"] as? String {
+                environment.openInboxFromNotification(accountId: payloadAccountId)
+            }
             return
         case .openThread(let threadId):
             if let payloadAccountId = userInfo["accountId"] as? String, !payloadAccountId.isEmpty {
@@ -151,7 +160,7 @@ public final class NotificationActionHandler {
                     } else if let threadId {
                         _ = try await engine.outbox.moveThreadToTrash(threadId: threadId)
                     }
-                case .openThread, .dismissed, .unknown:
+                case .openThread, .openInbox, .dismissed, .unknown:
                     break
                 }
 

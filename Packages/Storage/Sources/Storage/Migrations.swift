@@ -10,7 +10,7 @@ import GRDB
 public enum Migrations: Sendable {
     /// Current `PRAGMA user_version` expected by both the main app and the NSE.
     /// Increment this whenever a new migration is registered.
-    public static let currentSchemaVersion: Int = 10
+    public static let currentSchemaVersion: Int = 11
 
     public static var migrator: DatabaseMigrator {
         var migrator = DatabaseMigrator()
@@ -510,6 +510,30 @@ public enum Migrations: Sendable {
         migrator.registerMigration("v10_draft_reply_to") { db in
             try db.execute(sql: "ALTER TABLE local_drafts ADD COLUMN replyToJson TEXT")
             try db.execute(sql: "PRAGMA user_version = 10")
+        }
+
+        // Which mail notifications have told the user about. See `NotificationLedger`.
+        migrator.registerMigration("v11_notification_ledger") { db in
+            try db.execute(sql: """
+                CREATE TABLE notification_ledger (
+                    accountId TEXT NOT NULL,
+                    emailId TEXT NOT NULL,
+                    receivedAt REAL NOT NULL,
+                    isAnnounced INTEGER NOT NULL,
+                    claimedBy TEXT,
+                    claimedAt REAL,
+                    coversOlder INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (accountId, emailId)
+                )
+            """)
+            // Recently announced already, and within reach of the late-arrival grace.
+            try db.execute(sql: """
+                INSERT INTO notification_ledger (accountId, emailId, receivedAt, isAnnounced)
+                SELECT e.accountId, e.id, e.receivedAt, 1
+                FROM emails e JOIN accounts a ON a.accountId = e.accountId
+                WHERE e.receivedAt BETWEEN a.lastNotifiedReceivedAt - 600 AND a.lastNotifiedReceivedAt
+            """)
+            try db.execute(sql: "PRAGMA user_version = 11")
         }
 
         return migrator
