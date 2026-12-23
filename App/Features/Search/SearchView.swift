@@ -809,7 +809,7 @@ private struct SearchResultRowView: View {
     let localHighlightTerms: [String]
     let isLoading: Bool
 
-    private var email: EmailRecord { item.email }
+    private var email: SearchResultEmail { item.email }
 
     private var senderTitle: String {
         if let first = email.parsedFrom.first {
@@ -832,7 +832,7 @@ private struct SearchResultRowView: View {
     private var previewText: AttributedString {
         let rawServer = item.highlightedPreview.map(Self.normalizeWhitespace)
         let rawFallback = Self.normalizeWhitespace(
-            email.preview.isEmpty ? (email.plainTextExtracted ?? "") : email.preview
+            email.preview.isEmpty ? (email.textStart ?? "") : email.preview
         )
         return SearchHighlightFormatter.attributedText(
             serverSnippet: rawServer,

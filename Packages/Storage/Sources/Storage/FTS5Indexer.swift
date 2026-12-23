@@ -60,11 +60,87 @@ public enum SearchSortOrder: Sendable {
     case relevance
 }
 
+/// What a search result shows of an email. A type of its own, so that it can't be written over the stored
+/// email, or opened as a message with no body.
+public struct SearchResultEmail: Equatable, Sendable, FetchableRecord {
+    public let id: String
+    public let threadId: String
+    public let receivedAt: Double
+    public let subject: String
+    public let fromJson: String
+    public let preview: String
+    /// The start of the text, to show for an email with no preview.
+    public let textStart: String?
+    public let hasAttachment: Bool
+    public let keywordsJson: String
+    public let mailboxIdsJson: String
+
+    private static let textStartLength = 1000
+
+    /// Only columns stored ahead of the bodies, except for the text of an email with no preview.
+    fileprivate static let columnsSQL = """
+        emails.id, emails.threadId, emails.receivedAt, emails.subject, emails.fromJson, emails.preview,
+        emails.hasAttachment, emails.keywordsJson, emails.mailboxIdsJson,
+        CASE WHEN emails.preview = '' THEN
+            substr(ltrim(emails.plainTextExtracted, char(9, 10, 13, 32)), 1, \(textStartLength))
+        END AS textStart
+        """
+
+    public init(row: Row) {
+        id = row["id"]
+        threadId = row["threadId"]
+        receivedAt = row["receivedAt"]
+        subject = row["subject"]
+        fromJson = row["fromJson"]
+        preview = row["preview"]
+        textStart = row["textStart"]
+        hasAttachment = row["hasAttachment"]
+        keywordsJson = row["keywordsJson"]
+        mailboxIdsJson = row["mailboxIdsJson"]
+    }
+
+    /// For a match from the server, which may not be stored.
+    public init(_ record: EmailRecord) {
+        id = record.id
+        threadId = record.threadId
+        receivedAt = record.receivedAt
+        subject = record.subject
+        fromJson = record.fromJson
+        preview = record.preview
+        textStart = record.preview.isEmpty
+            ? record.plainTextExtracted.map {
+                String($0.drop(while: \.isWhitespace).prefix(Self.textStartLength))
+            }
+            : nil
+        hasAttachment = record.hasAttachment
+        keywordsJson = record.keywordsJson
+        mailboxIdsJson = record.mailboxIdsJson
+    }
+
+    public var parsedFrom: [EmailAddressValue] {
+        StorageJSON.parseAddresses(from: fromJson)
+    }
+
+    public var parsedMailboxIds: Set<String> {
+        StorageJSON.parseMailboxIDs(from: mailboxIdsJson)
+    }
+
+    public var isUnread: Bool {
+        StorageJSON.parseKeywords(from: keywordsJson)["$seen"] != true
+    }
+
+    public var isPinned: Bool {
+        let keywords = StorageJSON.parseKeywords(from: keywordsJson)
+        return keywords["$flagged"] == true || keywords["$pinned"] == true
+    }
+}
+
 public struct SearchHit: Equatable, Sendable {
-    public let email: EmailRecord
+    public let email: SearchResultEmail
+    /// How well it matches, less being better. 0 unless sorted by relevance.
     public let rank: Double
 
-    public init(email: EmailRecord, rank: Double) {
+    public init(email: SearchResultEmail, rank: Double) {
         self.email = email
         self.rank = rank
     }
@@ -558,7 +634,9 @@ public struct FTS5Indexer: Sendable {
         }
 
         let orderBy: String
-        if useFTS, sort == .relevance {
+        // Ranking looks up every matching word again, about half the time a search for one letter takes.
+        let isRanked = useFTS && sort == .relevance
+        if isRanked {
             orderBy = "ftsRank ASC, emails.receivedAt DESC, emails.rowid DESC"
         } else {
             orderBy = "emails.receivedAt DESC, emails.rowid DESC"
@@ -567,7 +645,7 @@ public struct FTS5Indexer: Sendable {
         let sql: String
         if useFTS {
             sql = """
-                SELECT emails.*, bm25(emails_fts) AS ftsRank
+                SELECT \(SearchResultEmail.columnsSQL), \(isRanked ? "bm25(emails_fts)" : "0.0") AS ftsRank
                 FROM emails_fts
                 JOIN emails ON emails.rowid = emails_fts.rowid
                 WHERE \(whereClauses.joined(separator: " AND "))
@@ -576,7 +654,7 @@ public struct FTS5Indexer: Sendable {
             """
         } else {
             sql = """
-                SELECT emails.*, 0.0 AS ftsRank
+                SELECT \(SearchResultEmail.columnsSQL), 0.0 AS ftsRank
                 FROM emails
                 WHERE \(whereClauses.joined(separator: " AND "))
                 ORDER BY \(orderBy)
@@ -588,10 +666,8 @@ public struct FTS5Indexer: Sendable {
         arguments.append(clampedOffset)
 
         let rows = try Row.fetchAll(db, sql: sql, arguments: StatementArguments(arguments))
-        return try rows.map { row in
-            let email = try EmailRecord(row: row)
-            let rank: Double = row["ftsRank"]
-            return SearchHit(email: email, rank: rank)
+        return rows.map { row in
+            SearchHit(email: SearchResultEmail(row: row), rank: row["ftsRank"])
         }
     }
 

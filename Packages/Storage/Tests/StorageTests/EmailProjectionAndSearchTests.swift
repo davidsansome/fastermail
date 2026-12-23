@@ -1,5 +1,6 @@
 import Foundation
 import GRDB
+import SQLite3
 import Testing
 @testable import Storage
 
@@ -548,6 +549,64 @@ struct EmailProjectionAndSearchTests {
             #expect(try indexer.search(accountId: "acc-1", query: "Espresso Croissant", in: db).map(\.email.id) == ["e-html"])
             #expect(try indexer.search(accountId: "acc-1", query: "cssToken", in: db).isEmpty)
             #expect(try indexer.search(accountId: "acc-1", query: "jsToken", in: db).isEmpty)
+        }
+    }
+
+    @Test("A search reads no bodies, returns what the stored emails show, and leaves them whole")
+    func searchReadsOnlyWhatResultsShow() throws {
+        let storage = try AppGroupDatabase.openInMemory()
+        defer { try? storage.close() }
+
+        let body = "\n\n  zebra " + String(repeating: "filler ", count: 50_000)
+        try storage.writer.write { db in
+            try seedStandardMailboxes(in: db)
+            for (id, preview) in [("e-previewed", "zebra preview"), ("e-bare", "")] {
+                try EmailRecord(
+                    accountId: "acc-1",
+                    id: id,
+                    threadId: id,
+                    receivedAt: id == "e-bare" ? 1000 : 2000,
+                    subject: "Zebra",
+                    fromJson: StorageJSON.encode([EmailAddressValue(name: "Alice", email: "alice@example.com")]),
+                    preview: preview,
+                    hasAttachment: true,
+                    keywordsJson: #"{"$flagged":true}"#,
+                    mailboxIdsJson: #"{"mb-inbox":true}"#,
+                    bodyFetched: true,
+                    plainTextExtracted: body,
+                    textBody: body,
+                    htmlBody: "<p>\(body)</p>",
+                    attachmentsJson: #"[{"blobId":"b-1","type":"application/pdf","size":1}]"#
+                ).upsert(in: db)
+            }
+            try indexer.indexPending(accountId: "acc-1", in: db)
+        }
+
+        try storage.reader.read { db in
+            // Refuses any statement that reads a body, or what is stored with it.
+            sqlite3_set_authorizer(db.sqliteConnection, { _, action, table, column, _, _ in
+                guard action == SQLITE_READ, let table, let column, String(cString: table) == "emails",
+                      ["textBody", "htmlBody", "attachmentsJson", "inlinePartsJson"].contains(String(cString: column))
+                else { return SQLITE_OK }
+                return SQLITE_DENY
+            }, nil)
+            defer { sqlite3_set_authorizer(db.sqliteConnection, nil, nil) }
+
+            for query in ["zebra", "has:attachment", "from:alice is:pinned in:inbox"] {
+                let hits = try indexer.search(accountId: "acc-1", query: query, in: db)
+                #expect(hits.map(\.email.id) == ["e-previewed", "e-bare"])
+                #expect(hits.first?.email.textStart == nil)
+                #expect(hits.last?.email.textStart == String(body.drop(while: \.isWhitespace).prefix(1000)))
+            }
+        }
+
+        try storage.reader.read { db in
+            for hit in try indexer.search(accountId: "acc-1", query: "zebra", in: db) {
+                let stored = try #require(try EmailRecord.fetchOne(accountId: "acc-1", id: hit.email.id, in: db))
+                #expect(hit.email == SearchResultEmail(stored))
+                #expect(stored.htmlBody == "<p>\(body)</p>")
+                #expect(stored.textBody == body)
+            }
         }
     }
 }

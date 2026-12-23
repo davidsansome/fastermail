@@ -149,6 +149,7 @@ Key reliability guarantees hardened during Claude code review (`23fe001`, `3674d
 ### Hybrid Search (`HybridSearchCoordinator.swift`)
 - Parses user queries into structured `SearchOperator` tokens (`from:`, `to:`, `subject:`, `in:`, `has:attachment`, `is:unread`, `is:pinned`, free text).
 - Immediately returns local FTS5 results in milliseconds while firing a parallel JMAP `Email/query` + `SearchSnippet/get` request against Fastmail so older emails outside the local rolling window merge seamlessly into the result list and are cached locally.
+- A search reads only what a result row shows (`SearchResultEmail`: no bodies or attachments, and the start of the text only for an email with no preview), never an `EmailRecord`. Keep those columns ahead of the bodies in `emails`, so that a result doesn't cost its body's pages. Opening a result reads the thread from the database as any other.
 
 ### Search indexing (`SyncEngine`, `FTS5Indexer`)
 - Whatever writes an email with searchable text sets `needsFtsIndex = 1`. One loop per engine indexes all of them, newest received first; a new search sees what has been indexed so far.

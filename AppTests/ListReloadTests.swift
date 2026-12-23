@@ -386,7 +386,8 @@ struct ListReloadTests {
     func serverMatchesFollowStoredMail() throws {
         let database = try database()
         let server = ServerMatches(query: "apple in:inbox", items: ["t1", "t9"].map { id in
-            HybridSearchItem(email: EmailRecord(accountId: "acc", id: id, threadId: id, receivedAt: 1, subject: "Server \(id)"), source: .remote)
+            let email = EmailRecord(accountId: "acc", id: id, threadId: id, receivedAt: 1, subject: "Server \(id)")
+            return HybridSearchItem(email: SearchResultEmail(email), source: .remote)
         })
         var server2 = server
         func shown() throws -> [String] {

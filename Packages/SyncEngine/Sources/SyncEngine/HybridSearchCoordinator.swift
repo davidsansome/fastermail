@@ -10,17 +10,17 @@ public enum HybridSearchSource: String, Sendable, Equatable {
     case both
 }
 
-/// A single merged search result combining local FTS5 email records with optional server `SearchSnippet` highlights.
+/// A single merged search result combining local FTS5 matches with optional server `SearchSnippet` highlights.
 public struct HybridSearchItem: Sendable, Equatable, Identifiable {
     public var id: String { email.id }
-    public let email: EmailRecord
+    public let email: SearchResultEmail
     public let highlightedSubject: String?
     public let highlightedPreview: String?
     public let source: HybridSearchSource
     public let rank: Double
 
     public init(
-        email: EmailRecord,
+        email: SearchResultEmail,
         highlightedSubject: String? = nil,
         highlightedPreview: String? = nil,
         source: HybridSearchSource,
@@ -517,7 +517,7 @@ public actor HybridSearchCoordinator {
             )
             let snippet = snippetsByEmailId[email.id]
             results.append(HybridSearchItem(
-                email: record,
+                email: SearchResultEmail(record),
                 highlightedSubject: snippet?.subject,
                 highlightedPreview: snippet?.preview,
                 source: .remote,
@@ -606,7 +606,7 @@ public actor HybridSearchCoordinator {
 
         for remoteItem in remote {
             if let existing = byEmailId[remoteItem.email.id] {
-                // Always keep the local EmailRecord (preserving optimistic local mutations & cached bodies)
+                // Always keep the local email (preserving optimistic local mutations)
                 // and take ONLY the server SearchSnippet highlight strings!
                 byEmailId[remoteItem.email.id] = HybridSearchItem(
                     email: existing.email,
