@@ -318,6 +318,40 @@ struct PrefetchAndBatchingTests {
         #expect(try await cachedIds(db).count == 21)
     }
 
+    @Test("A sync while the backfill is downloading leaves it to finish")
+    func syncDuringBackfill() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+        await backend.putEmail(makeEmail(id: "a", threadId: "t-a", receivedAt: now))
+        let db = try AppGroupDatabase.openInMemory()
+        defer { try? db.close() }
+        defer { Task { await backend.teardown() } }
+        let engine = try await makeEngineWithoutBodies(backend: backend, database: db, now: now)
+
+        // The download waits until the second sync is over.
+        let (requested, request) = AsyncStream.makeStream(of: Void.self)
+        let (released, release) = AsyncStream.makeStream(of: Void.self)
+        await backend.setCustomMethodHandler { call, _ in
+            if call.name == "Email/get", call.arguments["fetchHTMLBodyValues"] != nil {
+                request.yield()
+                for await _ in released {}
+            }
+            return nil
+        }
+        await engine.setPrefetchEnvironmentOverride(Self.wifi)
+        _ = try await engine.syncNow()
+        for await _ in requested { break }
+        _ = try await engine.syncNow()
+        release.finish()
+
+        for _ in 0..<100 where try await cachedIds(db).isEmpty {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(try await cachedIds(db) == ["a"])
+        await engine.shutDown()
+    }
+
     @Test("Caching a body ahead of time keeps local metadata changes")
     func prefetchKeepsLocalMetadata() async throws {
         let now = Date(timeIntervalSince1970: 1_750_000_000)

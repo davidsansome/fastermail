@@ -1464,24 +1464,7 @@ public actor SyncEngine {
     /// Concurrent callers share one run. Returns early if a more urgent fetch pauses it; it then resumes by itself.
     /// - Parameter maxDuration: Stops starting new batches after this long.
     public func backfillBodies(maxDuration: Duration? = nil) async {
-        guard !isShutDown else { return }
-        guard higherPriorityBodyFetchCount == 0 else {
-            isBodyBackfillPaused = true
-            return
-        }
-        isBodyBackfillPaused = false
-
-        let task: Task<Void, Never>
-        if let existing = activeBodyBackfill {
-            task = existing.task
-        } else {
-            let token = UUID()
-            let deadline = maxDuration.map { ContinuousClock.now + $0 }
-            task = Task(priority: .utility) { [weak self] in
-                await self?.runBodyBackfill(token: token, deadline: deadline)
-            }
-            activeBodyBackfill = (token: token, task: task)
-        }
+        guard let task = joinBodyBackfill(maxDuration: maxDuration) else { return }
         await withTaskCancellationHandler {
             await task.value
         } onCancel: {
@@ -1538,13 +1521,36 @@ public actor SyncEngine {
         await olderMailTask?.task.value
     }
 
+    /// The backfill in progress, starting one if there is none. `nil` if it has to wait.
+    private func joinBodyBackfill(maxDuration: Duration? = nil) -> Task<Void, Never>? {
+        guard !isShutDown else { return nil }
+        guard higherPriorityBodyFetchCount == 0 else {
+            isBodyBackfillPaused = true
+            return nil
+        }
+        isBodyBackfillPaused = false
+        if let existing = activeBodyBackfill {
+            return existing.task
+        }
+        let token = UUID()
+        let deadline = maxDuration.map { ContinuousClock.now + $0 }
+        let task = Task(priority: .utility) { [weak self] in
+            await self?.runBodyBackfill(token: token, deadline: deadline)
+            return
+        }
+        activeBodyBackfill = (token: token, task: task)
+        return task
+    }
+
     private func scheduleBodyBackfill() {
         guard !isStopped else { return }
         scheduledBodyBackfillTask?.cancel()
         scheduledBodyBackfillTask = Task(priority: .utility) { [weak self] in
             try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled else { return }
-            await self?.backfillBodies()
+            // Not `backfillBodies`, whose caller cancelling it stops the backfill: scheduling again cancels
+            // this task, which must leave the backfill it waits for to go on.
+            await self?.joinBodyBackfill()?.value
         }
     }
 
