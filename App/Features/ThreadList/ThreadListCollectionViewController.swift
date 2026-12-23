@@ -22,6 +22,24 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
     private var dataSource: UICollectionViewDiffableDataSource<ThreadListSection, String>!
     private let refreshControl = UIRefreshControl()
 
+    /// All that `applyState` draws from.
+    private struct Input: Equatable {
+        let pinned: [ThreadRowModel]
+        let regular: [ThreadRowModel]
+        let activeThreadId: String?
+        let isMultiSelectMode: Bool
+        let selectedThreadIds: Set<String>
+        let isLoadingOlderRemote: Bool
+        let hasMoreLocalPages: Bool
+        let canLoadOlder: Bool
+        let destinationKey: String
+        let swipeConfig: ThreadListSwipeConfig
+    }
+
+    private var lastInput: Input?
+    /// For tests: how often SwiftUI has updated the list, and how often that changed what is in it.
+    private(set) var updateCount = 0
+    private(set) var snapshotApplyCount = 0
     private var callbacks: ThreadListCollectionCallbacks?
     private var rowModelsById: [String: ThreadRowModel] = [:]
     private var pinnedIds: [String] = []
@@ -199,12 +217,26 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
         callbacks: ThreadListCollectionCallbacks
     ) {
         self.callbacks = callbacks
+        updateCount += 1
+        // The data source exists from here on, so that no input is remembered without being applied.
+        loadViewIfNeeded()
+        // SwiftUI updates for much that the list doesn't show, such as each step of a sync.
+        let input = Input(
+            pinned: pinned, regular: regular, activeThreadId: activeThreadId, isMultiSelectMode: isMultiSelectMode,
+            selectedThreadIds: selectedThreadIds, isLoadingOlderRemote: isLoadingOlderRemote,
+            hasMoreLocalPages: hasMoreLocalPages, canLoadOlder: canLoadOlder, destinationKey: destinationKey,
+            swipeConfig: swipeConfig
+        )
+        guard input != lastInput else { return }
+        lastInput = input
 
         let previousModels = self.rowModelsById
         let previousActive = self.activeThreadId
         let previousMultiMode = self.isMultiSelectMode
         let previousSelected = self.selectedThreadIds
         let previousHadPinned = !self.pinnedIds.isEmpty
+        let previousPinnedIds = self.pinnedIds
+        let previousRegularIds = self.regularIds
         let nextHadPinned = !pinned.isEmpty
 
         var nextMap: [String: ThreadRowModel] = [:]
@@ -252,8 +284,6 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
         self.selectedThreadIds = selectedThreadIds
         self.swipeConfig = swipeConfig
 
-        guard dataSource != nil else { return }
-
         let oldSnapshot = dataSource.snapshot()
         let oldSet = Set(oldSnapshot.itemIdentifiers)
 
@@ -290,6 +320,19 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
             }
         }
 
+        if previousPinnedIds == nextPinnedIds, previousRegularIds == nextRegularIds, itemsToReconfigure.isEmpty {
+            if destinationChanged {
+                pendingScrollToTop = true
+                resetScrollPositionToTop()
+                scheduleVisibleThreadsReport()
+            }
+            // What let the bottom ask again is above, not in the rows. Later, as this is a SwiftUI update.
+            Task { @MainActor [weak self] in
+                self?.notifyIfBottomVisible()
+            }
+            return
+        }
+
         if !itemsToReconfigure.isEmpty {
             newSnapshot.reconfigureItems(itemsToReconfigure)
         }
@@ -304,6 +347,7 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
             && !oldSet.isEmpty
             && UIView.areAnimationsEnabled
             && previousHadPinned == nextHadPinned
+        snapshotApplyCount += 1
         dataSource.apply(newSnapshot, animatingDifferences: animate) { [weak self] in
             Task { @MainActor in
                 self?.notifyIfBottomVisible()

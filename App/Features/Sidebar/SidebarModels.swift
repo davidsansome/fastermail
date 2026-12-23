@@ -178,205 +178,203 @@ enum SidebarDataLoader {
         let unreadCount: Int
     }
 
-    static func load(accountId: String, from reader: any DatabaseReader) async throws -> SidebarSnapshot {
-        try await reader.read { db in
-            let allMailboxes = try MailboxRecord.fetchAll(
-                db,
-                sql: """
-                    SELECT * FROM mailboxes
-                    WHERE accountId = ?
-                    ORDER BY sortOrder ASC, name COLLATE NOCASE ASC
-                """,
-                arguments: [accountId]
-            )
+    static func load(accountId: String, in db: Database) throws -> SidebarSnapshot {
+        let allMailboxes = try MailboxRecord.fetchAll(
+            db,
+            sql: """
+                SELECT * FROM mailboxes
+                WHERE accountId = ?
+                ORDER BY sortOrder ASC, name COLLATE NOCASE ASC
+            """,
+            arguments: [accountId]
+        )
 
-            let summaryRows = try SummaryCounts.fetchAll(
-                db,
-                sql: """
-                    SELECT mailboxId,
-                           COUNT(*) AS totalCount,
-                           COALESCE(SUM(CASE WHEN isUnread = 1 THEN 1 ELSE 0 END), 0) AS unreadCount
-                    FROM thread_mailbox_summaries
-                    WHERE accountId = ?
-                    GROUP BY mailboxId
-                """,
-                arguments: [accountId]
-            )
-            let countsByMailbox = Dictionary(uniqueKeysWithValues: summaryRows.map { ($0.mailboxId, $0) })
+        let summaryRows = try SummaryCounts.fetchAll(
+            db,
+            sql: """
+                SELECT mailboxId,
+                       COUNT(*) AS totalCount,
+                       COALESCE(SUM(CASE WHEN isUnread = 1 THEN 1 ELSE 0 END), 0) AS unreadCount
+                FROM thread_mailbox_summaries
+                WHERE accountId = ?
+                GROUP BY mailboxId
+            """,
+            arguments: [accountId]
+        )
+        let countsByMailbox = Dictionary(uniqueKeysWithValues: summaryRows.map { ($0.mailboxId, $0) })
 
-            let pendingScheduledCount = try EmailSubmissionRecord.fetchScheduled(accountId: accountId, in: db).count
+        let pendingScheduledCount = try EmailSubmissionRecord.fetchScheduled(accountId: accountId, in: db).count
 
-            let localOnlyDraftCount = try Int.fetchOne(
-                db,
-                sql: """
-                    SELECT COUNT(*) FROM local_drafts
-                    WHERE accountId = ? AND (serverEmailId IS NULL OR serverEmailId = '')
-                      AND NOT EXISTS (
-                          SELECT 1 FROM pending_mutations AS send
-                          WHERE send.accountId = local_drafts.accountId AND send.targetId = local_drafts.clientId
-                            AND send.mutationType = 'submitEmail'
-                            AND send.state IN ('queued', 'inFlight', 'needsReconcile')
-                      )
-                """,
-                arguments: [accountId]
-            ) ?? 0
+        let localOnlyDraftCount = try Int.fetchOne(
+            db,
+            sql: """
+                SELECT COUNT(*) FROM local_drafts
+                WHERE accountId = ? AND (serverEmailId IS NULL OR serverEmailId = '')
+                  AND NOT EXISTS (
+                      SELECT 1 FROM pending_mutations AS send
+                      WHERE send.accountId = local_drafts.accountId AND send.targetId = local_drafts.clientId
+                        AND send.mutationType = 'submitEmail'
+                        AND send.state IN ('queued', 'inFlight', 'needsReconcile')
+                  )
+            """,
+            arguments: [accountId]
+        ) ?? 0
 
-            let savedSearches = try SavedSearchRecord.fetchAll(
-                db,
-                sql: """
-                    SELECT * FROM saved_searches
-                    WHERE accountId = ?
-                    ORDER BY sortOrder ASC, createdAt DESC
-                """,
-                arguments: [accountId]
-            )
+        let savedSearches = try SavedSearchRecord.fetchAll(
+            db,
+            sql: """
+                SELECT * FROM saved_searches
+                WHERE accountId = ?
+                ORDER BY sortOrder ASC, createdAt DESC
+            """,
+            arguments: [accountId]
+        )
 
-            // Partition system mailboxes vs non-system user labels/folders.
-            // Keep all user labels/folders regardless of `isSubscribed`: on Fastmail,
-            // `isSubscribed` reflects IMAP subscription / sidebar visibility preferences
-            // and is frequently `false` for active user labels and nested sub-label trees.
-            let partitioned = MailboxHierarchy.partition(allMailboxes)
-            var systemByRole: [SystemMailboxRoleOrder: MailboxRecord] = [:]
-            for role in SystemMailboxRoleOrder.allCases {
-                if let record = partitioned.systemMailboxesByRole[role.roleKey] {
-                    systemByRole[role] = record
+        // Partition system mailboxes vs non-system user labels/folders.
+        // Keep all user labels/folders regardless of `isSubscribed`: on Fastmail,
+        // `isSubscribed` reflects IMAP subscription / sidebar visibility preferences
+        // and is frequently `false` for active user labels and nested sub-label trees.
+        let partitioned = MailboxHierarchy.partition(allMailboxes)
+        var systemByRole: [SystemMailboxRoleOrder: MailboxRecord] = [:]
+        for role in SystemMailboxRoleOrder.allCases {
+            if let record = partitioned.systemMailboxesByRole[role.roleKey] {
+                systemByRole[role] = record
+            }
+        }
+        let userMailboxes = partitioned.userMailboxes
+
+        // Build system mailboxes in strict Fastmail web order.
+        var systemItems: [SystemMailboxRowItem] = []
+        for role in SystemMailboxRoleOrder.allCases {
+            let record = systemByRole[role]
+            switch role {
+            case .scheduled:
+                if record != nil || pendingScheduledCount > 0 {
+                    let summaryTotal = record.flatMap { countsByMailbox[$0.id]?.totalCount } ?? 0
+                    let badge = max(pendingScheduledCount, summaryTotal)
+                    systemItems.append(
+                        SystemMailboxRowItem(
+                            id: record?.id ?? "system.scheduled",
+                            mailbox: record,
+                            role: .scheduled,
+                            title: role.displayTitle(for: record),
+                            systemImage: role.systemImage,
+                            destination: .scheduled,
+                            badgeCount: badge,
+                            accessibilityID: "sidebar.scheduled"
+                        )
+                    )
+                }
+            case .drafts:
+                if let record {
+                    let summaryTotal = countsByMailbox[record.id]?.totalCount ?? record.totalThreads
+                    systemItems.append(
+                        SystemMailboxRowItem(
+                            id: record.id,
+                            mailbox: record,
+                            role: .drafts,
+                            title: role.displayTitle(for: record),
+                            systemImage: role.systemImage,
+                            destination: .mailbox(id: record.id),
+                            badgeCount: summaryTotal + localOnlyDraftCount,
+                            accessibilityID: "sidebar.mailbox.\(record.id)"
+                        )
+                    )
+                }
+            case .junk:
+                if let record, record.isSubscribed {
+                    let liveUnread: Int
+                    if let stats = countsByMailbox[record.id] {
+                        liveUnread = stats.unreadCount
+                    } else if summaryRows.isEmpty {
+                        liveUnread = record.unreadThreads
+                    } else {
+                        liveUnread = 0
+                    }
+                    systemItems.append(
+                        SystemMailboxRowItem(
+                            id: record.id,
+                            mailbox: record,
+                            role: .junk,
+                            title: role.displayTitle(for: record),
+                            systemImage: role.systemImage,
+                            destination: .mailbox(id: record.id),
+                            badgeCount: liveUnread,
+                            accessibilityID: "sidebar.mailbox.\(record.id)"
+                        )
+                    )
+                }
+            default:
+                if let record {
+                    let liveUnread: Int
+                    if let stats = countsByMailbox[record.id] {
+                        liveUnread = stats.unreadCount
+                    } else if summaryRows.isEmpty {
+                        liveUnread = record.unreadThreads
+                    } else {
+                        liveUnread = 0
+                    }
+                    systemItems.append(
+                        SystemMailboxRowItem(
+                            id: record.id,
+                            mailbox: record,
+                            role: role,
+                            title: role.displayTitle(for: record),
+                            systemImage: role.systemImage,
+                            destination: .mailbox(id: record.id),
+                            badgeCount: liveUnread,
+                            accessibilityID: "sidebar.mailbox.\(record.id)"
+                        )
+                    )
                 }
             }
-            let userMailboxes = partitioned.userMailboxes
+        }
 
-            // Build system mailboxes in strict Fastmail web order.
-            var systemItems: [SystemMailboxRowItem] = []
-            for role in SystemMailboxRoleOrder.allCases {
-                let record = systemByRole[role]
-                switch role {
-                case .scheduled:
-                    if record != nil || pendingScheduledCount > 0 {
-                        let summaryTotal = record.flatMap { countsByMailbox[$0.id]?.totalCount } ?? 0
-                        let badge = max(pendingScheduledCount, summaryTotal)
-                        systemItems.append(
-                            SystemMailboxRowItem(
-                                id: record?.id ?? "system.scheduled",
-                                mailbox: record,
-                                role: .scheduled,
-                                title: role.displayTitle(for: record),
-                                systemImage: role.systemImage,
-                                destination: .scheduled,
-                                badgeCount: badge,
-                                accessibilityID: "sidebar.scheduled"
-                            )
-                        )
-                    }
-                case .drafts:
-                    if let record {
-                        let summaryTotal = countsByMailbox[record.id]?.totalCount ?? record.totalThreads
-                        systemItems.append(
-                            SystemMailboxRowItem(
-                                id: record.id,
-                                mailbox: record,
-                                role: .drafts,
-                                title: role.displayTitle(for: record),
-                                systemImage: role.systemImage,
-                                destination: .mailbox(id: record.id),
-                                badgeCount: summaryTotal + localOnlyDraftCount,
-                                accessibilityID: "sidebar.mailbox.\(record.id)"
-                            )
-                        )
-                    }
-                case .junk:
-                    if let record, record.isSubscribed {
-                        let liveUnread: Int
-                        if let stats = countsByMailbox[record.id] {
-                            liveUnread = stats.unreadCount
-                        } else if summaryRows.isEmpty {
-                            liveUnread = record.unreadThreads
-                        } else {
-                            liveUnread = 0
-                        }
-                        systemItems.append(
-                            SystemMailboxRowItem(
-                                id: record.id,
-                                mailbox: record,
-                                role: .junk,
-                                title: role.displayTitle(for: record),
-                                systemImage: role.systemImage,
-                                destination: .mailbox(id: record.id),
-                                badgeCount: liveUnread,
-                                accessibilityID: "sidebar.mailbox.\(record.id)"
-                            )
-                        )
-                    }
-                default:
-                    if let record {
-                        let liveUnread: Int
-                        if let stats = countsByMailbox[record.id] {
-                            liveUnread = stats.unreadCount
-                        } else if summaryRows.isEmpty {
-                            liveUnread = record.unreadThreads
-                        } else {
-                            liveUnread = 0
-                        }
-                        systemItems.append(
-                            SystemMailboxRowItem(
-                                id: record.id,
-                                mailbox: record,
-                                role: role,
-                                title: role.displayTitle(for: record),
-                                systemImage: role.systemImage,
-                                destination: .mailbox(id: record.id),
-                                badgeCount: liveUnread,
-                                accessibilityID: "sidebar.mailbox.\(record.id)"
-                            )
-                        )
-                    }
-                }
+        // Build nested visible & hidden user Labels / Folders trees using live counts.
+        let hasSummaryData = !summaryRows.isEmpty
+        let visibilityCountsById: [String: MailboxHierarchy.MailboxCounts] = Dictionary(
+            uniqueKeysWithValues: userMailboxes.map { mb in
+                let stats = countsByMailbox[mb.id]
+                let unread = stats?.unreadCount ?? (hasSummaryData ? 0 : mb.unreadThreads)
+                let total = stats?.totalCount ?? (hasSummaryData ? 0 : mb.totalThreads)
+                return (mb.id, MailboxHierarchy.MailboxCounts(unreadCount: unread, totalCount: total))
             }
+        )
+        let visibilitySplit = MailboxHierarchy.splitByVisibility(
+            userMailboxes: userMailboxes,
+            countsByMailboxId: visibilityCountsById
+        )
+        let userTree = mapTreeNodes(
+            visibilitySplit.visibleTree,
+            countsByMailbox: countsByMailbox,
+            hasSummaryData: hasSummaryData
+        )
+        let hiddenUserTree = mapTreeNodes(
+            visibilitySplit.hiddenTree,
+            countsByMailbox: countsByMailbox,
+            hasSummaryData: hasSummaryData
+        )
 
-            // Build nested visible & hidden user Labels / Folders trees using live counts.
-            let hasSummaryData = !summaryRows.isEmpty
-            let visibilityCountsById: [String: MailboxHierarchy.MailboxCounts] = Dictionary(
-                uniqueKeysWithValues: userMailboxes.map { mb in
-                    let stats = countsByMailbox[mb.id]
-                    let unread = stats?.unreadCount ?? (hasSummaryData ? 0 : mb.unreadThreads)
-                    let total = stats?.totalCount ?? (hasSummaryData ? 0 : mb.totalThreads)
-                    return (mb.id, MailboxHierarchy.MailboxCounts(unreadCount: unread, totalCount: total))
-                }
-            )
-            let visibilitySplit = MailboxHierarchy.splitByVisibility(
-                userMailboxes: userMailboxes,
-                countsByMailboxId: visibilityCountsById
-            )
-            let userTree = mapTreeNodes(
-                visibilitySplit.visibleTree,
-                countsByMailbox: countsByMailbox,
-                hasSummaryData: hasSummaryData
-            )
-            let hiddenUserTree = mapTreeNodes(
-                visibilitySplit.hiddenTree,
-                countsByMailbox: countsByMailbox,
-                hasSummaryData: hasSummaryData
-            )
-
-            // Build Smart Views with live counts.
-            let smartViews = SmartView.allCases.map { smart in
-                let count = countsByMailbox[smart.mailboxId]?.totalCount ?? 0
-                return SmartViewRowItem(
-                    smartView: smart,
-                    title: SidebarSnapshot.smartViewDisplayTitle(smart),
-                    systemImage: smart.systemImage,
-                    count: count
-                )
-            }
-
-            return SidebarSnapshot(
-                systemMailboxes: systemItems,
-                userMailboxTree: userTree,
-                hiddenUserMailboxTree: hiddenUserTree,
-                hiddenUserMailboxCount: visibilitySplit.hiddenCount,
-                allUserMailboxes: userMailboxes,
-                smartViews: smartViews,
-                savedSearches: savedSearches
+        // Build Smart Views with live counts.
+        let smartViews = SmartView.allCases.map { smart in
+            let count = countsByMailbox[smart.mailboxId]?.totalCount ?? 0
+            return SmartViewRowItem(
+                smartView: smart,
+                title: SidebarSnapshot.smartViewDisplayTitle(smart),
+                systemImage: smart.systemImage,
+                count: count
             )
         }
+
+        return SidebarSnapshot(
+            systemMailboxes: systemItems,
+            userMailboxTree: userTree,
+            hiddenUserMailboxTree: hiddenUserTree,
+            hiddenUserMailboxCount: visibilitySplit.hiddenCount,
+            allUserMailboxes: userMailboxes,
+            smartViews: smartViews,
+            savedSearches: savedSearches
+        )
     }
 
     /// Flattens a tree honoring `expandedIds` into an ordered list with nesting depth.

@@ -112,3 +112,21 @@ struct ThreadListPagingTests {
         )
     }
 }
+
+extension ThreadListDataLoader {
+    /// A mailbox's page as its list reads and builds it.
+    static func fetchPage(
+        accountId: String,
+        mailboxId: String,
+        limit: Int = 50,
+        stoppingAtHistory: Bool = false,
+        from reader: any DatabaseReader
+    ) async throws -> (rows: [ThreadRowModel], hasMore: Bool, reach: MailboxHistory.Reach?) {
+        let content = try await reader.read { db in
+            try fetchContent(
+                .mailbox(id: mailboxId), accountId: accountId, limit: limit, mayStopAtHistory: stoppingAtHistory, in: db
+            )
+        }
+        return (await buildRows(content, reusing: nil), content.hasMore, content.reach)
+    }
+}

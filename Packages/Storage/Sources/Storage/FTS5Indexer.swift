@@ -417,9 +417,10 @@ public struct FTS5Indexer: Sendable {
         offset: Int = 0,
         sort: SearchSortOrder = .dateDescending,
         includeTrashAndJunk: Bool = false,
+        among emailIds: [String]? = nil,
         in db: Database
     ) throws -> [SearchHit] {
-        guard !parsedQuery.isEmpty else { return [] }
+        guard emailIds != nil || !parsedQuery.isEmpty else { return [] }
 
         let clampedLimit = max(1, limit)
         let clampedOffset = max(0, offset)
@@ -452,7 +453,7 @@ public struct FTS5Indexer: Sendable {
             || parsedQuery.isUnread != nil
             || parsedQuery.isPinned != nil
             || !parsedQuery.inMailboxes.isEmpty
-        if ftsClauses.isEmpty && !hasSQLOperators {
+        if ftsClauses.isEmpty && !hasSQLOperators && emailIds == nil {
             return []
         }
 
@@ -469,6 +470,14 @@ public struct FTS5Indexer: Sendable {
 
         whereClauses.append("emails.accountId = ?")
         arguments.append(accountId)
+
+        if let emailIds {
+            guard !emailIds.isEmpty else { return [] }
+            whereClauses.append("emails.id IN (\(Array(repeating: "?", count: emailIds.count).joined(separator: ", ")))")
+            for id in emailIds {
+                arguments.append(id)
+            }
+        }
 
         if parsedQuery.hasAttachment {
             whereClauses.append("emails.hasAttachment = 1")

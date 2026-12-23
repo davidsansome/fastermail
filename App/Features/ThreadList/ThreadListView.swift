@@ -13,6 +13,7 @@ public struct ThreadListView: View {
     @Environment(AppRouter.self) private var router
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
 
     public let destination: SidebarDestination?
 
@@ -27,6 +28,25 @@ public struct ThreadListView: View {
     @State private var resolvedInfoKey: String = ""
     @State private var destinationInfoCache = DestinationInfoCache()
     @State private var rows: [ThreadRowModel] = []
+    /// What `rows` came from, `nil` if not from the database's list of threads.
+    @State private var shownList: ShownThreadList?
+    /// Counts the changes to the stored threads, which decides whether those shown may be kept.
+    @State private var threadChanges = 0
+    /// Counts the user's own actions here, after which a saved search is run at once.
+    @State private var actionCount = 0
+    /// Counts the writes to what a saved search shows.
+    @State private var searchedDataChanges = 0
+    /// Since when the local search has been waiting for the writes to stop.
+    @State private var searchDueSince: ContinuousClock.Instant?
+    /// Counts returns to the app, so that the dates are looked at again.
+    @State private var activationCount = 0
+    /// What the saved search's rows were last read for, `nil` before the first read.
+    @State private var searchedFor: SearchAsked?
+    /// The server's matches for the saved search shown, merged into each read of the stored mail.
+    @State private var serverMatches: ServerMatches?
+    @State private var serverAnswers = 0
+    /// Counts the times search indexing has caught up.
+    @State private var indexedCount = 0
     @State private var hasMoreLocalPages: Bool = false
     @State private var olderMail = OlderMailLoader()
     @State private var activePullToRefreshCount: Int = 0
@@ -46,7 +66,6 @@ public struct ThreadListView: View {
     @State private var labelMoveTarget: ThreadLabelMoveTarget?
     @State private var pendingConfirmDeleteThreads: [String] = []
     @State private var isEmptyMailboxConfirmationPresented: Bool = false
-    @State private var localReloadToken: Int = 0
 
     private static let pageSize = 50
 
@@ -63,8 +82,12 @@ public struct ThreadListView: View {
     }
 
     private var stopsAtFetchedHistory: Bool {
-        resolvedInfo.stopsAtFetchedHistory
-            && !environment.isOffline
+        resolvedInfo.stopsAtFetchedHistory && mayStopAtHistory
+    }
+
+    /// Whether older mail can be asked for, so that a mailbox's list may end short of what is stored.
+    private var mayStopAtHistory: Bool {
+        !environment.isOffline
             && olderMail.state != .failed
             && environment.syncEngine != nil
     }
@@ -107,18 +130,6 @@ public struct ThreadListView: View {
         )
     }
 
-    private var loadingBannerState: ThreadListLoadingBannerState? {
-        ThreadListLoadingBannerState.resolve(
-            syncStatus: environment.syncStatus,
-            isLoadingOlderRemote: isLoadingOlderRemote,
-            isPullToRefreshing: activePullToRefreshCount > 0 || suppressSyncingBannerUntilIdle,
-            hasCachedRows: !rows.isEmpty,
-            cachedRowCount: rows.count,
-            mailboxTotalThreads: displayInfo.totalThreads,
-            syncingBannerVisible: showSyncingNewMailBanner
-        )
-    }
-
     private var allVisibleSelected: Bool {
         !rows.isEmpty && selectedThreadIds.count >= rows.count && rows.allSatisfy { selectedThreadIds.contains($0.threadId) }
     }
@@ -154,8 +165,8 @@ public struct ThreadListView: View {
         }
         .sheet(item: $labelMoveTarget) { target in
             ThreadLabelMoveSheet(target: target) {
+                actionCount &+= 1
                 exitMultiSelectIfNeeded()
-                localReloadToken &+= 1
             }
         }
         .confirmationDialog(
@@ -202,59 +213,30 @@ public struct ThreadListView: View {
             ThreadDetailView(threadId: router.selectedThreadID)
         }
         .task(id: DestinationResetKey(accountId: environment.accountId, destination: destination)) {
-            await handleDestinationChange()
+            handleDestinationChange()
         }
-        .task(id: ReloadKey(accountId: environment.accountId, destination: destination, dbRev: environment.dbChangeRevision, localRev: localReloadToken, isOffline: environment.isOffline, olderLoadFailed: olderMail.state == .failed)) {
-            await reloadCurrentDestination()
+        .task(id: watchKey) {
+            await followThreads()
         }
-        .task(id: environment.syncStatus.isSyncing) {
-            if environment.syncStatus.isSyncing {
-                if rows.isEmpty {
-                    showSyncingNewMailBanner = true
-                } else {
-                    showSyncingNewMailBanner = false
-                    try? await Task.sleep(for: .milliseconds(350))
-                    guard !Task.isCancelled, environment.syncStatus.isSyncing else { return }
-                    showSyncingNewMailBanner = true
-                }
-            } else {
-                showSyncingNewMailBanner = false
+        .task(id: watchKey) {
+            await followHeader()
+        }
+        .task(id: SearchWatchKey(accountId: environment.accountId, search: shownSearch)) {
+            await followSearchedData()
+        }
+        .task(id: SearchRunKey(accountId: environment.accountId, search: shownSearch, dataChanges: searchedDataChanges, indexedCount: indexedCount, activationCount: activationCount, actionCount: actionCount, serverAnswers: serverAnswers)) {
+            await runLocalSearch()
+        }
+        .task(id: IndexingWatchKey(accountId: environment.accountId, isSearch: resolvedInfo.savedSearch != nil)) {
+            await followSearchIndexing()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                activationCount &+= 1
             }
         }
-        .onChange(of: environment.syncStatus) { oldStatus, newStatus in
-            let isActiveSync: Bool
-            switch newStatus {
-            case .syncing, .bootstrapping:
-                isActiveSync = true
-            case .idle, .listening, .offline, .failed:
-                isActiveSync = false
-            }
-            if !isActiveSync && activePullToRefreshCount == 0 {
-                suppressSyncingBannerUntilIdle = false
-            }
-
-            // A sync that got through shows the server can be reached again.
-            if oldStatus.isSyncing {
-                switch newStatus {
-                case .idle, .listening:
-                    olderMail.retryAfterFailure()
-                case .bootstrapping, .syncing, .offline, .failed:
-                    break
-                }
-            }
-
-            if case .bootstrapping = oldStatus {
-                switch newStatus {
-                case .bootstrapping:
-                    break
-                case .idle, .listening, .syncing:
-                    if olderMail.bootstrapEnded(succeeded: true) {
-                        loadNextPageOrOlderMail()
-                    }
-                case .offline, .failed:
-                    _ = olderMail.bootstrapEnded(succeeded: false)
-                }
-            }
+        .background {
+            SyncStatusFollower(onSyncingChange: followSyncingBanner, onStatusChange: syncStatusDidChange)
         }
         .onChange(of: environment.isOffline) { _, isOffline in
             if !isOffline {
@@ -272,18 +254,106 @@ public struct ThreadListView: View {
         .accessibilityIdentifier("threadList.root")
     }
 
+    /// Shows the "syncing" banner for a sync that takes a while, or at once on an empty list.
+    private func followSyncingBanner() async {
+        if environment.syncStatus.isSyncing {
+            if rows.isEmpty {
+                showSyncingNewMailBanner = true
+            } else {
+                showSyncingNewMailBanner = false
+                try? await Task.sleep(for: .milliseconds(350))
+                guard !Task.isCancelled, environment.syncStatus.isSyncing else { return }
+                showSyncingNewMailBanner = true
+            }
+        } else {
+            showSyncingNewMailBanner = false
+        }
+    }
+
+    private func syncStatusDidChange(from oldStatus: SyncStatus, to newStatus: SyncStatus) {
+        let isActiveSync: Bool
+        switch newStatus {
+        case .syncing, .bootstrapping:
+            isActiveSync = true
+        case .idle, .listening, .offline, .failed:
+            isActiveSync = false
+        }
+        if !isActiveSync && activePullToRefreshCount == 0 && suppressSyncingBannerUntilIdle {
+            suppressSyncingBannerUntilIdle = false
+        }
+
+        // A sync that got through shows the server can be reached again.
+        if oldStatus.isSyncing {
+            switch newStatus {
+            case .idle, .listening:
+                olderMail.retryAfterFailure()
+            case .bootstrapping, .syncing, .offline, .failed:
+                break
+            }
+        }
+
+        if case .bootstrapping = oldStatus {
+            switch newStatus {
+            case .bootstrapping:
+                break
+            case .idle, .listening, .syncing:
+                if olderMail.bootstrapEnded(succeeded: true) {
+                    loadNextPageOrOlderMail()
+                }
+            case .offline, .failed:
+                _ = olderMail.bootstrapEnded(succeeded: false)
+            }
+        }
+    }
+
     private struct DestinationResetKey: Equatable {
         let accountId: String?
         let destination: SidebarDestination?
     }
 
-    private struct ReloadKey: Equatable {
+    private struct WatchKey: Equatable {
         let accountId: String?
         let destination: SidebarDestination?
-        let dbRev: Int
-        let localRev: Int
-        let isOffline: Bool
-        let olderLoadFailed: Bool
+        let mayStopAtHistory: Bool
+        let activationCount: Int
+    }
+
+    private var watchKey: WatchKey {
+        WatchKey(accountId: environment.accountId, destination: destination, mayStopAtHistory: mayStopAtHistory, activationCount: activationCount)
+    }
+
+    private struct SearchWatchKey: Equatable {
+        let accountId: String?
+        let search: SavedSearchRecord?
+    }
+
+    private struct SearchRunKey: Equatable {
+        let accountId: String?
+        let search: SavedSearchRecord?
+        let dataChanges: Int
+        let indexedCount: Int
+        let activationCount: Int
+        let actionCount: Int
+        let serverAnswers: Int
+    }
+
+    private struct SearchAsked: Equatable {
+        let actionCount: Int
+        let serverAnswers: Int
+    }
+
+    /// Whether a saved search has yet to read what would fill it.
+    private var isSearchUnread: Bool {
+        shownSearch != nil && searchedFor?.serverAnswers != serverAnswers
+    }
+
+    private var shownSearch: SavedSearchRecord? {
+        isShowingCurrentDestination ? resolvedInfo.savedSearch : nil
+    }
+
+    private struct IndexingWatchKey: Equatable {
+        let accountId: String?
+        let isSearch: Bool
     }
 
     // MARK: - Main Content
@@ -304,7 +374,7 @@ public struct ThreadListView: View {
             }
 
             ZStack(alignment: .bottom) {
-                if rows.isEmpty && !isRemoteSearchPending && !isLoadingOlderRemote && destinationKey == currentDestinationKey {
+                if rows.isEmpty && !isRemoteSearchPending && !isSearchUnread && !isLoadingOlderRemote && destinationKey == currentDestinationKey {
                     emptyStateView
                 } else {
                     ThreadListCollectionViewRepresentable(
@@ -365,15 +435,7 @@ public struct ThreadListView: View {
                                     }
                                     if resolvedInfo.savedSearch != nil {
                                         lastRemoteSavedSearchId = nil
-                                        startSavedSearchStream(
-                                            runRemote: true,
-                                            targetDestinationKey: Self.makeDestinationKey(
-                                                accountId: environment.accountId,
-                                                destination: destination
-                                            )
-                                        )
-                                    } else {
-                                        localReloadToken &+= 1
+                                        startSavedSearchStream()
                                     }
                                 }
                             },
@@ -392,10 +454,13 @@ public struct ThreadListView: View {
                     )
                 }
 
-                if let loadingState = loadingBannerState {
-                    loadingStatusPill(for: loadingState)
-                        .padding(.bottom, DesignMetrics.spacingMD)
-                }
+                ThreadListLoadingBanner(
+                    isLoadingOlderRemote: isLoadingOlderRemote,
+                    isPullToRefreshing: activePullToRefreshCount > 0 || suppressSyncingBannerUntilIdle,
+                    cachedRowCount: rows.count,
+                    mailboxTotalThreads: displayInfo.totalThreads,
+                    syncingBannerVisible: showSyncingNewMailBanner
+                )
             }
         }
     }
@@ -552,44 +617,6 @@ public struct ThreadListView: View {
                 .frame(height: DesignMetrics.hairlineWidth)
         }
         .accessibilityIdentifier("threadList.multiSelectHeader")
-    }
-
-    private func loadingStatusPill(for state: ThreadListLoadingBannerState) -> some View {
-        HStack(spacing: DesignMetrics.spacingSM) {
-            ProgressView()
-                .controlSize(.small)
-                .tint(ThemePalette.accent)
-            Text(state.title)
-                .font(Typography.labelPill)
-                .monospacedDigit()
-                .foregroundStyle(ThemePalette.textSecondary)
-        }
-        .padding(.horizontal, DesignMetrics.spacingMD)
-        .padding(.vertical, DesignMetrics.spacingXS + 2)
-        .background(ThemePalette.backgroundElevated)
-        .overlay(alignment: .bottomLeading) {
-            if let fraction = state.progress?.fraction {
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Rectangle()
-                            .fill(ThemePalette.accent.opacity(0.18))
-                        Rectangle()
-                            .fill(ThemePalette.accent)
-                            .frame(width: geo.size.width * fraction)
-                            .animation(.easeOut(duration: 0.2), value: fraction)
-                    }
-                }
-                .frame(height: 2)
-                .accessibilityIdentifier("\(state.accessibilityIdentifier).progressBar")
-            }
-        }
-        .clipShape(Capsule(style: .continuous))
-        .overlay(
-            Capsule(style: .continuous)
-                .strokeBorder(ThemePalette.borderSubtle, lineWidth: DesignMetrics.hairlineWidth)
-        )
-        .shadow(color: ThemePalette.shadow, radius: 6, y: 2)
-        .accessibilityIdentifier(state.accessibilityIdentifier)
     }
 
     // MARK: - Bulk Action Toolbar
@@ -848,7 +875,7 @@ public struct ThreadListView: View {
         }
     }
 
-    private func handleDestinationChange() async {
+    private func handleDestinationChange() {
         savedSearchTask?.cancel()
         savedSearchTask = nil
         olderMail.open(currentDestinationKey)
@@ -857,14 +884,139 @@ public struct ThreadListView: View {
         reloads.pageLimit = Self.pageSize
         savedSearchGeneration &+= 1
         lastRemoteSavedSearchId = nil
+        // Back on the same list, what was built for it can be taken over.
+        if destinationKey != currentDestinationKey {
+            shownList = nil
+        }
         isMultiSelectMode = false
         selectedThreadIds.removeAll()
         hasMoreLocalPages = false
         isRemoteSearchPending = false
-        await reloadCurrentDestination()
+        // `followThreads` loads it.
     }
 
-    private func reloadCurrentDestination() async {
+    /// Reloads whenever what the list shows changes, and for no other write.
+    /// Loads the list, and again after each write to the stored threads. The first load is this too.
+    private func followThreads() async {
+        // Without an account there is nothing to follow, only the list to empty.
+        guard environment.accountId != nil else {
+            await reloadCurrentDestination()
+            return
+        }
+        // Nothing is read here: the reload reads the threads, once for all the writes made while it last ran.
+        await follow(
+            environment.database.reader,
+            isDuplicate: { _, _ in false },
+            regions: [Table("thread_mailbox_summaries")]
+        ) { _ in
+            0
+        } onChange: { _ in
+            threadChanges &+= 1
+            await reloadCurrentDestination()
+        }
+    }
+
+    /// Follows the rest of what the list shows: the mailbox, its labels and how far its mail goes back. A change
+    /// to those alone, such as a mailbox's count, reads no threads.
+    private func followHeader() async {
+        guard let accountId = environment.accountId else { return }
+        let destination = destination
+        let mayStop = mayStopAtHistory
+        await follow(environment.database.reader, isDuplicate: { _, _ in false }) { db in
+            // The limit is left out of the comparison below.
+            try ThreadListDataLoader.fetchHeader(
+                destination, accountId: accountId, limit: 0, mayStopAtHistory: mayStop, in: db
+            )
+        } onChange: { header in
+            // Until there is something to compare with, `followThreads` is loading it.
+            guard let shown = shownList?.content else { return }
+            var header = header
+            header.page = header.page.map {
+                ThreadListPageQuery(
+                    accountId: $0.accountId, mailboxId: $0.mailboxId,
+                    limit: shown.page?.limit ?? 0, notOlderThan: $0.notOlderThan
+                )
+            }
+            if !header.hasSameHeader(as: shown) {
+                await reloadCurrentDestination(keepingThreads: true)
+            }
+        }
+    }
+
+    private func followSearchedData() async {
+        guard shownSearch != nil else { return }
+        await follow(
+            environment.database.reader,
+            isDuplicate: { _, _ in false },
+            regions: [Table("thread_mailbox_summaries"), Table("mailboxes")]
+        ) { _ in
+            0
+        } onChange: { _ in
+            searchedDataChanges &+= 1
+        }
+    }
+
+    /// Shows what a saved search matches: the stored mail, and what the server matched once it has answered.
+    /// Only this sets a saved search's rows.
+    ///
+    /// Each change cancels this and starts it again. One sync writes several times over, and the search is dear,
+    /// so it waits for the writes to stop, unless nothing is shown yet, the server has answered or the user has
+    /// just acted here. It is too dear to run after each batch of the indexer too: `followSearchIndexing` has it
+    /// run again once that has caught up.
+    private func runLocalSearch() async {
+        guard let accountId = environment.accountId, let query = shownSearch?.query else { return }
+        let targetKey = currentDestinationKey
+        let asked = SearchAsked(actionCount: actionCount, serverAnswers: serverAnswers)
+        if asked == searchedFor {
+            let since = searchDueSince ?? .now
+            searchDueSince = since
+            // Writes that never stop still get an answer a second.
+            try? await Task.sleep(until: min(.now + .milliseconds(200), since + .seconds(1)), clock: .continuous)
+            guard !Task.isCancelled else { return }
+        }
+        searchDueSince = nil
+        let server = serverMatches
+        let found = try? await environment.database.reader.read { db in
+            try ThreadListDataLoader.savedSearchRows(query: query, server: server, accountId: accountId, in: db)
+        }
+        guard let found, !Task.isCancelled, currentDestinationKey == targetKey else { return }
+        searchedFor = asked
+        serverMatches?.storedIds.formUnion(found.storedIds)
+        if rows != found.rows {
+            rows = found.rows
+        }
+    }
+
+    private func followSearchIndexing() async {
+        guard let accountId = environment.accountId, resolvedInfo.savedSearch != nil else { return }
+        var wasIndexing = false
+        await follow(environment.database.reader) { db in
+            try Bool.fetchOne(
+                db,
+                sql: "SELECT EXISTS(SELECT 1 FROM emails WHERE accountId = ? AND needsFtsIndex = 1)",
+                arguments: [accountId]
+            ) ?? false
+        } onChange: { isIndexing in
+            if wasIndexing, !isIndexing {
+                indexedCount &+= 1
+            }
+            wasIndexing = isIndexing
+        }
+    }
+
+    private func forgetSearch() {
+        searchedFor = nil
+        serverMatches = nil
+    }
+
+    private func clearRows() {
+        rows = []
+        shownList = nil
+        forgetSearch()
+    }
+
+    /// `keepingThreads` reads no threads, unless some have changed since those shown were read.
+    private func reloadCurrentDestination(keepingThreads: Bool = false) async {
         let reload = reloads.begin()
         let targetKey = Self.makeDestinationKey(accountId: environment.accountId, destination: destination)
 
@@ -873,96 +1025,93 @@ public struct ThreadListView: View {
             resolvedInfo = fallback
             resolvedInfoKey = targetKey
             destinationInfoCache.update(key: targetKey, info: fallback)
-            rows = []
-            destinationKey = targetKey
-            return
-        }
-
-        let info: ResolvedDestinationInfo
-        do {
-            info = try await ThreadListDataLoader.resolveDestination(
-                destination,
-                accountId: accountId,
-                from: environment.database.reader
-            )
-        } catch {
-            guard !Task.isCancelled, !reloads.isSuperseded(reload) else { return }
-            let fallback = ThreadListDataLoader.fallbackDestinationInfo(for: destination)
-            resolvedInfo = fallback
-            resolvedInfoKey = targetKey
-            destinationInfoCache.update(key: targetKey, info: fallback)
-            if destinationKey != targetKey {
-                rows = []
-            }
-            destinationKey = targetKey
-            return
-        }
-        guard !Task.isCancelled, !reloads.isSuperseded(reload) else { return }
-        resolvedInfo = info
-        resolvedInfoKey = targetKey
-        destinationInfoCache.update(key: targetKey, info: info)
-
-        if info.isScheduled {
-            rows = []
-            destinationKey = targetKey
-            return
-        }
-
-        if let saved = info.savedSearch {
-            // Only invoke a remote JMAP search when the saved search destination changes (or on pull-to-refresh).
-            // On routine `dbChangeRevision` bumps, re-run only the local FTS5 pass if no remote search is in flight.
-            if lastRemoteSavedSearchId != saved.id {
-                lastRemoteSavedSearchId = saved.id
-                if destinationKey != targetKey {
-                    rows = []
-                }
-                startSavedSearchStream(runRemote: true, targetDestinationKey: targetKey)
-            } else if !isRemoteSearchPending {
-                startSavedSearchStream(runRemote: false, targetDestinationKey: targetKey)
-            }
-            return
-        }
-
-        guard let mailboxId = info.mailboxId else {
-            rows = []
+            clearRows()
             destinationKey = targetKey
             return
         }
 
         let isSameDestination = (destinationKey == targetKey)
-        let effectiveLimit = isSameDestination ? max(reloads.pageLimit, rows.count) : Self.pageSize
-        reloads.pageLimit = effectiveLimit
+        let limit = isSameDestination ? max(reloads.pageLimit, rows.count) : Self.pageSize
+        let mayStop = mayStopAtHistory
+        let destination = destination
+        // Assigned only when it differs, so that the screen is not drawn again for nothing.
+        if reloads.pageLimit != limit {
+            reloads.pageLimit = limit
+        }
 
-        // Keyset pagination off the main actor (< 15ms, never blocks UI or network).
+        let changes = threadChanges
+        let kept = keepingThreads && shownList?.threadChanges == changes ? shownList?.content : nil
+
+        // Read and built off the main actor.
+        let content: ThreadListContent
         do {
-            let page = try await ThreadListDataLoader.fetchPage(
-                accountId: accountId,
-                mailboxId: mailboxId,
-                limit: effectiveLimit,
-                stoppingAtHistory: stopsAtFetchedHistory,
-                from: environment.database.reader
-            )
-            guard !Task.isCancelled, !reloads.isSuperseded(reload), resolvedInfo.mailboxId == mailboxId else { return }
-            reloads.show(reload)
-            rows = page.rows
-            destinationKey = targetKey
-            hasMoreLocalPages = page.hasMore
-
-            if isMultiSelectMode {
-                let validIds = Set(rows.map(\.threadId))
-                selectedThreadIds = selectedThreadIds.intersection(validIds)
-            }
-            olderMail.historyIs(page.reach)
-            // With no row to scroll to, nothing else would ask for the older mail.
-            if rows.isEmpty, stopsAtFetchedHistory, case .since = page.reach {
-                loadNextPageOrOlderMail()
+            content = try await environment.database.reader.read { db in
+                try ThreadListDataLoader.fetchContent(
+                    destination, accountId: accountId, limit: limit, mayStopAtHistory: mayStop, keepingThreadsOf: kept, in: db
+                )
             }
         } catch {
             guard !Task.isCancelled, !reloads.isSuperseded(reload) else { return }
             if !isSameDestination {
-                rows = []
+                let fallback = ThreadListDataLoader.fallbackDestinationInfo(for: destination)
+                resolvedInfo = fallback
+                resolvedInfoKey = targetKey
+                destinationInfoCache.update(key: targetKey, info: fallback)
+                clearRows()
             }
             destinationKey = targetKey
+            return
+        }
+        let previous = shownList
+        let isUnchanged = isSameDestination && previous?.content == content
+        let built = isUnchanged ? [] : await ThreadListDataLoader.buildRows(content, reusing: previous)
+        guard !Task.isCancelled, !reloads.isSuperseded(reload) else { return }
+
+        let info = content.info
+        if resolvedInfo != info || resolvedInfoKey != targetKey {
+            resolvedInfo = info
+            resolvedInfoKey = targetKey
+            destinationInfoCache.update(key: targetKey, info: info)
+        }
+
+        if let saved = info.savedSearch {
+            shownList = ShownThreadList(content: content, rows: [], threadChanges: changes)
+            // Only invoke a remote JMAP search when the saved search destination changes (or on pull-to-refresh).
+            // The stored mail is followed by `runLocalSearch`.
+            if lastRemoteSavedSearchId != saved.id {
+                lastRemoteSavedSearchId = saved.id
+                if destinationKey != targetKey {
+                    rows = []
+                    forgetSearch()
+                }
+                startSavedSearchStream()
+            }
+            destinationKey = targetKey
+            return
+        }
+
+        reloads.show(reload)
+        if isUnchanged {
+            shownList?.threadChanges = changes
+        } else {
+            shownList = ShownThreadList(content: content, rows: built, threadChanges: changes)
+            // The content holds more than the rows show, such as the mailbox's count.
+            if rows != built {
+                rows = built
+            }
+        }
+        destinationKey = targetKey
+        guard !info.isScheduled, info.mailboxId != nil else { return }
+        hasMoreLocalPages = content.hasMore
+
+        if isMultiSelectMode {
+            let validIds = Set(rows.map(\.threadId))
+            selectedThreadIds = selectedThreadIds.intersection(validIds)
+        }
+        olderMail.historyIs(content.reach)
+        // With no row to scroll to, nothing else would ask for the older mail.
+        if rows.isEmpty, stopsAtFetchedHistory, case .since = content.reach {
+            loadNextPageOrOlderMail()
         }
     }
 
@@ -1026,71 +1175,35 @@ public struct ThreadListView: View {
         )
     }
 
-    private func startSavedSearchStream(runRemote: Bool, targetDestinationKey: String) {
+    /// Asks the server. Its answer goes to `runLocalSearch`, which shows it.
+    private func startSavedSearchStream() {
         savedSearchTask?.cancel()
         savedSearchGeneration &+= 1
         let gen = savedSearchGeneration
 
-        guard let accountId = environment.accountId,
-              let saved = resolvedInfo.savedSearch
-        else {
-            rows = []
-            destinationKey = targetDestinationKey
+        // Without an engine, `runLocalSearch` shows what is stored.
+        guard let query = resolvedInfo.savedSearch?.query, let engine = environment.syncEngine else {
             isRemoteSearchPending = false
             return
         }
-
-        let query = saved.query
-        let reader = environment.database.reader
-
-        if runRemote, let engine = environment.syncEngine {
-            isRemoteSearchPending = true
-            savedSearchTask = Task { @MainActor in
-                let stream = engine.searchCoordinator.searchStream(
-                    query: query,
-                    limit: 100,
-                    collapseByThread: true
-                )
-                for await snapshot in stream {
-                    guard !Task.isCancelled, savedSearchGeneration == gen else { return }
-                    let mapped = await ThreadListDataLoader.rowsFromSearchItems(
-                        snapshot.items,
-                        accountId: accountId,
-                        from: reader
-                    )
-                    guard !Task.isCancelled, savedSearchGeneration == gen else { return }
-                    rows = mapped
-                    destinationKey = targetDestinationKey
-                    isRemoteSearchPending = snapshot.isRemotePending
+        isRemoteSearchPending = true
+        savedSearchTask = Task { @MainActor in
+            let stream = engine.searchCoordinator.searchStream(
+                query: query,
+                limit: 100,
+                collapseByThread: true
+            )
+            for await snapshot in stream {
+                guard !Task.isCancelled, savedSearchGeneration == gen else { return }
+                // A search that failed leaves the last answer standing.
+                if !snapshot.isRemotePending, snapshot.remoteError == nil {
+                    serverMatches = ServerMatches(query: query, items: snapshot.serverItems)
+                    serverAnswers &+= 1
                 }
-                guard !Task.isCancelled, savedSearchGeneration == gen else { return }
-                destinationKey = targetDestinationKey
-                isRemoteSearchPending = false
+                isRemoteSearchPending = snapshot.isRemotePending
             }
-        } else {
-            // Local FTS5 pass off the main actor (used on DB change bumps or offline/unconnected state).
-            savedSearchTask = Task { @MainActor in
-                let hits = (try? await reader.read { db in
-                    try FTS5Indexer().search(
-                        accountId: accountId,
-                        query: query,
-                        limit: 100,
-                        sort: .dateDescending,
-                        in: db
-                    )
-                }) ?? []
-                guard !Task.isCancelled, savedSearchGeneration == gen else { return }
-                let items = hits.map { HybridSearchItem(email: $0.email, source: .local, rank: $0.rank) }
-                let mapped = await ThreadListDataLoader.rowsFromSearchItems(
-                    items,
-                    accountId: accountId,
-                    from: reader
-                )
-                guard !Task.isCancelled, savedSearchGeneration == gen else { return }
-                rows = mapped
-                destinationKey = targetDestinationKey
-                isRemoteSearchPending = false
-            }
+            guard !Task.isCancelled, savedSearchGeneration == gen else { return }
+            isRemoteSearchPending = false
         }
     }
 
@@ -1145,13 +1258,13 @@ public struct ThreadListView: View {
         }
     }
 
-    /// What every action does once recorded: the selection has been acted on and the list is stale.
+    /// What every action does once recorded: the selection has been acted on. The list follows the database.
     private func finishListAction(closing threadIds: [String] = []) {
+        actionCount &+= 1
         if let active = router.selectedThreadID, threadIds.contains(active) {
             router.selectedThreadID = nil
         }
         exitMultiSelectIfNeeded()
-        localReloadToken &+= 1
     }
 
     private func showMovedBanner(_ message: String, systemImage: String, snapshots: [EmailMailboxUndoSnapshot]) {
@@ -1379,7 +1492,7 @@ public struct ThreadListView: View {
             }
             return records
         }) {
-            localReloadToken &+= 1
+            actionCount &+= 1
         }
     }
 }
@@ -1425,5 +1538,88 @@ private final class DestinationInfoCache {
     func update(key: String, info: ResolvedDestinationInfo) {
         lastKey = key
         lastInfo = info
+    }
+}
+
+// The sync status changes with every sync and every step of a long one. Only the views here read it,
+// so that the list isn't evaluated again for what it doesn't show.
+
+/// Draws nothing.
+private struct SyncStatusFollower: View {
+    @Environment(AppEnvironment.self) private var environment
+    let onSyncingChange: () async -> Void
+    let onStatusChange: (SyncStatus, SyncStatus) -> Void
+
+    var body: some View {
+        Color.clear
+            .task(id: environment.syncStatus.isSyncing) {
+                await onSyncingChange()
+            }
+            .onChange(of: environment.syncStatus) { oldStatus, newStatus in
+                onStatusChange(oldStatus, newStatus)
+            }
+    }
+}
+
+private struct ThreadListLoadingBanner: View {
+    @Environment(AppEnvironment.self) private var environment
+    let isLoadingOlderRemote: Bool
+    let isPullToRefreshing: Bool
+    let cachedRowCount: Int
+    let mailboxTotalThreads: Int?
+    let syncingBannerVisible: Bool
+
+    var body: some View {
+        let state = ThreadListLoadingBannerState.resolve(
+            syncStatus: environment.syncStatus,
+            isLoadingOlderRemote: isLoadingOlderRemote,
+            isPullToRefreshing: isPullToRefreshing,
+            hasCachedRows: cachedRowCount > 0,
+            cachedRowCount: cachedRowCount,
+            mailboxTotalThreads: mailboxTotalThreads,
+            syncingBannerVisible: syncingBannerVisible
+        )
+        if let state {
+            pill(for: state)
+                .padding(.bottom, DesignMetrics.spacingMD)
+        }
+    }
+
+    private func pill(for state: ThreadListLoadingBannerState) -> some View {
+        HStack(spacing: DesignMetrics.spacingSM) {
+            ProgressView()
+                .controlSize(.small)
+                .tint(ThemePalette.accent)
+            Text(state.title)
+                .font(Typography.labelPill)
+                .monospacedDigit()
+                .foregroundStyle(ThemePalette.textSecondary)
+        }
+        .padding(.horizontal, DesignMetrics.spacingMD)
+        .padding(.vertical, DesignMetrics.spacingXS + 2)
+        .background(ThemePalette.backgroundElevated)
+        .overlay(alignment: .bottomLeading) {
+            if let fraction = state.progress?.fraction {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Rectangle()
+                            .fill(ThemePalette.accent.opacity(0.18))
+                        Rectangle()
+                            .fill(ThemePalette.accent)
+                            .frame(width: geo.size.width * fraction)
+                            .animation(.easeOut(duration: 0.2), value: fraction)
+                    }
+                }
+                .frame(height: 2)
+                .accessibilityIdentifier("\(state.accessibilityIdentifier).progressBar")
+            }
+        }
+        .clipShape(Capsule(style: .continuous))
+        .overlay(
+            Capsule(style: .continuous)
+                .strokeBorder(ThemePalette.borderSubtle, lineWidth: DesignMetrics.hairlineWidth)
+        )
+        .shadow(color: ThemePalette.shadow, radius: 6, y: 2)
+        .accessibilityIdentifier(state.accessibilityIdentifier)
     }
 }

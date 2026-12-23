@@ -46,7 +46,6 @@ struct ScheduledSubmissionsView: View {
     @State private var alertTitle: String?
     @State private var alertMessage: String?
     @State private var alertDraftContext: ComposeContext?
-    @State private var localReloadToken: Int = 0
 
     private static let scheduledDateFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -78,8 +77,7 @@ struct ScheduledSubmissionsView: View {
                 .background(ThemePalette.backgroundPrimary)
                 .refreshable {
                     await environment.triggerSync()
-                    localReloadToken &+= 1
-                }
+                        }
                 .accessibilityIdentifier("scheduled.list")
             }
         }
@@ -123,16 +121,10 @@ struct ScheduledSubmissionsView: View {
                 Text(alertMessage)
             }
         }
-        .task(id: ReloadKey(accountId: environment.accountId, dbRev: environment.dbChangeRevision, localRev: localReloadToken)) {
-            await loadScheduledItems()
+        .task(id: environment.accountId) {
+            await followScheduledItems()
         }
         .accessibilityIdentifier("scheduled.root")
-    }
-
-    private struct ReloadKey: Equatable {
-        let accountId: String?
-        let dbRev: Int
-        let localRev: Int
     }
 
     @ViewBuilder
@@ -260,21 +252,20 @@ struct ScheduledSubmissionsView: View {
 
     // MARK: - Queries & Actions
 
-    private func loadScheduledItems() async {
+    private func followScheduledItems() async {
         guard let accountId = environment.accountId else {
             items = []
             return
         }
-
-        let loaded = try? await environment.database.reader.read { db -> [ScheduledSubmissionItem] in
+        await follow(environment.database.reader) { db -> [ScheduledSubmissionItem] in
             let submissions = try EmailSubmissionRecord.fetchScheduled(accountId: accountId, in: db)
             return try submissions.map { sub in
                 let email = try EmailRecord.fetchOne(accountId: accountId, id: sub.emailId, in: db)
                 return ScheduledSubmissionItem(submission: sub, email: email)
             }
+        } onChange: { loaded in
+            items = loaded
         }
-        guard !Task.isCancelled else { return }
-        items = loaded ?? []
     }
 
     private func cancelToDraft(item: ScheduledSubmissionItem) async {
@@ -286,7 +277,6 @@ struct ScheduledSubmissionsView: View {
 
         do {
             let result = try await engine.submissionManager.cancelSubmission(submissionId: item.submission.id)
-            localReloadToken &+= 1
             switch result {
             case .canceled(let restoredEmailId):
                 let restored = await buildRestoredDraft(
@@ -394,7 +384,6 @@ struct ScheduledSubmissionsView: View {
             // Step 1: Cancel existing scheduled submission via strict two-step protocol.
             cancelResult = try await engine.submissionManager.cancelSubmission(submissionId: item.submission.id)
         } catch {
-            localReloadToken &+= 1
             alertDraftContext = nil
             alertTitle = "Reschedule Failed"
             alertMessage = error.localizedDescription
@@ -403,21 +392,18 @@ struct ScheduledSubmissionsView: View {
 
         switch cancelResult {
         case .cancelPending:
-            localReloadToken &+= 1
             alertDraftContext = nil
             alertTitle = "Not Rescheduled"
             alertMessage = "It will be canceled if it hasn't been sent."
             return
 
         case .unconfirmed:
-            localReloadToken &+= 1
             alertDraftContext = nil
             alertTitle = "Not Rescheduled"
             alertMessage = "Couldn't confirm that this message was sent."
             return
 
         case .alreadySent:
-            localReloadToken &+= 1
             alertDraftContext = nil
             alertTitle = "Already Sent"
             alertMessage = "This message was already sent and can no longer be rescheduled."
@@ -425,7 +411,6 @@ struct ScheduledSubmissionsView: View {
             return
 
         case .noLongerScheduled:
-            localReloadToken &+= 1
             alertDraftContext = nil
             alertTitle = "No Longer Scheduled"
             alertMessage = "Fastmail no longer has this scheduled send, so it wasn't rescheduled. It was probably already sent, so check your Sent folder."
@@ -441,8 +426,7 @@ struct ScheduledSubmissionsView: View {
                 scheduledSendAt: newDate,
                 engine: engine
             ) else {
-                localReloadToken &+= 1
-                alertDraftContext = nil
+                    alertDraftContext = nil
                 alertTitle = "Reschedule Failed"
                 alertMessage = "The queued scheduled send was canceled offline, but the original message could not be loaded to reschedule."
                 return
@@ -464,8 +448,7 @@ struct ScheduledSubmissionsView: View {
                 scheduledSendAt: newDate,
                 engine: engine
             ) else {
-                localReloadToken &+= 1
-                alertDraftContext = .editDraft(serverEmailId: restoredEmailId, threadId: item.email?.threadId)
+                    alertDraftContext = .editDraft(serverEmailId: restoredEmailId, threadId: item.email?.threadId)
                 alertTitle = "Moved to Drafts"
                 alertMessage = "The original scheduled send was canceled and moved to Drafts, but its contents could not be loaded for rescheduling."
                 return
@@ -500,7 +483,6 @@ struct ScheduledSubmissionsView: View {
                 threading: rebuilt.threading,
                 isOffline: environment.isOffline
             )
-            localReloadToken &+= 1
 
             let displayDate = sendResult.effectiveScheduledSendAt ?? newDate
             router.showUndoBanner(
@@ -517,7 +499,6 @@ struct ScheduledSubmissionsView: View {
             let savedDraft = (try? await engine.draftSync.saveLocalDraft(fallbackDraft, replacing: rebuilt.draft.clientId))
                 ?? fallbackDraft
 
-            localReloadToken &+= 1
             alertDraftContext = .editDraft(
                 localDraftId: savedDraft.clientId,
                 serverEmailId: savedDraft.serverEmailId ?? restoredServerEmailId,

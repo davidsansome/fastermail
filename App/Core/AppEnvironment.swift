@@ -83,10 +83,22 @@ public final class AppEnvironment {
 
     public private(set) var isOffline: Bool = false
     public private(set) var queuedOutboxCount: Int = 0
-    public private(set) var syncStatus: SyncStatus = .idle
+    public private(set) var syncStatus: SyncStatus = .idle {
+        didSet {
+            var failure: String?
+            if case .failed(let message) = syncStatus {
+                failure = message
+            }
+            if syncFailure != failure {
+                syncFailure = failure
+            }
+        }
+    }
+    /// Why the last sync failed. Apart from `syncStatus` for the screens that show only this, which would
+    /// otherwise be drawn again at every step of every sync.
+    public private(set) var syncFailure: String?
     public private(set) var unreadCount: Int = 0
     public private(set) var lastSuccessfulNSEWriteAt: Date?
-    public private(set) var dbChangeRevision: Int = 0
 
     private static let logger = Logger(subsystem: "com.davidsansome.fastermail", category: "AppEnvironment")
 
@@ -99,8 +111,9 @@ public final class AppEnvironment {
     @ObservationIgnored private(set) lazy var lifecycle = BackgroundLifecycle(host: makeLifecycleHost())
     private var isReportingFailures = false
     private var offeredFailureIds: Set<String> = []
-    private var darwinToken: DarwinNotificationToken?
-    private var metricsObservationCancellable: AnyDatabaseCancellable?
+    @ObservationIgnored private var metricsTask: Task<Void, Never>?
+    /// The unreported failures last offered to the user, so that only a change to them asks again.
+    private var seenFailureIds: [String] = []
     private var backgroundSyncTask: Task<Void, Never>?
     private var statusStreamTask: Task<Void, Never>?
     private var statusStreamReadyTask: Task<Void, Never>?
@@ -191,13 +204,12 @@ public final class AppEnvironment {
 
     // MARK: - Startup & Lifecycle
 
-    /// Performs instant, non-blocking startup: wires Darwin notifications, network monitoring,
+    /// Performs instant, non-blocking startup: wires network monitoring,
     /// WebView content rules, and restores an existing session immediately from SQLite.
     public func start() {
         guard !hasStarted else { return }
         hasStarted = true
 
-        startDarwinObservation()
         startNetworkMonitor()
         #if canImport(UIKit)
         _ = NotificationCenter.default.addObserver(
@@ -372,8 +384,8 @@ public final class AppEnvironment {
         activeSync?.cancel()
         await activeSync?.value
 
-        metricsObservationCancellable?.cancel()
-        metricsObservationCancellable = nil
+        metricsTask?.cancel()
+        metricsTask = nil
         statusStreamTask?.cancel()
         statusStreamTask = nil
         statusStreamReadyTask?.cancel()
@@ -403,6 +415,7 @@ public final class AppEnvironment {
         unreadCount = 0
         queuedOutboxCount = 0
         offeredFailureIds = []
+        seenFailureIds = []
         lastSuccessfulNSEWriteAt = nil
         authErrorMessage = areCredentialsRemoved
             ? nil
@@ -537,6 +550,7 @@ public final class AppEnvironment {
         switch phase {
         case .background:
             offeredFailureIds = []
+            seenFailureIds = []
             lifecycle.sceneDidEnterBackground()
 
         case .active:
@@ -593,6 +607,7 @@ public final class AppEnvironment {
             },
             resumeSending: { [weak self] in self?.syncEngine?.resumeSending() },
             openDatabase: { [database] in database.resume() },
+            readDatabaseAgain: { [database] in database.refreshExternalChanges() },
             closeDatabase: { [database] in database.suspend() },
             scheduleBackgroundWork: { [pushCoordinator] hasUnsent in
                 pushCoordinator.scheduleBackgroundWork(hasUnsentChanges: hasUnsent)
@@ -616,8 +631,8 @@ public final class AppEnvironment {
                 refreshLocalMetrics()
                 isAwaitingInitialInboxLoad = false
             } else {
+                // What it changes is followed by `startMetricsObservation`, without reading here on the main actor.
                 _ = try await engine.syncNow()
-                refreshLocalMetrics()
             }
         } catch is CancellationError {
             // Stopped, e.g. by going to the background.
@@ -671,49 +686,22 @@ public final class AppEnvironment {
         }
     }
 
-    private struct LocalMetricsSnapshot: Sendable {
+    private struct LocalMetricsSnapshot: Equatable, Sendable {
         let unread: Int
         let queued: Int
         let nseAt: Double?
         let inboxId: String?
         let hasInboxThread: Bool
-        let hasUnreportedFailure: Bool
+        /// Which failures, so that a later one is a change too.
+        let unreportedFailures: [String]
     }
 
     /// Refreshes Inbox unread count, pending outbox count, NSE timestamp, default destination,
     /// and initial-load readiness from SQLite.
     public func refreshLocalMetrics() {
         guard let accountId else { return }
-        let snapshot = try? database.reader.read { db -> LocalMetricsSnapshot in
-            let inbox = try Self.fetchInboxMailbox(accountId: accountId, in: db)
-            let queued = try Int.fetchOne(
-                db,
-                sql: "SELECT COUNT(*) FROM pending_mutations WHERE accountId = ? AND state IN ('queued', 'inFlight', 'needsReconcile')",
-                arguments: [accountId]
-            ) ?? 0
-            let nseTimestamp = try Double.fetchOne(
-                db,
-                sql: "SELECT lastSuccessfulNSEWriteAt FROM accounts WHERE accountId = ?",
-                arguments: [accountId]
-            )
-            let hasInboxThread: Bool
-            if let inboxId = inbox?.id {
-                hasInboxThread = (try Int.fetchOne(
-                    db,
-                    sql: "SELECT 1 FROM thread_mailbox_summaries WHERE accountId = ? AND mailboxId = ? LIMIT 1",
-                    arguments: [accountId, inboxId]
-                )) != nil
-            } else {
-                hasInboxThread = false
-            }
-            return LocalMetricsSnapshot(
-                unread: inbox?.unreadThreads ?? 0,
-                queued: queued,
-                nseAt: nseTimestamp,
-                inboxId: inbox?.id,
-                hasInboxThread: hasInboxThread,
-                hasUnreportedFailure: try Self.hasUnreportedFailure(accountId: accountId, in: db)
-            )
+        let snapshot = try? database.reader.read { db in
+            try Self.fetchLocalMetrics(accountId: accountId, in: db)
         }
 
         if let snapshot {
@@ -721,10 +709,40 @@ public final class AppEnvironment {
         }
     }
 
-    private nonisolated static func hasUnreportedFailure(accountId: String, in db: Database) throws -> Bool {
-        try Int.fetchOne(
+    private nonisolated static func fetchLocalMetrics(accountId: String, in db: Database) throws -> LocalMetricsSnapshot {
+        let inbox = try fetchInboxMailbox(accountId: accountId, in: db)
+        let queued = try Int.fetchOne(
             db,
-            sql: "SELECT 1 FROM pending_mutations WHERE accountId = ? AND state = 'failed' AND attemptId IN (?, ?, ?, ?, ?)",
+            sql: "SELECT COUNT(*) FROM pending_mutations WHERE accountId = ? AND state IN ('queued', 'inFlight', 'needsReconcile')",
+            arguments: [accountId]
+        ) ?? 0
+        let nseAt = try Double.fetchOne(
+            db,
+            sql: "SELECT lastSuccessfulNSEWriteAt FROM accounts WHERE accountId = ?",
+            arguments: [accountId]
+        )
+        var hasInboxThread = false
+        if let inboxId = inbox?.id {
+            hasInboxThread = try Int.fetchOne(
+                db,
+                sql: "SELECT 1 FROM thread_mailbox_summaries WHERE accountId = ? AND mailboxId = ? LIMIT 1",
+                arguments: [accountId, inboxId]
+            ) != nil
+        }
+        return LocalMetricsSnapshot(
+            unread: inbox?.unreadThreads ?? 0,
+            queued: queued,
+            nseAt: nseAt,
+            inboxId: inbox?.id,
+            hasInboxThread: hasInboxThread,
+            unreportedFailures: try unreportedFailureRows(accountId: accountId, in: db)
+        )
+    }
+
+    private nonisolated static func unreportedFailureRows(accountId: String, in db: Database) throws -> [String] {
+        try String.fetchAll(
+            db,
+            sql: "SELECT id || ' ' || attemptId FROM pending_mutations WHERE accountId = ? AND state = 'failed' AND attemptId IN (?, ?, ?, ?, ?) ORDER BY rowid",
             arguments: [
                 accountId,
                 MutationOutbox.unreportedFailureMarker,
@@ -733,7 +751,7 @@ public final class AppEnvironment {
                 OutboxFailure.UndoOutcome.alreadySent.rawValue,
                 OutboxFailure.UndoOutcome.cancelFailed.rawValue,
             ]
-        ) != nil
+        )
     }
 
     /// A banner shown now would sit behind a sheet.
@@ -849,12 +867,24 @@ public final class AppEnvironment {
     }
 
     private func applyLocalMetrics(_ snapshot: LocalMetricsSnapshot) {
-        if snapshot.hasUnreportedFailure {
-            reportOutboxFailures()
+        // Recorded only once it can be asked about, or it would never be.
+        if snapshot.unreportedFailures != seenFailureIds, isActive, !isReportingFailures, syncEngine != nil {
+            seenFailureIds = snapshot.unreportedFailures
+            if !seenFailureIds.isEmpty {
+                reportOutboxFailures()
+            }
         }
-        unreadCount = snapshot.unread
-        queuedOutboxCount = snapshot.queued
-        lastSuccessfulNSEWriteAt = snapshot.nseAt.map { Date(timeIntervalSince1970: $0) }
+        // This runs after every write, so only what differs is assigned.
+        if unreadCount != snapshot.unread {
+            unreadCount = snapshot.unread
+        }
+        if queuedOutboxCount != snapshot.queued {
+            queuedOutboxCount = snapshot.queued
+        }
+        let nseAt = snapshot.nseAt.map { Date(timeIntervalSince1970: $0) }
+        if lastSuccessfulNSEWriteAt != nseAt {
+            lastSuccessfulNSEWriteAt = nseAt
+        }
         if router.selectedDestination == nil, let inboxId = snapshot.inboxId {
             router.selectedDestination = .mailbox(id: inboxId)
         }
@@ -1401,8 +1431,11 @@ public final class AppEnvironment {
             case .idle, .listening:
                 switch syncStatus {
                 case .bootstrapping, .syncing:
-                    isAwaitingInitialInboxLoad = false
-                    refreshLocalMetrics()
+                    // Only the first sync has a screen waiting on this: later ones are followed.
+                    if isAwaitingInitialInboxLoad {
+                        refreshLocalMetrics()
+                        isAwaitingInitialInboxLoad = false
+                    }
                 case .idle, .listening, .offline, .failed:
                     break
                 }
@@ -1448,77 +1481,18 @@ public final class AppEnvironment {
 
     // MARK: - Observers (GRDB, Darwin, Network)
 
-    private func startMetricsObservation(for accountId: String) {
-        metricsObservationCancellable?.cancel()
-        let observation = ValueObservation.tracking { db -> (LocalMetricsSnapshot, Int, Double?) in
-            let inbox = try Self.fetchInboxMailbox(accountId: accountId, in: db)
-            let queued = try Int.fetchOne(
-                db,
-                sql: "SELECT COUNT(*) FROM pending_mutations WHERE accountId = ? AND state IN ('queued', 'inFlight', 'needsReconcile')",
-                arguments: [accountId]
-            ) ?? 0
-            let nseAt = try Double.fetchOne(
-                db,
-                sql: "SELECT lastSuccessfulNSEWriteAt FROM accounts WHERE accountId = ?",
-                arguments: [accountId]
-            )
-            let hasInboxThread: Bool
-            if let inboxId = inbox?.id {
-                hasInboxThread = (try Int.fetchOne(
-                    db,
-                    sql: "SELECT 1 FROM thread_mailbox_summaries WHERE accountId = ? AND mailboxId = ? LIMIT 1",
-                    arguments: [accountId, inboxId]
-                )) != nil
-            } else {
-                hasInboxThread = false
-            }
-            let summaryCount = try Int.fetchOne(
-                db,
-                sql: "SELECT COUNT(*) FROM thread_mailbox_summaries WHERE accountId = ?",
-                arguments: [accountId]
-            ) ?? 0
-            let latestThreadAt = try Double.fetchOne(
-                db,
-                sql: "SELECT MAX(latestReceivedAt) FROM thread_mailbox_summaries WHERE accountId = ?",
-                arguments: [accountId]
-            )
-            // Thread lists stop where this says, and it can change with no summary changing.
-            _ = try Double.fetchOne(
-                db,
-                sql: "SELECT TOTAL(fetchedBackTo) FROM mailbox_history WHERE accountId = ?",
-                arguments: [accountId]
-            )
-            let snapshot = LocalMetricsSnapshot(
-                unread: inbox?.unreadThreads ?? 0,
-                queued: queued,
-                nseAt: nseAt,
-                inboxId: inbox?.id,
-                hasInboxThread: hasInboxThread,
-                hasUnreportedFailure: try Self.hasUnreportedFailure(accountId: accountId, in: db)
-            )
-            return (snapshot, summaryCount, latestThreadAt)
-        }
-
-        metricsObservationCancellable = observation.start(
-            in: database.reader,
-            scheduling: .async(onQueue: .main),
-            onError: { _ in },
-            onChange: { [weak self] snapshot, _, _ in
-                Task { @MainActor in
-                    guard let self else { return }
-                    self.applyLocalMetrics(snapshot)
-                    self.dbChangeRevision &+= 1
-                }
-            }
-        )
+    deinit {
+        metricsTask?.cancel()
     }
 
-    private func startDarwinObservation() {
-        darwinToken = DarwinNotifier.shared.observe(name: StorageConstants.dbDidChangeNotificationName) { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.dbChangeRevision &+= 1
-                self.refreshLocalMetrics()
+    private func startMetricsObservation(for accountId: String) {
+        metricsTask?.cancel()
+        metricsTask = Task { @MainActor [weak self, reader = database.reader] in
+            // `refreshLocalMetrics` applies these too, so none is dropped as a repeat.
+            await follow(reader, isDuplicate: { _, _ in false }) { db in
+                try Self.fetchLocalMetrics(accountId: accountId, in: db)
+            } onChange: { snapshot in
+                self?.applyLocalMetrics(snapshot)
             }
         }
     }

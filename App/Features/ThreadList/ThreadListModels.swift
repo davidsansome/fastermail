@@ -277,6 +277,51 @@ struct ResolvedDestinationInfo: Equatable, Sendable {
     }
 }
 
+/// All a list reads from the database that can change what it shows. Compared with what is shown, so that a
+/// write that left this alone builds and assigns nothing.
+struct ThreadListContent: Equatable, Sendable {
+    let info: ResolvedDestinationInfo
+    /// The threads of a mailbox or smart view, as far as the list has been paged. None for other destinations.
+    var summaries: [ThreadMailboxSummaryRecord] = []
+    /// Which stored threads `summaries` were read as.
+    var page: ThreadListPageQuery?
+    var hasMore = false
+    var reach: MailboxHistory.Reach?
+    /// What the rows' labels are drawn from, by mailbox.
+    var labels: [String: ThreadLabelBadge] = [:]
+    /// Rows say a time or "Yesterday" as of this day.
+    let day: Date
+
+    /// Whether this differs from `other` in nothing but, perhaps, the threads.
+    func hasSameHeader(as other: ThreadListContent) -> Bool {
+        info == other.info && page == other.page && reach == other.reach && labels == other.labels && day == other.day
+    }
+}
+
+struct ThreadListPageQuery: Equatable, Sendable {
+    let accountId: String
+    let mailboxId: String
+    let limit: Int
+    /// Where the page stops short of what is stored.
+    let notOlderThan: Double?
+}
+
+/// The server's answer to a saved search.
+struct ServerMatches: Sendable {
+    let query: String
+    let items: [HybridSearchItem]
+    /// Those seen stored here, so that one since deleted is not shown.
+    var storedIds: Set<String> = []
+}
+
+/// A list's content and the rows built from it, one for each summary.
+struct ShownThreadList: Sendable {
+    let content: ThreadListContent
+    let rows: [ThreadRowModel]
+    /// How many changes to the stored threads had been seen when `content` was read.
+    var threadChanges = 0
+}
+
 /// Snapshot of an email's mailbox memberships before Archive/Delete so Undo can restore cleanly.
 struct EmailMailboxUndoSnapshot: Sendable {
     let emailId: String
@@ -326,17 +371,6 @@ enum ThreadDateFormatter {
 /// Local SQLite data queries for `ThreadListView` using `ThreadSummaryProjector` keyset pagination.
 enum ThreadListDataLoader {
     private static let projector = ThreadSummaryProjector()
-
-    /// Resolves destination title, backing mailbox ID, role, and SavedSearch record off the main actor.
-    static func resolveDestination(
-        _ destination: SidebarDestination?,
-        accountId: String,
-        from reader: any DatabaseReader
-    ) async throws -> ResolvedDestinationInfo {
-        try await reader.read { db in
-            try resolveDestination(destination, accountId: accountId, in: db)
-        }
-    }
 
     /// Synchronously resolves destination metadata from local SQLite so `ThreadListView`'s
     /// navigation header immediately reflects the target mailbox/label on the very first frame
@@ -505,46 +539,95 @@ enum ThreadListDataLoader {
         }
     }
 
-    /// Fetches the first `limit` thread summaries and builds their rows, all off the main actor.
+    /// Reads what `destination`'s list shows, with up to `limit` threads.
     ///
-    /// With `stoppingAtHistory`, the page ends where the mailbox's mail stops being complete, so that an
-    /// older stored email doesn't follow on as if nothing were missing between. `reach` is that point,
-    /// whether or not the page stops there.
-    static func fetchPage(
+    /// With `mayStopAtHistory`, a mailbox's page ends where its mail stops being complete, so that an older
+    /// stored email doesn't follow on as if nothing were missing between. `reach` is that point, whether
+    /// or not the page stops there.
+    static func fetchContent(
+        _ destination: SidebarDestination?,
         accountId: String,
-        mailboxId: String,
-        limit: Int = 50,
-        stoppingAtHistory: Bool = false,
-        from reader: any DatabaseReader
-    ) async throws -> (rows: [ThreadRowModel], hasMore: Bool, reach: MailboxHistory.Reach?) {
-        let (page, userMailboxMap, reach) = try await reader.read { db -> (ThreadPage, [String: MailboxRecord], MailboxHistory.Reach?) in
-            let reach = try MailboxHistory.reach(accountId: accountId, mailboxId: mailboxId, in: db)
-            let page = try projector.fetchThreadPage(
-                accountId: accountId,
-                mailboxId: mailboxId,
-                notOlderThan: stoppingAtHistory ? floor(of: reach) : nil,
-                limit: limit,
-                in: db
-            )
-            let userMailboxes = try MailboxRecord.fetchAll(
-                db,
-                sql: "SELECT * FROM mailboxes WHERE accountId = ? AND (role IS NULL OR role = '')",
-                arguments: [accountId]
-            )
-            let lookup = Dictionary(uniqueKeysWithValues: userMailboxes.map { ($0.id, $0) })
-            return (page, lookup, reach)
+        limit: Int,
+        mayStopAtHistory: Bool,
+        keepingThreadsOf previous: ThreadListContent? = nil,
+        in db: Database
+    ) throws -> ThreadListContent {
+        var content = try fetchHeader(
+            destination, accountId: accountId, limit: limit, mayStopAtHistory: mayStopAtHistory, in: db
+        )
+        guard let query = content.page else { return content }
+        // The caller knows that no stored thread has changed since `previous` was read.
+        if let previous, previous.page == query {
+            content.summaries = previous.summaries
+            content.hasMore = previous.hasMore
+            return content
         }
+        let page = try projector.fetchThreadPage(
+            accountId: accountId,
+            mailboxId: query.mailboxId,
+            notOlderThan: query.notOlderThan,
+            limit: query.limit,
+            in: db
+        )
+        content.summaries = page.items
+        content.hasMore = page.hasMore
+        return content
+    }
 
+    /// The content without its threads: a few small rows, however long the list.
+    static func fetchHeader(
+        _ destination: SidebarDestination?,
+        accountId: String,
+        limit: Int,
+        mayStopAtHistory: Bool,
+        in db: Database
+    ) throws -> ThreadListContent {
+        let info = try resolveDestination(destination, accountId: accountId, in: db)
+        var content = ThreadListContent(info: info, day: Calendar.current.startOfDay(for: Date()))
+        guard info.savedSearch == nil, !info.isScheduled, let mailboxId = info.mailboxId else { return content }
+        content.reach = try MailboxHistory.reach(accountId: accountId, mailboxId: mailboxId, in: db)
+        content.page = ThreadListPageQuery(
+            accountId: accountId,
+            mailboxId: mailboxId,
+            limit: limit,
+            notOlderThan: mayStopAtHistory && info.stopsAtFetchedHistory ? floor(of: content.reach) : nil
+        )
+        content.labels = try fetchLabelBadges(accountId: accountId, in: db)
+        return content
+    }
+
+    private static func fetchLabelBadges(accountId: String, in db: Database) throws -> [String: ThreadLabelBadge] {
+        let userMailboxes = try MailboxRecord.fetchAll(
+            db,
+            sql: "SELECT * FROM mailboxes WHERE accountId = ? AND (role IS NULL OR role = '')",
+            arguments: [accountId]
+        )
+        return Dictionary(uniqueKeysWithValues: userMailboxes.map { mb in
+            (mb.id, ThreadLabelBadge(id: mb.id, name: mb.name, colorToken: MailboxColorResolver.labelColor(for: mb)))
+        })
+    }
+
+    /// The rows of `content`, taking from `previous` those whose thread is as it was.
+    @concurrent
+    static func buildRows(_ content: ThreadListContent, reusing previous: ShownThreadList?) async -> [ThreadRowModel] {
+        var built: [String: (ThreadMailboxSummaryRecord, ThreadRowModel)] = [:]
+        if let previous, previous.content.labels == content.labels, previous.content.day == content.day,
+           previous.content.info.mailboxId == content.info.mailboxId
+        {
+            for (summary, row) in zip(previous.content.summaries, previous.rows) {
+                built[summary.threadId] = (summary, row)
+            }
+        }
         let now = Date()
-        let rows = page.items.map { summary in
-            makeRowModel(
+        return content.summaries.map { summary in
+            if let (old, row) = built[summary.threadId], old == summary { return row }
+            return makeRowModel(
                 from: summary,
-                currentMailboxId: mailboxId,
-                userMailboxes: userMailboxMap,
+                currentMailboxId: content.info.mailboxId,
+                labels: content.labels,
                 referenceDate: now
             )
         }
-        return (rows, page.hasMore, reach)
     }
 
     private static func floor(of reach: MailboxHistory.Reach?) -> Double? {
@@ -572,44 +655,45 @@ enum ThreadListDataLoader {
         }
     }
 
-    /// Converts `HybridSearchItem` results (from Saved Search) into `ThreadRowModel` rows off the main actor.
-    @MainActor
-    static func rowsFromSearchItems(
+    /// The rows of a saved search: the mail stored here that matches, with what the server matched.
+    static func savedSearchRows(
+        query: String,
+        server: ServerMatches?,
+        accountId: String,
+        in db: Database
+    ) throws -> (rows: [ThreadRowModel], storedIds: Set<String>) {
+        let server = server?.query == query ? server : nil
+        let pass = try HybridSearchCoordinator.localPass(
+            accountId: accountId, query: query, serverItems: server?.items ?? [],
+            storedIds: server?.storedIds ?? [], limit: 100, in: db
+        )
+        return (try searchRows(pass.items, accountId: accountId, in: db), pass.storedIds)
+    }
+
+    private static func searchRows(
         _ items: [HybridSearchItem],
         accountId: String,
-        from reader: any DatabaseReader
-    ) async -> [ThreadRowModel] {
+        in db: Database
+    ) throws -> [ThreadRowModel] {
         guard !items.isEmpty else { return [] }
         let threadIds = Array(Set(items.map(\.email.threadId)))
-
-        let (summaryByThread, userMailboxes) = (try? await reader.read { db -> ([String: ThreadMailboxSummaryRecord], [String: MailboxRecord]) in
-            let userMbs = try MailboxRecord.fetchAll(
-                db,
-                sql: "SELECT * FROM mailboxes WHERE accountId = ? AND (role IS NULL OR role = '')",
-                arguments: [accountId]
-            )
-            let mbMap = Dictionary(uniqueKeysWithValues: userMbs.map { ($0.id, $0) })
-
-            var summaryMap: [String: ThreadMailboxSummaryRecord] = [:]
-            if !threadIds.isEmpty {
-                let placeholders = Array(repeating: "?", count: threadIds.count).joined(separator: ", ")
-                var args: [any DatabaseValueConvertible] = [accountId]
-                args.append(contentsOf: threadIds)
-                let summaries = try ThreadMailboxSummaryRecord.fetchAll(
-                    db,
-                    sql: """
-                        SELECT * FROM thread_mailbox_summaries
-                        WHERE accountId = ? AND threadId IN (\(placeholders))
-                        ORDER BY latestReceivedAt DESC
-                    """,
-                    arguments: StatementArguments(args)
-                )
-                for summary in summaries where summaryMap[summary.threadId] == nil {
-                    summaryMap[summary.threadId] = summary
-                }
-            }
-            return (summaryMap, mbMap)
-        }) ?? ([:], [:])
+        let labels = try fetchLabelBadges(accountId: accountId, in: db)
+        var summaryByThread: [String: ThreadMailboxSummaryRecord] = [:]
+        let placeholders = Array(repeating: "?", count: threadIds.count).joined(separator: ", ")
+        var args: [any DatabaseValueConvertible] = [accountId]
+        args.append(contentsOf: threadIds)
+        let summaries = try ThreadMailboxSummaryRecord.fetchAll(
+            db,
+            sql: """
+                SELECT * FROM thread_mailbox_summaries
+                WHERE accountId = ? AND threadId IN (\(placeholders))
+                ORDER BY latestReceivedAt DESC
+            """,
+            arguments: StatementArguments(args)
+        )
+        for summary in summaries where summaryByThread[summary.threadId] == nil {
+            summaryByThread[summary.threadId] = summary
+        }
 
         let now = Date()
         var seenThreads = Set<String>()
@@ -624,7 +708,7 @@ enum ThreadListDataLoader {
                     makeRowModel(
                         from: summary,
                         currentMailboxId: nil,
-                        userMailboxes: userMailboxes,
+                        labels: labels,
                         referenceDate: now
                     )
                 )
@@ -637,7 +721,7 @@ enum ThreadListDataLoader {
                 let badges = labelBadges(
                     for: mailboxIds,
                     excluding: nil,
-                    userMailboxes: userMailboxes
+                    labels: labels
                 )
                 result.append(
                     ThreadRowModel(
@@ -770,7 +854,7 @@ enum ThreadListDataLoader {
     private static func makeRowModel(
         from summary: ThreadMailboxSummaryRecord,
         currentMailboxId: String?,
-        userMailboxes: [String: MailboxRecord],
+        labels: [String: ThreadLabelBadge],
         referenceDate: Date
     ) -> ThreadRowModel {
         let participants = summary.parsedParticipants
@@ -781,7 +865,7 @@ enum ThreadListDataLoader {
         let badges = labelBadges(
             for: mailboxIds,
             excluding: currentMailboxId,
-            userMailboxes: userMailboxes
+            labels: labels
         )
 
         return ThreadRowModel(
@@ -807,20 +891,10 @@ enum ThreadListDataLoader {
     private static func labelBadges(
         for mailboxIds: [String],
         excluding currentMailboxId: String?,
-        userMailboxes: [String: MailboxRecord]
+        labels: [String: ThreadLabelBadge]
     ) -> [ThreadLabelBadge] {
         mailboxIds
-            .compactMap { mbId -> MailboxRecord? in
-                guard mbId != currentMailboxId else { return nil }
-                return userMailboxes[mbId]
-            }
+            .compactMap { mbId in mbId == currentMailboxId ? nil : labels[mbId] }
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-            .map { mb in
-                ThreadLabelBadge(
-                    id: mb.id,
-                    name: mb.name,
-                    colorToken: MailboxColorResolver.labelColor(for: mb)
-                )
-            }
     }
 }

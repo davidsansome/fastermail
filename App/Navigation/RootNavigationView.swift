@@ -49,14 +49,6 @@ public struct RootNavigationView: View {
         return DesignMetrics.spacingLG
     }
 
-    private var syncErrorMessage: String? {
-        guard !environment.isOffline else { return nil }
-        if case .failed(let message) = environment.syncStatus {
-            return message.isEmpty ? "Unable to sync mail right now." : message
-        }
-        return nil
-    }
-
     public var body: some View {
         ZStack {
             if environment.isAwaitingInitialInboxLoad {
@@ -160,47 +152,24 @@ public struct RootNavigationView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .animation(.easeInOut(duration: 0.2), value: environment.isOffline)
-        .animation(.easeInOut(duration: 0.2), value: syncErrorMessage)
         .animation(.spring(response: 0.3, dampingFraction: 0.85), value: router.activeUndoBanner?.id)
         .animation(.easeInOut(duration: 0.2), value: effectiveToastBottomPadding)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("rootNavigation")
     }
 
-    @ViewBuilder
-    private var statusBanners: some View {
-        if environment.isOffline {
-            OfflineBannerView(
-                queuedActionCount: environment.queuedOutboxCount,
-                onRetry: {
-                    Task {
-                        await environment.triggerSync()
-                    }
-                }
-            )
-            .transition(.move(edge: .top).combined(with: .opacity))
-        } else if let errorMessage = syncErrorMessage {
-            syncErrorBanner(message: errorMessage)
-                .transition(.move(edge: .top).combined(with: .opacity))
-        }
-    }
-
     private var regularNavigationShell: some View {
         @Bindable var bindableRouter = router
 
-        return VStack(spacing: 0) {
-            statusBanners
-
-            NavigationSplitView(columnVisibility: $bindableRouter.columnVisibility) {
-                SidebarView()
-            } content: {
-                ThreadListView(destination: router.selectedDestination)
-            } detail: {
-                ThreadDetailView(threadId: router.selectedThreadID)
-            }
-            .navigationSplitViewStyle(.balanced)
+        return NavigationSplitView(columnVisibility: $bindableRouter.columnVisibility) {
+            SidebarView()
+        } content: {
+            ThreadListView(destination: router.selectedDestination)
+        } detail: {
+            ThreadDetailView(threadId: router.selectedThreadID)
         }
+        .navigationSplitViewStyle(.balanced)
+        .modifier(StatusBannered())
     }
 
     private var compactNavigationShell: some View {
@@ -212,13 +181,10 @@ public struct RootNavigationView: View {
             let isDrawerInteractive = router.isSidebarDrawerOpen || isDraggingDrawer
 
             ZStack(alignment: .leading) {
-                VStack(spacing: 0) {
-                    statusBanners
-
-                    NavigationStack {
-                        ThreadListView(destination: router.selectedDestination)
-                    }
+                NavigationStack {
+                    ThreadListView(destination: router.selectedDestination)
                 }
+                .modifier(StatusBannered())
                 .allowsHitTesting(!router.isSidebarDrawerOpen)
                 .accessibilityHidden(router.isSidebarDrawerOpen)
 
@@ -331,57 +297,6 @@ public struct RootNavigationView: View {
         }
     }
 
-    private func syncErrorBanner(message: String) -> some View {
-        HStack(spacing: DesignMetrics.spacingSM) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(Typography.offlineBanner)
-                .foregroundStyle(ThemePalette.destructive)
-                .accessibilityHidden(true)
-
-            Text(message)
-                .font(Typography.offlineBanner)
-                .foregroundStyle(ThemePalette.destructive)
-                .lineLimit(2)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, DesignMetrics.spacingSM)
-
-            Button {
-                Task {
-                    await environment.triggerSync()
-                }
-            } label: {
-                Text("Retry")
-                    .font(Typography.labelPill)
-                    .foregroundStyle(ThemePalette.destructive)
-                    .padding(.horizontal, DesignMetrics.spacingSM)
-                    .padding(.vertical, DesignMetrics.spacingXS)
-                    .background(
-                        Capsule(style: .continuous)
-                            .strokeBorder(
-                                ThemePalette.destructive.opacity(0.45),
-                                lineWidth: DesignMetrics.hairlineWidth
-                            )
-                    )
-                    .frame(
-                        minWidth: DesignMetrics.minimumTapTarget,
-                        minHeight: DesignMetrics.minimumTapTarget
-                    )
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("syncErrorBannerView.retryButton")
-        }
-        .padding(.leading, DesignMetrics.spacingLG)
-        .padding(.trailing, DesignMetrics.spacingSM)
-        .background(ThemePalette.destructive.opacity(0.1))
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(ThemePalette.borderSubtle)
-                .frame(height: DesignMetrics.hairlineWidth)
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("syncErrorBannerView")
-    }
 
     // MARK: - iPad Hardware Keyboard Shortcuts
 
@@ -516,5 +431,98 @@ struct ToastBottomBarHeightPreferenceKey: PreferenceKey {
 
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
         value = max(value, nextValue())
+    }
+}
+
+/// Puts the offline or sync failure banner above the content. A view of its own, as the sync status
+/// changes with every sync and the rest of the screen shouldn't be evaluated again for it.
+private struct StatusBannered: ViewModifier {
+    @Environment(AppEnvironment.self) private var environment
+
+    private var syncErrorMessage: String? {
+        guard !environment.isOffline else { return nil }
+        if let message = environment.syncFailure {
+            return message.isEmpty ? "Unable to sync mail right now." : message
+        }
+        return nil
+    }
+
+    func body(content: Content) -> some View {
+        VStack(spacing: 0) {
+            statusBanners
+            content
+        }
+        .animation(.easeInOut(duration: 0.2), value: environment.isOffline)
+        .animation(.easeInOut(duration: 0.2), value: syncErrorMessage)
+    }
+
+    @ViewBuilder
+    private var statusBanners: some View {
+        if environment.isOffline {
+            OfflineBannerView(
+                queuedActionCount: environment.queuedOutboxCount,
+                onRetry: {
+                    Task {
+                        await environment.triggerSync()
+                    }
+                }
+            )
+            .transition(.move(edge: .top).combined(with: .opacity))
+        } else if let errorMessage = syncErrorMessage {
+            syncErrorBanner(message: errorMessage)
+                .transition(.move(edge: .top).combined(with: .opacity))
+        }
+    }
+
+    private func syncErrorBanner(message: String) -> some View {
+        HStack(spacing: DesignMetrics.spacingSM) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(Typography.offlineBanner)
+                .foregroundStyle(ThemePalette.destructive)
+                .accessibilityHidden(true)
+
+            Text(message)
+                .font(Typography.offlineBanner)
+                .foregroundStyle(ThemePalette.destructive)
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, DesignMetrics.spacingSM)
+
+            Button {
+                Task {
+                    await environment.triggerSync()
+                }
+            } label: {
+                Text("Retry")
+                    .font(Typography.labelPill)
+                    .foregroundStyle(ThemePalette.destructive)
+                    .padding(.horizontal, DesignMetrics.spacingSM)
+                    .padding(.vertical, DesignMetrics.spacingXS)
+                    .background(
+                        Capsule(style: .continuous)
+                            .strokeBorder(
+                                ThemePalette.destructive.opacity(0.45),
+                                lineWidth: DesignMetrics.hairlineWidth
+                            )
+                    )
+                    .frame(
+                        minWidth: DesignMetrics.minimumTapTarget,
+                        minHeight: DesignMetrics.minimumTapTarget
+                    )
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("syncErrorBannerView.retryButton")
+        }
+        .padding(.leading, DesignMetrics.spacingLG)
+        .padding(.trailing, DesignMetrics.spacingSM)
+        .background(ThemePalette.destructive.opacity(0.1))
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(ThemePalette.borderSubtle)
+                .frame(height: DesignMetrics.hairlineWidth)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("syncErrorBannerView")
     }
 }

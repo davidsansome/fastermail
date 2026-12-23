@@ -85,9 +85,6 @@ public struct SearchView: View {
                 SaveSearchSheet(
                     query: trimmedQuery
                 ) { record, symbol in
-                    Task {
-                        await loadSavedSearches()
-                    }
                     router.showUndoBanner(
                         message: "Saved “\(record.name)”",
                         systemImage: symbol,
@@ -106,8 +103,8 @@ public struct SearchView: View {
             } message: {
                 Text(actionErrorMessage ?? "")
             }
-            .task(id: environment.dbChangeRevision) {
-                await loadSavedSearches()
+            .task(id: environment.accountId) {
+                await followSavedSearches()
             }
             .task(id: query) {
                 await executeSearch(for: query)
@@ -115,7 +112,6 @@ public struct SearchView: View {
             .onAppear {
                 Task { @MainActor in
                     isSearchFieldFocused = true
-                    await loadSavedSearches()
                 }
             }
             .onDisappear {
@@ -772,21 +768,20 @@ public struct SearchView: View {
         }
     }
 
-    private func loadSavedSearches() async {
+    private func followSavedSearches() async {
         guard let accountId = environment.accountId else {
             savedSearches = []
             return
         }
-        let database = environment.database
-        let fetched = (try? await database.reader.read { db in
+        await follow(environment.database.reader) { db in
             try SavedSearchRecord.fetchAll(
                 db,
                 sql: "SELECT * FROM saved_searches WHERE accountId = ? ORDER BY sortOrder ASC, createdAt DESC",
                 arguments: [accountId]
             )
-        }) ?? []
-        guard !Task.isCancelled else { return }
-        savedSearches = fetched
+        } onChange: { fetched in
+            savedSearches = fetched
+        }
     }
 
     private func deleteSavedSearch(_ saved: SavedSearchRecord) {
@@ -800,8 +795,6 @@ public struct SearchView: View {
                     )
                 }
                 historyStore.removeIcon(for: saved.id)
-                DarwinNotifier.shared.postDatabaseDidChange()
-                await loadSavedSearches()
             } catch {
                 actionErrorMessage = "Couldn't delete saved search: \(error.localizedDescription)"
             }

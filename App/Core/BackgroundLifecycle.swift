@@ -21,6 +21,8 @@ final class BackgroundLifecycle {
         /// Lifts what `abandonSyncing` or a wind-down out of time put a stop to.
         var resumeSending: @MainActor () -> Void
         var openDatabase: @MainActor () -> Void
+        /// Has what is on screen read again, as the extension may have written while the app was away.
+        var readDatabaseAgain: @MainActor () -> Void
         var closeDatabase: @MainActor () -> Void
         var scheduleBackgroundWork: @MainActor (_ hasUnsentChanges: Bool) -> Void
     }
@@ -72,8 +74,12 @@ final class BackgroundLifecycle {
 
     /// Also for a sign that the app is about to be in front, before its scene says so.
     func appIsReturning() {
+        let wasAway = isSceneAway || !isDatabaseOpen
         isSceneAway = false
         resume()
+        if wasAway {
+            host.readDatabaseAgain()
+        }
     }
 
     /// Opens the database and keeps it open until the work ends. `onExpiry` cancels the caller's own task.

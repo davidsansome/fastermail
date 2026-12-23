@@ -20,8 +20,6 @@ public struct SidebarView: View {
     @State private var pendingDeleteMailbox: MailboxRecord?
     @State private var alertTitle: String?
     @State private var alertMessage: String?
-    @State private var localReloadToken: Int = 0
-    @State private var loadGeneration: Int = 0
     @State private var isHiddenLabelsExpanded: Bool = false
 
     /// Compact single-line row height (scales with Dynamic Type).
@@ -133,9 +131,7 @@ public struct SidebarView: View {
             LabelEditorSheet(
                 mode: mode,
                 allUserMailboxes: snapshot.allUserMailboxes,
-                onComplete: {
-                    localReloadToken &+= 1
-                }
+                onComplete: {}
             )
         }
         .confirmationDialog(
@@ -175,16 +171,10 @@ public struct SidebarView: View {
                 Text(alertMessage)
             }
         }
-        .task(id: SidebarReloadKey(accountId: environment.accountId, dbRev: environment.dbChangeRevision, localRev: localReloadToken)) {
-            await loadSidebar()
+        .task(id: environment.accountId) {
+            await followSidebar()
         }
         .accessibilityIdentifier("sidebar.root")
-    }
-
-    private struct SidebarReloadKey: Equatable {
-        let accountId: String?
-        let dbRev: Int
-        let localRev: Int
     }
 
     private var deleteDialogTitle: String {
@@ -819,9 +809,7 @@ public struct SidebarView: View {
 
     // MARK: - Data & Mutations
 
-    private func loadSidebar() async {
-        loadGeneration &+= 1
-        let gen = loadGeneration
+    private func followSidebar() async {
         guard let accountId = environment.accountId else {
             snapshot = .empty
             loadedAccountId = nil
@@ -830,60 +818,60 @@ public struct SidebarView: View {
             isHiddenLabelsExpanded = false
             return
         }
-        do {
-            let loaded = try await SidebarDataLoader.load(accountId: accountId, from: environment.database.reader)
-            guard !Task.isCancelled, loadGeneration == gen else { return }
-            let isSameAccount = (loadedAccountId == accountId)
-            if !isSameAccount {
-                loadedAccountId = accountId
-                expandedParentIds = []
-                knownParentIds = []
+        await follow(environment.database.reader) { db in
+            try SidebarDataLoader.load(accountId: accountId, in: db)
+        } onChange: { loaded in
+            show(loaded, of: accountId)
+        }
+    }
+
+    private func show(_ loaded: SidebarSnapshot, of accountId: String) {
+        let isSameAccount = (loadedAccountId == accountId)
+        if !isSameAccount {
+            loadedAccountId = accountId
+            expandedParentIds = []
+            knownParentIds = []
+            isHiddenLabelsExpanded = false
+        }
+
+        // Default any newly-seen parent nodes to expanded so nested labels
+        // (e.g., Finance -> Receipts) are immediately visible without overriding
+        // parents the user explicitly collapsed.
+        var currentParentIds = Set<String>()
+        func collectParents(_ nodes: [MailboxTreeNode]) {
+            for node in nodes where !node.children.isEmpty {
+                currentParentIds.insert(node.id)
+                collectParents(node.children)
+            }
+        }
+        collectParents(loaded.userMailboxTree)
+        collectParents(loaded.hiddenUserMailboxTree)
+
+        let previousVisibleIds = Self.collectAllIds(in: snapshot.userMailboxTree)
+        let nextVisibleIds = Self.collectAllIds(in: loaded.userMailboxTree)
+        let previousHiddenCount = snapshot.hiddenUserMailboxCount
+        let shouldAnimateListChange = isSameAccount
+            && (previousVisibleIds != nextVisibleIds || previousHiddenCount != loaded.hiddenUserMailboxCount)
+
+        let applySnapshot = {
+            snapshot = loaded
+            if loaded.hiddenUserMailboxCount == 0 {
                 isHiddenLabelsExpanded = false
             }
-
-            // Default any newly-seen parent nodes to expanded so nested labels
-            // (e.g., Finance -> Receipts) are immediately visible without overriding
-            // parents the user explicitly collapsed.
-            var currentParentIds = Set<String>()
-            func collectParents(_ nodes: [MailboxTreeNode]) {
-                for node in nodes where !node.children.isEmpty {
-                    currentParentIds.insert(node.id)
-                    collectParents(node.children)
-                }
+            let newlyDiscoveredParents = currentParentIds.subtracting(knownParentIds)
+            if !newlyDiscoveredParents.isEmpty {
+                expandedParentIds.formUnion(newlyDiscoveredParents)
             }
-            collectParents(loaded.userMailboxTree)
-            collectParents(loaded.hiddenUserMailboxTree)
+            knownParentIds = currentParentIds
+            expandedParentIds.formIntersection(currentParentIds)
+        }
 
-            let previousVisibleIds = Self.collectAllIds(in: snapshot.userMailboxTree)
-            let nextVisibleIds = Self.collectAllIds(in: loaded.userMailboxTree)
-            let previousHiddenCount = snapshot.hiddenUserMailboxCount
-            let shouldAnimateListChange = isSameAccount
-                && (previousVisibleIds != nextVisibleIds || previousHiddenCount != loaded.hiddenUserMailboxCount)
-
-            let applySnapshot = {
-                snapshot = loaded
-                if loaded.hiddenUserMailboxCount == 0 {
-                    isHiddenLabelsExpanded = false
-                }
-                let newlyDiscoveredParents = currentParentIds.subtracting(knownParentIds)
-                if !newlyDiscoveredParents.isEmpty {
-                    expandedParentIds.formUnion(newlyDiscoveredParents)
-                }
-                knownParentIds = currentParentIds
-                expandedParentIds.formIntersection(currentParentIds)
-            }
-
-            if shouldAnimateListChange {
-                withAnimation(.default) {
-                    applySnapshot()
-                }
-            } else {
+        if shouldAnimateListChange {
+            withAnimation(.default) {
                 applySnapshot()
             }
-        } catch is CancellationError {
-            return
-        } catch {
-            // Keep existing sidebar snapshot stable if DB read fails transiently
+        } else {
+            applySnapshot()
         }
     }
 
@@ -926,7 +914,6 @@ public struct SidebarView: View {
                 arguments: [colorId, accountId, mailboxId]
             )
         }
-        localReloadToken &+= 1
     }
 
     private func updateSidebarVisibility(mailboxId: String, visibility: SidebarVisibility) async {
@@ -937,7 +924,6 @@ public struct SidebarView: View {
             accountId: accountId,
             in: environment.database.writer
         )
-        localReloadToken &+= 1
     }
 
     private func deleteMailbox(_ mailbox: MailboxRecord) async {
@@ -985,7 +971,6 @@ public struct SidebarView: View {
                     router.selectedDestination = nil
                 }
             }
-            localReloadToken &+= 1
             Task {
                 _ = try? await engine.flushOutbox()
             }
@@ -1011,7 +996,6 @@ public struct SidebarView: View {
                     router.selectedDestination = nil
                 }
             }
-            localReloadToken &+= 1
         } catch {
             alertTitle = "Could Not Delete Saved Search"
             alertMessage = error.localizedDescription

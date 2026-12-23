@@ -31,6 +31,8 @@ struct BackgroundLifecycleTests {
             return false
         }
 
+        var reads = 0
+
         func makeLifecycle() -> BackgroundLifecycle {
             BackgroundLifecycle(host: BackgroundLifecycle.Host(
                 isAppInBackground: { false },
@@ -53,6 +55,7 @@ struct BackgroundLifecycleTests {
                 },
                 resumeSending: { self.resumes += 1 },
                 openDatabase: { self.isDatabaseOpen = true },
+                readDatabaseAgain: { self.reads += 1 },
                 closeDatabase: {
                     self.isDatabaseOpen = false
                     self.closes += 1
@@ -143,6 +146,20 @@ struct BackgroundLifecycleTests {
         try await waitUntil { app.runningDrains == 0 && app.assertions == 0 }
         #expect(app.isDatabaseOpen)
         #expect(app.closes == 0)
+    }
+
+    @Test("Only a return from being away has the database read again")
+    func readsAgainOnReturn() async throws {
+        let app = FakeApp()
+        let lifecycle = app.makeLifecycle()
+        lifecycle.sceneDidBecomeActive()
+        #expect(app.reads == 0)
+        lifecycle.sceneDidEnterBackground()
+        lifecycle.sceneDidBecomeActive()
+        #expect(app.reads == 1)
+        // As after Control Center.
+        lifecycle.sceneDidBecomeActive()
+        #expect(app.reads == 1)
     }
 
     @Test("Sign-out ends a drain before going on, and nothing drains or closes until it is done")

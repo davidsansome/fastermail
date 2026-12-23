@@ -248,8 +248,6 @@ struct SaveSearchSheet: View {
                     try record.insert(db)
                     return record
                 }
-                // Bump AppEnvironment.dbChangeRevision immediately so Sidebar reloads saved searches.
-                DarwinNotifier.shared.postDatabaseDidChange()
                 onSaved(savedRecord, chosenSymbol)
                 dismiss()
             } catch {

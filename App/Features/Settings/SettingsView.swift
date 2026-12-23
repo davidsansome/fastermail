@@ -121,8 +121,8 @@ public struct SettingsView: View {
             } message: {
                 Text("Allow notifications for Fastermail in iOS Settings to enable push alerts.")
             }
-            .task(id: environment.dbChangeRevision) {
-                await refreshStorageStats()
+            .task(id: environment.accountId) {
+                await followStorageStats()
             }
             .task {
                 lastAppliedPushState = settings.notificationsEnabled
@@ -1067,24 +1067,17 @@ public struct SettingsView: View {
         mailboxModeTask?.cancel()
         mailboxModeTask = Task {
             do {
-                let didUpdate = try await database.writer.write { db -> Bool in
+                try await database.writer.write { db in
                     let existing = try String.fetchOne(
                         db,
                         sql: "SELECT mailboxMode FROM accounts WHERE accountId = ?",
                         arguments: [accountId]
                     )
-                    if existing == mode.rawValue {
-                        return false
-                    }
+                    guard existing != mode.rawValue else { return }
                     try db.execute(
                         sql: "UPDATE accounts SET mailboxMode = ?, updatedAt = ? WHERE accountId = ?",
                         arguments: [mode.rawValue, Date().timeIntervalSince1970, accountId]
                     )
-                    return true
-                }
-                guard !Task.isCancelled else { return }
-                if didUpdate {
-                    DarwinNotifier.shared.postDatabaseDidChange()
                 }
             } catch is CancellationError {
                 return
@@ -1095,6 +1088,16 @@ public struct SettingsView: View {
                 isRevertingMailboxMode = false
                 settingsErrorMessage = "Couldn't save mailbox mode: \(error.localizedDescription)"
             }
+        }
+    }
+
+    /// The counts of stored mail are what changes while Settings is open.
+    private func followStorageStats() async {
+        let accountId = environment.accountId ?? ""
+        await follow(environment.database.reader) { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM emails WHERE accountId = ?", arguments: [accountId]) ?? 0
+        } onChange: { _ in
+            await refreshStorageStats()
         }
     }
 

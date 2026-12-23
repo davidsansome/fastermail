@@ -417,6 +417,14 @@ public final class AppGroupDatabase: Sendable {
         }
     }
 
+    /// Has observers read again, off the caller's thread, or on resume if suspended. For a return to the app:
+    /// another process's notification may not have arrived.
+    public func refreshExternalChanges() {
+        refreshQueue.async { [weak self] in
+            self?.attemptExternalChangeNotification()
+        }
+    }
+
     /// Reads the current SQLite `PRAGMA user_version`.
     public func schemaVersion() throws -> Int {
         try reader.read { db in

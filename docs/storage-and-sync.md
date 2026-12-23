@@ -40,7 +40,7 @@ Fastermail's core performance invariant is that **the UI reads exclusively from 
 ### Keychain, Cache & Cross-Process Signals
 - **`SharedKeychain.swift`**: Stores API tokens, RFC 8291 private/auth keys, App Attest key IDs, and per-device proxy `deviceKey` in the App Group Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` so the NSE and background tasks can access credentials while the device is locked after first unlock).
 - **`AttachmentDiskCache.swift`**: LRU disk cache inside the App Group container (default 500 MB cap, configurable in Settings) storing downloaded attachment blobs by `blobId`.
-- **`DarwinNotifier.swift`**: Posts `com.davidsansome.fastermail.dbDidChange` Darwin notifications so writes made by the NSE immediately trigger UI refresh when the main app is active/resumed.
+- **`DarwinNotifier.swift`**: Posts `com.davidsansome.fastermail.dbDidChange` Darwin notifications so writes made by the NSE reach the app's observations when it is active or resumed (`AppGroupDatabase` turns them into database changes).
 
 ---
 
@@ -53,6 +53,17 @@ Why maintain `thread_mailbox_summaries` instead of running `GROUP BY threadId` q
 - Result: `ThreadListCollectionViewController` executes a single covering-index query with zero joins.
 
 ---
+
+## How Lists Follow the Database (`App/Core/DatabaseFollowing.swift`)
+
+There is no "something changed" counter. Each view observes what it shows with `follow()`, which calls back only when the value read differs, coalesces bursts to the newest, adds no delay, and starts again after a failed read: with a backoff, except that a read refused by a suspended database waits for `Database.resumeNotification` and is not polled. Coming back from the background (`BackgroundLifecycle`) also has everything read again (`refreshExternalChanges`), in case the extension wrote and its Darwin notification did not arrive. So bookkeeping (outbox states, search index, other mailboxes' history) does not reload a list.
+
+- **Thread list**: two observations. One watches `thread_mailbox_summaries` and reloads the page; it reads nothing itself, so a burst of writes costs one read. The other reads the rest (`fetchHeader`: mailbox, labels, history reach) and reloads keeping the threads already read, so a change to a mailbox's count reads none. `ThreadListContent` is compared with what is on screen, only rows whose summary changed are rebuilt, and `ThreadListCollectionViewController.applyState` returns early for equal input. `ReloadOrder` still decides which of two overlapping reloads wins.
+- **Saved search**: `runLocalSearch` alone sets its rows. It reads the stored mail and merges in the server's last answer (`HybridSearchCoordinator.localPass`): a server match that is stored shows only while it passes the query's mailbox and flag filters, one stored and then deleted is dropped, and one never stored stays. It runs when the shown mailboxes or thread summaries change, once the writes have paused for 200 ms (at most 1 s), when a batch of indexing finishes and on return to the app; at once after the user's own action or a server answer.
+- **Sidebar, scheduled list, saved searches, storage figures, sync metrics**: each follows its own query. The metrics assign only what differs, and look into unreported send failures only when the set of them changes (or after time in the background).
+- **Dates**: relative dates ("Yesterday") are formatted when a row is built, so they refresh only when the list reloads: on a content change or on returning to the app. Nothing reloads at midnight by itself.
+
+`AppEnvironment.syncStatus` changes several times in every sync. Read it only in small views that draw nothing else (`SyncStatusFollower`, `ThreadListLoadingBanner`), or read `syncFailure`; a screen's main body that reads it is evaluated at every step. A list of 1,000 rows costs UIKit 7-9 ms to apply any change to it (compositional layout solves the whole section again).
 
 ## Sync Engine (`Packages/SyncEngine`)
 

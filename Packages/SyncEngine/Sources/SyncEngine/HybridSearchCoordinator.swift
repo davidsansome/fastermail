@@ -40,17 +40,21 @@ public struct HybridSearchSnapshot: Sendable, Equatable {
     public let items: [HybridSearchItem]
     public let isRemotePending: Bool
     public let remoteError: String?
+    /// What the server alone matched, to merge with later local passes.
+    public let serverItems: [HybridSearchItem]
 
     public init(
         query: String,
         items: [HybridSearchItem],
         isRemotePending: Bool,
-        remoteError: String? = nil
+        remoteError: String? = nil,
+        serverItems: [HybridSearchItem] = []
     ) {
         self.query = query
         self.items = items
         self.isRemotePending = isRemotePending
         self.remoteError = remoteError
+        self.serverItems = serverItems
     }
 }
 
@@ -157,7 +161,8 @@ public actor HybridSearchCoordinator {
                         HybridSearchSnapshot(
                             query: rawQuery,
                             items: merged,
-                            isRemotePending: false
+                            isRemotePending: false,
+                            serverItems: filteredRemote
                         )
                     )
                 } catch {
@@ -199,6 +204,50 @@ public actor HybridSearchCoordinator {
             collapseByThread: collapseByThread,
             includeTrashAndJunk: includeTrashAndJunk
         )
+    }
+
+    /// Searches the stored mail again and merges in what the server matched before. A server match since stored
+    /// is shown only while it still passes the query's mailbox and flag filters, and one stored and then deleted
+    /// is dropped. The words are left to the server, which may have matched what isn't stored.
+    ///
+    /// - Parameter storedIds: the server matches found stored by earlier passes; returned with those found now.
+    public static func localPass(
+        accountId: String,
+        query rawQuery: String,
+        serverItems: [HybridSearchItem],
+        storedIds: Set<String>,
+        limit: Int,
+        in db: Database
+    ) throws -> (items: [HybridSearchItem], storedIds: Set<String>) {
+        let parsed = SearchQueryParser.parse(rawQuery)
+        let indexer = FTS5Indexer()
+        let local = try indexer.search(accountId: accountId, parsedQuery: parsed, limit: limit, in: db)
+            .map { HybridSearchItem(email: $0.email, source: .local, rank: $0.rank) }
+        guard !serverItems.isEmpty else { return (local, storedIds) }
+
+        let ids = serverItems.map(\.email.id)
+        let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ", ")
+        let stored = try Set(String.fetchAll(
+            db,
+            sql: "SELECT id FROM emails WHERE accountId = ? AND id IN (\(placeholders))",
+            arguments: StatementArguments([accountId] + ids)
+        ))
+        var filters = parsed
+        filters.freeTextTerms = []
+        filters.fromTerms = []
+        filters.toTerms = []
+        filters.subjectTerms = []
+        let passing = try indexer.search(
+            accountId: accountId, parsedQuery: filters, limit: ids.count, among: Array(stored), in: db
+        )
+        let current = Dictionary(passing.map { ($0.email.id, $0.email) }, uniquingKeysWith: { first, _ in first })
+        let remote = serverItems.compactMap { item -> HybridSearchItem? in
+            if let email = current[item.email.id] {
+                return HybridSearchItem(email: email, source: .remote, rank: item.rank)
+            }
+            return stored.contains(item.email.id) || storedIds.contains(item.email.id) ? nil : item
+        }
+        return (mergeResults(local: local, remote: remote, collapseByThread: true, limit: limit), storedIds.union(stored))
     }
 
     /// Runs both local FTS5 and remote JMAP search and returns the final merged, deduplicated list.
