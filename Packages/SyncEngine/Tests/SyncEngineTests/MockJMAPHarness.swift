@@ -143,8 +143,11 @@ actor MockJMAPBackend {
         mailboxLog?.append((mailboxState, mailboxes.mapValues { MailboxFacts(counted: counted($0)) }))
     }
 
-    /// The most `Email/query` returns, however many are asked for.
+    /// The most a `/query` returns, however many are asked for.
     var maxQueryLimit: Int?
+    /// Whether a `/query` says so when it returns fewer, and gives the `total` when asked, as RFC 8620 requires.
+    var statesQueryLimit = true
+    var statesQueryTotal = true
 
     private var nextIdCounter = 100
 
@@ -190,6 +193,7 @@ actor MockJMAPBackend {
     func setContactsSupported(_ value: Bool) { contactsSupported = value }
     func setMaxDelayedSend(_ value: Int) { maxDelayedSend = value }
     func setMaxQueryLimit(_ value: Int) { maxQueryLimit = value }
+    func setStatesQuery(limit: Bool, total: Bool) { (statesQueryLimit, statesQueryTotal) = (limit, total) }
     func setMaxObjectsInGet(_ value: Int) { maxObjectsInGet = value }
     func setMaxCallsInRequest(_ value: Int) { maxCallsInRequest = value }
     func setCommitThenDropNext(_ value: Bool) { commitThenDropNextRequest = value }
@@ -722,37 +726,13 @@ actor MockJMAPBackend {
 
         case "Email/query":
             let filter = try call.arguments["filter"].map { try $0.decode(EmailFilter.self) }
-            let position = call.arguments["position"]?.intValue ?? 0
-            let asked = call.arguments["limit"]?.intValue ?? 500
-            let limit = min(asked, maxQueryLimit ?? asked)
             let matched = emails.values
                 .filter { emailMatchesFilter($0, filter: filter) }
                 .sorted {
                     let (a, b) = ($0.receivedAt ?? .distantPast, $1.receivedAt ?? .distantPast)
                     return a != b ? a > b : $0.id < $1.id
                 }
-            var start = position
-            if let anchor = call.arguments["anchor"]?.stringValue {
-                guard let index = matched.firstIndex(where: { $0.id == anchor }) else {
-                    return InvocationResponse(
-                        name: "error",
-                        arguments: ["type": .string("anchorNotFound")],
-                        callId: call.callId
-                    )
-                }
-                start = max(0, index + (call.arguments["anchorOffset"]?.intValue ?? 0))
-            }
-            let sliced = Array(matched.dropFirst(start).prefix(limit))
-            var payload: [String: JSONValue] = [
-                "accountId": .string(accountId),
-                "queryState": .string("q-\(emailState)"),
-                "canCalculateChanges": .bool(true),
-                "position": .int(Int64(start)),
-                "ids": .array(sliced.map { .string($0.id) }),
-                "total": .int(Int64(matched.count)),
-            ]
-            if limit < asked { payload["limit"] = .int(Int64(limit)) }
-            return try makeResponse(call, payload: payload)
+            return try queryPage(call, of: matched.map(\.id), queryState: "q-\(emailState)")
 
         case "Email/get":
             let ids = call.arguments["ids"]?.arrayValue?.compactMap(\.stringValue) ?? []
@@ -904,20 +884,19 @@ actor MockJMAPBackend {
 
         case "EmailSubmission/query":
             let filter = try call.arguments["filter"].map { try $0.decode(EmailSubmissionFilter.self) }
-            let matched = submissions.values.filter { sub in
-                guard case .condition(let cond) = filter else { return true }
-                if let eids = cond.emailIds, let subEid = sub.emailId, !eids.contains(subEid) {
-                    return false
+            let matched = submissions.values
+                .filter { sub in
+                    guard case .condition(let cond) = filter else { return true }
+                    if let eids = cond.emailIds, let subEid = sub.emailId, !eids.contains(subEid) {
+                        return false
+                    }
+                    return true
                 }
-                return true
-            }
-            return try makeResponse(call, payload: [
-                "accountId": .string(accountId),
-                "queryState": .string("qs-\(submissionState)"),
-                "canCalculateChanges": .bool(true),
-                "position": .int(0),
-                "ids": .array(matched.map { .string($0.id) }),
-            ])
+                .sorted {
+                    let (a, b) = ($0.sendAt ?? .distantPast, $1.sendAt ?? .distantPast)
+                    return a != b ? a > b : $0.id < $1.id
+                }
+            return try queryPage(call, of: matched.map(\.id), queryState: "qs-\(submissionState)")
 
         case "EmailSubmission/changes":
             let since = call.arguments["sinceState"]?.stringValue ?? submissionState
@@ -1086,6 +1065,32 @@ actor MockJMAPBackend {
                 callId: call.callId
             )
         }
+    }
+
+    /// The part of `ids`, all that a `/query` found, that it asks for (RFC 8620 §5.5).
+    private func queryPage(_ call: MethodInvocation, of ids: [String], queryState: String) throws -> InvocationResponse {
+        let asked = call.arguments["limit"]?.intValue ?? 500
+        let limit = min(asked, maxQueryLimit ?? asked)
+        var start = call.arguments["position"]?.intValue ?? 0
+        if start < 0 { start = max(0, ids.count + start) }
+        if let anchor = call.arguments["anchor"]?.stringValue {
+            guard let index = ids.firstIndex(of: anchor) else {
+                return InvocationResponse(
+                    name: "error", arguments: ["type": .string("anchorNotFound")], callId: call.callId
+                )
+            }
+            start = max(0, index + (call.arguments["anchorOffset"]?.intValue ?? 0))
+        }
+        var payload: [String: JSONValue] = [
+            "accountId": .string(accountId),
+            "queryState": .string(queryState),
+            "canCalculateChanges": .bool(true),
+            "position": .int(Int64(start)),
+            "ids": .array(ids.dropFirst(start).prefix(limit).map { .string($0) }),
+        ]
+        if statesQueryTotal, call.arguments["calculateTotal"] == .bool(true) { payload["total"] = .int(Int64(ids.count)) }
+        if statesQueryLimit, limit < asked { payload["limit"] = .int(Int64(limit)) }
+        return try makeResponse(call, payload: payload)
     }
 
     private func makeResponse(_ call: MethodInvocation, payload: [String: JSONValue]) throws -> InvocationResponse {

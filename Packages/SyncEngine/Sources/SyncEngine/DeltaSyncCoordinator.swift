@@ -158,16 +158,14 @@ public actor DeltaSyncCoordinator {
         var totalEmails = 0
 
         // 3. Show the newest mail before asking for anything else.
-        var newestIds: [String] = []
-        var newestTotal: Int?
+        var newestPage: QueryResponse?
         if let newestCalls {
             let query = try first.decodeResponse(QueryResponse.self, forCallId: newestCalls.query)
             let newest = try first.decodeResponse(GetResponse<Email>.self, forCallId: newestCalls.get)
             if earliestEmailState == nil, !newest.state.isEmpty {
                 earliestEmailState = newest.state
             }
-            newestIds = query.ids
-            newestTotal = query.total
+            newestPage = query
             totalEmails = query.total ?? query.ids.count
             await onProgress?(0, totalEmails)
             if !newest.list.isEmpty {
@@ -183,11 +181,10 @@ public actor DeltaSyncCoordinator {
 
         // 5. The rest of the window. Older mail waits until this is on screen.
         var remaining: [String] = []
-        if newestTotal.map({ $0 > newestIds.count }) ?? true {
-            // Listed from the top again, as mail arriving meanwhile shifts the positions.
-            let allIds = try await queryEmailIds(filter: windowFilter, maxCount: .max)
-            let stored = Set(newestIds)
-            remaining = allIds.filter { !stored.contains($0) }
+        if newestPage?.reachesEnd != true {
+            let newestIds = Set(newestPage?.ids ?? [])
+            remaining = try await queryEmailIds(filter: windowFilter, startingWith: newestPage)
+                .filter { !newestIds.contains($0) }
             totalEmails = newestIds.count + remaining.count
             if newestCalls == nil {
                 await onProgress?(0, totalEmails)
@@ -1514,7 +1511,7 @@ public actor DeltaSyncCoordinator {
             ids: []
         ).state
 
-        var serverIds = try await queryEmailIds(filter: .condition(EmailFilterCondition(after: cutoffDate)), maxCount: .max)
+        var serverIds = try await queryEmailIds(filter: .condition(EmailFilterCondition(after: cutoffDate)))
         let windowIds = Set(serverIds)
         let older = try await queryOlderEmailIds(policy: try await eagerSyncPolicy(cutoff: dynamicWindowCutoff))
         serverIds += older.ids.filter { !windowIds.contains($0) }
@@ -2134,9 +2131,7 @@ public actor DeltaSyncCoordinator {
             let backTo: Double? = if case .since(let date) = reach { date } else { nil }
 
             let response = try await queryMailboxPage(mailboxId, backTo: backTo, after: lastId, limit: clampedLimit + 1)
-            // A server that allows fewer than were asked for says so, and a full page then isn't the end.
-            let hasMore = response.ids.count > clampedLimit
-                || response.limit.map { !response.ids.isEmpty && response.ids.count >= $0 } ?? false
+            let hasMore = response.ids.count > clampedLimit || !response.reachesEnd
             let pageIds = Array(response.ids.prefix(clampedLimit))
 
             var fetchedEmails: [Email] = []
@@ -2208,14 +2203,15 @@ public actor DeltaSyncCoordinator {
         if let lastId {
             do {
                 return try await client.queryEmails(
-                    accountId: accountId, filter: filter, sort: sort, anchor: lastId, anchorOffset: 1, limit: limit
+                    accountId: accountId, filter: filter, sort: sort, anchor: lastId, anchorOffset: 1, limit: limit,
+                    calculateTotal: true
                 )
             } catch JMAPError.methodError(let error) where error.type == .anchorNotFound {
                 // It has left the mailbox. Start again at the top of its second.
             }
         }
         return try await client.queryEmails(
-            accountId: accountId, filter: filter, sort: sort, position: 0, limit: limit
+            accountId: accountId, filter: filter, sort: sort, position: 0, limit: limit, calculateTotal: true
         )
     }
 
@@ -2290,48 +2286,37 @@ public actor DeltaSyncCoordinator {
         return older
     }
 
-    private func queryEmailIds(filter: EmailFilter, maxCount: Int) async throws -> [String] {
-        var allIds: [String] = []
-        var seen = Set<String>()
-        var position = 0
-
-        while allIds.count < maxCount {
-            try Task.checkCancellation()
-            // A capped query asks for all it may take at once, to save round trips.
-            let pageSize = maxCount == .max ? configuration.bootstrapQueryPageSize : maxCount - allIds.count
-            let resp = try await client.queryEmails(
+    /// All emails that match `filter`, or the newest `maxCount`. `first` is the start of the list, if known.
+    private func queryEmailIds(
+        filter: EmailFilter,
+        maxCount: Int = .max,
+        startingWith first: QueryResponse? = nil
+    ) async throws -> [String] {
+        try await QueryListing.complete(startingWith: first, maxCount: maxCount) { anchor in
+            try await client.queryEmails(
                 accountId: accountId,
                 filter: filter,
                 sort: [Comparator(property: "receivedAt", isAscending: false)],
-                position: position,
-                limit: pageSize,
+                position: anchor == nil ? 0 : nil,
+                anchor: anchor,
+                anchorOffset: anchor == nil ? nil : 1,
+                // A capped query asks for all it may take at once, to save round trips.
+                limit: maxCount == .max ? configuration.bootstrapQueryPageSize : maxCount,
                 calculateTotal: true
             )
-            for id in resp.ids where seen.insert(id).inserted {
-                allIds.append(id)
-            }
-            // The server may return fewer than asked, so trust `total` when there is one.
-            if resp.ids.isEmpty || (resp.total.map { position + resp.ids.count >= $0 } ?? (resp.ids.count < pageSize)) {
-                break
-            }
-            position += resp.ids.count
-        }
-        return allIds
+        }.ids
     }
 
     private func fetchAllSubmissions() async throws -> GetResponse<EmailSubmission> {
         do {
             return try await client.getEmailSubmissions(accountId: accountId, ids: nil)
-        } catch let error as JMAPError {
-            // Some servers reject ids: null on EmailSubmission/get; fall back to query + get.
-            if case .methodError = error {
-                let query = try await client.queryEmailSubmissions(accountId: accountId, limit: 200)
-                guard !query.ids.isEmpty else {
-                    return GetResponse(accountId: accountId, state: "", list: [])
-                }
-                return try await client.getEmailSubmissions(accountId: accountId, ids: query.ids)
-            }
-            throw error
+        } catch JMAPError.methodError {
+            // Some servers reject ids: null on EmailSubmission/get; fall back to query + get. The state is read
+            // first, so that `/changes` reports whatever happens meanwhile.
+            let state = try await client.getEmailSubmissions(accountId: accountId, ids: []).state
+            let ids = try await client.listSubmissionIds(accountId: accountId)
+            let list = ids.isEmpty ? [] : try await client.getEmailSubmissions(accountId: accountId, ids: ids).list
+            return GetResponse(accountId: accountId, state: state, list: list)
         }
     }
 

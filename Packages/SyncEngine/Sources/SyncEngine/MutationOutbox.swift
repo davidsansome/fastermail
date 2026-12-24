@@ -682,10 +682,10 @@ public actor MutationOutbox {
             return (ids, records)
         }
 
-        let listed = try? await queryAllServerEmailIds(inMailbox: mailboxId, before: now) {
+        let listed = try? await listServerEmails(inMailbox: mailboxId, before: now) {
             await self.renewHold(of: held)
         }
-        let serverIds = listed ?? []
+        let serverIds = listed?.ids ?? []
 
         return try await database.writer.write { db in
             let known = Set(localIds).union(try Self.idsBeingRemoved(from: mailboxId, accountId: accountId, in: db))
@@ -700,7 +700,7 @@ public actor MutationOutbox {
                 )
             }
             // Only if all of it was listed is all of it to go.
-            if listed != nil {
+            if listed?.isAll == true {
                 for record in held + records {
                     try MailboxCounts.markEmptying(accountId: accountId, mailboxId: mailboxId, mutationId: record.id, in: db)
                 }
@@ -796,39 +796,53 @@ public actor MutationOutbox {
         return removed
     }
 
-    /// Mail received since `before` arrived after the user asked, so it is not listed.
-    private func queryAllServerEmailIds(
+    /// The server's mail in `mailboxId`, without what got there after the user asked, at `before`: mail received
+    /// since, and older mail moved there while the pages were asked for. `isAll` is `false` if mail may have
+    /// been left out for that.
+    private func listServerEmails(
         inMailbox mailboxId: String,
         before: Date,
         beforeEachPage: () async -> Void
-    ) async throws -> [String] {
-        var allIds: [String] = []
-        var seen = Set<String>()
-        var position = 0
-        let pageSize = max(50, configuration.bootstrapQueryPageSize)
-
-        while true {
-            await beforeEachPage()
-            let resp = try await client.queryEmails(
+    ) async throws -> (ids: [String], isAll: Bool) {
+        func query(after anchor: String?) -> EmailQueryRequest {
+            EmailQueryRequest(
                 accountId: accountId,
                 filter: .condition(EmailFilterCondition(inMailbox: mailboxId, before: before)),
                 sort: [Comparator(property: "receivedAt", isAscending: false)],
-                position: position,
-                limit: pageSize,
+                position: anchor == nil ? 0 : nil,
+                anchor: anchor,
+                anchorOffset: anchor == nil ? nil : 1,
+                limit: max(50, configuration.bootstrapQueryPageSize),
                 calculateTotal: true
             )
-            for id in resp.ids where seen.insert(id).inserted {
-                allIds.append(id)
-            }
-            if resp.ids.count < pageSize {
-                break
-            }
-            if let total = resp.total, position + resp.ids.count >= total {
-                break
-            }
-            position += resp.ids.count
         }
-        return allIds
+        func request(after anchor: String?, withState: Bool) async throws -> (page: QueryResponse, state: String?) {
+            await beforeEachPage()
+            var builder = JMAPRequestBuilder(using: [JMAPCapability.core, JMAPCapability.mail])
+            let stateCall = withState ? builder.addRaw(method: "Email/get", arguments: [
+                "accountId": .string(accountId), "ids": .array([]), "properties": .array([.string(EmailProperty.id)]),
+            ]) : nil
+            let queryCall = try builder.add(method: "Email/query", arguments: query(after: anchor))
+            let response = try await client.execute(builder.build())
+            return (
+                try response.decodeResponse(QueryResponse.self, forCallId: queryCall),
+                try stateCall.map { try response.decodeResponse(GetResponse<Email>.self, forCallId: $0).state }
+            )
+        }
+
+        // The state is read ahead of the first page, to ask later what has changed since.
+        let (first, state) = try await request(after: nil, withState: true)
+        let listing = try await QueryListing.complete(startingWith: first) { anchor in
+            try await request(after: anchor, withState: false).page
+        }
+        guard !listing.isUnchanged, let state else { return (listing.ids, true) }
+
+        // What was on the first page was there when the user asked. Of the rest, anything changed since may
+        // have been moved there since.
+        let changes = try await collectAllChanges(for: .email, sinceState: state)
+        let suspects = Set(changes.created + changes.updated).subtracting(first.ids)
+        let ids = listing.ids.filter { !suspects.contains($0) }
+        return (ids, ids.count == listing.ids.count)
     }
 
     /// Enqueues a custom patch-path mutation on one or more emails (e.g., scheduled-send finalized move).
@@ -1326,13 +1340,12 @@ public actor MutationOutbox {
                     )?.email.id
                 }
                 guard let emailId else { continue }
-                let query = try await client.queryEmailSubmissions(
+                let submissionIds = try await client.listSubmissionIds(
                     accountId: accountId,
-                    filter: .condition(EmailSubmissionFilterCondition(emailIds: [emailId])),
-                    limit: 10
+                    filter: .condition(EmailSubmissionFilterCondition(emailIds: [emailId]))
                 )
-                guard !query.ids.isEmpty else { continue }
-                let found = try await fetchSubmissionsChunked(ids: query.ids)
+                guard !submissionIds.isEmpty else { continue }
+                let found = try await fetchSubmissionsChunked(ids: submissionIds)
                 // A canceled one says nothing while another is there.
                 guard let submission = found.list.first(where: { $0.undoStatus != .canceled }) ?? found.list.first
                 else { continue }
@@ -2118,13 +2131,12 @@ public actor MutationOutbox {
             gathered.emailState = found.state
         }
         if let email = gathered.email {
-            let query = try await client.queryEmailSubmissions(
+            let submissionIds = try await client.listSubmissionIds(
                 accountId: accountId,
-                filter: .condition(EmailSubmissionFilterCondition(emailIds: [email.id])),
-                limit: 10
+                filter: .condition(EmailSubmissionFilterCondition(emailIds: [email.id]))
             )
-            if !query.ids.isEmpty {
-                let fetched = try await fetchSubmissionsChunked(ids: query.ids)
+            if !submissionIds.isEmpty {
+                let fetched = try await fetchSubmissionsChunked(ids: submissionIds)
                 destroyedIds.formUnion(fetched.notFound)
                 matched += fetched.list
                 gathered.submissionState = fetched.state
