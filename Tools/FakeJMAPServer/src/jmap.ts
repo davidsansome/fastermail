@@ -1827,15 +1827,15 @@ function dispatchMethod(
         : [];
 
       // Validate referenced attachment blobs exist
-      let missingBlob = false;
-      for (const att of rawAttachments) {
-        if (att.blobId && !store.blobs.has(att.blobId)) {
-          missingBlob = true;
-          break;
-        }
-      }
-      if (missingBlob) {
-        notCreated[cid] = { type: "blobNotFound", description: "Attachment blobId not found" };
+      const missingBlobs = rawAttachments
+        .map((att) => att.blobId)
+        .filter((blobId): blobId is string => !!blobId && !store.blobs.has(blobId));
+      if (missingBlobs.length > 0) {
+        notCreated[cid] = {
+          type: "blobNotFound",
+          description: "Attachment blobId not found",
+          notFound: missingBlobs,
+        };
         delete createdIds[cid];
         continue;
       }

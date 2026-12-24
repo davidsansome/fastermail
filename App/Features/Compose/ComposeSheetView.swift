@@ -146,15 +146,16 @@ public struct ComposeSheetView: View {
             ) {
                 Button("Save Draft") {
                     Task {
-                        await viewModel.saveDraftAndSyncNow(environment: environment)
-                        dismiss()
+                        if await viewModel.close(.save, environment: environment) {
+                            dismiss()
+                        }
                     }
                 }
                 .accessibilityIdentifier("compose.saveDraftAction")
 
                 Button("Discard Draft", role: .destructive) {
                     Task {
-                        await viewModel.discardDraft(environment: environment)
+                        await viewModel.close(.discard, environment: environment)
                         dismiss()
                     }
                 }
@@ -213,6 +214,12 @@ public struct ComposeSheetView: View {
             .onChange(of: environment.isOffline) {
                 Task { await viewModel.connectionChanged(environment: environment) }
             }
+        }
+        // While a closing message is being stored.
+        .allowsHitTesting(!viewModel.isClosed)
+        // Swiped down, or taken away with the account. Does nothing after the other ways out.
+        .onDisappear {
+            Task { await viewModel.close(.leave, environment: environment) }
         }
         .animation(.easeInOut(duration: 0.18), value: viewModel.validationError)
         .accessibilityElement(children: .contain)
@@ -292,7 +299,7 @@ public struct ComposeSheetView: View {
                     get: { viewModel.subject },
                     set: { newValue in
                         viewModel.subject = newValue
-                        viewModel.markDirtyAndScheduleAutoSave(environment: environment)
+                        viewModel.scheduleAutoSave(environment: environment)
                     }
                 ))
                 .font(Typography.subjectUnread)
@@ -403,6 +410,7 @@ public struct ComposeSheetView: View {
             if viewModel.isDirty && viewModel.hasAnyContent {
                 isDiscardDialogPresented = true
             } else {
+                await viewModel.close(.leave, environment: environment)
                 dismiss()
             }
         }

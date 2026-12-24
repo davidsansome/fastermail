@@ -24,20 +24,36 @@ final class ComposeViewModel {
     // MARK: - Identities & From State
 
     private(set) var identities: [IdentityRecord] = []
-    var selectedIdentityId: String?
-    var wildcardLocalPart: String = ""
+    var selectedIdentityId: String? {
+        didSet { noteChange(selectedIdentityId != oldValue) }
+    }
+    var wildcardLocalPart: String = "" {
+        didSet { noteChange(wildcardLocalPart != oldValue) }
+    }
     private(set) var appliedSignature: String?
     private(set) var appliedSignatureRange: NSRange?
 
     // MARK: - Recipients & Autocomplete
 
-    var toRecipients: [EmailAddressValue] = []
-    var ccRecipients: [EmailAddressValue] = []
-    var bccRecipients: [EmailAddressValue] = []
+    var toRecipients: [EmailAddressValue] = [] {
+        didSet { noteChange(toRecipients != oldValue) }
+    }
+    var ccRecipients: [EmailAddressValue] = [] {
+        didSet { noteChange(ccRecipients != oldValue) }
+    }
+    var bccRecipients: [EmailAddressValue] = [] {
+        didSet { noteChange(bccRecipients != oldValue) }
+    }
 
-    var toInputText: String = ""
-    var ccInputText: String = ""
-    var bccInputText: String = ""
+    var toInputText: String = "" {
+        didSet { noteChange(toInputText != oldValue) }
+    }
+    var ccInputText: String = "" {
+        didSet { noteChange(ccInputText != oldValue) }
+    }
+    var bccInputText: String = "" {
+        didSet { noteChange(bccInputText != oldValue) }
+    }
 
     var activeRecipientField: ComposeRecipientFieldKind?
     var showCcBcc: Bool = false
@@ -56,14 +72,29 @@ final class ComposeViewModel {
     // MARK: - Subject & Rich Text Body (Squire)
 
     let editorController = SquireEditorController()
-    var subject: String = ""
-    var bodyMarkdown: String = ""
-    var bodyHTMLInner: String = ""
+    var subject: String = "" {
+        didSet { noteChange(subject != oldValue) }
+    }
+    var bodyMarkdown: String = "" {
+        didSet { noteChange(bodyMarkdown != oldValue) }
+    }
+    var bodyHTMLInner: String = "" {
+        didSet { noteChange(bodyHTMLInner != oldValue) }
+    }
     var isBodyEmpty: Bool = true
 
     // MARK: - Attachments
 
-    var attachments: [ComposeAttachmentItem] = []
+    var attachments: [ComposeAttachmentItem] = [] {
+        // How far their uploads are is no change of the message.
+        didSet { noteChange(attachments.map(\.id) != oldValue.map(\.id)) }
+    }
+    /// Keeps their files while this is open, saved or not.
+    @ObservationIgnored private var attachmentHold: DraftAttachmentStore.Hold?
+    /// Attached files still being copied, by item.
+    @ObservationIgnored private var copiesUnderWay: Set<UUID> = []
+    /// Of `waitForCopies`.
+    @ObservationIgnored private var copyWaiters: [CheckedContinuation<Void, Never>] = []
 
     // MARK: - Scheduling & Capabilities
 
@@ -77,6 +108,7 @@ final class ComposeViewModel {
     /// Only a `ready` message can be typed in, sent, scheduled or saved.
     private(set) var phase: ComposePhase = .loading
     var isReady: Bool { phase == .ready }
+    /// The message has changed since it was opened. Set by `noteChange`, whatever made the change.
     private(set) var isDirty: Bool = false
     private(set) var isSending: Bool = false
     private(set) var isPreparingSend: Bool = false
@@ -90,10 +122,17 @@ final class ComposeViewModel {
     private var isOriginalKnown = false
 
     private var hasSavedDraftLocally: Bool = false
-    private var isClosed: Bool = false
+    /// Nothing is changed or saved any more.
+    private(set) var isClosed: Bool = false
     private var autoSaveDebounceTask: Task<Void, Never>?
     private var autoSaveGeneration: UInt64 = 0
     private var statusBadgeResetTask: Task<Void, Never>?
+
+    private func noteChange(_ isChange: Bool) {
+        // Until it is ready it is being filled in.
+        guard isChange, !isDirty, isReady, !isClosed else { return }
+        isDirty = true
+    }
 
     init(context: ComposeContext) {
         self.context = context
@@ -203,14 +242,10 @@ final class ComposeViewModel {
     func refreshFromEditorSnapshot() async {
         guard isReady else { return }
         if let snapshot = await editorController.captureSnapshot() {
-            let didChange = snapshot.html != bodyHTMLInner || snapshot.plainText != bodyMarkdown
             bodyHTMLInner = snapshot.html
             isBodyEmpty = snapshot.isEmpty
             bodyMarkdown = snapshot.plainText
             editorController.recordKnownHTML(snapshot.html)
-            if didChange && !isClosed {
-                isDirty = true
-            }
         }
     }
 
@@ -235,7 +270,7 @@ final class ComposeViewModel {
             }
         }
 
-        markDirtyAndScheduleAutoSave(environment: environment)
+        scheduleAutoSave(environment: environment)
     }
 
     var canSend: Bool {
@@ -290,10 +325,16 @@ final class ComposeViewModel {
         await load(environment: environment)
     }
 
-    /// Loads what is missing once back online, and says so once offline.
+    /// Loads and uploads what is missing once back online, and says so once offline.
     func connectionChanged(environment: AppEnvironment) async {
         switch phase {
-        case .ready, .missing(.notFound):
+        case .ready:
+            if !environment.isOffline {
+                for item in attachments where item.state.isFailed && item.asEmailAttachmentValue?.awaitsRetry == false {
+                    startUpload(itemId: item.id, environment: environment)
+                }
+            }
+        case .missing(.notFound):
             break
         case .loading:
             reconnectedWhileLoading = !environment.isOffline
@@ -317,11 +358,19 @@ final class ComposeViewModel {
 
     /// Gathers what the mode calls for, and then fills in the message and makes it `ready` in one step.
     private func load(quoting: Bool = true, environment: AppEnvironment) async {
-        guard !isReady else { return }
+        guard !isReady, !isClosed else { return }
         loadAttempt += 1
         let attempt = loadAttempt
         phase = .loading
         reconnectedWhileLoading = false
+
+        // From before the draft is read until its files are held below: they may be on their way out, once
+        // an upload under way ends.
+        var reading: DraftAttachmentStore.Hold?
+        if case .editDraft = context.mode {
+            reading = environment.database.draftAttachments.makeHold(keepingEverything: true)
+        }
+        defer { reading?.releaseAll() }
 
         guard let accountId = environment.accountId else {
             if context.mode.needsStoredMessage {
@@ -351,6 +400,7 @@ final class ComposeViewModel {
             apply(account, environment: environment)
             apply(content, environment: environment)
             phase = .ready
+            resumeUploads(environment: environment)
         }
     }
 
@@ -910,16 +960,9 @@ final class ComposeViewModel {
             isBodyEmpty = true
         }
         editorController.setHTML(bodyHTMLInner, moveCursorToStart: true)
-        let storedAtts = StorageJSON.decode([EmailAttachmentValue].self, from: draft.attachmentsJson) ?? []
-        attachments = storedAtts.map { att in
-            ComposeAttachmentItem(
-                filename: ComposeHelpers.sanitizeAttachmentFilename(att.name ?? "attachment"),
-                mimeType: att.type,
-                byteCount: att.size,
-                state: .uploaded(blobId: att.blobId),
-                cid: att.cid,
-                disposition: att.disposition ?? "attachment"
-            )
+        attachments = draft.parsedAttachments.map { att in
+            // `resumeUploads` sees to those without a blob.
+            ComposeAttachmentItem(att, state: att.isUploaded ? .uploaded(blobId: att.blobId) : .uploading(progress: 0.1))
         }
         detectExistingSignature()
         hasSavedDraftLocally = true
@@ -1201,7 +1244,7 @@ final class ComposeViewModel {
         followsIdentityBcc = true
         applyIdentityBcc()
         validationError = nil
-        markDirtyAndScheduleAutoSave(environment: environment)
+        scheduleAutoSave(environment: environment)
     }
 
     // MARK: - Recipient Token Operations & Autocomplete
@@ -1322,7 +1365,7 @@ final class ComposeViewModel {
         }
         validationError = nil
         if triggerAutoSave {
-            markDirtyAndScheduleAutoSave(environment: environment)
+            scheduleAutoSave(environment: environment)
         }
     }
 
@@ -1342,7 +1385,7 @@ final class ComposeViewModel {
             applyIdentityBcc()
         }
         validationError = nil
-        markDirtyAndScheduleAutoSave(environment: environment)
+        scheduleAutoSave(environment: environment)
     }
 
     func selectSuggestion(
@@ -1403,341 +1446,181 @@ final class ComposeViewModel {
 
     private var currentTotalAttachmentBytes: Int64 {
         attachments.reduce(into: Int64(0)) { total, item in
-            if !item.state.isFailed {
-                total += item.byteCount
-            }
+            total += item.byteCount
         }
     }
 
     func attachFiles(urls: [URL], environment: AppEnvironment) {
         guard isReady else { return }
-        let maxSingle = maxSizeUploadBytes
-        let maxTotal = maxSizeAttachmentsPerEmailBytes
-
         for url in urls {
-            let filename = ComposeHelpers.sanitizeAttachmentFilename(
-                url.lastPathComponent.isEmpty ? "attachment" : url.lastPathComponent
-            )
-            let mimeType = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
-
-            let placeholder = ComposeAttachmentItem(
-                filename: filename,
-                mimeType: mimeType,
-                byteCount: 0,
-                state: .uploading(progress: 0.08)
-            )
-            let itemId = placeholder.id
-            attachments.append(placeholder)
-
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                let existingBytes = self.currentTotalAttachmentBytes
-
-                // Inspect file size and copy to a private temporary file strictly OFF the main actor,
-                // so large files never block UI or hit Jetsam via `Data(contentsOf:)`.
-                let preparationResult: Result<(tempURL: URL, byteCount: Int64), Error> = await Task.detached(
-                    priority: .userInitiated
-                ) {
-                    let accessed = url.startAccessingSecurityScopedResource()
-                    defer {
-                        if accessed { url.stopAccessingSecurityScopedResource() }
-                    }
-                    do {
-                        let resourceValues = try url.resourceValues(forKeys: [.fileSizeKey])
-                        let byteCount = Int64(resourceValues.fileSize ?? 0)
-                        if maxSingle > 0 && byteCount > maxSingle {
-                            let limitText = ByteCountFormatter.string(fromByteCount: maxSingle, countStyle: .file)
-                            throw NSError(
-                                domain: "FastermailCompose",
-                                code: 413,
-                                userInfo: [NSLocalizedDescriptionKey: "File exceeds the \(limitText) upload limit."]
-                            )
-                        }
-                        if maxTotal > 0 && (existingBytes + byteCount) > maxTotal {
-                            let limitText = ByteCountFormatter.string(fromByteCount: maxTotal, countStyle: .file)
-                            throw NSError(
-                                domain: "FastermailCompose",
-                                code: 413,
-                                userInfo: [NSLocalizedDescriptionKey: "Total attachments exceed the \(limitText) limit."]
-                            )
-                        }
-
-                        let tempDir = FileManager.default.temporaryDirectory
-                            .appendingPathComponent("fastermail-compose-uploads", isDirectory: true)
-                        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-                        let tempURL = tempDir.appendingPathComponent("\(UUID().uuidString)-\(filename)")
-                        if FileManager.default.fileExists(atPath: tempURL.path) {
-                            try FileManager.default.removeItem(at: tempURL)
-                        }
-                        try FileManager.default.copyItem(at: url, to: tempURL)
-
-                        let finalSize: Int64
-                        if byteCount > 0 {
-                            finalSize = byteCount
-                        } else {
-                            let attrs = try FileManager.default.attributesOfItem(atPath: tempURL.path)
-                            finalSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
-                        }
-                        if maxSingle > 0 && finalSize > maxSingle {
-                            try? FileManager.default.removeItem(at: tempURL)
-                            let limitText = ByteCountFormatter.string(fromByteCount: maxSingle, countStyle: .file)
-                            throw NSError(
-                                domain: "FastermailCompose",
-                                code: 413,
-                                userInfo: [NSLocalizedDescriptionKey: "File exceeds the \(limitText) upload limit."]
-                            )
-                        }
-                        if maxTotal > 0 && (existingBytes + finalSize) > maxTotal {
-                            try? FileManager.default.removeItem(at: tempURL)
-                            let limitText = ByteCountFormatter.string(fromByteCount: maxTotal, countStyle: .file)
-                            throw NSError(
-                                domain: "FastermailCompose",
-                                code: 413,
-                                userInfo: [NSLocalizedDescriptionKey: "Total attachments exceed the \(limitText) limit."]
-                            )
-                        }
-                        return .success((tempURL, finalSize))
-                    } catch {
-                        return .failure(error)
-                    }
-                }.value
-
-                guard !self.isClosed else {
-                    if case .success(let prepared) = preparationResult {
-                        try? FileManager.default.removeItem(at: prepared.tempURL)
-                    }
-                    return
-                }
-
-                switch preparationResult {
-                case .success(let prepared):
-                    self.updateAttachment(id: itemId) { item in
-                        item = ComposeAttachmentItem(
-                            id: item.id,
-                            filename: item.filename,
-                            mimeType: item.mimeType,
-                            byteCount: prepared.byteCount,
-                            state: .uploading(progress: 0.25),
-                            pendingFileURL: prepared.tempURL,
-                            cid: item.cid,
-                            disposition: item.disposition
-                        )
-                    }
-                    self.markDirtyAndScheduleAutoSave(environment: environment)
-                    self.startFileUpload(
-                        itemId: itemId,
-                        fileURL: prepared.tempURL,
-                        filename: filename,
-                        mimeType: mimeType,
-                        environment: environment
-                    )
-
-                case .failure(let error):
-                    self.updateAttachment(id: itemId) { item in
-                        item.state = .failed(message: error.localizedDescription)
-                    }
-                    self.validationError = error.localizedDescription
-                }
-            }
+            attach(
+                filename: ComposeHelpers.sanitizeAttachmentFilename(
+                    url.lastPathComponent.isEmpty ? "attachment" : url.lastPathComponent
+                ),
+                mimeType: UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream",
+                environment: environment
+            ) { try $0(url, false) }
         }
     }
 
     func attachPhotoItems(_ items: [PhotosPickerItem], environment: AppEnvironment) {
         guard isReady else { return }
-        let maxSingle = maxSizeUploadBytes
-        let maxTotal = maxSizeAttachmentsPerEmailBytes
-
         for (index, pickerItem) in items.enumerated() {
             let contentType = pickerItem.supportedContentTypes.first ?? .jpeg
             let ext = contentType.preferredFilenameExtension ?? "jpg"
-            let mimeType = contentType.preferredMIMEType ?? "image/jpeg"
-            let filename = "Photo-\(Int(Date().timeIntervalSince1970))-\(index + 1).\(ext)"
-
-            let placeholder = ComposeAttachmentItem(
-                filename: filename,
-                mimeType: mimeType,
-                byteCount: 0,
-                state: .uploading(progress: 0.1)
-            )
-            let itemId = placeholder.id
-            attachments.append(placeholder)
-
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                do {
-                    guard let data = try await pickerItem.loadTransferable(type: Data.self) else {
-                        self.updateAttachment(id: itemId) { item in
-                            item.state = .failed(message: "Could not read photo")
-                        }
-                        return
-                    }
-                    let byteCount = Int64(data.count)
-                    if maxSingle > 0 && byteCount > maxSingle {
-                        let limitText = ByteCountFormatter.string(fromByteCount: maxSingle, countStyle: .file)
-                        let msg = "Photo exceeds the \(limitText) upload limit."
-                        self.updateAttachment(id: itemId) { $0.state = .failed(message: msg) }
-                        self.validationError = msg
-                        return
-                    }
-                    if maxTotal > 0 && (self.currentTotalAttachmentBytes + byteCount) > maxTotal {
-                        let limitText = ByteCountFormatter.string(fromByteCount: maxTotal, countStyle: .file)
-                        let msg = "Total attachments exceed the \(limitText) limit."
-                        self.updateAttachment(id: itemId) { $0.state = .failed(message: msg) }
-                        self.validationError = msg
-                        return
-                    }
-                    guard !self.isClosed else { return }
-                    self.updateAttachment(id: itemId) { item in
-                        item = ComposeAttachmentItem(
-                            id: item.id,
-                            filename: item.filename,
-                            mimeType: item.mimeType,
-                            byteCount: byteCount,
-                            state: .uploading(progress: 0.35),
-                            pendingData: data,
-                            cid: item.cid,
-                            disposition: item.disposition
-                        )
-                    }
-                    self.startUpload(
-                        itemId: itemId,
-                        data: data,
-                        filename: filename,
-                        mimeType: mimeType,
-                        environment: environment
-                    )
-                } catch {
-                    self.updateAttachment(id: itemId) { item in
-                        item.state = .failed(message: error.localizedDescription)
-                    }
+            attach(
+                filename: "Photo-\(Int(Date().timeIntervalSince1970))-\(index + 1).\(ext)",
+                mimeType: contentType.preferredMIMEType ?? "image/jpeg",
+                environment: environment
+            ) { importFile in
+                guard let photo = try await pickerItem.loadTransferable(type: PickedPhoto.self) else {
+                    throw ComposeAttachmentError.unreadablePhoto
                 }
+                defer { try? FileManager.default.removeItem(at: photo.url) }
+                return try importFile(photo.url, true)
             }
         }
+    }
+
+    /// Copies a file into the draft's own storage, off the main actor, and uploads it from there. The
+    /// draft names it once the copy is there; closing waits for that.
+    /// - Parameter load: Finds the file and passes it on, saying whether it may be moved.
+    private func attach(
+        filename: String,
+        mimeType: String,
+        environment: AppEnvironment,
+        load: @escaping @Sendable (_ importFile: @Sendable (URL, Bool) throws -> Int64) async throws -> Int64
+    ) {
+        let id = UUID()
+        let file = id.uuidString
+        attachments.append(ComposeAttachmentItem(
+            id: id, filename: filename, mimeType: mimeType, byteCount: 0, state: .uploading(progress: 0.1)
+        ))
+        let store = environment.database.draftAttachments
+        hold(file, in: store)
+
+        // Before copying it in vain. What counts is checked below, when its size is certain.
+        let checkSize = sizeCheck()
+        copiesUnderWay.insert(id)
+        Task { @MainActor in
+            let result: Result<Int64, any Error> = await Task.detached(priority: .userInitiated) {
+                do {
+                    return .success(try await load { url, isTemporary in
+                        let isAccessed = url.startAccessingSecurityScopedResource()
+                        defer {
+                            if isAccessed { url.stopAccessingSecurityScopedResource() }
+                        }
+                        try checkSize(Int64(try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0))
+                        return try store.add(url, as: file, moving: isTemporary)
+                    })
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            copiesUnderWay.remove(id)
+            defer { copiesChanged() }
+
+            // Unless it was removed meanwhile, or the message closed without it.
+            guard !isClosed, attachments.contains(where: { $0.id == id }) else {
+                attachmentHold?.release(file)
+                return
+            }
+            do {
+                let size = try result.get()
+                try sizeCheck()(size)
+                updateAttachment(id: id) {
+                    $0.byteCount = size
+                    $0.localFile = file
+                }
+                scheduleAutoSave(environment: environment)
+                startUpload(itemId: id, environment: environment)
+            } catch {
+                attachmentHold?.release(file)
+                let message = ComposeAttachmentError.message(for: error)
+                updateAttachment(id: id) { $0.state = .failed(message: message) }
+                validationError = message
+            }
+        }
+    }
+
+    /// Whether a file of a size may be added to what is attached now.
+    private func sizeCheck() -> @Sendable (Int64) throws -> Void {
+        let (maxSingle, maxTotal) = (maxSizeUploadBytes, maxSizeAttachmentsPerEmailBytes)
+        let existing = currentTotalAttachmentBytes
+        return { size in
+            if maxSingle > 0 && size > maxSingle {
+                throw ComposeAttachmentError.fileTooLarge(limit: maxSingle)
+            }
+            if maxTotal > 0 && existing + size > maxTotal {
+                throw ComposeAttachmentError.totalTooLarge(limit: maxTotal)
+            }
+        }
+    }
+
+    private func hold(_ file: String, in store: DraftAttachmentStore) {
+        let hold = attachmentHold ?? store.makeHold()
+        attachmentHold = hold
+        hold.add(file)
     }
 
     func retryAttachment(_ item: ComposeAttachmentItem, environment: AppEnvironment) {
-        if let fileURL = item.pendingFileURL {
-            updateAttachment(id: item.id) { current in
-                current.state = .uploading(progress: 0.2)
-            }
-            startFileUpload(
-                itemId: item.id,
-                fileURL: fileURL,
-                filename: item.filename,
-                mimeType: item.mimeType,
-                environment: environment
-            )
-            return
+        if item.localFile != nil {
+            startUpload(itemId: item.id, environment: environment)
+        } else if case .failed(let message) = item.state {
+            // Nothing to retry with: say why again.
+            validationError = message
         }
-        guard let data = item.pendingData else { return }
-        updateAttachment(id: item.id) { current in
-            current.state = .uploading(progress: 0.2)
-        }
-        startUpload(
-            itemId: item.id,
-            data: data,
-            filename: item.filename,
-            mimeType: item.mimeType,
-            environment: environment
-        )
     }
 
     func removeAttachment(_ item: ComposeAttachmentItem, environment: AppEnvironment) {
-        if let tempURL = item.pendingFileURL {
-            try? FileManager.default.removeItem(at: tempURL)
-        }
+        guard !isClosed else { return }
         attachments.removeAll { $0.id == item.id }
-        markDirtyAndScheduleAutoSave(environment: environment)
+        copiesChanged()
+        // The file is kept until this closes, as a snapshot on its way may still name it.
+        if let file = item.localFile, let engine = environment.syncEngine {
+            Task { await engine.draftSync.cancelUpload(of: file) }
+        }
+        scheduleAutoSave(environment: environment)
     }
 
-    private func cleanupPendingTempFiles() {
+    /// Carries on with what a reopened draft had not finished uploading.
+    private func resumeUploads(environment: AppEnvironment) {
         for item in attachments {
-            if let tempURL = item.pendingFileURL {
-                try? FileManager.default.removeItem(at: tempURL)
+            guard let file = item.localFile, let value = item.asEmailAttachmentValue else { continue }
+            hold(file, in: environment.database.draftAttachments)
+            if value.awaitsRetry {
+                updateAttachment(id: item.id) {
+                    $0.state = .failed(message: ComposeAttachmentError.droppedByServer.message)
+                }
+            } else if !value.isUploaded {
+                startUpload(itemId: item.id, environment: environment)
             }
         }
     }
 
-    private func startFileUpload(
-        itemId: UUID,
-        fileURL: URL,
-        filename: String,
-        mimeType: String,
-        environment: AppEnvironment
-    ) {
+    private func startUpload(itemId: UUID, environment: AppEnvironment) {
+        guard !isClosed, let item = attachments.first(where: { $0.id == itemId }), let value = item.asEmailAttachmentValue
+        else { return }
         guard let engine = environment.syncEngine else {
-            updateAttachment(id: itemId) { item in
-                item.state = .failed(message: "Not connected")
-            }
+            updateAttachment(id: itemId) { $0.state = .failed(message: "Not connected") }
             return
         }
+        updateAttachment(id: itemId) { $0.state = .uploading(progress: 0.55) }
 
+        // The engine finishes the upload, and updates the stored draft, whether or not this is still open.
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.updateAttachment(id: itemId) { item in
-                item.state = .uploading(progress: 0.55)
-            }
             do {
-                let uploaded = try await engine.draftSync.uploadAttachment(
-                    fileURL: fileURL,
-                    filename: filename,
-                    contentType: mimeType
-                )
-                try? FileManager.default.removeItem(at: fileURL)
-                guard !self.isClosed else { return }
-                self.updateAttachment(id: itemId) { item in
-                    item.state = .uploaded(blobId: uploaded.blobId)
-                    item.pendingFileURL = nil
-                }
-                self.markDirtyAndScheduleAutoSave(environment: environment)
+                let uploaded = try await engine.draftSync.uploadAttachment(value)
+                guard let self, !self.isClosed else { return }
+                self.updateAttachment(id: itemId) { $0.state = .uploaded(blobId: uploaded.blobId) }
             } catch {
-                guard !self.isClosed else {
-                    try? FileManager.default.removeItem(at: fileURL)
-                    return
+                guard let self, !self.isClosed, self.attachments.contains(where: { $0.id == itemId }) else { return }
+                var message = ComposeAttachmentError.message(for: error)
+                if case SyncEngineError.attachedFileMissing = error {
+                    message = ComposeAttachmentError.fileMissing(item.filename).message
+                    self.validationError = message
                 }
-                self.updateAttachment(id: itemId) { item in
-                    item.state = .failed(message: error.localizedDescription)
-                }
-            }
-        }
-    }
-
-    private func startUpload(
-        itemId: UUID,
-        data: Data,
-        filename: String,
-        mimeType: String,
-        environment: AppEnvironment
-    ) {
-        guard let engine = environment.syncEngine else {
-            updateAttachment(id: itemId) { item in
-                item.state = .failed(message: "Not connected")
-            }
-            return
-        }
-
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.updateAttachment(id: itemId) { item in
-                item.state = .uploading(progress: 0.55)
-            }
-            do {
-                let uploaded = try await engine.draftSync.uploadAttachment(
-                    data: data,
-                    filename: filename,
-                    contentType: mimeType
-                )
-                guard !self.isClosed else { return }
-                self.updateAttachment(id: itemId) { item in
-                    item.state = .uploaded(blobId: uploaded.blobId)
-                    item.pendingData = nil
-                }
-                self.markDirtyAndScheduleAutoSave(environment: environment)
-            } catch {
-                guard !self.isClosed else { return }
-                self.updateAttachment(id: itemId) { item in
-                    item.state = .failed(message: error.localizedDescription)
-                }
+                self.updateAttachment(id: itemId) { $0.state = .failed(message: message) }
             }
         }
     }
@@ -1749,9 +1632,8 @@ final class ComposeViewModel {
 
     // MARK: - Local-First Draft Auto-Save
 
-    func markDirtyAndScheduleAutoSave(environment: AppEnvironment) {
+    func scheduleAutoSave(environment: AppEnvironment) {
         guard isReady, !isClosed else { return }
-        isDirty = true
         // Closing an empty message asks nothing, so don't create a draft of one. A draft that already
         // exists is still saved when emptied.
         guard hasAnyContent || hasSavedDraftLocally || serverEmailId != nil,
@@ -1792,61 +1674,110 @@ final class ComposeViewModel {
         }
     }
 
-    func saveDraftAndSyncNow(environment: AppEnvironment) async {
-        guard isReady else { return }
-        commitAllPendingRecipientInputs(environment: environment, triggerAutoSave: false)
-        await refreshFromEditorSnapshot()
-        autoSaveDebounceTask?.cancel()
-        autoSaveDebounceTask = nil
-        guard let accountId = environment.accountId,
-              let engine = environment.syncEngine
-        else { return }
+    enum Closing {
+        /// Saves the message, once its files are copied, and has it uploaded.
+        case save
+        case discard
+        /// Saves what the user changed, if there is something of it to keep.
+        case leave
+    }
 
-        let record = makeLocalDraftRecord(accountId: accountId)
-        let threading = threadingContext
-        draftSaveStatus = .saving
-        do {
-            _ = try await engine.draftSync.saveLocalDraft(record)
-            let syncedId = try await engine.draftSync.syncDraftNow(
-                clientId: record.clientId,
-                threading: threading.inReplyTo.isEmpty ? nil : threading
-            )
-            if let syncedId {
-                serverEmailId = syncedId
-                draftSaveStatus = .syncedRemote
-            } else {
-                draftSaveStatus = .offline
+    /// The one way out of an open message, other than sending it. Nothing is changed or saved after it, as
+    /// the draft may be opened again; what is left to upload is the engine's to finish.
+    /// - Returns: `false` if the message could not be saved, and stays open.
+    @discardableResult
+    func close(_ closing: Closing, environment: AppEnvironment) async -> Bool {
+        guard !isClosed else { return true }
+        guard isReady else {
+            // Not what could be saved.
+            guard closing != .save else { return false }
+            // Overtakes whatever is still loading.
+            loadAttempt += 1
+            isClosed = true
+            return true
+        }
+        if closing != .discard {
+            commitAllPendingRecipientInputs(environment: environment, triggerAutoSave: false)
+            await waitForCopies()
+        }
+        if closing == .save {
+            await refreshFromEditorSnapshot()
+        }
+        // Closed another way during the wait.
+        guard !isClosed else { return true }
+        isClosed = true
+        copiesChanged()
+        statusBadgeResetTask?.cancel()
+        // If it is past waiting, its snapshot is still older than the one saved here, and so ignored.
+        autoSaveDebounceTask?.cancel()
+
+        var isSaved = true
+        if let accountId = environment.accountId, let engine = environment.syncEngine {
+            let isStored = hasSavedDraftLocally || serverEmailId != nil
+            switch closing {
+            case .discard:
+                await discard(engine: engine)
+            case .save:
+                isSaved = await save(accountId: accountId, engine: engine)
+            case .leave where isDirty && (hasAnyContent || isStored):
+                isSaved = await save(accountId: accountId, engine: engine)
+            case .leave:
+                break
             }
-            isDirty = false
-        } catch {
-            draftSaveStatus = environment.isOffline ? .offline : .savedLocal
+        }
+        guard isSaved || closing == .leave else {
+            isClosed = false
+            draftSaveStatus = .idle
+            validationError = "The draft could not be saved."
+            return false
+        }
+        attachmentHold?.releaseAll()
+        return true
+    }
+
+    /// Until each attached file is copied. Removing it, or closing the message another way, ends the wait.
+    private func waitForCopies() async {
+        await withTaskCancellationHandler {
+            while !isClosed, !Task.isCancelled, attachments.contains(where: { copiesUnderWay.contains($0.id) }) {
+                await withCheckedContinuation { copyWaiters.append($0) }
+            }
+        } onCancel: {
+            Task { @MainActor in self.copiesChanged() }
         }
     }
 
-    func discardDraft(environment: AppEnvironment) async {
-        guard isReady else { return }
-        isClosed = true
-        autoSaveDebounceTask?.cancel()
-        autoSaveDebounceTask = nil
-        statusBadgeResetTask?.cancel()
-        statusBadgeResetTask = nil
-        cleanupPendingTempFiles()
-        guard let engine = environment.syncEngine else { return }
+    private func copiesChanged() {
+        let waiters = copyWaiters
+        copyWaiters = []
+        waiters.forEach { $0.resume() }
+    }
 
+    private func save(accountId: String, engine: SyncEngine) async -> Bool {
+        let record = makeLocalDraftRecord(accountId: accountId)
+        let threading = threadingContext.inReplyTo.isEmpty ? nil : threadingContext
+        do {
+            _ = try await engine.draftSync.saveLocalDraft(record)
+        } catch {
+            return false
+        }
+        isDirty = false
+        // What fails here is retried from the stored draft.
+        Task { _ = try? await engine.draftSync.syncDraftNow(clientId: record.clientId, threading: threading) }
+        return true
+    }
+
+    private func discard(engine: SyncEngine) async {
         await engine.draftSync.retireDraft(clientId: localDraftId)
-        if hasSavedDraftLocally || serverEmailId != nil {
-            if !hasSavedDraftLocally, let serverEmailId {
-                // Server draft opened without a local_drafts row: delete permanently via outbox
-                _ = try? await engine.outbox.deletePermanently(emailIds: [serverEmailId], from: .drafts)
-            } else {
-                try? await engine.draftSync.discardDraft(clientId: localDraftId)
-            }
+        if hasSavedDraftLocally {
+            try? await engine.draftSync.discardDraft(clientId: localDraftId)
+        } else if let serverEmailId {
+            // Server draft opened without a local_drafts row: delete permanently via outbox
+            _ = try? await engine.outbox.deletePermanently(emailIds: [serverEmailId], from: .drafts)
         }
         isDirty = false
     }
 
     func makeLocalDraftRecord(accountId: String) -> LocalDraftRecord {
-        let readyAttachments = attachments.compactMap(\.asEmailAttachmentValue)
         let resolvedFrom: String? = {
             guard let identity = selectedIdentity else { return nil }
             let candidate = effectiveFromEmail.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1861,7 +1792,7 @@ final class ComposeViewModel {
             ? nil
             : Self.wrapFastmailHTMLDocument(bodyInnerHTML: bodyHTMLInner)
 
-        return LocalDraftRecord(
+        var record = LocalDraftRecord(
             accountId: accountId,
             clientId: localDraftId,
             serverEmailId: serverEmailId,
@@ -1874,12 +1805,14 @@ final class ComposeViewModel {
             bccJson: StorageJSON.encode(bccRecipients),
             bodyMarkdown: bodyMarkdown,
             bodyHtml: fullHTMLDocument,
-            attachmentsJson: StorageJSON.encode(readyAttachments),
+            attachmentsJson: StorageJSON.encode(attachments.compactMap(\.asEmailAttachmentValue)),
             scheduledSendAt: nil,
             updatedAt: Date().timeIntervalSince1970,
             fromEmail: resolvedFrom,
             replyToJson: draftReplyToJson
         )
+        record.revision = LocalDraftRecord.nextRevision()
+        return record
     }
 
     // MARK: - Validation & Send (Undo Send HOLDFOR + Scheduled Send HOLDUNTIL)
@@ -1964,7 +1897,6 @@ final class ComposeViewModel {
         autoSaveDebounceTask = nil
         statusBadgeResetTask?.cancel()
         statusBadgeResetTask = nil
-        cleanupPendingTempFiles()
 
         let draftSnapshot = makeLocalDraftRecord(accountId: accountId)
         let fromOverride = effectiveFromEmail.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1994,7 +1926,16 @@ final class ComposeViewModel {
         dismiss()
 
         // Monitor send completion/failure coordinated with Undo so Compose never opens twice.
+        // Whoever may still have to store the draft has the hold on its files: this, until the send has
+        // stored it or its failure has, and Undo. It ends with the last of them.
+        let hold = attachmentHold
+        attachmentHold = nil
         Task { @MainActor in
+            defer {
+                // The task waiting for the window keeps the undo offer alive, and so the hold.
+                windowFound.finish()
+                withExtendedLifetime(hold) {}
+            }
             do {
                 // The local draft stays until the outbox has really sent it.
                 _ = try await sendTask.value
@@ -2032,6 +1973,7 @@ final class ComposeViewModel {
                             router: router,
                             coordinator: coordinator
                         )
+                        withExtendedLifetime(hold) {}
                     }
                 }
             )
@@ -2080,7 +2022,6 @@ final class ComposeViewModel {
         autoSaveDebounceTask = nil
         statusBadgeResetTask?.cancel()
         statusBadgeResetTask = nil
-        cleanupPendingTempFiles()
 
         var draftSnapshot = makeLocalDraftRecord(accountId: accountId)
         draftSnapshot.scheduledSendAt = date.timeIntervalSince1970
@@ -2109,7 +2050,10 @@ final class ComposeViewModel {
 
         dismiss()
 
+        let hold = attachmentHold
+        attachmentHold = nil
         Task { @MainActor in
+            defer { withExtendedLifetime(hold) {} }
             do {
                 // The local draft stays until the outbox has really sent it.
                 _ = try await sendTask.value
@@ -2146,6 +2090,7 @@ final class ComposeViewModel {
                         router: router,
                         coordinator: coordinator
                     )
+                    withExtendedLifetime(hold) {}
                 }
             }
         )
@@ -2154,7 +2099,10 @@ final class ComposeViewModel {
     private static func friendlySendErrorMessage(for error: Error) -> String {
         let raw = error.localizedDescription
         if raw.localizedCaseInsensitiveContains("blobNotFound") {
-            return "One or more forwarded attachments are no longer available on the server."
+            return "One or more attachments are no longer available on the server."
+        }
+        if case SyncEngineError.attachmentsNotUploaded = error {
+            return "Not all attachments have been uploaded."
         }
         return raw
     }

@@ -72,7 +72,8 @@ extension UnsentWork {
                         AND (IFNULL(d.serverEmailId, '') = '' OR p.updatedAt >= d.updatedAt)))
             """,
             arguments: [accountId, MutationType.draftSync.rawValue, MutationType.submitEmail.rawValue]
-        ))
+        )).union(LocalDraftRecord.withLocalFiles(accountId: accountId, in: db)
+            .filter(\.hasUnfinishedAttachments).map(\.clientId))
         let others = try Int.fetchOne(
             db,
             sql: """

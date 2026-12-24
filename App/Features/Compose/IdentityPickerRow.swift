@@ -90,7 +90,7 @@ struct IdentityPickerRow: View {
                             set: { newValue in
                                 viewModel.wildcardLocalPart = newValue
                                 viewModel.validationError = nil
-                                viewModel.markDirtyAndScheduleAutoSave(environment: environment)
+                                viewModel.scheduleAutoSave(environment: environment)
                             }
                         ))
                         .font(.subheadline.monospaced())

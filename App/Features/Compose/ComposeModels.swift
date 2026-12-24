@@ -1,6 +1,8 @@
+import CoreTransferable
 import Foundation
 import JMAPClient
 import Storage
+import UniformTypeIdentifiers
 
 // MARK: - Focus Management
 
@@ -198,10 +200,11 @@ struct ComposeAttachmentItem: Identifiable, Equatable, Sendable {
     let id: UUID
     let filename: String
     let mimeType: String
-    let byteCount: Int64
+    var byteCount: Int64
     var state: ComposeAttachmentState
-    var pendingData: Data?
-    var pendingFileURL: URL?
+    /// The copy of the file in `DraftAttachmentStore`, for what the user attached, once it is made.
+    var localFile: String?
+    var lostBlobs: Int?
     var cid: String?
     var disposition: String?
 
@@ -211,8 +214,7 @@ struct ComposeAttachmentItem: Identifiable, Equatable, Sendable {
         mimeType: String,
         byteCount: Int64,
         state: ComposeAttachmentState,
-        pendingData: Data? = nil,
-        pendingFileURL: URL? = nil,
+        localFile: String? = nil,
         cid: String? = nil,
         disposition: String? = "attachment"
     ) {
@@ -221,23 +223,88 @@ struct ComposeAttachmentItem: Identifiable, Equatable, Sendable {
         self.mimeType = mimeType
         self.byteCount = byteCount
         self.state = state
-        self.pendingData = pendingData
-        self.pendingFileURL = pendingFileURL
+        self.localFile = localFile
         self.cid = cid
         self.disposition = disposition
     }
 
+    /// As stored in a draft, or in an email, with or without a blob.
+    init(_ value: EmailAttachmentValue, state: ComposeAttachmentState) {
+        self.init(
+            filename: value.name ?? "attachment",
+            mimeType: value.type,
+            byteCount: value.size,
+            state: state,
+            localFile: value.localFile,
+            cid: value.cid,
+            disposition: value.disposition ?? "attachment"
+        )
+        lostBlobs = value.lostBlobs
+    }
+
+    /// `nil` if there is nothing to store: a file that is still being copied, or couldn't be.
     var asEmailAttachmentValue: EmailAttachmentValue? {
-        guard let blobId = state.blobId else { return nil }
+        guard localFile != nil || state.blobId != nil else { return nil }
         return EmailAttachmentValue(
             partId: nil,
-            blobId: blobId,
+            blobId: state.blobId ?? "",
             name: ComposeHelpers.sanitizeAttachmentFilename(filename),
             type: mimeType,
             size: byteCount,
             cid: cid,
-            disposition: disposition ?? "attachment"
+            disposition: disposition ?? "attachment",
+            localFile: localFile,
+            lostBlobs: lostBlobs
         )
+    }
+}
+
+/// Why a file could not be attached, or is no longer there to upload.
+enum ComposeAttachmentError: Error {
+    case fileTooLarge(limit: Int64)
+    case totalTooLarge(limit: Int64)
+    case unreadablePhoto
+    case fileMissing(String)
+    case droppedByServer
+
+    var message: String {
+        func text(_ limit: Int64) -> String {
+            ByteCountFormatter.string(fromByteCount: limit, countStyle: .file)
+        }
+        return switch self {
+        case .fileTooLarge(let limit): "File exceeds the \(text(limit)) upload limit."
+        case .totalTooLarge(let limit): "Total attachments exceed the \(text(limit)) limit."
+        case .unreadablePhoto: "Could not read photo"
+        case .fileMissing(let name):
+            "“\(name)” was not uploaded and is no longer on this device. Remove it and attach it again."
+        case .droppedByServer: "The server no longer has this file."
+        }
+    }
+
+    static func message(for error: any Error) -> String {
+        if let error = error as? Self { return error.message }
+        if error is DraftAttachmentStore.NotAFileError {
+            return "Folders and packages can’t be attached."
+        }
+        if (error as? CocoaError)?.code == .fileWriteOutOfSpace {
+            return "There isn’t enough space on this device to attach the file."
+        }
+        return error.localizedDescription
+    }
+}
+
+/// A photo from the picker, as a file, so that it is never all in memory.
+struct PickedPhoto: Transferable {
+    /// In the temporary directory, for the receiver to move away or remove.
+    let url: URL
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .image) { received in
+            // The received file goes once this returns. The copy shares its storage.
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.copyItem(at: received.file, to: url)
+            return Self(url: url)
+        }
     }
 }
 

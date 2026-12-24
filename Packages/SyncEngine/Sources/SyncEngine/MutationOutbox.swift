@@ -106,7 +106,7 @@ public actor MutationOutbox {
     /// Whether flushes are to take no more rows, and how often that has been lifted. One lock, so that
     /// a halt decided before a resume can't land after it.
     private let halt = Mutex((isHalted: false, resumptions: 0))
-    private var isHaltRequested: Bool { halt.withLock { $0.isHalted } }
+    nonisolated var isHaltRequested: Bool { halt.withLock { $0.isHalted } }
     private var flushWaiters: [CheckedContinuation<Void, Never>] = []
     /// Set when a flush stops short because trying again at once would be no use.
     private var isHeldUp = false
@@ -117,6 +117,11 @@ public actor MutationOutbox {
     private var settledUploads = 0
     /// Drafts being discarded, whose upload under way must not leave a copy.
     private let withdrawnDrafts = Mutex<Set<String>>([])
+    private let resumeHandler = Mutex<(@Sendable () -> Void)?>(nil)
+    /// By draft, the `LocalDraftRecord.revision` of the snapshot stored last.
+    let draftSnapshots = Mutex<[String: UInt64]>([:])
+    /// By `EmailAttachmentValue.localFile`, the result of its last upload.
+    let uploadedFiles = Mutex<[String: EmailAttachmentValue]>([:])
     /// Drafts being sent or discarded, whose saves are ignored.
     private let retiredDrafts = Mutex<Set<String>>([])
     private var heldUpFlushes = 0
@@ -1226,18 +1231,14 @@ public actor MutationOutbox {
         let now = configuration.now().timeIntervalSince1970
         let idleDelay = configuration.draftRemoteSyncIdleDelay
         setWithdrawn(false, draft: draft.clientId)
-        try await database.writer.write { [accountId] db in
-            var record = draft
-            record.accountId = accountId
-            record.updatedAt = now
-            record.serverEmailId = try String.fetchOne(
-                db,
-                sql: "SELECT serverEmailId FROM local_drafts WHERE accountId = ? AND clientId = ?",
-                arguments: [accountId, draft.clientId]
-            ) ?? draft.serverEmailId
-            try record.save(db)
+        try await database.writer.write { [self, accountId] db in
+            var restored = draft
+            restored.updatedAt = now
+            // Whatever was made before the Undo is behind it.
+            restored.revision = nil
+            _ = try storeDraft(restored, in: db)
             try Self.oweDraftUpload(
-                accountId: accountId, localDraftId: record.clientId, notBefore: now + idleDelay, now: now, in: db
+                accountId: accountId, localDraftId: draft.clientId, notBefore: now + idleDelay, now: now, in: db
             )
         }
     }
@@ -1292,6 +1293,8 @@ public actor MutationOutbox {
                 now: now,
                 in: db
             )
+        } else {
+            try forgetUploadedFiles(of: draft, in: db)
         }
         return draftId
     }
@@ -1497,11 +1500,18 @@ public actor MutationOutbox {
         }
     }
 
+    /// The one end of a halt, and of the pause of uploads that goes with it.
     nonisolated func resumeFlushing() {
         halt.withLock {
             $0.isHalted = false
             $0.resumptions += 1
         }
+        resumeHandler.withLock { $0 }?()
+    }
+
+    /// Has `handler` called after every `resumeFlushing`.
+    nonisolated func onResume(_ handler: @escaping @Sendable () -> Void) {
+        resumeHandler.withLock { $0 = handler }
     }
 
     /// Whether any change has yet to reach the server.
@@ -3665,7 +3675,8 @@ public actor MutationOutbox {
             await markFailedShielded(
                 row,
                 error: String(describing: error),
-                rejectedCreationIds: rejectedCreationIds
+                rejectedCreationIds: rejectedCreationIds,
+                lostBlobs: Self.lostBlobs(in: error)
             )
             return .failed
         }
@@ -3754,9 +3765,10 @@ public actor MutationOutbox {
     private func markFailedShielded(
         _ row: PendingMutationRecord,
         error: String,
-        rejectedCreationIds: Set<String> = []
+        rejectedCreationIds: Set<String> = [],
+        lostBlobs: Set<String> = []
     ) async {
-        try? await markFailed(row, error: error, rejectedCreationIds: rejectedCreationIds)
+        try? await markFailed(row, error: error, rejectedCreationIds: rejectedCreationIds, lostBlobs: lostBlobs)
     }
 
     /// Marks `row`, if still in that attempt, as `.failed` (shielded from cancellation), cascades failure to any
@@ -3768,7 +3780,8 @@ public actor MutationOutbox {
     private func markFailed(
         _ row: PendingMutationRecord,
         error: String,
-        rejectedCreationIds: Set<String>
+        rejectedCreationIds: Set<String>,
+        lostBlobs: Set<String>
     ) async throws {
         let mutationId = row.id
         let now = configuration.now().timeIntervalSince1970
@@ -3883,12 +3896,20 @@ public actor MutationOutbox {
                 }
 
                 if let undone, isUndone {
-                    return try Self.restoreUndoneDraft(
+                    let draftId = try Self.restoreUndoneDraft(
                         accountId: accountId, payload: undone, serverEmailId: undone.existingServerEmailId,
                         idleDelay: idleDelay, now: now, in: db
                     )
+                    if let draftId {
+                        try Self.handleLostBlobs(lostBlobs, ofDraft: draftId, accountId: accountId, now: now, in: db)
+                    }
+                    return draftId
                 }
                 try recovery.localDraft?.save(db)
+                // After that: it is the stored draft that is uploaded again.
+                if let draftId = existing.targetId {
+                    try Self.handleLostBlobs(lostBlobs, ofDraft: draftId, accountId: accountId, now: now, in: db)
+                }
                 if let upload = recovery.upload {
                     try Self.oweDraftUpload(
                         accountId: accountId, localDraftId: upload.localDraftId,
@@ -4450,7 +4471,11 @@ public actor MutationOutbox {
 
             guard var row = try Self.current(attempted, in: db) else { return (true, removes) }
             try Self.dismissUploadFailures(accountId: accountId, localDraftId: localDraftId, in: db)
-            if try Self.draftPayload(of: row, localDraftId: localDraftId).isOutdated
+            let isOutdated = Self.draftPayload(of: row, localDraftId: localDraftId).isOutdated
+            if !isOutdated {
+                try Self.forgetUploadedFiles(of: draft, in: db)
+            }
+            if try isOutdated
                 && !Self.hasUnresolvedSend(accountId: accountId, localDraftId: localDraftId, in: db) {
                 Self.resetForRequeue(&row, localDraftId: localDraftId, now: now)
                 row.retryCount = 0

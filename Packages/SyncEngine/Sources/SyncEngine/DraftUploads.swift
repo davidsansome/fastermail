@@ -1,5 +1,6 @@
 import Foundation
 import GRDB
+import JMAPClient
 import Storage
 
 /// A draft that owes the server an upload has one unresolved `draftSync` row, which the outbox sends
@@ -39,6 +40,107 @@ extension MutationOutbox {
             createdAt: now,
             updatedAt: now
         ).insert(db)
+    }
+
+    /// Stores a draft put together outside the database: by a save, a send, or the undo or failure of one.
+    /// What the engine decides itself is kept as it is now: the server copy, and which blob each file has.
+    /// - Parameter replacedClientId: The draft it is a copy of, if it is not stored itself yet.
+    /// - Returns: what was stored; `nil` if a later snapshot of the draft was stored before.
+    nonisolated func storeDraft(
+        _ snapshot: LocalDraftRecord, replacing replacedClientId: String? = nil, in db: Database
+    ) throws -> LocalDraftRecord? {
+        var draft = snapshot
+        draft.revision = nil
+        draft.accountId = accountId
+        var stored = try LocalDraftRecord.fetchOne(accountId: accountId, clientId: draft.clientId, in: db)
+        if let serverEmailId = stored?.serverEmailId, !serverEmailId.isEmpty {
+            draft.serverEmailId = serverEmailId
+        }
+        if stored == nil, let replacedClientId {
+            stored = try LocalDraftRecord.fetchOne(accountId: accountId, clientId: replacedClientId, in: db)
+        }
+        let revision = snapshot.revision ?? LocalDraftRecord.nextRevision()
+        guard draftSnapshots.withLock({ revision >= $0[draft.clientId, default: 0] }) else { return nil }
+        // Not before, or a save that fails would shut out the earlier snapshot. The next write begins after.
+        db.afterNextTransaction(onCommit: { [self, clientId = draft.clientId] _ in
+            draftSnapshots.withLock { $0[clientId] = max($0[clientId, default: 0], revision) }
+        })
+
+        var attachments = draft.parsedAttachments
+        for index in attachments.indices where attachments[index].localFile != nil {
+            attachments[index] = withLatestBlob(attachments[index], stored: stored)
+        }
+        draft.attachmentsJson = StorageJSON.encode(attachments)
+        try draft.save(db)
+        return draft
+    }
+
+    /// Whether a later snapshot of the draft than this one has been stored.
+    nonisolated func isOvertaken(_ snapshot: LocalDraftRecord) -> Bool {
+        guard let revision = snapshot.revision else { return false }
+        return draftSnapshots.withLock { revision < $0[snapshot.clientId, default: 0] }
+    }
+
+    /// The attachment with the latest blob known for its file, or without one if that was lost. Snapshots
+    /// are behind, and the stored draft forgets its files once the server has it; `uploadedFiles` doesn't.
+    nonisolated func withLatestBlob(
+        _ attachment: EmailAttachmentValue, stored: LocalDraftRecord?
+    ) -> EmailAttachmentValue {
+        guard let file = attachment.localFile else { return attachment }
+        var result = attachment
+        let others = [
+            stored?.parsedAttachments.first { $0.localFile == file }, uploadedFiles.withLock { $0[file] },
+        ]
+        // A blob is lost before the next one is uploaded.
+        for other in others.compactMap({ $0 })
+        where ((other.lostBlobs ?? 0), other.isUploaded ? 1 : 0) > ((result.lostBlobs ?? 0), result.isUploaded ? 1 : 0) {
+            result.blobId = other.blobId
+            result.lostBlobs = other.lostBlobs
+            result.size = other.size
+        }
+        return result
+    }
+
+    /// The blobs for whose absence an email was refused. A server may drop an uploaded file once it has been
+    /// in no email for an hour.
+    static func lostBlobs(in error: any Error) -> Set<String> {
+        guard case .setErrors(let notCreated, _, _) = error as? JMAPError else { return [] }
+        return Set(notCreated.values.filter { $0.type.rawValue == "blobNotFound" }.flatMap { $0.notFound ?? [] })
+    }
+
+    /// Notes that the server has dropped `blobIds`. Those with a file here are uploaded once more, and the
+    /// draft after them; if that blob is lost too, the attachment waits for the user, and the failure that
+    /// told us stands. Those without one are left as they are.
+    static func handleLostBlobs(
+        _ blobIds: Set<String>, ofDraft localDraftId: String, accountId: String, now: Double, in db: Database
+    ) throws {
+        guard !blobIds.isEmpty,
+              let draft = try LocalDraftRecord.fetchOne(accountId: accountId, clientId: localDraftId, in: db)
+        else { return }
+        var attachments = draft.parsedAttachments
+        let lost = attachments.indices.filter {
+            attachments[$0].localFile != nil && blobIds.contains(attachments[$0].blobId)
+        }
+        guard !lost.isEmpty else { return }
+        for index in lost {
+            attachments[index].blobId = ""
+            attachments[index].lostBlobs = (attachments[index].lostBlobs ?? 0) + 1
+        }
+        try LocalDraftRecord.setAttachments(attachments, accountId: accountId, clientId: localDraftId, in: db)
+        guard !lost.contains(where: { attachments[$0].awaitsRetry }) else { return }
+        try oweDraftUpload(accountId: accountId, localDraftId: localDraftId, notBefore: nil, now: now, in: db)
+        try dismissUploadFailures(accountId: accountId, localDraftId: localDraftId, in: db)
+    }
+
+    /// The server has a copy of the draft as it is stored, so the files of its attachments may go.
+    static func forgetUploadedFiles(of draft: LocalDraftRecord, in db: Database) throws {
+        var attachments = draft.parsedAttachments
+        guard attachments.contains(where: { $0.localFile != nil && $0.isUploaded }) else { return }
+        for index in attachments.indices where attachments[index].isUploaded {
+            attachments[index].localFile = nil
+            attachments[index].lostBlobs = nil
+        }
+        try LocalDraftRecord.setAttachments(attachments, accountId: draft.accountId, clientId: draft.clientId, in: db)
     }
 
     /// Makes what the draft owes due at once.

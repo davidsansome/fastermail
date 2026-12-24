@@ -332,17 +332,21 @@ public struct JMAPSetError: Error, Sendable, Equatable, Codable {
     public let description: String?
     public let properties: [String]?
     public let existingId: String?
+    /// With `blobNotFound`, the blobs the server doesn't have (RFC 8621 §4.6).
+    public let notFound: [String]?
 
     public init(
         type: JMAPSetErrorType,
         description: String? = nil,
         properties: [String]? = nil,
-        existingId: String? = nil
+        existingId: String? = nil,
+        notFound: [String]? = nil
     ) {
         self.type = type
         self.description = description
         self.properties = properties
         self.existingId = existingId
+        self.notFound = notFound
     }
 }
 

@@ -16,7 +16,7 @@ public struct ComposeThreadingContext: Codable, Sendable, Equatable {
 
 /// Manages local draft auto-saving (1.5s debounce to `local_drafts`), lazy remote syncing
 /// (10s idle / background / compose close), Markdown-to-email-HTML compilation, and attachment blob
-/// uploads/reuse. The uploads themselves are `draftSync` rows that the outbox sends.
+/// uploads/reuse. The uploads of the drafts themselves are `draftSync` rows that the outbox sends.
 public actor DraftSyncManager {
     public let accountId: String
     public let client: JMAPClient
@@ -29,6 +29,21 @@ public actor DraftSyncManager {
     private var autoSaveTasks: [String: Task<Void, Never>] = [:]
     private var remoteSyncTasks: [String: Task<Void, Never>] = [:]
     private var pendingDraftSnapshots: [String: LocalDraftRecord] = [:]
+    /// By `EmailAttachmentValue.localFile`, as are the next two.
+    private var attachmentUploads: [String: Task<EmailAttachmentValue, any Error>] = [:]
+    /// Not tried again unless the user asks.
+    private var refusedAttachments: Set<String> = []
+    /// The requests of `attachmentUploads` that are out.
+    private var uploadRequests: [String: Task<BlobUploadResponse, any Error>] = [:]
+    /// The `resumption` of the outbox during which nothing is uploaded, as the database is about to close.
+    private var uploadsPausedAt: Int?
+    /// How many of `attachmentUploads` are waiting for the pause to end.
+    private var pausedUploads = 0
+    /// Of `waitForUploads`.
+    private var uploadWaiters: [CheckedContinuation<Void, Never>] = []
+    private var leftoverUploads: Task<Void, Never>?
+    private var isUploadPassNeeded = false
+    private var isStopped = false
 
     /// Last error encountered by a debounced local auto-save (cleared on next successful save).
     public private(set) var lastAutoSaveError: String?
@@ -84,8 +99,8 @@ public actor DraftSyncManager {
     }
 
     /// Immediately saves or updates a `LocalDraftRecord` in `local_drafts`, and records that it is owed
-    /// an upload. Never overwrites an existing DB `serverEmailId` with a caller-supplied value, and cancels
-    /// any pending debounced snapshot so stale edits cannot overwrite this explicit save.
+    /// an upload. Never overwrites an existing DB `serverEmailId` with a caller-supplied value. Of several
+    /// snapshots of open messages the one made last stays, in whatever order they arrive.
     /// - Parameters:
     ///   - owesUpload: `false` for a copy rebuilt from what the server holds.
     ///   - replacing: A draft this one is a copy of, which goes in the same write.
@@ -109,49 +124,56 @@ public actor DraftSyncManager {
             return draft
         }
 
-        if !fromDebounce {
+        // A later one, of the message opened again, stays.
+        var superseded: LocalDraftRecord?
+        if !fromDebounce, !isBehindPending(draft) {
             autoSaveTasks[clientId]?.cancel()
             autoSaveTasks.removeValue(forKey: clientId)
-            pendingDraftSnapshots.removeValue(forKey: clientId)
+            superseded = pendingDraftSnapshots.removeValue(forKey: clientId)
         }
 
         var initial = draft
-        initial.accountId = accountId
         initial.updatedAt = configuration.now().timeIntervalSince1970
         let snapshot = initial
         let idleDelay = configuration.draftRemoteSyncIdleDelay
 
-        let saved = try await database.writer.write { [accountId] db -> LocalDraftRecord in
-            var record = snapshot
-            // Never overwrite a DB-owned `serverEmailId` with a stale caller value.
-            if let existingRow = try LocalDraftRecord.fetchOne(
-                db,
-                sql: "SELECT * FROM local_drafts WHERE accountId = ? AND clientId = ?",
-                arguments: [accountId, record.clientId]
-            ) {
-                if let dbServerId = existingRow.serverEmailId, !dbServerId.isEmpty {
-                    record.serverEmailId = dbServerId
+        do {
+            let saved = try await database.writer.write { [accountId, outbox] db -> LocalDraftRecord in
+                guard var record = try outbox.storeDraft(snapshot, replacing: replacedClientId, in: db) else {
+                    return try LocalDraftRecord.fetchOne(accountId: accountId, clientId: clientId, in: db) ?? snapshot
                 }
-            }
-            if let replacedClientId {
-                record.serverEmailId = try Self.removeReplacedDraft(
+                if let replacedClientId, let serverEmailId = try Self.removeReplacedDraft(
                     accountId: accountId, clientId: replacedClientId, by: record.clientId, in: db
-                ) ?? record.serverEmailId
+                ) {
+                    record.serverEmailId = serverEmailId
+                    try record.update(db)
+                }
+                if owesUpload {
+                    try MutationOutbox.oweDraftUpload(
+                        accountId: accountId,
+                        localDraftId: record.clientId,
+                        notBefore: record.updatedAt + idleDelay,
+                        now: record.updatedAt,
+                        in: db
+                    )
+                }
+                return record
             }
-            try record.save(db)
-            if owesUpload {
-                try MutationOutbox.oweDraftUpload(
-                    accountId: accountId,
-                    localDraftId: record.clientId,
-                    notBefore: record.updatedAt + idleDelay,
-                    now: record.updatedAt,
-                    in: db
-                )
+            lastAutoSaveError = nil
+            return saved
+        } catch {
+            // Still the latest there is, unless another was scheduled meanwhile.
+            if let superseded, pendingDraftSnapshots[clientId] == nil, !outbox.isRetired(clientId) {
+                scheduleAutoSave(superseded)
             }
-            return record
+            throw error
         }
-        lastAutoSaveError = nil
-        return saved
+    }
+
+    private func isBehindPending(_ draft: LocalDraftRecord) -> Bool {
+        guard let revision = draft.revision, let pending = pendingDraftSnapshots[draft.clientId]?.revision
+        else { return false }
+        return revision < pending
     }
 
     /// Removes a draft whose content lives on in a copy, unless a send of it is still to happen.
@@ -183,7 +205,7 @@ public actor DraftSyncManager {
     /// and resets the lazy remote sync idle timer (`configuration.draftRemoteSyncIdleDelay`, default 10s).
     public func scheduleAutoSave(_ draft: LocalDraftRecord) {
         let clientId = draft.clientId
-        guard !outbox.isRetired(clientId) else { return }
+        guard !outbox.isRetired(clientId), !outbox.isOvertaken(draft), !isBehindPending(draft) else { return }
 
         pendingDraftSnapshots[clientId] = draft
 
@@ -281,11 +303,12 @@ public actor DraftSyncManager {
     }
 
     /// Stops the timers, so that none writes once the database is closed. What they were waiting to
-    /// write stays, for `rearmTimers` or `finishPendingSyncs`.
+    /// write stays, for `rearmTimers` or `finishPendingSyncs`. Uploads are paused too.
     func disarmTimers(ifStill resumption: Int) {
         guard outbox.resumption == resumption else { return }
         for task in autoSaveTasks.values { task.cancel() }
         for task in remoteSyncTasks.values { task.cancel() }
+        pauseUploads(ifStill: resumption)
     }
 
     func rearmTimers() {
@@ -382,51 +405,237 @@ public actor DraftSyncManager {
         }
     }
 
-    /// Uploads a new local attachment blob via `JMAPBlobTransfer` and returns an `EmailAttachmentValue`
-    /// whose `blobId` can be attached to `LocalDraftRecord.attachmentsJson`.
-    public func uploadAttachment(
-        data: Data,
-        filename: String,
-        contentType: String
-    ) async throws -> EmailAttachmentValue {
-        let transfer = try await client.blobTransfer()
-        let uploaded = try await transfer.upload(
-            accountId: accountId,
-            data: data,
-            contentType: contentType
-        )
-        return EmailAttachmentValue(
-            partId: nil,
-            blobId: uploaded.blobId,
-            name: filename,
-            type: uploaded.type,
-            size: uploaded.size,
-            cid: nil,
-            disposition: "attachment"
-        )
+    // MARK: - Attachments
+
+    /// Uploads the file of a draft's attachment, or joins its upload under way, and records the result in
+    /// the stored draft. It runs on if the caller goes away, as Compose does when closed, and waits while
+    /// uploads are paused. A file that has its blob already is not uploaded again.
+    /// - Returns: the attachment with its blob.
+    public func uploadAttachment(_ attachment: EmailAttachmentValue) async throws -> EmailAttachmentValue {
+        guard !isStopped else { throw CancellationError() }
+        guard let file = attachment.localFile else { throw SyncEngineError.attachedFileMissing }
+        if let running = attachmentUploads[file] {
+            return try await running.value
+        }
+        let task = Task {
+            defer {
+                attachmentUploads[file] = nil
+                uploadsChanged()
+            }
+            do {
+                try await waitWhilePaused()
+                var uploaded = outbox.withLatestBlob(attachment, stored: try await storedDraft(naming: file))
+                if !uploaded.isUploaded {
+                    let blob = try await upload(file, type: attachment.type)
+                    uploaded.blobId = blob.blobId
+                    uploaded.size = blob.size
+                }
+                outbox.uploadedFiles.withLock { [uploaded] in $0[file] = uploaded }
+                // Removed, or signed out, meanwhile.
+                try Task.checkCancellation()
+                refusedAttachments.remove(file)
+                // If this fails, the draft still has it as unfinished, and it is recorded next time.
+                try? await record(uploaded)
+                return uploaded
+            } catch {
+                if MutationOutbox.verdict(on: error) == .refused {
+                    refusedAttachments.insert(file)
+                }
+                // `tendAttachments` cancels it then.
+                guard database.draftAttachments.contains(file) else { throw SyncEngineError.attachedFileMissing }
+                throw error
+            }
+        }
+        attachmentUploads[file] = task
+        return try await task.value
     }
 
-    /// Streams a local attachment file directly to JMAP `uploadUrl` without buffering in memory.
-    public func uploadAttachment(
-        fileURL: URL,
-        filename: String,
-        contentType: String
-    ) async throws -> EmailAttachmentValue {
-        let transfer = try await client.blobTransfer()
-        let uploaded = try await transfer.upload(
-            accountId: accountId,
-            fileURL: fileURL,
-            contentType: contentType
-        )
-        return EmailAttachmentValue(
-            partId: nil,
-            blobId: uploaded.blobId,
-            name: filename,
-            type: uploaded.type,
-            size: uploaded.size,
-            cid: nil,
-            disposition: "attachment"
-        )
+    /// For an attachment that was removed. The stored draft may still name it until its next save.
+    public func cancelUpload(of file: String) {
+        refusedAttachments.insert(file)
+        attachmentUploads[file]?.cancel()
+    }
+
+    private func storedDraft(naming file: String) async throws -> LocalDraftRecord? {
+        try await database.reader.read { [accountId] db in
+            try LocalDraftRecord.withLocalFiles(accountId: accountId, in: db)
+                .first { $0.parsedAttachments.contains { $0.localFile == file } }
+        }
+    }
+
+    private func upload(_ file: String, type: String) async throws -> BlobUploadResponse {
+        while true {
+            try await waitWhilePaused()
+            guard let url = database.draftAttachments.url(for: file) else { throw SyncEngineError.attachedFileMissing }
+            let request = Task { [client, accountId] in
+                try await client.blobTransfer().upload(accountId: accountId, fileURL: url, contentType: type)
+            }
+            uploadRequests[file] = request
+            defer { uploadRequests[file] = nil }
+            do {
+                return try await withTaskCancellationHandler {
+                    try await request.value
+                } onCancel: {
+                    request.cancel()
+                }
+            } catch where request.isCancelled && !Task.isCancelled {
+                // Cut off by a pause: once more after it.
+            }
+        }
+    }
+
+    /// Throws if the upload is no longer wanted.
+    private func waitWhilePaused() async throws {
+        if areUploadsPaused {
+            pausedUploads += 1
+            uploadsChanged()
+            await waitForUploads { areUploadsPaused && !isStopped }
+            pausedUploads -= 1
+        }
+        try Task.checkCancellation()
+        guard !isStopped else { throw CancellationError() }
+    }
+
+    /// Waits while `condition` holds, looking again after each `uploadsChanged`, but not beyond
+    /// `deadline` or the cancellation of the calling task.
+    private func waitForUploads(
+        until deadline: ContinuousClock.Instant? = nil, while condition: () -> Bool
+    ) async {
+        let timer = deadline.map { deadline in
+            Task {
+                try? await Task.sleep(until: deadline)
+                uploadsChanged()
+            }
+        }
+        defer { timer?.cancel() }
+        await withTaskCancellationHandler {
+            while condition(), !Task.isCancelled, deadline.map({ ContinuousClock.now < $0 }) ?? true {
+                await withCheckedContinuation { uploadWaiters.append($0) }
+            }
+        } onCancel: {
+            Task { await self.uploadsChanged() }
+        }
+    }
+
+    /// Has everything in `waitForUploads` look again.
+    func uploadsChanged() {
+        let waiters = uploadWaiters
+        uploadWaiters = []
+        waiters.forEach { $0.resume() }
+    }
+
+    private var areUploadsPaused: Bool {
+        outbox.isHaltRequested || uploadsPausedAt == outbox.resumption
+    }
+
+    /// Cuts off uploads, and starts none until sending is resumed, which is when they go on by themselves.
+    func pauseUploads(ifStill resumption: Int) {
+        guard outbox.resumption == resumption else { return }
+        uploadsPausedAt = resumption
+        uploadRequests.values.forEach { $0.cancel() }
+    }
+
+    /// Returns once paused uploads are done with the database, or at `deadline`.
+    func waitForUploadsToPause(until deadline: ContinuousClock.Instant) async {
+        await waitForUploads(until: deadline) { areUploadsPaused && pausedUploads < attachmentUploads.count }
+    }
+
+    /// Puts the blob in the stored draft, which then owes the server a copy with it.
+    private func record(_ uploaded: EmailAttachmentValue) async throws {
+        guard let file = uploaded.localFile else { return }
+        let now = configuration.now().timeIntervalSince1970
+        // An open message is likely to be saved again shortly.
+        let notBefore = database.draftAttachments.isHeld(file) ? now + configuration.draftRemoteSyncIdleDelay : nil
+        try await database.writer.write { [accountId, outbox] db in
+            for draft in try LocalDraftRecord.withLocalFiles(accountId: accountId, in: db) {
+                var attachments = draft.parsedAttachments
+                guard let index = attachments.firstIndex(where: { $0.localFile == file }) else { continue }
+                let latest = outbox.withLatestBlob(attachments[index], stored: nil)
+                guard latest != attachments[index] else { continue }
+                attachments[index] = latest
+                try LocalDraftRecord.setAttachments(
+                    attachments, accountId: accountId, clientId: draft.clientId, in: db
+                )
+                try db.execute(
+                    sql: "UPDATE local_drafts SET updatedAt = ? WHERE accountId = ? AND clientId = ?",
+                    arguments: [now, accountId, draft.clientId]
+                )
+                try MutationOutbox.oweDraftUpload(
+                    accountId: accountId, localDraftId: draft.clientId, notBefore: notBefore, now: now, in: db
+                )
+            }
+        }
+    }
+
+    /// Removes the attached files no draft needs any more, and uploads those of stored drafts that the
+    /// server doesn't have, open in Compose or not. Cheap if there is nothing to do.
+    public func tendAttachments() async {
+        guard !isStopped, !areUploadsPaused else { return }
+        try? await database.removeUnusedDraftAttachments()
+        for (file, upload) in attachmentUploads where !database.draftAttachments.contains(file) {
+            upload.cancel()
+        }
+        uploadsChanged()
+        isUploadPassNeeded = true
+        guard leftoverUploads == nil, !isStopped else { return }
+        leftoverUploads = Task {
+            defer {
+                leftoverUploads = nil
+                uploadsChanged()
+            }
+            while isUploadPassNeeded, !Task.isCancelled {
+                isUploadPassNeeded = false
+                await uploadLeftoverAttachments()
+            }
+        }
+    }
+
+    /// One at a time, to leave room for mail. What fails waits for the next call: at the latest, the next
+    /// sync that succeeds.
+    private func uploadLeftoverAttachments() async {
+        for attachment in await leftoverAttachments() {
+            guard !Task.isCancelled else { return }
+            do {
+                _ = try await uploadAttachment(attachment)
+            } catch {
+                // Offline, so the others would fail too, unless it was just removed.
+                if MutationOutbox.verdict(on: error) == .unjudged,
+                   attachment.localFile.map(database.draftAttachments.contains) == true { return }
+            }
+        }
+    }
+
+    /// Those still to be uploaded without the user asking.
+    private func leftoverAttachments() async -> [EmailAttachmentValue] {
+        let drafts = (try? await database.reader.read { [accountId] db in
+            try LocalDraftRecord.withLocalFiles(accountId: accountId, in: db)
+        }) ?? []
+        let store = database.draftAttachments
+        return drafts.flatMap(\.parsedAttachments).filter { attachment in
+            guard !attachment.isUploaded, !attachment.awaitsRetry, let file = attachment.localFile else { return false }
+            return store.contains(file) && !refusedAttachments.contains(file)
+        }
+    }
+
+    func hasLeftoverAttachments() async -> Bool {
+        await !leftoverAttachments().isEmpty
+    }
+
+    /// Lets uploads under way finish, for when the app may not get to run again.
+    func waitForAttachmentUploads(until deadline: ContinuousClock.Instant) async {
+        await tendAttachments()
+        await waitForUploads(until: deadline) { !attachmentUploads.isEmpty || leftoverUploads != nil }
+    }
+
+    /// Ends uploads for good, for sign-out.
+    func stopAttachmentUploads() async {
+        isStopped = true
+        leftoverUploads?.cancel()
+        let uploads = Array(attachmentUploads.values)
+        uploads.forEach { $0.cancel() }
+        uploadsChanged()
+        await leftoverUploads?.value
+        for upload in uploads { _ = await upload.result }
     }
 
     /// Fetches a local draft by `clientId`.
@@ -503,7 +712,8 @@ public actor DraftSyncManager {
         }
 
         // Reuse existing `blobId`s directly for forwarded or pre-uploaded attachments.
-        let storedAttachments = StorageJSON.decode([EmailAttachmentValue].self, from: draft.attachmentsJson) ?? []
+        // Those the server doesn't have yet follow in a later copy of the draft; a send waits for them.
+        let storedAttachments = draft.parsedAttachments.filter(\.isUploaded)
         let attachmentParts: [EmailBodyPart]? = storedAttachments.isEmpty ? nil : storedAttachments.map { att in
             EmailBodyPart(
                 blobId: att.blobId,

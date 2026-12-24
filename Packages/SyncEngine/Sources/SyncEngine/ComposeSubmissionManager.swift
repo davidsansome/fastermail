@@ -185,6 +185,9 @@ public actor ComposeSubmissionManager {
             // Atomically merge the authoritative DB `local_drafts.serverEmailId` and persist
             // the latest draft snapshot (for offline/undo recovery) while retired.
             savedDraft = try await persistDraftForSubmission(draft, now: now, undo: undo)
+            guard !savedDraft.hasUnfinishedAttachments else {
+                throw SyncEngineError.attachmentsNotUploaded
+            }
 
             recipients = Self.deduplicatedRecipients(
                 to: StorageJSON.parseAddresses(from: savedDraft.toJson),
@@ -472,7 +475,9 @@ public actor ComposeSubmissionManager {
             )
             if let notCreated = emailResp.notCreated, !notCreated.isEmpty {
                 let err = JMAPError.setErrors(notCreated: notCreated, notUpdated: [:], notDestroyed: [:])
-                await markInFlightSubmitFailedShielded(inFlightRow, error: String(describing: err))
+                await markInFlightSubmitFailedShielded(
+                    inFlightRow, error: String(describing: err), lostBlobs: MutationOutbox.lostBlobs(in: err)
+                )
                 await draftSync.unretireDraft(clientId: savedDraft.clientId)
                 throw err
             }
@@ -576,7 +581,12 @@ public actor ComposeSubmissionManager {
                             plainTextExtracted: resolvedPlainText,
                             textBody: resolvedPlainText,
                             htmlBody: resolvedHtmlBody,
-                            attachmentsJson: savedDraft.attachmentsJson,
+                            attachmentsJson: StorageJSON.encode(savedDraft.parsedAttachments.map { attachment in
+                                var sent = attachment
+                                sent.localFile = nil
+                                sent.lostBlobs = nil
+                                return sent
+                            }),
                             inReplyToJson: resolvedThreading.inReplyTo.isEmpty ? nil : StorageJSON.encode(resolvedThreading.inReplyTo),
                             referencesJson: resolvedThreading.references.isEmpty ? nil : StorageJSON.encode(resolvedThreading.references)
                         )
@@ -1084,7 +1094,8 @@ public actor ComposeSubmissionManager {
     private func markInFlightSubmitFailedShielded(
         _ attempted: PendingMutationRecord,
         createdEmailId: String? = nil,
-        error: String
+        error: String,
+        lostBlobs: Set<String> = []
     ) async {
         let now = configuration.now().timeIntervalSince1970
         let idleDelay = configuration.draftRemoteSyncIdleDelay
@@ -1108,6 +1119,11 @@ public actor ComposeSubmissionManager {
                         arguments: [createdEmailId, now, accountId, draftId]
                     )
                 }
+                if let draftId = payload?.localDraftId {
+                    try MutationOutbox.handleLostBlobs(
+                        lostBlobs, ofDraft: draftId, accountId: accountId, now: now, in: db
+                    )
+                }
                 guard let payload, payload.isCancelRequested else { return nil }
                 try MutationOutbox.finishUndoneSend(
                     accountId: accountId, mutationId: current.id, outcome: .canceled, now: now, in: db
@@ -1128,26 +1144,17 @@ public actor ComposeSubmissionManager {
         now: Date,
         undo: UndoableSend?
     ) async throws -> LocalDraftRecord {
-        var initial = draft
-        initial.accountId = accountId
-        initial.updatedAt = now.timeIntervalSince1970
-        let snapshot = initial
+        var sent = draft
+        sent.updatedAt = now.timeIntervalSince1970
+        // Whatever was made before Send was tapped is behind it.
+        sent.revision = nil
+        let snapshot = sent
 
         let idleDelay = configuration.draftRemoteSyncIdleDelay
-        return try await database.writer.write { [accountId] db in
+        return try await database.writer.write { [accountId, outbox] db in
             // Checked inside the write: an Undo may already have restored the draft under a new ID.
             guard undo?.isUndone != true else { throw SendUndoneError() }
-            var record = snapshot
-            if let existingRow = try LocalDraftRecord.fetchOne(
-                db,
-                sql: "SELECT * FROM local_drafts WHERE accountId = ? AND clientId = ?",
-                arguments: [accountId, record.clientId]
-            ) {
-                if let dbServerId = existingRow.serverEmailId, !dbServerId.isEmpty {
-                    record.serverEmailId = dbServerId
-                }
-            }
-            try record.save(db)
+            let record = try outbox.storeDraft(snapshot, in: db) ?? snapshot
             // In case the send goes no further.
             try MutationOutbox.oweDraftUpload(
                 accountId: accountId,

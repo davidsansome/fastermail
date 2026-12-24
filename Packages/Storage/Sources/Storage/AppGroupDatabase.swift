@@ -34,6 +34,8 @@ public final class AppGroupDatabase: Sendable {
     public let queue: DatabaseQueue?
     public let writer: any DatabaseWriter
     public let reader: any DatabaseReader
+    /// Next to the database, and protected and backed up like it.
+    public let draftAttachments: DraftAttachmentStore
 
     private let owner: ExtensionOwner
     private var notificationCenter: NotificationCenter { owner.notificationCenter }
@@ -62,6 +64,12 @@ public final class AppGroupDatabase: Sendable {
         self.queue = queue
         self.writer = writer
         self.reader = reader
+        self.draftAttachments = DraftAttachmentStore(
+            directory: (databaseURL?.deletingLastPathComponent() ?? FileManager.default.temporaryDirectory)
+                .appendingPathComponent(
+                    databaseURL == nil ? "DraftAttachments-\(UUID().uuidString)" : "DraftAttachments", isDirectory: true
+                )
+        )
         self.owner = owner
         self.darwinNotifier = darwinNotifier
         self.darwinNotificationName = darwinNotificationName

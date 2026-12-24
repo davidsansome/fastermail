@@ -224,6 +224,13 @@ public actor SyncEngine {
         self.draftSync = draftSync
         self.submissionManager = submissionManager
         self.searchCoordinator = searchCoordinator
+        outbox.onResume { [weak draftSync] in
+            Task { [weak draftSync] in await draftSync?.uploadsChanged() }
+        }
+        // Compose or a send is done with files that no draft may name.
+        database.draftAttachments.onRelease { [weak draftSync] in
+            Task { [weak draftSync] in await draftSync?.tendAttachments() }
+        }
     }
 
     deinit {
@@ -582,6 +589,13 @@ public actor SyncEngine {
                 onChange: { [weak self] _ in Task { await self?.wakeOutboxLoop() } }
             )
             defer { observation.cancel() }
+            // Drafts are saved, sent and discarded in many places; their attached files follow from here.
+            let drafts = DatabaseRegionObservation(tracking: Table("local_drafts")).start(
+                in: database.writer,
+                onError: { _ in },
+                onChange: { [weak self] _ in Task { await self?.draftSync.tendAttachments() } }
+            )
+            defer { drafts.cancel() }
             if failed.withLock({ $0 }) {
                 await self?.outboxLoopFailed()
                 return
@@ -670,7 +684,10 @@ public actor SyncEngine {
         isStopped = false
         // Here as well as on a sync, which there is none of while offline.
         startSearchIndexing()
-        Task { [draftSync] in await draftSync.rearmTimers() }
+        Task { [draftSync] in
+            await draftSync.rearmTimers()
+            await draftSync.tendAttachments()
+        }
         if isListening {
             if syncFailures > 0 {
                 catchUpAndListen()
@@ -720,6 +737,7 @@ public actor SyncEngine {
         await stopListening()
         for task in bodies { _ = await task.result }
         for task in attachments { _ = await task.result }
+        await draftSync.stopAttachmentUploads()
         // A flush or a send started by someone else (a notification action, Compose) still has its
         // result to store; with its request cancelled, that is soon.
         await outbox.waitForFlush()
@@ -772,7 +790,11 @@ public actor SyncEngine {
         timer.cancel()
         // Also when the caller was cancelled. Requests already out run in tasks of their own.
         work.cancel()
-        return await outbox.hasUnsentChanges()
+        let hasLeftovers = await draftSync.hasLeftoverAttachments()
+        // None may write once the database is closed.
+        await draftSync.pauseUploads(ifStill: resumption)
+        await draftSync.waitForUploadsToPause(until: .now + .seconds(1))
+        return await outbox.hasUnsentChanges() || hasLeftovers
     }
 
     /// Lifts the stop that running out of time put on sending. Call it on returning to the app and when
@@ -814,6 +836,7 @@ public actor SyncEngine {
     private func finishWorkOutsideOutbox(until deadline: ContinuousClock.Instant) async {
         await draftSync.finishPendingSyncs(until: deadline)
         await submissionManager.waitForSends()
+        await draftSync.waitForAttachmentUploads(until: deadline)
     }
 
     private func sendDueChanges(until deadline: ContinuousClock.Instant) async {
@@ -931,6 +954,7 @@ public actor SyncEngine {
         let isWorthReconnecting = isEventStreamConnected == false && (!quietly || syncFailures > 0)
         syncFailures = 0
         nextSyncAt = nil
+        Task { [draftSync] in await draftSync.tendAttachments() }
         if isListening, eventStreamToken == nil || isWorthReconnecting {
             stopEventStream()
             startEventStream()

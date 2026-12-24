@@ -802,8 +802,8 @@ struct MissingBodyTests {
         }
         let viewModel = await compose(.editDraft(localDraftId: nil, serverEmailId: "m"), in: app)
         #expect(viewModel.phase == .missing(.failed))
-        await viewModel.saveDraftAndSyncNow(environment: app.environment)
-        viewModel.markDirtyAndScheduleAutoSave(environment: app.environment)
+        await viewModel.close(.save, environment: app.environment)
+        viewModel.scheduleAutoSave(environment: app.environment)
         try await Task.sleep(for: .milliseconds(700))
         #expect(try draftCount(in: app) == 0 && !viewModel.isDirty)
 
@@ -836,7 +836,7 @@ struct MissingBodyTests {
             viewModel.handleEditorContentChange(
                 SquireSnapshot(html: "early", plainText: "early", isEmpty: false), environment: app.environment
             )
-            await viewModel.saveDraftAndSyncNow(environment: app.environment)
+            await viewModel.close(.save, environment: app.environment)
             #expect(!viewModel.isDirty && viewModel.bodyMarkdown.isEmpty)
             await Task.yield()
         }

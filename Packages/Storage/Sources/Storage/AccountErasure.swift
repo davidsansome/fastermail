@@ -25,15 +25,19 @@ extension AppGroupDatabase {
         }
     }
 
-    /// Deletes the rows of every account but `keptAccountId` (of all of them, if `nil`), and rewrites the
-    /// files so that nothing of them is left in free pages or the WAL. The database stays in place, as the
-    /// notification extension may have it open.
+    /// Deletes the rows and attached files of every account but `keptAccountId` (of all of them, if `nil`),
+    /// and rewrites the database files so that nothing of them is left in free pages or the WAL. The
+    /// database stays in place, as the notification extension may have it open.
     ///
     /// With no account to keep, this connection then ignores every insert until ``allowAccountRows()``:
     /// whatever of the old account is still running can't write it back.
     ///
     /// - Throws: also if the files could not be rewritten; calling again completes that.
     public func eraseAccounts(keeping keptAccountId: String?) async throws {
+        // First, so that the files go even if the database fails.
+        if keptAccountId == nil {
+            draftAttachments.close()
+        }
         try await writer.writeWithoutTransaction { db in
             let tables = try Self.accountTables(in: db)
             try db.inTransaction {
@@ -68,6 +72,7 @@ extension AppGroupDatabase {
             try db.execute(sql: "VACUUM")
             try db.checkpoint(.truncate)
         }
+        try await removeUnusedDraftAttachments()
     }
 
     /// Lets rows be inserted again after ``eraseAccounts(keeping:)``, for signing in.
@@ -77,5 +82,6 @@ extension AppGroupDatabase {
                 try db.execute(sql: "DROP TRIGGER IF EXISTS temp.\"signed_out_\(table)\"")
             }
         }
+        draftAttachments.open()
     }
 }

@@ -13,6 +13,10 @@ public enum SyncEngineError: Error, Sendable, Equatable {
     case submissionAlreadySent
     case delayedSendNotSupported
     case missingRecipients
+    /// Something attached to the message has not reached the server.
+    case attachmentsNotUploaded
+    /// The file of an attachment that was never uploaded is gone.
+    case attachedFileMissing
     case emptyMailboxForbidden(String)
     case offline
     case invalidOperation(String)

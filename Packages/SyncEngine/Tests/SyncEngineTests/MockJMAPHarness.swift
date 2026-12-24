@@ -86,6 +86,14 @@ actor MockJMAPBackend {
     var identities: [String: Identity] = [:]
     var contacts: [String: ContactCard] = [:]
     var blobs: [String: Data] = [:]
+    /// Runs before an upload is accepted, and may refuse it or return a status.
+    var uploadGate: (@Sendable () async throws -> Int?)?
+    var uploadAttempts = 0
+    var uploadedContents: [Data] = []
+    /// Refuses emails with blobs that aren't there, and their submissions, as real servers do.
+    var checksBlobs = false
+    /// Accepts uploads, and drops them at once.
+    var losesUploads = false
 
     var mailboxState: String = "m1"
     var threadState: String = "t1"
@@ -213,6 +221,15 @@ actor MockJMAPBackend {
     func putSubmission(_ sub: EmailSubmission) { submissions[sub.id] = sub }
     func removeContact(_ id: String) { contacts.removeValue(forKey: id) }
     func removeSubmission(_ id: String) { submissions.removeValue(forKey: id) }
+    func checkBlobs() { checksBlobs = true }
+    func setLosesUploads(_ loses: Bool) { losesUploads = loses }
+    func setUploadGate(_ gate: (@Sendable () async throws -> Int?)?) { uploadGate = gate }
+    func forgetBlobs() { blobs = [:] }
+    /// Drops a blob that no email has, as servers do. Returns its content.
+    func dropUnusedBlob() -> Data? {
+        let used = Set(emails.values.flatMap { $0.attachments ?? [] }.compactMap(\.blobId))
+        return blobs.keys.filter { !used.contains($0) }.max().flatMap { blobs.removeValue(forKey: $0) }
+    }
     func putBlob(_ id: String, data: Data) { blobs[id] = data }
     func setEmailState(_ state: String) { emailState = state }
     /// New mailbox figures: `/changes` names every mailbox to a client behind this state.
@@ -433,10 +450,15 @@ actor MockJMAPBackend {
         }
 
         if path.hasPrefix("/upload/") {
+            uploadAttempts += 1
+            if let status = try await uploadGate?() {
+                return (HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!, Data())
+            }
             let body = request.httpBody ?? Data()
             nextIdCounter += 1
             let blobId = "blob-\(nextIdCounter)"
-            blobs[blobId] = body
+            if !losesUploads { blobs[blobId] = body }
+            uploadedContents.append(body)
             let uploadResp = BlobUploadResponse(
                 accountId: accountId,
                 blobId: blobId,
@@ -783,11 +805,19 @@ actor MockJMAPBackend {
             var created: [String: JSONValue] = [:]
             var updated: [String: JSONValue] = [:]
             var destroyed: [JSONValue] = []
+            var notCreated: [String: JSONValue] = [:]
             var notUpdated: [String: JSONValue] = [:]
 
             if let createMap = call.arguments["create"]?.objectValue {
                 for (cid, val) in createMap {
                     let createObj = try val.decode(EmailCreate.self)
+                    let missing = (createObj.attachments ?? []).compactMap(\.blobId).filter { blobs[$0] == nil }
+                    if checksBlobs, !missing.isEmpty {
+                        notCreated[cid] = .object([
+                            "type": .string("blobNotFound"), "notFound": .array(missing.map { .string($0) }),
+                        ])
+                        continue
+                    }
                     nextIdCounter += 1
                     let sid = "em-srv-\(nextIdCounter)"
                     createdIds[cid] = sid
@@ -855,6 +885,7 @@ actor MockJMAPBackend {
                 "oldState": .string(oldState),
                 "newState": .string(emailState),
                 "created": .object(created),
+                "notCreated": .object(notCreated),
                 "updated": .object(updated),
                 "notUpdated": .object(notUpdated),
                 "destroyed": .array(destroyed),
@@ -906,10 +937,15 @@ actor MockJMAPBackend {
             var updated: [String: JSONValue] = [:]
             var notUpdated: [String: JSONValue] = [:]
             var destroyed: [JSONValue] = []
+            var notCreated: [String: JSONValue] = [:]
 
             if let createMap = call.arguments["create"]?.objectValue {
                 for (cid, val) in createMap {
                     let createObj = try val.decode(EmailSubmissionCreate.self)
+                    if checksBlobs, createObj.emailId.hasPrefix("#"), createdIds[String(createObj.emailId.dropFirst())] == nil {
+                        notCreated[cid] = .object(["type": .string("invalidProperties")])
+                        continue
+                    }
                     nextIdCounter += 1
                     let sid = "sub-srv-\(nextIdCounter)"
                     let resolvedEmailId: String
@@ -980,6 +1016,7 @@ actor MockJMAPBackend {
                 "oldState": .string(oldState),
                 "newState": .string(submissionState),
                 "created": .object(created),
+                "notCreated": .object(notCreated),
                 "updated": .object(updated),
                 "notUpdated": notUpdated.isEmpty ? .null : .object(notUpdated),
                 "destroyed": .array(destroyed),

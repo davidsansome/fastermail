@@ -1,5 +1,6 @@
 import Foundation
 import GRDB
+import Synchronization
 
 // MARK: - Supporting Value Types
 
@@ -47,12 +48,18 @@ public struct EmailAddressValue: Codable, Hashable, Sendable {
 /// Lightweight JSON-serializable attachment metadata stored in `emails.attachmentsJson` / `inlinePartsJson`.
 public struct EmailAttachmentValue: Codable, Hashable, Sendable {
     public var partId: String?
+    /// Empty if the server doesn't have it yet, which only a draft's attachments can be.
     public var blobId: String
     public var name: String?
     public var type: String
     public var size: Int64
     public var cid: String?
     public var disposition: String?
+    /// The file in `DraftAttachmentStore` that a draft's attachment was uploaded from, or is still to be.
+    /// Forgotten once the server has a draft or message with it.
+    public var localFile: String?
+    /// How often the server has dropped the blob of `localFile` before any email had it.
+    public var lostBlobs: Int?
 
     public init(
         partId: String? = nil,
@@ -61,7 +68,9 @@ public struct EmailAttachmentValue: Codable, Hashable, Sendable {
         type: String,
         size: Int64,
         cid: String? = nil,
-        disposition: String? = nil
+        disposition: String? = nil,
+        localFile: String? = nil,
+        lostBlobs: Int? = nil
     ) {
         self.partId = partId
         self.blobId = blobId
@@ -70,7 +79,13 @@ public struct EmailAttachmentValue: Codable, Hashable, Sendable {
         self.size = size
         self.cid = cid
         self.disposition = disposition
+        self.localFile = localFile
+        self.lostBlobs = lostBlobs
     }
+
+    public var isUploaded: Bool { !blobId.isEmpty }
+    /// Not uploaded again by itself: once has been tried, and the server dropped that too.
+    public var awaitsRetry: Bool { !isUploaded && (lostBlobs ?? 0) > 1 }
 }
 
 // MARK: - JSON Encoding Helpers
@@ -989,6 +1004,25 @@ public struct LocalDraftRecord: Codable, Equatable, Sendable, FetchableRecord, P
     public var fromEmail: String?
     /// The draft's own Reply-To; `nil` uses the sending identity's.
     public var replyToJson: String?
+    /// For a snapshot of an open message, when it was made relative to others, so that one that arrives
+    /// late can be told. Not stored, and only good while the app runs.
+    public var revision: UInt64?
+
+    private static let lastRevision = Mutex<UInt64>(0)
+
+    /// Higher than any before.
+    public static func nextRevision() -> UInt64 {
+        lastRevision.withLock {
+            $0 += 1
+            return $0
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case accountId, clientId, serverEmailId, threadId, identityId, inReplyToEmailId, subject
+        case toJson, ccJson, bccJson, bodyMarkdown, bodyHtml, attachmentsJson
+        case scheduledSendAt, updatedAt, fromEmail, replyToJson
+    }
 
     public init(
         accountId: String,

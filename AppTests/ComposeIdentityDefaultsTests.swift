@@ -216,7 +216,7 @@ struct ComposeIdentityDefaultsTests {
         let viewModel = await open(ComposeContext(mode: .editDraft(localDraftId: "saved", serverEmailId: nil)))
 
         viewModel.subject = ""
-        viewModel.markDirtyAndScheduleAutoSave(environment: environment)
+        viewModel.scheduleAutoSave(environment: environment)
 
         var subject = "Old subject"
         for _ in 0..<100 where !subject.isEmpty {

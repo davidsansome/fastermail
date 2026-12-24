@@ -207,12 +207,21 @@ struct SignOutCleanupTests {
         }
 
         func seed(_ accountId: String) throws {
+            let file = UUID().uuidString
             try database.writer.write { db in
                 try EmailRecord(
                     accountId: accountId, id: "em-\(accountId)", threadId: "th-1", receivedAt: 1, subject: "secret"
                 ).insert(db)
-                try LocalDraftRecord(accountId: accountId, clientId: "draft-1", subject: "secret").insert(db)
+                try LocalDraftRecord(
+                    accountId: accountId, clientId: "draft-1", subject: "secret",
+                    attachmentsJson: StorageJSON.encode([
+                        EmailAttachmentValue(blobId: "", name: "a", type: "text/plain", size: 6, localFile: file),
+                    ])
+                ).insert(db)
             }
+            try database.draftAttachments.add(
+                temporary.appendingPathComponent("fastermail-compose-uploads/secret.txt"), as: file
+            )
         }
 
         func rows(_ accountId: String? = nil) throws -> Int {
@@ -230,6 +239,7 @@ struct SignOutCleanupTests {
         @MainActor
         func expectErased() throws {
             #expect(try rows() == 0)
+            #expect(!FileManager.default.fileExists(atPath: database.draftAttachments.directory.path))
             #expect(cache.allEntries.isEmpty)
             #expect(!FileManager.default.fileExists(atPath: cache.blobsDirectory.appendingPathComponent("blob-1").path))
             #expect(try FileManager.default.contentsOfDirectory(atPath: temporary.path).isEmpty)
