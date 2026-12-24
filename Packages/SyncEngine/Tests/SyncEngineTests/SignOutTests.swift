@@ -170,6 +170,7 @@ struct SignOutTests {
         let unsent = try await fixture.engine.unsentWork()
         #expect(unsent == UnsentWork(messages: 1, drafts: 2, otherChanges: 1))
         #expect(unsent.warning == "1 message, 2 drafts and 1 other change haven't been sent or saved.")
+        #expect(UnsentWork(messages: 0, drafts: 0, otherChanges: 1).warning == "1 change hasn't been sent or saved.")
 
         #expect(try await UnsentWork.ofAccounts(otherThan: "acc-test", in: fixture.database).isEmpty)
         #expect(try await UnsentWork.ofAccounts(otherThan: "acc-other", in: fixture.database) == unsent)

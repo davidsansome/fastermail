@@ -18,7 +18,7 @@ public struct UnsentWork: Sendable, Equatable {
 
     /// What to tell the user before destroying it, or `nil` if there is nothing.
     public var warning: String? {
-        let parts = [(messages, "message"), (drafts, "draft"), (otherChanges, "other change")]
+        let parts = [(messages, "message"), (drafts, "draft"), (otherChanges, messages + drafts == 0 ? "change" : "other change")]
             .filter { $0.0 > 0 }
             .map { "\($0.0) \($0.1)\($0.0 == 1 ? "" : "s")" }
         guard !parts.isEmpty else { return nil }
