@@ -189,23 +189,6 @@ public actor HybridSearchCoordinator {
         }
     }
 
-    /// Runs local FTS5 search only (instant, offline-capable).
-    public func searchLocal(
-        query rawQuery: String,
-        limit: Int = 50,
-        collapseByThread: Bool = false,
-        includeTrashAndJunk: Bool = false
-    ) async throws -> [HybridSearchItem] {
-        let parsed = SearchQueryParser.parse(rawQuery)
-        guard !parsed.isEmpty else { return [] }
-        return try await runLocalSearch(
-            parsed: parsed,
-            limit: limit,
-            collapseByThread: collapseByThread,
-            includeTrashAndJunk: includeTrashAndJunk
-        )
-    }
-
     /// Searches the stored mail again and merges in what the server matched before. A server match since stored
     /// is shown only while it still passes the query's mailbox and flag filters, and one stored and then deleted
     /// is dropped. The words are left to the server, which may have matched what isn't stored.
@@ -251,8 +234,11 @@ public actor HybridSearchCoordinator {
     }
 
     /// Runs both local FTS5 and remote JMAP search and returns the final merged, deduplicated list.
+    ///
+    /// - Parameter known: What the stored mail was just found to match. It isn't searched again then.
     public func searchHybrid(
         query rawQuery: String,
+        local known: [HybridSearchItem]? = nil,
         limit: Int = 50,
         collapseByThread: Bool = false,
         includeTrashAndJunk: Bool = false
@@ -262,12 +248,17 @@ public actor HybridSearchCoordinator {
             return HybridSearchSnapshot(query: rawQuery, items: [], isRemotePending: false)
         }
 
-        let local = try await runLocalSearch(
-            parsed: parsed,
-            limit: limit,
-            collapseByThread: collapseByThread,
-            includeTrashAndJunk: includeTrashAndJunk
-        )
+        let local: [HybridSearchItem]
+        if let known {
+            local = known
+        } else {
+            local = try await runLocalSearch(
+                parsed: parsed,
+                limit: limit,
+                collapseByThread: collapseByThread,
+                includeTrashAndJunk: includeTrashAndJunk
+            )
+        }
         do {
             let remote = try await runRemoteSearch(
                 parsed: parsed,
@@ -598,17 +589,17 @@ public actor HybridSearchCoordinator {
         collapseByThread: Bool,
         limit: Int
     ) -> [HybridSearchItem] {
-        var byEmailId: [String: HybridSearchItem] = [:]
-
-        for item in local {
-            byEmailId[item.email.id] = item
-        }
+        var merged = local
+        var indexById = Dictionary(
+            local.enumerated().map { ($1.email.id, $0) }, uniquingKeysWith: { first, _ in first }
+        )
 
         for remoteItem in remote {
-            if let existing = byEmailId[remoteItem.email.id] {
+            if let index = indexById[remoteItem.email.id] {
+                let existing = merged[index]
                 // Always keep the local email (preserving optimistic local mutations)
                 // and take ONLY the server SearchSnippet highlight strings!
-                byEmailId[remoteItem.email.id] = HybridSearchItem(
+                merged[index] = HybridSearchItem(
                     email: existing.email,
                     highlightedSubject: remoteItem.highlightedSubject ?? existing.highlightedSubject,
                     highlightedPreview: remoteItem.highlightedPreview ?? existing.highlightedPreview,
@@ -616,16 +607,19 @@ public actor HybridSearchCoordinator {
                     rank: existing.rank
                 )
             } else {
-                byEmailId[remoteItem.email.id] = remoteItem
+                indexById[remoteItem.email.id] = merged.count
+                merged.append(remoteItem)
             }
         }
 
-        let sorted = byEmailId.values.sorted { lhs, rhs in
-            if lhs.email.receivedAt != rhs.email.receivedAt {
-                return lhs.email.receivedAt > rhs.email.receivedAt
+        // Emails of the same second keep the order they came in: the local rows are on screen already, and
+        // mustn't change places when the server answers.
+        let sorted = merged.enumerated().sorted { lhs, rhs in
+            if lhs.element.email.receivedAt != rhs.element.email.receivedAt {
+                return lhs.element.email.receivedAt > rhs.element.email.receivedAt
             }
-            return lhs.email.id > rhs.email.id
-        }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
 
         return deduplicate(sorted, collapseByThread: collapseByThread, limit: limit)
     }

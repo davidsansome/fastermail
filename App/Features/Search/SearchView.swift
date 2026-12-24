@@ -11,10 +11,8 @@ public struct SearchView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var query: String = ""
-    @State private var items: [HybridSearchItem] = []
-    @State private var isRemotePending: Bool = false
-    @State private var hasCompletedInitialPass: Bool = false
-    @State private var remoteError: String?
+    @State private var search = SearchModel()
+    @State private var attempt = 0
     @State private var savedSearches: [SavedSearchRecord] = []
     @State private var isSaveSheetPresented: Bool = false
     @State private var loadingResultEmailId: String?
@@ -38,12 +36,24 @@ public struct SearchView: View {
         !parsedQuery.isEmpty
     }
 
-    private var isOfflineLocalMode: Bool {
-        environment.isOffline || environment.syncEngine == nil || remoteError != nil
+    private var shown: SearchModel.Shown {
+        search.shown(for: trimmedQuery, accountId: environment.accountId)
     }
 
-    private var highlightTerms: [String] {
-        SearchHighlightFormatter.highlightTerms(from: trimmedQuery)
+    private var results: SearchResults? {
+        if case .results(let results) = shown { results } else { nil }
+    }
+
+    private var canAskServer: Bool {
+        !environment.isOffline && environment.syncEngine != nil
+    }
+
+    private var isOfflineLocalMode: Bool {
+        results?.isLocalOnly ?? !canAskServer
+    }
+
+    private var isRemotePending: Bool {
+        results?.server == .pending
     }
 
     public var body: some View {
@@ -106,8 +116,10 @@ public struct SearchView: View {
             .task(id: environment.accountId) {
                 await followSavedSearches()
             }
-            .task(id: query) {
-                await executeSearch(for: query)
+            .task(id: SearchRequest(
+                query: trimmedQuery, accountId: environment.accountId, canAskServer: canAskServer, attempt: attempt
+            )) {
+                await search.search(for: trimmedQuery, in: searchSource)
             }
             .onAppear {
                 Task { @MainActor in
@@ -183,8 +195,8 @@ public struct SearchView: View {
 
                 Spacer(minLength: 0)
 
-                if hasExecutableQuery && hasCompletedInitialPass {
-                    Text(resultCountSummary)
+                if let results {
+                    Text(results.countSummary)
                         .font(Typography.timestamp)
                         .foregroundStyle(ThemePalette.textTertiary)
                         .accessibilityIdentifier("search.resultCount")
@@ -199,7 +211,7 @@ public struct SearchView: View {
 
     private var sourceStatusBadge: some View {
         HStack(spacing: DesignMetrics.spacingXS) {
-            if isRemotePending && !isOfflineLocalMode {
+            if isRemotePending {
                 ProgressView()
                     .controlSize(.mini)
                     .tint(ThemePalette.accent)
@@ -228,18 +240,10 @@ public struct SearchView: View {
         if isRemotePending {
             return "Local + Server…"
         }
+        if results?.hasLocalFailed == true {
+            return "Server Only"
+        }
         return "Local + Server"
-    }
-
-    private var resultCountSummary: String {
-        if items.isEmpty && isRemotePending {
-            return "Searching server…"
-        }
-        switch items.count {
-        case 0: return "No matches"
-        case 1: return "1 match"
-        default: return "\(items.count) matches"
-        }
     }
 
     // MARK: - Operator Chips Strip
@@ -291,31 +295,49 @@ public struct SearchView: View {
 
     @ViewBuilder
     private var contentArea: some View {
-        if !hasExecutableQuery {
+        switch shown {
+        case .landing:
             landingContent
-        } else if items.isEmpty && (isRemotePending || !hasCompletedInitialPass) {
-            searchingLoadingState
-        } else if items.isEmpty && hasCompletedInitialPass && !isRemotePending {
-            EmptyMailboxView.noSearchResults(
-                query: trimmedQuery,
-                accessibilityIdentifier: "search.emptyResults"
-            ) {
-                query = ""
-                isSearchFieldFocused = true
+        case .waiting:
+            waitingState
+        case .results(let results):
+            switch results.content {
+            case .rows:
+                resultsList(results)
+            case .waiting:
+                waitingState
+            case .noMatches:
+                EmptyMailboxView.noSearchResults(
+                    query: results.query,
+                    accessibilityIdentifier: "search.emptyResults"
+                ) {
+                    query = ""
+                    isSearchFieldFocused = true
+                }
+            case .failed:
+                EmptyMailboxView(
+                    systemImage: "exclamationmark.triangle",
+                    title: "Search failed",
+                    message: "The mail on this device couldn’t be searched.",
+                    actionTitle: "Try Again",
+                    accessibilityIdentifier: "search.failed"
+                ) {
+                    attempt += 1
+                }
             }
-        } else {
-            resultsList
         }
     }
 
-    private var searchingLoadingState: some View {
+    private var waitingState: some View {
         VStack(spacing: DesignMetrics.spacingMD) {
-            ProgressView()
-                .controlSize(.regular)
-                .tint(ThemePalette.accent)
-            Text(isRemotePending ? "Searching mail on server…" : "Searching…")
-                .font(Typography.previewSnippet)
-                .foregroundStyle(ThemePalette.textSecondary)
+            if search.isSlow {
+                ProgressView()
+                    .controlSize(.regular)
+                    .tint(ThemePalette.accent)
+                Text(isRemotePending ? "Searching mail on server…" : "Searching…")
+                    .font(Typography.previewSnippet)
+                    .foregroundStyle(ThemePalette.textSecondary)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(ThemePalette.backgroundPrimary)
@@ -570,145 +592,91 @@ public struct SearchView: View {
 
     // MARK: - Results List
 
-    private var resultsList: some View {
-        List {
-            ForEach(items) { item in
-                Button {
-                    selectResult(item)
-                } label: {
-                    SearchResultRowView(
-                        item: item,
-                        localHighlightTerms: highlightTerms,
-                        isLoading: loadingResultEmailId == item.email.id
+    private func resultsList(_ results: SearchResults) -> some View {
+        ScrollViewReader { proxy in
+            List {
+                if results.hasLocalFailed {
+                    Label(
+                        "The mail on this device couldn’t be searched. These are the server’s matches.",
+                        systemImage: "exclamationmark.triangle"
                     )
+                    .font(Typography.previewSnippet)
+                    .foregroundStyle(ThemePalette.textSecondary)
+                    .listRowBackground(ThemePalette.backgroundPrimary)
+                    .accessibilityIdentifier("search.localFailure")
                 }
-                .buttonStyle(.plain)
-                .disabled(loadingResultEmailId == item.email.id)
-                .listRowBackground(ThemePalette.backgroundPrimary)
-                .listRowInsets(EdgeInsets(
-                    top: DesignMetrics.spacingSM + 2,
-                    leading: DesignMetrics.spacingLG,
-                    bottom: DesignMetrics.spacingSM + 2,
-                    trailing: DesignMetrics.spacingLG
-                ))
-                .listRowSeparatorTint(ThemePalette.separator)
-                .accessibilityIdentifier("search.result.\(item.email.id)")
-            }
 
-            if isRemotePending && !items.isEmpty {
-                HStack(spacing: DesignMetrics.spacingSM) {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(ThemePalette.accent)
-                    Text("Checking older mail on server…")
-                        .font(Typography.previewSnippet)
-                        .foregroundStyle(ThemePalette.textTertiary)
+                ForEach(results.items) { item in
+                    Button {
+                        selectResult(item)
+                    } label: {
+                        SearchResultRowView(
+                            item: item,
+                            localHighlightTerms: results.highlightTerms,
+                            isLoading: loadingResultEmailId == item.email.id
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(loadingResultEmailId == item.email.id)
+                    .listRowBackground(ThemePalette.backgroundPrimary)
+                    .listRowInsets(EdgeInsets(
+                        top: DesignMetrics.spacingSM + 2,
+                        leading: DesignMetrics.spacingLG,
+                        bottom: DesignMetrics.spacingSM + 2,
+                        trailing: DesignMetrics.spacingLG
+                    ))
+                    .listRowSeparatorTint(ThemePalette.separator)
+                    .accessibilityIdentifier("search.result.\(item.email.id)")
                 }
-                .frame(maxWidth: .infinity, alignment: .center)
-                .padding(.vertical, DesignMetrics.spacingSM)
-                .listRowBackground(ThemePalette.backgroundPrimary)
-                .listRowSeparator(.hidden)
+
+                if results.server == .pending {
+                    HStack(spacing: DesignMetrics.spacingSM) {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(ThemePalette.accent)
+                        Text("Checking older mail on server…")
+                            .font(Typography.previewSnippet)
+                            .foregroundStyle(ThemePalette.textTertiary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, DesignMetrics.spacingSM)
+                    .listRowBackground(ThemePalette.backgroundPrimary)
+                    .listRowSeparator(.hidden)
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .background(ThemePalette.backgroundPrimary)
+            .accessibilityIdentifier("search.resultsList")
+            // The list outlives a query, and the next one's results are read from the top.
+            .onChange(of: results.query) {
+                if let first = results.items.first {
+                    proxy.scrollTo(first.id, anchor: .top)
+                }
             }
         }
-        .listStyle(.plain)
-        .scrollContentBackground(.hidden)
-        .background(ThemePalette.backgroundPrimary)
-        .accessibilityIdentifier("search.resultsList")
     }
 
     // MARK: - Search Execution & Persistence
 
-    private func executeSearch(for rawQuery: String) async {
-        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let parsed = SearchQueryParser.parse(trimmed)
-
-        // Reset stale results immediately so prior query rows are never painted with new highlight terms.
-        items = []
-        hasCompletedInitialPass = false
-        remoteError = nil
-
-        guard !parsed.isEmpty else {
-            isRemotePending = false
-            return
-        }
-
-        guard let engine = environment.syncEngine else {
-            isRemotePending = false
-            // Fallback: local-only FTS5 when engine isn't active yet.
-            if let accountId = environment.accountId {
-                let hits = (try? await environment.database.reader.read { db in
-                    try FTS5Indexer().search(
-                        accountId: accountId,
-                        parsedQuery: parsed,
-                        limit: 50,
-                        sort: .dateDescending,
-                        includeTrashAndJunk: false,
-                        in: db
-                    )
-                }) ?? []
-                guard !Task.isCancelled else { return }
-                items = hits.map {
-                    HybridSearchItem(email: $0.email, source: .local, rank: $0.rank)
-                }
+    private var searchSource: SearchSource {
+        let accountId = environment.accountId
+        let reader = environment.database.reader
+        let limit = 50
+        var source = SearchSource(accountId: accountId) { query in
+            guard let accountId else { return [] }
+            return try await reader.read { db in
+                try HybridSearchCoordinator.localPass(
+                    accountId: accountId, query: query, serverItems: [], storedIds: [], limit: limit, in: db
+                ).items
             }
-            guard !Task.isCancelled else { return }
-            hasCompletedInitialPass = true
-            return
         }
-
-        // 1. Instant local FTS5 pass (zero debounce so local matches appear immediately).
-        let localItems: [HybridSearchItem]
-        do {
-            localItems = try await engine.searchCoordinator.searchLocal(
-                query: trimmed,
-                limit: 50,
-                collapseByThread: false
-            )
-        } catch is CancellationError {
-            return
-        } catch {
-            localItems = []
-        }
-
-        guard !Task.isCancelled else { return }
-
-        items = localItems
-        hasCompletedInitialPass = true
-
-        if environment.isOffline {
-            isRemotePending = false
-            return
-        }
-
-        // 2. Debounce remote JMAP search (~250ms) so rapid keystrokes cancel before hitting the server.
-        isRemotePending = true
-        do {
-            try await Task.sleep(for: .milliseconds(250))
-        } catch {
-            return
-        }
-        guard !Task.isCancelled else { return }
-
-        do {
-            let snapshot = try await engine.searchCoordinator.searchHybrid(
-                query: trimmed,
-                limit: 50,
-                collapseByThread: false
-            )
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeInOut(duration: 0.16)) {
-                items = snapshot.items
-                isRemotePending = false
-                remoteError = snapshot.remoteError
-                hasCompletedInitialPass = true
+        if canAskServer, let coordinator = environment.syncEngine?.searchCoordinator {
+            source.server = { query, local in
+                try await coordinator.searchHybrid(query: query, local: local, limit: limit)
             }
-        } catch is CancellationError {
-            return
-        } catch {
-            guard !Task.isCancelled else { return }
-            isRemotePending = false
-            remoteError = error.localizedDescription
         }
+        return source
     }
 
     private func selectResult(_ item: HybridSearchItem) {
@@ -800,6 +768,15 @@ public struct SearchView: View {
             }
         }
     }
+}
+
+/// A search starts over when one of these changes.
+private struct SearchRequest: Equatable {
+    let query: String
+    let accountId: String?
+    let canAskServer: Bool
+    /// Counts the times the user asked to try again.
+    let attempt: Int
 }
 
 // MARK: - Search Result Row

@@ -433,6 +433,40 @@ struct ComposeAndSearchAndNSETests {
         #expect(remoteOnly?.highlightedPreview?.contains("<mark>") == true)
     }
 
+    @Test("The server's matches are added to rows already found without moving them or searching for them again")
+    func serverMatchesKeepLocalOrder() async throws {
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        // All of one second.
+        for id in ["a", "b", "c", "server"] {
+            await backend.putEmail(Email(
+                id: id, threadId: "t-\(id)", mailboxIds: ["mb-archive": true], receivedAt: now,
+                from: [EmailAddress(email: "alice@example.com")], subject: "Invoice"
+            ))
+        }
+        let client = await backend.makeClient()
+        defer { Task { await backend.teardown() } }
+        // Nothing is stored, so what is found again would be missing.
+        let coordinator = HybridSearchCoordinator(
+            accountId: "acc-test", client: client, database: try AppGroupDatabase.openInMemory()
+        )
+        let known = ["b", "c", "a"].map { id in
+            HybridSearchItem(
+                email: SearchResultEmail(EmailRecord(
+                    accountId: "acc-test", id: id, threadId: "t-\(id)", receivedAt: now.timeIntervalSince1970
+                )),
+                source: .local
+            )
+        }
+
+        let merged = try await coordinator.searchHybrid(query: "invoice", local: known)
+
+        #expect(merged.remoteError == nil)
+        #expect(merged.items.map(\.id) == ["b", "c", "a", "server"])
+        #expect(merged.items.map(\.source) == [.both, .both, .both, .remote])
+    }
+
     @Test("NSESyncHelper fetches bounded inbox emails via openForExtension without advancing sync_states")
     func nseSyncHelperBoundedFetchWithoutAdvancingSyncStates() async throws {
         let now = Date(timeIntervalSince1970: 1_750_000_000)
