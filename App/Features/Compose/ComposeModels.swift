@@ -464,16 +464,16 @@ enum ComposeHelpers {
     }
 
     static func matches(_ identity: IdentityRecord, emailAddress: String) -> Bool {
-        let candidate = emailAddress.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let candidate = MailAddress.key(emailAddress)
         guard let atIdx = candidate.lastIndex(of: "@") else { return false }
         let local = String(candidate[..<atIdx])
         let domain = String(candidate[candidate.index(after: atIdx)...])
         guard !local.isEmpty, !domain.isEmpty, local != "*" else { return false }
 
         if let wildcardDomain = wildcardDomain(identity) {
-            return domain == wildcardDomain && isValidWildcardLocalPart(local)
+            return domain == MailAddress.key("@\(wildcardDomain)").dropFirst() && isValidWildcardLocalPart(local)
         }
-        return identity.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == candidate
+        return MailAddress.key(identity.email) == candidate
     }
 
     /// Finds the best matching identity for a list of receiving addresses (e.g., server draft `From`),
@@ -527,7 +527,7 @@ enum ComposeHelpers {
 
         for addr in toAndCc {
             let candidate = addr.email.trimmingCharacters(in: .whitespacesAndNewlines)
-            let norm = candidate.lowercased()
+            let norm = MailAddress.key(candidate)
             guard !norm.isEmpty else { continue }
             if let wildcard = identities.first(where: { isWildcard($0) && matches($0, emailAddress: candidate) }) {
                 if matchedWildcardIdentity == nil {
@@ -708,7 +708,7 @@ enum ComposeHelpers {
         let parts = trimmed.split(separator: "@", omittingEmptySubsequences: false)
         guard parts.count == 2 else { return false }
         let local = String(parts[0])
-        let domain = String(parts[1])
+        let domain = MailAddress.asciiDomain(String(parts[1]))
         guard isValidLocalPart(local) else { return false }
         guard !domain.isEmpty, domain.count <= 253 else { return false }
         guard !domain.hasPrefix("."), !domain.hasSuffix("."), !domain.contains("..") else { return false }

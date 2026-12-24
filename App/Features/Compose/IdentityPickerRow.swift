@@ -51,6 +51,21 @@ struct IdentityPickerRow: View {
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                         }
+                    } else if let address = viewModel.unavailableSender {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(address)
+                                .font(Typography.messageHeaderValue)
+                                .foregroundStyle(ThemePalette.textSecondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            if viewModel.isSenderGone {
+                                Text("You can no longer send from this address. Choose another.")
+                                    .font(Typography.messageHeaderValue)
+                                    .foregroundStyle(ThemePalette.destructive)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .accessibilityElement(children: .combine)
                     } else {
                         Text(environment.accountEmail ?? "Select sender")
                             .font(.subheadline)
@@ -59,7 +74,7 @@ struct IdentityPickerRow: View {
 
                     Spacer(minLength: DesignMetrics.spacingSM)
 
-                    if viewModel.identities.count > 1 {
+                    if viewModel.identities.count > 1 || viewModel.unavailableSender != nil {
                         Image(systemName: "chevron.up.chevron.down")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(ThemePalette.textTertiary)

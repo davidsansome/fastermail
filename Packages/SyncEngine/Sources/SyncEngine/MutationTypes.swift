@@ -197,7 +197,7 @@ public struct SubmitEmailPayload: Codable, Sendable, Equatable {
     public let existingServerEmailId: String?
     public let previousDraftServerEmailId: String?
     public let emailCreate: EmailCreate?
-    public let identityId: String
+    public var identityId: String
     public let identityEmail: String
     public let rcptTo: [String]
     public let messageIdHeader: String
@@ -215,6 +215,12 @@ public struct SubmitEmailPayload: Codable, Sendable, Equatable {
     var draft: LocalDraftRecord?
     /// Set when a lookup could not tell whether it was sent.
     var isUnconfirmed: Bool?
+    /// Set once another identity has taken the place of one the server refused, which is done only once.
+    var isIdentityReplaced: Bool?
+    /// The identity the server refused, until the current ones could be fetched to look for another.
+    var refusedIdentityId: String?
+    /// Set when it failed because `identityEmail` can't be sent from.
+    var isSenderUnavailable: Bool?
 
     public var isCancelRequested: Bool {
         cancelRequested == true
@@ -279,6 +285,9 @@ extension SubmitEmailPayload {
         payload.requestStarted = requestStarted
         payload.draft = draft
         payload.isUnconfirmed = isUnconfirmed
+        payload.isIdentityReplaced = isIdentityReplaced
+        payload.refusedIdentityId = refusedIdentityId
+        payload.isSenderUnavailable = isSenderUnavailable
         return payload
     }
 }
@@ -330,6 +339,8 @@ public struct OutboxFailure: Sendable, Equatable {
     public var undo: UndoOutcome? = nil
     /// Set for a send that may or may not have gone out: its subject.
     public var unconfirmedSubject: String? = nil
+    /// Set for a send that failed because this address can't be sent from any more.
+    public var unavailableSender: String? = nil
 }
 
 /// Summary returned after flushing the mutation outbox.

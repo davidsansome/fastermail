@@ -230,7 +230,7 @@ struct StaleResponseTests {
 
         _ = try await fixture.engine.submissionManager.send(
             draft: LocalDraftRecord(
-                accountId: "acc-test", clientId: "draft-1",
+                accountId: "acc-test", clientId: "draft-1", identityId: "id-1",
                 subject: "Hi",
                 toJson: StorageJSON.encode([EmailAddressValue(name: "Bob", email: "bob@example.com")]),
                 bodyMarkdown: "Hello"

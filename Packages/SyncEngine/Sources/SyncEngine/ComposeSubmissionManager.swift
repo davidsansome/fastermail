@@ -108,10 +108,16 @@ public actor ComposeSubmissionManager {
     /// - Sets `In-Reply-To` and `References` on replies and reuses existing attachment `blobId`s on forwards.
     /// - When `isOffline == true` (or when a transport error occurs), holds the submission locally in `MutationOutbox`
     ///   so it can be canceled locally during the undo window or flushed with remaining `HOLDFOR` once online.
+    /// - It only ever goes out from the address of `fromEmailOverride`, or else of the draft: if its identity
+    ///   is gone, with another that sends as exactly that address, and otherwise not at all. If the server
+    ///   can't be asked, it is queued and the outbox decides.
+    /// - Parameter sender: The identity as the user saw it. Its name and Reply-To go with the message even if
+    ///   they were changed since, or another identity takes its place.
     public func send(
         draft: LocalDraftRecord,
         mode: ComposeSendMode,
         fromEmailOverride: String? = nil,
+        sender: IdentityRecord? = nil,
         threading: ComposeThreadingContext? = nil,
         isOffline: Bool = false,
         undo: UndoableSend? = nil
@@ -165,6 +171,7 @@ public actor ComposeSubmissionManager {
         let savedDraft: LocalDraftRecord
         let recipients: [String]
         let identity: IdentityRecord
+        let isQueued: Bool
         let draftsMbId: String
         let sentMbId: String
         let scheduledMbId: String?
@@ -198,15 +205,13 @@ public actor ComposeSubmissionManager {
                 throw SyncEngineError.missingRecipients
             }
 
-            (identity, draftsMbId, sentMbId, scheduledMbId, resolvedThreading) = try await database.reader.read {
-                db -> (IdentityRecord, String, String, String?, ComposeThreadingContext) in
-                guard let identity = try DraftSyncManager.resolveIdentity(
-                    accountId: accountId,
-                    preferredId: savedDraft.identityId,
-                    in: db
-                ) else {
-                    throw SyncEngineError.identityNotFound(savedDraft.identityId)
-                }
+            let chosenAddress = SenderIdentity.address(fromEmailOverride ?? savedDraft.fromEmail)
+            (identity, isQueued) = try await resolveSender(
+                chosenId: savedDraft.identityId, address: chosenAddress, isOffline: isOffline
+            )
+
+            (draftsMbId, sentMbId, scheduledMbId, resolvedThreading) = try await database.reader.read {
+                db -> (String, String, String?, ComposeThreadingContext) in
                 guard let draftsId = try MutationOutbox.mailboxId(
                     accountId: accountId,
                     role: StorageConstants.MailboxRole.drafts,
@@ -231,16 +236,15 @@ public actor ComposeSubmissionManager {
                     inReplyToEmailId: savedDraft.inReplyToEmailId,
                     in: db
                 )
-                return (identity, draftsId, sentId, scheduledId, threadCtx)
+                return (draftsId, sentId, scheduledId, threadCtx)
             }
 
             // Strictly validate optional `fromEmailOverride` (or persisted `savedDraft.fromEmail`) against
             // wildcard `*@domain` identities so spoofed senders or literal `*` local parts are rejected.
-            let candidateOverride = fromEmailOverride ?? savedDraft.fromEmail
-            if let rawOverride = candidateOverride?.trimmingCharacters(in: .whitespacesAndNewlines), !rawOverride.isEmpty {
-                effectiveSenderEmail = try Self.validateFromEmailOverride(rawOverride, against: identity.email)
+            if let chosenAddress {
+                effectiveSenderEmail = try Self.validateFromEmailOverride(chosenAddress, against: identity.email)
             } else {
-                if identity.email.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("*@") {
+                if identity.isWildcard {
                     throw SyncEngineError.invalidOperation("Wildcard identity '\(identity.email)' requires a concrete sender address.")
                 }
                 effectiveSenderEmail = identity.email
@@ -249,9 +253,9 @@ public actor ComposeSubmissionManager {
             effectiveIdentity = IdentityRecord(
                 accountId: identity.accountId,
                 id: identity.id,
-                name: identity.name,
+                name: sender?.name ?? identity.name,
                 email: effectiveSenderEmail,
-                replyToJson: identity.replyToJson,
+                replyToJson: sender?.replyToJson ?? identity.replyToJson,
                 bccJson: identity.bccJson,
                 textSignature: identity.textSignature,
                 htmlSignature: identity.htmlSignature,
@@ -276,7 +280,7 @@ public actor ComposeSubmissionManager {
             // Propagate `discoverSession()` failures when online (falling back to cached session if already discovered).
             let cachedSession = await client.currentSession()
             let maxDelayedSend: Int
-            if isOffline {
+            if isQueued {
                 maxDelayedSend = cachedSession?.maxDelayedSend(for: accountId) ?? 0
             } else if let cachedSession {
                 maxDelayedSend = cachedSession.maxDelayedSend(for: accountId)
@@ -302,7 +306,7 @@ public actor ComposeSubmissionManager {
                 let buffer = min(configuration.undoWindowBufferSeconds, hold)
                 let deadline = now.addingTimeInterval(TimeInterval(hold - buffer))
                 submitMode = .undoSend(undoDeadline: deadline, holdForBufferSeconds: buffer)
-                if !isOffline && maxDelayedSend == 0 {
+                if !isQueued && maxDelayedSend == 0 {
                     // Server does not support FUTURERELEASE: hold in the outbox instead, so the send can
                     // still be canceled locally.
                     envelope = try Envelope.validated(
@@ -327,7 +331,7 @@ public actor ComposeSubmissionManager {
                 if maxDelayedSend > 0 {
                     let maxAllowed = now.addingTimeInterval(TimeInterval(maxDelayedSend))
                     effectiveDate = min(requestedDate, maxAllowed)
-                } else if !isOffline {
+                } else if !isQueued {
                     // Online and server reports maxDelayedSend == 0 -> delayed send unsupported.
                     throw SyncEngineError.delayedSendNotSupported
                 } else {
@@ -372,7 +376,7 @@ public actor ComposeSubmissionManager {
         )
         outboxPayload.draft = savedDraft
 
-        if isOffline || holdLocallyUntil != nil {
+        if isQueued || holdLocallyUntil != nil {
             let queued = try await outbox.enqueueSubmitEmail(
                 payload: outboxPayload,
                 nextAttemptAt: holdLocallyUntil,
@@ -496,12 +500,24 @@ public actor ComposeSubmissionManager {
                 // definitely rejected creating the submission! Point `local_drafts.serverEmailId` at `createdEmail.id`
                 // so it is never orphaned, mark failed, un-retire draft, and throw.
                 let err = JMAPError.setErrors(notCreated: notCreated, notUpdated: [:], notDestroyed: [:])
+                let refusal = SenderIdentity.isRefused(by: err)
+                    ? await outbox.handleRefusedSender(inFlightRow, createdEmailId: createdEmail.id) : nil
+                if refusal == .requeued {
+                    Task { [outbox] in _ = try? await outbox.flush() }
+                    return SendSubmissionResult(
+                        state: .queuedOffline(mutationId: inFlightMutationId),
+                        messageIdHeader: messageId,
+                        undoWindowExpiresAt: undoWindowExpiresAt,
+                        effectiveScheduledSendAt: effectiveScheduledSendAt
+                    )
+                }
                 await markInFlightSubmitFailedShielded(
                     inFlightRow,
                     createdEmailId: createdEmail.id,
                     error: String(describing: err)
                 )
                 await draftSync.unretireDraft(clientId: savedDraft.clientId)
+                if refusal == .unavailable { throw SyncEngineError.senderUnavailable(effectiveSenderEmail) }
                 throw err
             }
             try subResp.throwIfAnyErrors()
@@ -657,6 +673,9 @@ public actor ComposeSubmissionManager {
         } catch let error as JMAPError where isDefinitePreSendRejection(error) {
             // Re-thrown from explicit `notCreated` checks above (already marked failed & un-retired).
             throw error
+        } catch let error as SyncEngineError where error == .senderUnavailable(effectiveSenderEmail) {
+            // As above.
+            throw error
         } catch {
             // EVERY error after `client.execute` started (URLError, CancellationError, HTTP 5xx,
             // decode error, method error, etc.) transitions the row to `needsReconcile` WITHOUT rethrowing!
@@ -677,6 +696,22 @@ public actor ComposeSubmissionManager {
     }
 
     // MARK: - Two-Step Cancel (Undo Send & Scheduled Send)
+
+    /// Cancels a scheduled send to schedule it again from `address`. If that can't be sent from any more, or
+    /// this can't be found out, it throws and leaves the send as it was scheduled.
+    public func cancelToReschedule(
+        submissionId: String, identityId: String?, address: String?
+    ) async throws -> CancelSubmissionResult {
+        // Asked even if one is stored, which may be gone by now.
+        try await refreshIdentities()
+        let sender = try await database.reader.read { [accountId] db in
+            try SenderIdentity.find(accountId: accountId, chosenId: identityId, address: address, in: db)
+        }
+        guard sender != nil else {
+            throw address.map(SyncEngineError.senderUnavailable) ?? .noSenderChosen
+        }
+        return try await cancelSubmission(submissionId: submissionId)
+    }
 
     /// Cancels a pending server-side Undo Send or Scheduled Send submission using the strict durable two-step protocol:
     /// 0. Resolves `emailId` and mailbox IDs BEFORE Step 1.
@@ -883,6 +918,38 @@ public actor ComposeSubmissionManager {
 
     // MARK: - Helpers
 
+    /// The identity to send with, asking the server for the current ones before refusing.
+    /// - Returns: also whether to leave the send to the outbox: offline, or if the server couldn't be asked.
+    private func resolveSender(
+        chosenId: String?, address: String?, isOffline: Bool
+    ) async throws -> (IdentityRecord, isQueued: Bool) {
+        func find() async throws -> IdentityRecord? {
+            try await database.reader.read { [accountId] db in
+                try SenderIdentity.find(accountId: accountId, chosenId: chosenId, address: address, in: db)
+            }
+        }
+        if let stored = try await find() { return (stored, isOffline) }
+
+        var isUnknown = isOffline
+        if !isOffline {
+            do {
+                try await refreshIdentities()
+                if let fetched = try await find() { return (fetched, false) }
+            } catch where MutationOutbox.verdict(on: error) != .refused {
+                isUnknown = true
+            }
+        }
+        guard let address else { throw SyncEngineError.noSenderChosen }
+        guard isUnknown else { throw SyncEngineError.senderUnavailable(address) }
+        return (IdentityRecord(accountId: accountId, id: chosenId ?? "", email: address), true)
+    }
+
+    private func refreshIdentities() async throws {
+        try await SenderIdentity.refresh(
+            accountId: accountId, client: client, database: database, now: configuration.now()
+        )
+    }
+
     /// Strictly validates `overrideEmail` against `identityEmail` (supporting `*@domain` wildcard identities).
     /// Rejects literal `*` in the local part, malformed addresses, and domain mismatches (case-insensitive).
     public static func validateFromEmailOverride(
@@ -912,7 +979,7 @@ public actor ComposeSubmissionManager {
             let wildcardDomain = String(trimmedIdentity.dropFirst(2))
             guard !wildcardDomain.isEmpty,
                   !wildcardDomain.contains("@"),
-                  domainPart.caseInsensitiveCompare(wildcardDomain) == .orderedSame
+                  MailAddress.key(trimmedOverride) == MailAddress.key("\(localPart)@\(wildcardDomain)")
             else {
                 throw SyncEngineError.invalidOperation(
                     "Sender override '\(trimmedOverride)' does not match wildcard identity '\(trimmedIdentity)'."
@@ -921,7 +988,7 @@ public actor ComposeSubmissionManager {
             return trimmedOverride
         }
 
-        guard trimmedOverride.caseInsensitiveCompare(trimmedIdentity) == .orderedSame else {
+        guard MailAddress.key(trimmedOverride) == MailAddress.key(trimmedIdentity) else {
             throw SyncEngineError.invalidOperation(
                 "Sender override '\(trimmedOverride)' does not match non-wildcard identity '\(trimmedIdentity)'."
             )
@@ -940,8 +1007,7 @@ public actor ComposeSubmissionManager {
         for address in to + cc + bcc {
             let trimmed = address.email.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
-            let lower = trimmed.lowercased()
-            if seen.insert(lower).inserted {
+            if seen.insert(MailAddress.key(trimmed)).inserted {
                 result.append(trimmed)
             }
         }

@@ -30,6 +30,13 @@ final class ComposeViewModel {
     var wildcardLocalPart: String = "" {
         didSet { noteChange(wildcardLocalPart != oldValue) }
     }
+    /// The address the message is from, if none of the identities can send as it. Another has to be chosen.
+    private(set) var unavailableSender: String?
+    /// The server has said so: until then the stored identities may be behind.
+    private(set) var isSenderGone = false
+    /// The identity as the user saw it before it went away. If another that sends as the same address took
+    /// its place, it is that one under this name and with this Reply-To.
+    private var keptIdentity: IdentityRecord?
     private(set) var appliedSignature: String?
     private(set) var appliedSignatureRange: NSRange?
 
@@ -165,11 +172,9 @@ final class ComposeViewModel {
     }
 
     var selectedIdentity: IdentityRecord? {
-        if let selectedIdentityId,
-           let found = identities.first(where: { $0.id == selectedIdentityId }) {
-            return found
-        }
-        return identities.first
+        guard unavailableSender == nil else { return nil }
+        if let keptIdentity { return keptIdentity }
+        return identities.first { $0.id == selectedIdentityId }
     }
 
     var isSelectedIdentityWildcard: Bool {
@@ -182,7 +187,7 @@ final class ComposeViewModel {
 
     var effectiveFromEmail: String {
         guard let identity = selectedIdentity else {
-            return ""
+            return unavailableSender ?? ""
         }
         return ComposeHelpers.effectiveFromEmail(for: identity, wildcardLocalPart: wildcardLocalPart)
     }
@@ -330,6 +335,7 @@ final class ComposeViewModel {
         switch phase {
         case .ready:
             if !environment.isOffline {
+                Task { await checkSender(environment: environment) }
                 for item in attachments where item.state.isFailed && item.asEmailAttachmentValue?.awaitsRetry == false {
                     startUpload(itemId: item.id, environment: environment)
                 }
@@ -407,11 +413,7 @@ final class ComposeViewModel {
     private func readAccount(_ accountId: String, environment: AppEnvironment) async -> Account {
         var account = (try? await environment.database.reader.read { db in
             var account = Account()
-            account.identities = try IdentityRecord.fetchAll(
-                db,
-                sql: "SELECT * FROM identities WHERE accountId = ? ORDER BY mayDelete ASC, id ASC",
-                arguments: [accountId]
-            )
+            account.identities = try Self.readIdentities(accountId: accountId, in: db)
             if let limitsJson = try String.fetchOne(
                 db,
                 sql: "SELECT limitsJson FROM accounts WHERE accountId = ?",
@@ -436,6 +438,14 @@ final class ComposeViewModel {
             }
         }
         return account
+    }
+
+    private nonisolated static func readIdentities(accountId: String, in db: Database) throws -> [IdentityRecord] {
+        try IdentityRecord.fetchAll(
+            db,
+            sql: "SELECT * FROM identities WHERE accountId = ? ORDER BY mayDelete ASC, id ASC",
+            arguments: [accountId]
+        )
     }
 
     private func apply(_ account: Account, environment: AppEnvironment) {
@@ -764,11 +774,11 @@ final class ComposeViewModel {
         // Determine if this message is the user's own sent mail (belongs to Sent mailbox OR sent from an exact identity).
         let exactOwnEmails = Set(
             ([environment.accountEmail].compactMap { $0 } + identities.filter { !ComposeHelpers.isWildcard($0) }.map(\.email))
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .map(MailAddress.key)
         )
         let isInSentMailbox = sentMailboxId.map { source.parsedMailboxIds.contains($0) } ?? false
         let fromMatchesExactOwn = !source.parsedFrom.isEmpty && source.parsedFrom.allSatisfy {
-            exactOwnEmails.contains($0.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+            exactOwnEmails.contains(MailAddress.key($0.email))
         }
         let isOwnSentMail = isInSentMailbox || fromMatchesExactOwn
 
@@ -798,12 +808,11 @@ final class ComposeViewModel {
         // Build self-address checker so Reply All excludes our own address(es)
         let ownEmails = Set(
             ([environment.accountEmail].compactMap { $0 } + identities.filter { !ComposeHelpers.isWildcard($0) }.map(\.email) + [effectiveFromEmail])
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .map(MailAddress.key)
                 .filter { !$0.isEmpty && !$0.hasPrefix("*@") }
         )
         func isSelfAddress(_ addr: EmailAddressValue) -> Bool {
-            let lower = addr.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            return ownEmails.contains(lower)
+            ownEmails.contains(MailAddress.key(addr.email))
         }
 
         let replyToAddrs = StorageJSON.parseAddresses(from: source.replyToJson)
@@ -937,8 +946,12 @@ final class ComposeViewModel {
         serverEmailId = draft.serverEmailId ?? serverEmailId
         threadId = draft.threadId
         inReplyToEmailId = draft.inReplyToEmailId
-        if let id = draft.identityId, identities.contains(where: { $0.id == id }) {
-            selectedIdentityId = id
+        let from = draft.fromEmail.flatMap { $0.isEmpty ? nil : $0 }
+        let chosen = identities.first { $0.id == draft.identityId }
+        if let chosen, from.map({ ComposeHelpers.matches(chosen, emailAddress: $0) }) ?? true {
+            selectedIdentityId = chosen.id
+        } else if let address = from ?? serverCopy?.parsedFrom.first?.email, !address.isEmpty {
+            setSender(address, chosenId: draft.identityId)
         }
         toRecipients = deduplicateAddresses(StorageJSON.parseAddresses(from: draft.toJson))
         ccRecipients = deduplicateAddresses(StorageJSON.parseAddresses(from: draft.ccJson))
@@ -1021,16 +1034,9 @@ final class ComposeViewModel {
         }
         editorController.setHTML(bodyHTMLInner, moveCursorToStart: true)
 
-        if let match = ComposeHelpers.bestMatchingIdentity(in: identities, for: draftEmail.parsedFrom) {
-            selectedIdentityId = match.identity.id
-            if ComposeHelpers.isWildcard(match.identity) {
-                let local = ComposeHelpers.localPart(of: match.matchedEmail)
-                wildcardLocalPart = ComposeHelpers.isValidWildcardLocalPart(local)
-                    ? local
-                    : defaultWildcardLocalPart(accountEmail: environment.accountEmail)
-            } else {
-                wildcardLocalPart = ""
-            }
+        let match = ComposeHelpers.bestMatchingIdentity(in: identities, for: draftEmail.parsedFrom)
+        if let address = match?.matchedEmail ?? draftEmail.parsedFrom.first?.email, !address.isEmpty {
+            setSender(address, chosenId: nil)
         }
 
         draftReplyToJson = ComposeHelpers.chosenReplyTo(draftEmail.replyToJson, identity: selectedIdentity)
@@ -1216,7 +1222,20 @@ final class ComposeViewModel {
 
     func selectIdentity(_ identity: IdentityRecord, environment: AppEnvironment) {
         // Tapping the current identity changes nothing, and must not bring back a removed Bcc.
-        guard identity.id != selectedIdentity?.id else { return }
+        guard identity.id != selectedIdentity?.id || keptIdentity != nil else { return }
+        if unavailableSender != nil {
+            // It may be the lost identity's, not one chosen for this message, and isn't shown.
+            draftReplyToJson = nil
+        }
+        use(identity, environment: environment)
+        validationError = nil
+        scheduleAutoSave(environment: environment)
+    }
+
+    private func use(_ identity: IdentityRecord, environment: AppEnvironment) {
+        unavailableSender = nil
+        isSenderGone = false
+        keptIdentity = nil
         let previousSig = appliedSignature
         let previousRange = appliedSignatureRange
         selectedIdentityId = identity.id
@@ -1243,8 +1262,94 @@ final class ComposeViewModel {
         editorController.replaceSignature(newSigHTML)
         followsIdentityBcc = true
         applyIdentityBcc()
-        validationError = nil
-        scheduleAutoSave(environment: environment)
+    }
+
+    // MARK: - Identities That Come and Go
+
+    /// Has the message sent from `address`: with the chosen identity, or if that is gone with another that
+    /// sends as exactly that address. If there is none, the user has to choose. The text and recipients stay.
+    /// - Parameter seen: The identity as it was shown, if it was.
+    private func setSender(_ address: String, chosenId: String?, seen: IdentityRecord? = nil) {
+        let chosen = identities.first { $0.id == chosenId && ComposeHelpers.matches($0, emailAddress: address) }
+        guard let identity = chosen ?? ComposeHelpers.bestMatchingIdentity(
+            in: identities, for: [EmailAddressValue(email: address)]
+        )?.identity else {
+            unavailableSender = address
+            selectedIdentityId = chosenId
+            keptIdentity = seen
+            return
+        }
+        unavailableSender = nil
+        isSenderGone = false
+        selectedIdentityId = identity.id
+        wildcardLocalPart = ComposeHelpers.isWildcard(identity) ? ComposeHelpers.localPart(of: address) : ""
+        keptIdentity = nil
+        if let seen, seen.id != identity.id {
+            var kept = identity
+            kept.name = seen.name
+            kept.replyToJson = seen.replyToJson
+            keptIdentity = kept
+            // The Bcc stays as it is shown, too.
+            followsIdentityBcc = false
+        }
+    }
+
+    /// What the From row says, for the message to go out with just that.
+    private func shownSender(accountId: String) -> IdentityRecord? {
+        selectedIdentity ?? keptIdentity
+            ?? unavailableSender.map { IdentityRecord(accountId: accountId, id: "", email: $0) }
+    }
+
+    /// Follows the stored identities while the message is open.
+    func followIdentities(environment: AppEnvironment) async {
+        guard isReady, let accountId = environment.accountId else { return }
+        await follow(
+            environment.database.reader, fetch: { try Self.readIdentities(accountId: accountId, in: $0) }
+        ) { identities in
+            identitiesChanged(to: identities, environment: environment)
+        }
+    }
+
+    func identitiesChanged(to newIdentities: [IdentityRecord], environment: AppEnvironment) {
+        guard isReady, !isClosed, newIdentities != identities else { return }
+        // Nothing the user did.
+        let wasDirty = isDirty
+        defer { isDirty = wasDirty }
+
+        let shown = selectedIdentity
+        let address = effectiveFromEmail
+        identities = newIdentities
+        if let shown {
+            // Still there, perhaps under a new name, which is then shown.
+            if identities.contains(where: { $0.id == shown.id && $0.email == shown.email }) { return }
+            setSender(address, chosenId: shown.id, seen: shown)
+            isSenderGone = unavailableSender != nil
+        } else if unavailableSender != nil {
+            setSender(address, chosenId: selectedIdentityId, seen: keptIdentity)
+        } else if let identity = resolveDefaultIdentity(accountEmail: environment.accountEmail) {
+            // Opened before there were any.
+            if case .editDraft = context.mode {
+                selectedIdentityId = identity.id
+                if ComposeHelpers.isWildcard(identity) {
+                    wildcardLocalPart = defaultWildcardLocalPart(accountEmail: environment.accountEmail)
+                }
+            } else {
+                use(identity, environment: environment)
+            }
+        }
+    }
+
+    /// Asks the server for the identities if the message has none to go out with: the sync may be behind.
+    func checkSender(environment: AppEnvironment) async {
+        guard isReady, !isClosed, selectedIdentity == nil, !environment.isOffline,
+              let accountId = environment.accountId, let engine = environment.syncEngine,
+              (try? await engine.refreshIdentities()) != nil,
+              let current = try? await environment.database.reader.read({
+                  try Self.readIdentities(accountId: accountId, in: $0)
+              })
+        else { return }
+        identitiesChanged(to: current, environment: environment)
+        isSenderGone = unavailableSender != nil
     }
 
     // MARK: - Recipient Token Operations & Autocomplete
@@ -1779,12 +1884,12 @@ final class ComposeViewModel {
 
     func makeLocalDraftRecord(accountId: String) -> LocalDraftRecord {
         let resolvedFrom: String? = {
-            guard let identity = selectedIdentity else { return nil }
-            let candidate = effectiveFromEmail.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard ComposeHelpers.isValidEmail(candidate),
-                  ComposeHelpers.matches(identity, emailAddress: candidate)
-            else { return nil }
-            return candidate
+            guard let identity = selectedIdentity else { return unavailableSender }
+            // An alias that is still being typed isn't an address yet.
+            if ComposeHelpers.isWildcard(identity), !ComposeHelpers.isValidWildcardLocalPart(wildcardLocalPart) {
+                return nil
+            }
+            return effectiveFromEmail.trimmingCharacters(in: .whitespacesAndNewlines)
         }()
 
         let trimmedHTML = bodyHTMLInner.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1797,7 +1902,7 @@ final class ComposeViewModel {
             clientId: localDraftId,
             serverEmailId: serverEmailId,
             threadId: threadId,
-            identityId: selectedIdentity?.id,
+            identityId: selectedIdentityId,
             inReplyToEmailId: inReplyToEmailId,
             subject: subject,
             toJson: StorageJSON.encode(toRecipients),
@@ -1834,24 +1939,32 @@ final class ComposeViewModel {
             return false
         }
 
-        guard let identity = selectedIdentity else {
-            validationError = "Select a sender identity before sending."
-            return false
-        }
-
-        if ComposeHelpers.isWildcard(identity) {
-            if !ComposeHelpers.isValidWildcardLocalPart(wildcardLocalPart) {
-                validationError = "Enter a valid alias name (letters, numbers, ., _, +, -) before @\(ComposeHelpers.wildcardDomain(identity) ?? "")."
+        if let unavailableSender {
+            // Unless the server has said so, sending finds out: the stored identities may be behind.
+            guard !isSenderGone else {
+                validationError = SyncEngineError.senderUnavailable(unavailableSender).localizedDescription
                 return false
             }
-        }
+        } else {
+            guard let identity = selectedIdentity else {
+                validationError = "Your addresses haven't been loaded yet."
+                return false
+            }
 
-        let composedFrom = effectiveFromEmail.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard ComposeHelpers.isValidEmail(composedFrom),
-              ComposeHelpers.matches(identity, emailAddress: composedFrom)
-        else {
-            validationError = "Invalid sender address: \(composedFrom)"
-            return false
+            if ComposeHelpers.isWildcard(identity) {
+                if !ComposeHelpers.isValidWildcardLocalPart(wildcardLocalPart) {
+                    validationError = "Enter a valid alias name (letters, numbers, ., _, +, -) before @\(ComposeHelpers.wildcardDomain(identity) ?? "")."
+                    return false
+                }
+            }
+
+            let composedFrom = effectiveFromEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard ComposeHelpers.isValidEmail(composedFrom),
+                  ComposeHelpers.matches(identity, emailAddress: composedFrom)
+            else {
+                validationError = "Invalid sender address: \(composedFrom)"
+                return false
+            }
         }
 
         if hasUploadingAttachments {
@@ -1900,6 +2013,7 @@ final class ComposeViewModel {
 
         let draftSnapshot = makeLocalDraftRecord(accountId: accountId)
         let fromOverride = effectiveFromEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sender = shownSender(accountId: accountId)
         let threading = threadingContext.inReplyTo.isEmpty ? nil : threadingContext
         let isOffline = environment.isOffline
         let delay = environment.settings.undoSendDelaySeconds
@@ -1916,6 +2030,7 @@ final class ComposeViewModel {
                 draft: draftSnapshot,
                 mode: .undoSend(holdForSeconds: delay),
                 fromEmailOverride: fromOverride.isEmpty ? nil : fromOverride,
+                sender: sender,
                 threading: threading,
                 isOffline: isOffline,
                 undo: undo
@@ -2027,6 +2142,7 @@ final class ComposeViewModel {
         draftSnapshot.scheduledSendAt = date.timeIntervalSince1970
         let capturedDraft = draftSnapshot
         let fromOverride = effectiveFromEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sender = shownSender(accountId: accountId)
         let threading = threadingContext.inReplyTo.isEmpty ? nil : threadingContext
         let isOffline = environment.isOffline
         let coordinator = SendUndoCoordinator()
@@ -2042,6 +2158,7 @@ final class ComposeViewModel {
                 draft: capturedDraft,
                 mode: .scheduled(sendAt: date),
                 fromEmailOverride: fromOverride.isEmpty ? nil : fromOverride,
+                sender: sender,
                 threading: threading,
                 isOffline: isOffline,
                 undo: undo

@@ -708,18 +708,18 @@ public actor DraftSyncManager {
         threading: ComposeThreadingContext
     ) -> EmailCreate {
         let fromAddresses: [EmailAddress]? = identity.map {
-            [EmailAddress(name: $0.name.isEmpty ? nil : $0.name, email: $0.email)]
+            [EmailAddress(name: $0.name.isEmpty ? nil : $0.name, email: MailAddress.ascii($0.email))]
         }
         let toAddresses = StorageJSON.parseAddresses(from: draft.toJson)
-            .map { EmailAddress(name: $0.name, email: $0.email) }
+            .map { EmailAddress(name: $0.name, email: MailAddress.ascii($0.email)) }
         let ccAddresses = StorageJSON.parseAddresses(from: draft.ccJson)
-            .map { EmailAddress(name: $0.name, email: $0.email) }
+            .map { EmailAddress(name: $0.name, email: MailAddress.ascii($0.email)) }
         let bccAddresses = StorageJSON.parseAddresses(from: draft.bccJson)
-            .map { EmailAddress(name: $0.name, email: $0.email) }
+            .map { EmailAddress(name: $0.name, email: MailAddress.ascii($0.email)) }
         // Every send and draft upload is built here, so this is where the identity's Reply-To is applied.
         // Its Bcc is not: compose adds that to the draft, where the user can remove it.
         let replyToAddresses = StorageJSON.parseAddresses(from: draft.replyToJson ?? identity?.replyToJson ?? "[]")
-            .map { EmailAddress(name: $0.name, email: $0.email) }
+            .map { EmailAddress(name: $0.name, email: MailAddress.ascii($0.email)) }
 
         let plainText: String
         let htmlContent: String?
@@ -804,26 +804,6 @@ public actor DraftSyncManager {
         return .object(dict)
     }
 
-    static func resolveIdentity(
-        accountId: String,
-        preferredId: String?,
-        in db: Database
-    ) throws -> IdentityRecord? {
-        if let preferredId, !preferredId.isEmpty,
-           let exact = try IdentityRecord.fetchOne(
-               db,
-               sql: "SELECT * FROM identities WHERE accountId = ? AND id = ?",
-               arguments: [accountId, preferredId]
-           ) {
-            return exact
-        }
-        return try IdentityRecord.fetchOne(
-            db,
-            sql: "SELECT * FROM identities WHERE accountId = ? ORDER BY id ASC LIMIT 1",
-            arguments: [accountId]
-        )
-    }
-
     static func resolveThreadingContext(
         accountId: String,
         inReplyToEmailId: String?,
@@ -888,7 +868,7 @@ public actor DraftSyncManager {
            let atIdx = senderEmail.lastIndex(of: "@") {
             let host = String(senderEmail[senderEmail.index(after: atIdx)...])
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            domain = host.isEmpty ? "fastermail.local" : host
+            domain = host.isEmpty ? "fastermail.local" : MailAddress.asciiDomain(host)
         } else {
             domain = "fastermail.local"
         }

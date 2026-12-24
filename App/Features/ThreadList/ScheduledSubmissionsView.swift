@@ -381,8 +381,30 @@ struct ScheduledSubmissionsView: View {
 
         let cancelResult: CancelSubmissionResult
         do {
-            // Step 1: Cancel existing scheduled submission via strict two-step protocol.
-            cancelResult = try await engine.submissionManager.cancelSubmission(submissionId: item.submission.id)
+            // Step 1: Cancel existing scheduled submission via strict two-step protocol. Not if it is known
+            // that it couldn't be scheduled again.
+            guard let planned = await buildRestoredDraft(
+                accountId: accountId,
+                restoredEmailId: item.submission.emailId,
+                item: item,
+                scheduledSendAt: newDate,
+                engine: engine
+            ) else {
+                alertDraftContext = nil
+                alertTitle = "Not Rescheduled"
+                alertMessage = "The message couldn't be loaded. It is still scheduled as before."
+                return
+            }
+            cancelResult = try await engine.submissionManager.cancelToReschedule(
+                submissionId: item.submission.id,
+                identityId: planned.draft.identityId,
+                address: planned.fromEmailOverride
+            )
+        } catch SyncEngineError.senderUnavailable(let address) {
+            alertDraftContext = nil
+            alertTitle = "Not Rescheduled"
+            alertMessage = "You can no longer send from \(address). The message is still scheduled as before. To send it from another address, cancel it to a draft."
+            return
         } catch {
             alertDraftContext = nil
             alertTitle = "Reschedule Failed"
@@ -466,6 +488,8 @@ struct ScheduledSubmissionsView: View {
     private struct RebuiltScheduledDraft {
         let draft: LocalDraftRecord
         let fromEmailOverride: String?
+        /// As it was scheduled with.
+        let sender: IdentityRecord?
         let threading: ComposeThreadingContext?
     }
 
@@ -480,6 +504,7 @@ struct ScheduledSubmissionsView: View {
                 draft: rebuilt.draft,
                 mode: .scheduled(sendAt: newDate),
                 fromEmailOverride: rebuilt.fromEmailOverride,
+                sender: rebuilt.sender,
                 threading: rebuilt.threading,
                 isOffline: environment.isOffline
             )
@@ -505,7 +530,11 @@ struct ScheduledSubmissionsView: View {
                 threadId: savedDraft.threadId
             )
             alertTitle = "Moved to Drafts"
-            alertMessage = "Could not reschedule (\(error.localizedDescription)). Your message is safely saved in Drafts."
+            alertMessage = if case SyncEngineError.senderUnavailable = error {
+                "\(error.localizedDescription) Your message is safely saved in Drafts."
+            } else {
+                "Could not reschedule (\(error.localizedDescription)). Your message is safely saved in Drafts."
+            }
         }
     }
 
@@ -567,6 +596,15 @@ struct ScheduledSubmissionsView: View {
             ?? concreteEmail(source?.parsedFrom.first?.email)
             ?? concreteEmail(envelope?.mailFrom.email)
 
+        let sender = source.flatMap { source in
+            source.parsedFrom.first.map {
+                IdentityRecord(
+                    accountId: accountId, id: item.submission.identityId, name: $0.name ?? "", email: $0.email,
+                    replyToJson: source.replyToJson
+                )
+            }
+        }
+
         // Reconstruct threading headers (`In-Reply-To` / `References`) from the stored EmailRecord.
         let threading: ComposeThreadingContext? = {
             guard let source else { return nil }
@@ -583,16 +621,16 @@ struct ScheduledSubmissionsView: View {
             var bccAddresses = StorageJSON.parseAddresses(from: existingBccJson)
 
             let knownNonBcc = Set(
-                (toAddresses + ccAddresses).map { $0.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                (toAddresses + ccAddresses).map { MailAddress.key($0.email) }
             )
             var seenBcc = Set(
-                bccAddresses.map { $0.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                bccAddresses.map { MailAddress.key($0.email) }
             )
 
             if let envelope {
                 for rcpt in envelope.rcptTo {
                     let trimmed = rcpt.email.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let norm = trimmed.lowercased()
+                    let norm = MailAddress.key(trimmed)
                     guard !norm.isEmpty, !knownNonBcc.contains(norm), seenBcc.insert(norm).inserted else {
                         continue
                     }
@@ -613,6 +651,7 @@ struct ScheduledSubmissionsView: View {
             return RebuiltScheduledDraft(
                 draft: local,
                 fromEmailOverride: resolvedFromEmail,
+                sender: sender,
                 threading: threading
             )
         }
@@ -652,6 +691,7 @@ struct ScheduledSubmissionsView: View {
         return RebuiltScheduledDraft(
             draft: draft,
             fromEmailOverride: resolvedFromEmail,
+            sender: sender,
             threading: threading
         )
     }

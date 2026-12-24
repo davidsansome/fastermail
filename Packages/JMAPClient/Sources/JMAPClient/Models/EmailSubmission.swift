@@ -127,7 +127,7 @@ public struct EnvelopeAddress: Sendable, Equatable {
     public let parameters: [String: String?]?
 
     public init(email: String, parameters: [String: String?]? = nil) {
-        self.email = email
+        self.email = MailAddress.ascii(email)
         self.parameters = parameters
     }
 

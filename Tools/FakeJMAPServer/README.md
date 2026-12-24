@@ -50,6 +50,7 @@ All `/__test/*` endpoints select an account via `Authorization: Bearer <token>`,
 
 - `POST /__test/accounts` — create isolated account (`{ accountId?, token? }`)
 - `POST /__test/deliver` — inject new email into Inbox/specified mailbox, advance states, emit SSE `StateChange`, fire `EmailDelivery` push webhooks
+- `POST /__test/identities` — `{ "put": [{ "id", "email", ... }], "destroy": ["id-work"], "silent": true }` adds, changes and deletes identities as another client would; `silent` sends no `StateChange`
 - `POST /__test/advanceTime` — `{ "seconds": 60 }` advances fake clock, finalizes due `HOLDFOR`/`HOLDUNTIL` submissions, expires due `PushSubscription`s
 - `POST /__test/config` — configure `latencyMs`, `mailboxMode` (`"labels"` | `"folders"`), `failNextStatus`, `failNextRetryAfter`, `commitThenDrop`, `cannotCalculateChangesTypes`, `maxObjectsInGet`, `maxCallsInRequest`, `maxSizeRequest`, `enableContacts`, `deviceMasterSecret`, `deviceKeys`
 - `POST /__test/reset` — reset account state, clock, config, and logs to deterministic seed

@@ -553,4 +553,14 @@ struct MailModelsAndMethodsTests {
         #expect(defaultDecoded.sentAt == fixedDate)
         #expect(defaultDecoded.receivedAt == fixedDate)
     }
+
+    @Test("Addresses go out with an ASCII domain", arguments: [
+        ("me@münchen.de", "me@xn--mnchen-3ya.de"), ("me@MU\u{308}NCHEN.de", "me@xn--mnchen-3ya.de"),
+        ("Me@Example.org", "Me@Example.org"), ("mü@example.org", "mü@example.org"),
+        ("me@ü b.de", "me@ü b.de"), ("ü", "ü"), ("", ""),
+    ])
+    func asciiAddress(raw: String, sent: String) {
+        #expect(EnvelopeAddress(email: raw).email == sent)
+        #expect(MailAddress.key(" \(raw) ") == sent.lowercased())
+    }
 }

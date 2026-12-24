@@ -211,6 +211,12 @@ public struct ComposeSheetView: View {
             .task {
                 await viewModel.loadInitialData(environment: environment)
             }
+            .task(id: viewModel.isReady) {
+                await viewModel.followIdentities(environment: environment)
+            }
+            .task(id: viewModel.isReady) {
+                await viewModel.checkSender(environment: environment)
+            }
             .onChange(of: environment.isOffline) {
                 Task { await viewModel.connectionChanged(environment: environment) }
             }

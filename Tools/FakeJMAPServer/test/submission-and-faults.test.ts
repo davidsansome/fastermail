@@ -106,6 +106,26 @@ describe("EmailSubmission (strict envelope, FUTURERELEASE, cannotUnsend) & commi
     assert.equal(notCreated.wrongFrom.type, "forbiddenFrom");
   });
 
+  it("deletes and adds identities as another client would", async () => {
+    const change = (body: Record<string, unknown>) =>
+      fetch(`${srv.url}/__test/identities`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+        body: JSON.stringify(body),
+      });
+    const [[, before]] = await jmap([["Identity/get", { accountId }, "i0"]]);
+    const put = [{ id: "id-new", email: "team@fastermail.test" }];
+    assert.equal((await change({ destroy: ["id-team"], put, silent: true })).status, 200);
+
+    const [[, changes], [, got]] = await jmap([
+      ["Identity/changes", { accountId, sinceState: before.state }, "i1"],
+      ["Identity/get", { accountId, ids: ["id-team", "id-new"] }, "i2"],
+    ]);
+    assert.deepEqual(changes.created, ["id-new"]);
+    assert.deepEqual(changes.destroyed, ["id-team"]);
+    assert.deepEqual(got.notFound, ["id-team"]);
+  });
+
   it("supports HOLDFOR cancel before expiry, wildcard identity, and onSuccessUpdateEmail", async () => {
     const responses = await jmap([
       [

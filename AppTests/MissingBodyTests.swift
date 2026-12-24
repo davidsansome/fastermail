@@ -822,6 +822,10 @@ struct MissingBodyTests {
         try await app.connect()
         var stored = email(fetched: true, text: Self.whole)
         stored.messageIdHeader = "<m@example.test>"
+        if case .editDraft = mode {
+            // A draft is the user's own.
+            stored.fromJson = StorageJSON.encode([EmailAddressValue(email: "me@example.test")])
+        }
         try app.store(stored)
         try await app.environment.database.writer.write { db in
             try IdentityRecord(

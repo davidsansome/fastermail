@@ -92,6 +92,7 @@ actor MockJMAPBackend {
     var uploadedContents: [Data] = []
     /// Refuses emails with blobs that aren't there, and their submissions, as real servers do.
     var checksBlobs = false
+    private var identityRefusal: JSONValue?
     /// Accepts uploads, and drops them at once.
     var losesUploads = false
 
@@ -222,6 +223,9 @@ actor MockJMAPBackend {
     func putMailbox(_ mb: Mailbox) { mailboxes[mb.id] = mb }
     func removeMailbox(_ id: String) { mailboxes.removeValue(forKey: id) }
     func putIdentity(_ identity: Identity) { identities[identity.id] = identity }
+    func removeIdentity(_ id: String) { identities.removeValue(forKey: id) }
+    /// Refuses, with this, what is sent with an identity that isn't there. Without it, anything goes.
+    func setIdentityRefusal(_ refusal: JSONValue?) { identityRefusal = refusal }
     func putSubmission(_ sub: EmailSubmission) { submissions[sub.id] = sub }
     func removeContact(_ id: String) { contacts.removeValue(forKey: id) }
     func removeSubmission(_ id: String) { submissions.removeValue(forKey: id) }
@@ -923,6 +927,10 @@ actor MockJMAPBackend {
                     let createObj = try val.decode(EmailSubmissionCreate.self)
                     if checksBlobs, createObj.emailId.hasPrefix("#"), createdIds[String(createObj.emailId.dropFirst())] == nil {
                         notCreated[cid] = .object(["type": .string("invalidProperties")])
+                        continue
+                    }
+                    if let identityRefusal, identities[createObj.identityId] == nil {
+                        notCreated[cid] = identityRefusal
                         continue
                     }
                     nextIdCounter += 1

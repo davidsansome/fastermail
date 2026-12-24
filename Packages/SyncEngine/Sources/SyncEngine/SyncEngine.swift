@@ -739,6 +739,13 @@ public actor SyncEngine {
         return failures
     }
 
+    /// Fetches the identities now, for a sender that isn't among those stored.
+    public nonisolated func refreshIdentities() async throws {
+        try await SenderIdentity.refresh(
+            accountId: accountId, client: client, database: database, now: configuration.now()
+        )
+    }
+
     public func acknowledgeFailures(ids: [String]) async throws {
         try await outbox.acknowledgeFailures(ids: ids)
     }

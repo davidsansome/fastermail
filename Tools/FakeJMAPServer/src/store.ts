@@ -495,6 +495,34 @@ export class AccountStore {
     return email;
   }
 
+  /**
+   * Adds, changes and deletes identities as another client would, via POST /__test/identities.
+   * With `silent` no StateChange is sent, so that the client doesn't sync at once.
+   */
+  changeIdentities(input: {
+    put: Array<Partial<Identity> & { id: string; email: string }>;
+    destroy: string[];
+    silent: boolean;
+  }): void {
+    const created = input.put.filter((i) => !this.identities.has(i.id)).map((i) => i.id);
+    const updated = input.put.filter((i) => this.identities.has(i.id)).map((i) => i.id);
+    for (const identity of input.put) {
+      this.identities.set(identity.id, {
+        name: "",
+        replyTo: null,
+        bcc: null,
+        textSignature: "",
+        htmlSignature: "",
+        mayDelete: true,
+        ...this.identities.get(identity.id),
+        ...identity,
+      });
+    }
+    const destroyed = input.destroy.filter((id) => this.identities.delete(id));
+    this.recordChange("Identity", { created, updated, destroyed });
+    if (!input.silent) this.emitStateChange(["Identity"]);
+  }
+
   recomputeMailboxes(): void {
     recomputeMailboxCounts(this.mailboxes, this.emails);
   }

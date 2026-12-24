@@ -1944,7 +1944,14 @@ public actor DeltaSyncCoordinator {
     }
 
     private func saveAllIdentities(_ identities: [Identity], state: String) async throws {
-        let now = configuration.now()
+        try await Self.saveAllIdentities(
+            identities, state: state, accountId: accountId, database: database, now: configuration.now()
+        )
+    }
+
+    static func saveAllIdentities(
+        _ identities: [Identity], state: String, accountId: String, database: AppGroupDatabase, now: Date
+    ) async throws {
         let serverIds = Set(identities.map(\.id))
         try await database.writer.write { db in
             for identity in identities {

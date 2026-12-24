@@ -328,6 +328,20 @@ async function handleRequest(
       return;
     }
 
+    if (path === "/__test/identities" && req.method === "POST") {
+      store.changeIdentities({
+        put: Array.isArray(body.put) ? (body.put as never) : [],
+        destroy: Array.isArray(body.destroy) ? body.destroy.map(String) : [],
+        silent: body.silent === true,
+      });
+      sendJson(res, 200, {
+        accountId: store.accountId,
+        identities: [...store.identities.values()],
+        states: snapshotStates(store),
+      });
+      return;
+    }
+
     if (path === "/__test/advanceTime" && req.method === "POST") {
       const seconds = typeof body.seconds === "number" ? body.seconds : 0;
       const resData = store.advanceTime(seconds);

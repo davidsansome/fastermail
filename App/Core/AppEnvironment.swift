@@ -850,6 +850,23 @@ public final class AppEnvironment {
             return
         }
 
+        if let failure = failures.first(where: { $0.unavailableSender != nil && !wasOffered($0) }),
+           let address = failure.unavailableSender {
+            router.showUndoBanner(
+                message: "Email not sent. \(SyncEngineError.senderUnavailable(address).localizedDescription)",
+                systemImage: "exclamationmark.triangle",
+                undoTitle: "Edit Draft",
+                duration: 30,
+                onUndo: editDraftAction(failure.draftId)
+            )
+            if failure.isLocalOnly {
+                offeredFailureIds.formUnion(failure.ids)
+            } else {
+                try? await engine.acknowledgeFailures(ids: failure.ids)
+            }
+            return
+        }
+
         if let failure = failures.first(where: { $0.isLocalOnly && !wasOffered($0) }), let draftId = failure.draftId {
             // Left unacknowledged: it is offered again next session until the draft is saved, sent or discarded.
             offeredFailureIds.formUnion(failure.ids)

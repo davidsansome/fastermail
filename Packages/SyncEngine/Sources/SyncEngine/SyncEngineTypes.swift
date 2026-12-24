@@ -8,7 +8,10 @@ public enum SyncEngineError: Error, Sendable, Equatable {
     case mailboxNotFound(String)
     case emailNotFound(String)
     case draftNotFound(String)
-    case identityNotFound(String?)
+    /// None of the account's identities can send as this address, the one the user chose.
+    case senderUnavailable(String)
+    /// The draft doesn't say who it is from.
+    case noSenderChosen
     case submissionNotFound(String)
     case submissionAlreadySent
     case delayedSendNotSupported
@@ -21,6 +24,17 @@ public enum SyncEngineError: Error, Sendable, Equatable {
     case offline
     case invalidOperation(String)
     case jmapError(JMAPError)
+}
+
+extension SyncEngineError: LocalizedError {
+    /// For those shown to the user as they are.
+    public var errorDescription: String? {
+        switch self {
+        case .senderUnavailable(let address): "You can no longer send from \(address). Choose another address."
+        case .noSenderChosen: "Choose an address to send from."
+        default: nil
+        }
+    }
 }
 
 /// Why an email that was asked for is still without its body.

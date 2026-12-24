@@ -73,7 +73,7 @@ node --experimental-strip-types src/cli.ts --port 0
 ```
 - **Default seeded account:** `accountId: "acc-1"`, Bearer token: `"fake-dev-token"`, session URL: `http://127.0.0.1:<PORT>/.well-known/jmap`
 - **Important `Email/set` detail:** When injecting HTML emails into `FakeJMAPServer` via `POST /jmap`, pass `"htmlBody": [{ "partId": "p1", "type": "text/html" }]` and `"textBody": [{ "partId": "p2", "type": "text/plain" }]` alongside `"bodyValues"` (not `bodyStructure`).
-- **Control hooks:** `POST /__test/accounts` (parallel isolation), `POST /__test/deliver`, `POST /__test/advanceTime`, `POST /__test/config` (latency, `commitThenDrop`, `mailboxMode`, `failNextStatus`), `POST /__test/reset`, `GET /__test/state` (assert zero tracker hits, inspect push/unsub deliveries).
+- **Control hooks:** `POST /__test/accounts` (parallel isolation), `POST /__test/deliver`, `POST /__test/identities` (add, change or delete sending addresses), `POST /__test/advanceTime`, `POST /__test/config` (latency, `commitThenDrop`, `mailboxMode`, `failNextStatus`), `POST /__test/reset`, `GET /__test/state` (assert zero tracker hits, inspect push/unsub deliveries).
 
 ### Step 2: Boot Ephemeral Simulator, Install & Launch with Debug Flags
 ```bash

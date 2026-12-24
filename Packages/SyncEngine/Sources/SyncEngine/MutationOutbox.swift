@@ -2290,9 +2290,9 @@ public actor MutationOutbox {
     /// Whether one of `submissions`, to these recipients, is for an email since deleted: it may have been
     /// this send, delivered and its copy removed.
     private func hasOrphanedSubmission(among submissions: [EmailSubmission], recipients: [String]) async throws -> Bool {
-        let recipients = Set(recipients.map { $0.lowercased() })
+        let recipients = Set(recipients.map(MailAddress.key))
         let emailIds = submissions.filter { submission in
-            submission.envelope.map { Set($0.rcptTo.map { $0.email.lowercased() }) == recipients } != false
+            submission.envelope.map { Set($0.rcptTo.map { MailAddress.key($0.email) }) == recipients } != false
         }.compactMap(\.emailId)
         guard !emailIds.isEmpty else { return false }
         let found = try await fetchEmailsChunked(ids: emailIds, properties: [EmailProperty.id])
@@ -2395,7 +2395,8 @@ public actor MutationOutbox {
     private func requeueUnsentSubmit(
         _ row: PendingMutationRecord,
         serverEmailId: String?,
-        notBefore: Date? = nil
+        notBefore: Date? = nil,
+        change: @escaping @Sendable (inout SubmitEmailPayload) -> Void = { _ in }
     ) async throws {
         let now = configuration.now().timeIntervalSince1970
         let requeued = try await Self.runUninterruptible { [database, accountId] in
@@ -2404,6 +2405,7 @@ public actor MutationOutbox {
                       var payload = StorageJSON.decode(SubmitEmailPayload.self, from: current.payloadJson)
                 else { return nil }
                 payload.requestStarted = nil
+                change(&payload)
                 // Reuse the email the server already has, so there is no second copy of it.
                 if let serverEmailId {
                     try Self.queueRemovalOfReplacedDrafts(
@@ -2433,6 +2435,87 @@ public actor MutationOutbox {
         } else {
             await giveUpIfOutOfRetries(requeued.row)
         }
+    }
+
+    /// For a send the server refused because of its identity. If that has been replaced by another which sends
+    /// as exactly the same address, the send is queued again with that one, but only once.
+    func handleRefusedSender(_ row: PendingMutationRecord, createdEmailId: String? = nil) async -> SenderIdentity.Refusal {
+        do {
+            // Not `row` itself: it may have been given another identity since that was read.
+            guard let payload = try await database.reader.read({ db in
+                try Self.current(row, in: db).flatMap {
+                    StorageJSON.decode(SubmitEmailPayload.self, from: $0.payloadJson)
+                }
+            }), payload.isIdentityReplaced != true else { return .unavailable }
+            do {
+                try await SenderIdentity.refresh(
+                    accountId: accountId, client: client, database: database, now: configuration.now()
+                )
+            } catch {
+                let verdict = Self.verdict(on: error)
+                guard verdict != .refused else { return .unverified }
+                let delay = retryDelay(
+                    retryCount: row.retryCount + 1, retryAfter: Self.retryAfter(of: error),
+                    countsTowardLimit: verdict == .serverTrouble
+                )
+                try await requeueUnsentSubmit(
+                    row, serverEmailId: createdEmailId, notBefore: configuration.now().addingTimeInterval(delay)
+                ) { $0.refusedIdentityId = $0.identityId }
+                return .requeued
+            }
+            guard let other = try await identity(for: payload), other.id != payload.identityId else {
+                return .unavailable
+            }
+            try await requeueUnsentSubmit(row, serverEmailId: createdEmailId) {
+                $0.identityId = other.id
+                $0.isIdentityReplaced = true
+            }
+            return .requeued
+        } catch {
+            return .unverified
+        }
+    }
+
+    private func identity(for payload: SubmitEmailPayload) async throws -> IdentityRecord? {
+        try await database.reader.read { [accountId] db in
+            try SenderIdentity.find(
+                accountId: accountId, chosenId: payload.identityId, address: payload.identityEmail, in: db
+            )
+        }
+    }
+
+    /// `payload` with an identity that is there and sends as its address. The one it was queued with may
+    /// have been deleted since, or made again. Throws if there is none.
+    private func withCurrentIdentity(
+        _ payload: SubmitEmailPayload, row: PendingMutationRecord
+    ) async throws -> SubmitEmailPayload {
+        let refusedId = payload.refusedIdentityId
+        var found = try await identity(for: payload)
+        if found == nil || refusedId != nil {
+            try await SenderIdentity.refresh(
+                accountId: accountId, client: client, database: database, now: configuration.now()
+            )
+            found = try await identity(for: payload)
+        }
+        guard let identityId = found?.id, identityId != refusedId else {
+            throw SyncEngineError.senderUnavailable(payload.identityEmail)
+        }
+        guard identityId != payload.identityId else { return payload }
+        try await database.writer.write { db in
+            guard var current = try Self.current(row, in: db),
+                  var stored = StorageJSON.decode(SubmitEmailPayload.self, from: current.payloadJson)
+            else { return }
+            stored.identityId = identityId
+            if refusedId != nil {
+                stored.refusedIdentityId = nil
+                stored.isIdentityReplaced = true
+            }
+            current.payloadJson = StorageJSON.encode(stored)
+            try current.update(db)
+        }
+        var payload = payload
+        payload.identityId = identityId
+        return payload
     }
 
     /// Failing an undone send keeps its draft, uploading it if need be, and reports it as canceled.
@@ -2935,7 +3018,11 @@ public actor MutationOutbox {
         } catch let error as SyncEngineError {
             // Permanent local/capability/payload errors (e.g. invalidOperation, delayedSendNotSupported):
             // isolate immediately as `.failed` so they never wedge the outbox queue!
-            await markFailedShielded(row, error: String(describing: error))
+            var isSenderUnavailable = false
+            if case .senderUnavailable = error { isSenderUnavailable = true }
+            await markFailedShielded(
+                row, error: String(describing: error), isSenderUnavailable: isSenderUnavailable
+            )
             return .failed
         } catch {
             return await handleExecutionError(error, row: row, type: type)
@@ -3346,15 +3433,24 @@ public actor MutationOutbox {
             guard let draftsId = try Self.mailboxId(accountId: accountId, role: StorageConstants.MailboxRole.drafts, in: db) else {
                 throw SyncEngineError.mailboxNotFound(StorageConstants.MailboxRole.drafts)
             }
-            let identity = try DraftSyncManager.resolveIdentity(accountId: accountId, preferredId: draft.identityId, in: db)
+            // Whoever it is from by now, the draft keeps the address it says. With none, it has no From.
+            var sender = try SenderIdentity.find(
+                accountId: accountId, chosenId: draft.identityId,
+                address: SenderIdentity.address(draft.fromEmail), in: db
+            )
+            if let address = SenderIdentity.address(draft.fromEmail) {
+                sender = sender ?? IdentityRecord(accountId: accountId, id: draft.identityId ?? "", email: address)
+                sender?.email = address
+            } else if sender?.isWildcard == true {
+                sender = nil
+            }
             var payload = Self.draftPayload(of: current, localDraftId: localDraftId)
             let threading = try payload.threading ?? DraftSyncManager.resolveThreadingContext(
                 accountId: accountId,
                 inReplyToEmailId: draft.inReplyToEmailId,
                 in: db
             )
-            let fromEmail = draft.fromEmail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let messageId = DraftSyncManager.generateMessageID(senderEmail: fromEmail.isEmpty ? identity?.email : fromEmail)
+            let messageId = DraftSyncManager.generateMessageID(senderEmail: sender?.email)
             payload.sentRevision = payload.revision
             payload.creationId = creationId
             payload.messageIdHeader = messageId
@@ -3362,29 +3458,14 @@ public actor MutationOutbox {
             current.messageIdHeader = SyncRecordMapper.normalizeMessageID(messageId)
             current.updatedAt = now
             try current.update(db)
-            return (draft, draftsId, identity, threading, messageId)
+            return (draft, draftsId, sender, threading, messageId)
         }
-        guard let (draft, draftsMailboxId, identity, threading, messageId) = attempt else {
+        guard let (draft, draftsMailboxId, sender, threading, messageId) = attempt else {
             // Being sent, or sent or discarded while this was waiting.
             try await deleteMutationRow(row)
             return
         }
 
-        // Apply the persisted `fromEmail` override to the identity, if there is one.
-        var sender = identity
-        if let fromEmail = draft.fromEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !fromEmail.isEmpty {
-            sender = IdentityRecord(
-                accountId: accountId,
-                id: identity?.id ?? "override",
-                name: identity?.name ?? "",
-                email: fromEmail,
-                replyToJson: identity?.replyToJson ?? "[]",
-                bccJson: identity?.bccJson ?? "[]",
-                textSignature: identity?.textSignature ?? "",
-                htmlSignature: identity?.htmlSignature ?? "",
-                mayDelete: identity?.mayDelete ?? true
-            )
-        }
         let messageBuilder = DraftSyncManager(
             accountId: accountId,
             client: client,
@@ -3466,7 +3547,7 @@ public actor MutationOutbox {
     }
 
     private func executeSubmitEmail(_ row: PendingMutationRecord) async throws {
-        guard let payload = StorageJSON.decode(SubmitEmailPayload.self, from: row.payloadJson) else {
+        guard var payload = StorageJSON.decode(SubmitEmailPayload.self, from: row.payloadJson) else {
             throw SyncEngineError.invalidOperation("Corrupt SubmitEmailPayload")
         }
 
@@ -3475,6 +3556,7 @@ public actor MutationOutbox {
             await dropUndoneSend(row)
             return
         }
+        payload = try await withCurrentIdentity(payload, row: row)
 
         let now = configuration.now()
         let session = try await client.discoverSession()
@@ -3697,6 +3779,9 @@ public actor MutationOutbox {
     ) async -> ExecutionOutcome {
         let verdict = Self.verdict(on: error)
         guard verdict != .refused else {
+            let refusal = type == .submitEmail && SenderIdentity.isRefused(by: error)
+                ? await handleRefusedSender(row) : nil
+            if refusal == .requeued { return .deferredLocally }
             var rejectedCreationIds: Set<String> = []
             if case .setErrors(let notCreated, _, _) = error as? JMAPError {
                 rejectedCreationIds = Set(notCreated.keys)
@@ -3705,7 +3790,8 @@ public actor MutationOutbox {
                 row,
                 error: String(describing: error),
                 rejectedCreationIds: rejectedCreationIds,
-                lostBlobs: Self.lostBlobs(in: error)
+                lostBlobs: Self.lostBlobs(in: error),
+                isSenderUnavailable: refusal == .unavailable
             )
             return .failed
         }
@@ -3744,18 +3830,25 @@ public actor MutationOutbox {
         // next flush checks server state before ever retrying!
         let nextState: PendingMutationState = type.isIdempotentPatchOrDestroy ? .queued : .needsReconcile
 
-        try? await Self.runUninterruptible { [database] in
-            try await database.writer.write { db in
-                guard var current = try Self.current(row, in: db) else { return }
-                current.state = nextState.rawValue
+        let unsent = try? await Self.runUninterruptible { [database] in
+            try await database.writer.write { db -> PendingMutationRecord? in
+                guard var current = try Self.current(row, in: db) else { return nil }
+                // A send that failed before its request has nothing to look up, which could even leave it
+                // unconfirmed.
+                let isUnsent = type == .submitEmail
+                    && StorageJSON.decode(SubmitEmailPayload.self, from: current.payloadJson)
+                        .map { $0.requestStarted != true && !$0.isCancelRequested } == true
+                current.state = (isUnsent ? .queued : nextState).rawValue
                 current.inFlightSince = nil
                 current.retryCount = nextRetryCount
                 current.nextAttemptAt = now + delay
                 current.lastError = message
                 current.updatedAt = now
                 try current.update(db)
+                return isUnsent ? current : nil
             }
         }
+        if let unsent = unsent ?? nil { await giveUpIfOutOfRetries(unsent) }
         return .retrying(serverAnswered: countsTowardLimit)
     }
 
@@ -3795,9 +3888,13 @@ public actor MutationOutbox {
         _ row: PendingMutationRecord,
         error: String,
         rejectedCreationIds: Set<String> = [],
-        lostBlobs: Set<String> = []
+        lostBlobs: Set<String> = [],
+        isSenderUnavailable: Bool = false
     ) async {
-        try? await markFailed(row, error: error, rejectedCreationIds: rejectedCreationIds, lostBlobs: lostBlobs)
+        try? await markFailed(
+            row, error: error, rejectedCreationIds: rejectedCreationIds, lostBlobs: lostBlobs,
+            isSenderUnavailable: isSenderUnavailable
+        )
     }
 
     /// Marks `row`, if still in that attempt, as `.failed` (shielded from cancellation), cascades failure to any
@@ -3810,7 +3907,8 @@ public actor MutationOutbox {
         _ row: PendingMutationRecord,
         error: String,
         rejectedCreationIds: Set<String>,
-        lostBlobs: Set<String>
+        lostBlobs: Set<String>,
+        isSenderUnavailable: Bool
     ) async throws {
         let mutationId = row.id
         let now = configuration.now().timeIntervalSince1970
@@ -3843,6 +3941,14 @@ public actor MutationOutbox {
                         mutationId,
                     ]
                 )
+
+                if isSenderUnavailable, var payload = undone {
+                    payload.isSenderUnavailable = true
+                    try db.execute(
+                        sql: "UPDATE pending_mutations SET payloadJson = ? WHERE accountId = ? AND id = ?",
+                        arguments: [StorageJSON.encode(payload), accountId, mutationId]
+                    )
+                }
 
                 // Cascade-fail dependents of a failed `mailboxCreate` and remove its optimistic mailbox
                 // row. A dependent can itself create a mailbox with dependents of its own.
@@ -4019,7 +4125,7 @@ public actor MutationOutbox {
         func values(_ addresses: [EmailAddress]?) -> [EmailAddressValue] {
             (addresses ?? []).map { EmailAddressValue(name: $0.name, email: $0.email) }
         }
-        let visible = Set(((email.to ?? []) + (email.cc ?? [])).map { $0.email.lowercased() })
+        let visible = Set(((email.to ?? []) + (email.cc ?? [])).map { MailAddress.key($0.email) })
         let attachments = (email.attachments ?? []).compactMap { part in
             part.blobId.map {
                 EmailAttachmentValue(
@@ -4042,7 +4148,7 @@ public actor MutationOutbox {
             ccJson: StorageJSON.encode(values(email.cc)),
             // Bcc is only on the envelope.
             bccJson: StorageJSON.encode(
-                payload.rcptTo.filter { !visible.contains($0.lowercased()) }.map { EmailAddressValue(email: $0) }
+                payload.rcptTo.filter { !visible.contains(MailAddress.key($0)) }.map { EmailAddressValue(email: $0) }
             ),
             bodyMarkdown: email.bodyValues?["text"]?.value ?? "",
             bodyHtml: email.bodyValues?["html"]?.value,
@@ -4113,18 +4219,20 @@ public actor MutationOutbox {
                 if try Self.isSendOrUploadPending(target: target, accountId: accountId, in: db) { continue }
 
                 let ids = group.map(\.id)
-                let send = group.first { $0.mutationType == MutationType.submitEmail.rawValue }
+                // The draft may have been changed and sent again since the first.
+                let send = group.last { $0.mutationType == MutationType.submitEmail.rawValue }
                 let draft = try LocalDraftRecord.fetchOne(
                     db,
                     sql: "SELECT * FROM local_drafts WHERE accountId = ? AND clientId = ?",
                     arguments: [accountId, target]
                 )
-                let serverHasIt = send.flatMap { StorageJSON.decode(SubmitEmailPayload.self, from: $0.payloadJson) }?
-                    .existingServerEmailId != nil
-                if let draft, draft.serverEmailId?.isEmpty != false {
-                    failures.append(OutboxFailure(ids: ids, isUnsentEmail: send != nil, draftId: target, isLocalOnly: true))
-                } else if draft != nil || serverHasIt {
-                    failures.append(OutboxFailure(ids: ids, isUnsentEmail: send != nil, draftId: target, isLocalOnly: false))
+                let sent = send.flatMap { StorageJSON.decode(SubmitEmailPayload.self, from: $0.payloadJson) }
+                let isLocalOnly = draft.map { $0.serverEmailId?.isEmpty != false } ?? false
+                if draft != nil || sent?.existingServerEmailId != nil {
+                    failures.append(OutboxFailure(
+                        ids: ids, isUnsentEmail: send != nil, draftId: target, isLocalOnly: isLocalOnly,
+                        unavailableSender: sent?.isSenderUnavailable == true ? sent?.identityEmail : nil
+                    ))
                 } else {
                     // Sent or discarded since: nothing left to say.
                     try Self.markReported(ids: ids, accountId: accountId, in: db)
