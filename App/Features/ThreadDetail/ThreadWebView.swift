@@ -139,7 +139,8 @@ struct ThreadWebView: UIViewRepresentable {
     let threadId: String
     let documentKey: AnyHashable
     let actionNonce: String
-    let html: String
+    let page: DatedHTML
+    let dates: DateDisplay
     let inlineParts: [EmailAttachmentValue]
     let webViewPool: WebViewPool
     /// The document holds a message the user chose to load without the proxy.
@@ -224,7 +225,10 @@ struct ThreadWebView: UIViewRepresentable {
         private weak var container: ContainerView?
         private var lastLoadedThreadId: String?
         private var lastLoadedKey: AnyHashable?
-        private var lastLoadedHTML: String?
+        private var lastLoadedPage: DatedHTML?
+        /// What the page's dates are known to be written with.
+        private var pageDates: DateDisplay?
+        private var activeObserver: (any NSObjectProtocol)?
         private var lastLoadedNonce: String?
         private var lastInlineParts: [EmailAttachmentValue] = []
         private var loadingObservation: NSKeyValueObservation?
@@ -309,6 +313,11 @@ struct ThreadWebView: UIViewRepresentable {
             self.lastInlineParts = parent.inlineParts
 
             observeLoading(webView)
+            activeObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.updateDatesIfNeeded() }
+            }
             syncIfNeeded(in: container)
         }
 
@@ -328,7 +337,7 @@ struct ThreadWebView: UIViewRepresentable {
             // Before the load below, so the new document's images are allowed.
             parent.webViewPool.setLoadsImagesDirectly(parent.loadsImagesDirectly, for: pooled)
 
-            if lastLoadedKey != parent.documentKey || lastLoadedHTML != parent.html {
+            if lastLoadedKey != parent.documentKey || lastLoadedPage != parent.page {
                 reloadRetryTask?.cancel()
                 reloadRetryTask = nil
                 scrollCaptureTask?.cancel()
@@ -337,14 +346,14 @@ struct ThreadWebView: UIViewRepresentable {
                 menuSyncTask = nil
                 removeAllMenuButtons()
 
-                let isSameThreadRebuild = (lastLoadedThreadId == parent.threadId && lastLoadedHTML != nil)
+                let isSameThreadRebuild = (lastLoadedThreadId == parent.threadId && lastLoadedPage != nil)
                 let nextThreadId = parent.threadId
                 let nextKey = parent.documentKey
-                let nextHTML = parent.html
+                let nextPage = parent.page
 
                 lastLoadedThreadId = nextThreadId
                 lastLoadedKey = nextKey
-                lastLoadedHTML = nextHTML
+                lastLoadedPage = nextPage
                 lastLoadedNonce = parent.actionNonce
                 terminationRetryCount = 0
                 isReloadPending = true
@@ -367,9 +376,9 @@ struct ThreadWebView: UIViewRepresentable {
                             threadId: nextThreadId,
                             stage: "webview_load_start",
                             durationMs: captureMs,
-                            details: "loadNum=\(loadNum) sameThreadRebuild=true htmlBytes=\(nextHTML.utf8.count) hasRuleList=\(pooled.hasContentRuleList)"
+                            details: "loadNum=\(loadNum) sameThreadRebuild=true htmlBytes=\(nextPage.undated.utf8.count) hasRuleList=\(pooled.hasContentRuleList)"
                         )
-                        pooled.loadSanitizedHTML(nextHTML)
+                        self.load(nextPage, in: pooled)
                     }
                 } else {
                     pendingScrollAnchor = nil
@@ -378,10 +387,30 @@ struct ThreadWebView: UIViewRepresentable {
                     ThreadPerfLogger.log(
                         threadId: nextThreadId,
                         stage: "webview_load_start",
-                        details: "loadNum=\(loadNum) sameThreadRebuild=false htmlBytes=\(nextHTML.utf8.count) hasRuleList=\(pooled.hasContentRuleList)"
+                        details: "loadNum=\(loadNum) sameThreadRebuild=false htmlBytes=\(nextPage.undated.utf8.count) hasRuleList=\(pooled.hasContentRuleList)"
                     )
-                    pooled.loadSanitizedHTML(nextHTML)
+                    load(nextPage, in: pooled)
                 }
+            }
+            updateDatesIfNeeded()
+        }
+
+        private func load(_ page: DatedHTML, in pooled: PooledWebView) {
+            pageDates = parent.dates
+            pooled.loadSanitizedHTML(page.dated(parent.dates))
+        }
+
+        /// Brings the page's dates up to date in place. One still loading is seen to once it has loaded.
+        private func updateDatesIfNeeded() {
+            guard let webView = pooled?.webView, let page = lastLoadedPage, let nonce = lastLoadedNonce,
+                  pageDates != parent.dates, hasLoadedDocument(nonce: nonce) else { return }
+            let dates = parent.dates
+            let js = ThreadHTMLDocumentBuilder.updateDatesJS(page.dateTexts(dates))
+            webView.evaluateJavaScript(js, in: nil, in: .defaultClient) { [weak self] result in
+                // Otherwise the next update tries again, or the app becoming active.
+                guard case .success(let isWritten) = result, isWritten as? Bool == true,
+                      let self, self.lastLoadedNonce == nonce else { return }
+                self.pageDates = dates
             }
         }
 
@@ -398,6 +427,10 @@ struct ThreadWebView: UIViewRepresentable {
             progressObservation = nil
             contentSizeObservation?.invalidate()
             contentSizeObservation = nil
+            if let activeObserver {
+                NotificationCenter.default.removeObserver(activeObserver)
+            }
+            activeObserver = nil
             activeLoadStartNs = 0
             didLogCommitForActiveLoad = false
             lastObservedContentHeight = 0
@@ -419,7 +452,8 @@ struct ThreadWebView: UIViewRepresentable {
             container = nil
             lastLoadedThreadId = nil
             lastLoadedKey = nil
-            lastLoadedHTML = nil
+            lastLoadedPage = nil
+            pageDates = nil
             lastLoadedNonce = nil
             terminationRetryCount = 0
             if parent.controller.coordinator === self {
@@ -708,6 +742,7 @@ struct ThreadWebView: UIViewRepresentable {
                         ? ThreadPerfLogger.elapsedMs(since: self.activeLoadStartNs)
                         : nil
                     self.isReloadPending = false
+                    self.updateDatesIfNeeded()
                     let hadAnchor = (self.pendingScrollAnchor != nil)
                     ThreadPerfLogger.log(
                         threadId: self.parent.threadId,
@@ -796,7 +831,7 @@ struct ThreadWebView: UIViewRepresentable {
         }
 
         private func handleWebContentTermination(for terminated: PooledWebView) {
-            guard lastLoadedHTML != nil else { return }
+            guard lastLoadedPage != nil else { return }
             if let onNeedsRebuild = parent.onNeedsRebuild {
                 onNeedsRebuild()
                 return
@@ -813,8 +848,8 @@ struct ThreadWebView: UIViewRepresentable {
             reloadRetryTask = Task { @MainActor [weak self, weak terminated] in
                 try? await Task.sleep(for: .milliseconds(delayMs))
                 guard !Task.isCancelled, let self, let terminated, self.pooled === terminated else { return }
-                if let html = self.lastLoadedHTML {
-                    terminated.loadSanitizedHTML(html)
+                if let page = self.lastLoadedPage {
+                    self.load(page, in: terminated)
                 }
             }
         }

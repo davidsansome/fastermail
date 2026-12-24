@@ -145,7 +145,7 @@ struct MissingBodyTests {
             _ email: EmailRecord, reason: MissingBodyReason? = nil, isFetching: Bool = false, isOffline: Bool = false
         ) throws -> String {
             let state = try state(email, reason: reason, isFetching: isFetching, isOffline: isOffline)
-            return body(of: ThreadHTMLDocumentBuilder.render(state.renderInput()).html)
+            return body(of: ThreadHTMLDocumentBuilder.render(state.renderInput()).page.undated)
         }
         let host = "<template shadowrootmode"
 
@@ -198,9 +198,9 @@ struct MissingBodyTests {
     func emailCannotImitate() throws {
         let link = #"<div class="fm-banner fm-body-note"><a class="fm-banner-action" href="fastermail-action://x/retry-body/m">Try Again</a></div>"#
         let document = ThreadHTMLDocumentBuilder.render(try state(email(fetched: true, html: link)).renderInput())
-        #expect(!document.html.contains("/retry-body/"))
+        #expect(!document.page.undated.contains("/retry-body/"))
         let escaped = ThreadHTMLDocumentBuilder.render(try state(email(preview: link), reason: .failed).renderInput())
-        #expect(!escaped.html.contains("fastermail-action://x/retry-body/m\">"))
+        #expect(!escaped.page.undated.contains("fastermail-action://x/retry-body/m\">"))
 
         let nonce = document.actionNonce
         let good = try #require(URL(string: "fastermail-action://\(nonce)/retry-body/m"))
@@ -621,7 +621,7 @@ struct MissingBodyTests {
         }
         func page(_ document: RenderedThreadDocument, key: String) -> some View {
             ThreadWebView(
-                threadId: "t", documentKey: key, actionNonce: document.actionNonce, html: document.html,
+                threadId: "t", documentKey: key, actionNonce: document.actionNonce, page: document.page, dates: DateDisplay(),
                 inlineParts: [], webViewPool: app.environment.webViewPool,
                 attachmentCache: app.environment.attachmentCache, syncEngine: nil, controller: controller,
                 onAction: { _ in }, onExternalLink: { _ in }, onBuildMessageMenu: { _ in nil }
@@ -666,7 +666,7 @@ struct MissingBodyTests {
         func page(_ document: RenderedThreadDocument) -> ThreadWebView {
             ThreadWebView(
                 threadId: "t", documentKey: document.actionNonce, actionNonce: document.actionNonce,
-                html: document.html, inlineParts: [], webViewPool: app.environment.webViewPool,
+                page: document.page, dates: DateDisplay(), inlineParts: [], webViewPool: app.environment.webViewPool,
                 attachmentCache: app.environment.attachmentCache, syncEngine: nil, controller: controller,
                 onAction: { _ in }, onExternalLink: { _ in }, onBuildMessageMenu: { _ in nil },
                 onDocumentLoaded: { [nonce = document.actionNonce] in loaded.nonces.append(nonce) }

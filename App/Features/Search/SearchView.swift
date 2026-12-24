@@ -613,6 +613,7 @@ public struct SearchView: View {
                         SearchResultRowView(
                             item: item,
                             localHighlightTerms: results.highlightTerms,
+                            dates: environment.dates.display,
                             isLoading: loadingResultEmailId == item.email.id
                         )
                     }
@@ -784,6 +785,7 @@ private struct SearchRequest: Equatable {
 private struct SearchResultRowView: View {
     let item: HybridSearchItem
     let localHighlightTerms: [String]
+    let dates: DateDisplay
     let isLoading: Bool
 
     private var email: SearchResultEmail { item.email }
@@ -824,18 +826,6 @@ private struct SearchResultRowView: View {
         text
             .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var formattedTimestamp: String {
-        let date = Date(timeIntervalSince1970: email.receivedAt)
-        let calendar = Calendar.current
-        if calendar.isDateInToday(date) {
-            return Self.timeFormatter.string(from: date)
-        }
-        if calendar.isDate(date, equalTo: Date(), toGranularity: .year) {
-            return Self.monthDayFormatter.string(from: date)
-        }
-        return Self.shortDateFormatter.string(from: date)
     }
 
     var body: some View {
@@ -880,7 +870,7 @@ private struct SearchResultRowView: View {
                             )
                     }
 
-                    Text(formattedTimestamp)
+                    Text(dates.compact(Date(timeIntervalSince1970: email.receivedAt), .search))
                         .font(Typography.timestamp)
                         .foregroundStyle(ThemePalette.textTertiary)
                 }
@@ -896,24 +886,4 @@ private struct SearchResultRowView: View {
         }
         .contentShape(Rectangle())
     }
-
-    private static let timeFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateStyle = .none
-        formatter.timeStyle = .short
-        return formatter
-    }()
-
-    private static let monthDayFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.setLocalizedDateFormatFromTemplate("MMM d")
-        return formatter
-    }()
-
-    private static let shortDateFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateStyle = .short
-        formatter.timeStyle = .none
-        return formatter
-    }()
 }

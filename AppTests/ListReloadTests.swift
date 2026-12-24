@@ -203,7 +203,7 @@ struct ListReloadTests {
         let controller = ThreadListCollectionViewController()
         func apply(_ rows: [ThreadRowModel], isLoadingOlderRemote: Bool = false, selected: Set<String> = []) -> Int {
             controller.applyState(
-                pinned: [], regular: rows, activeThreadId: nil, isMultiSelectMode: !selected.isEmpty,
+                pinned: [], regular: rows, dates: DateDisplay(), activeThreadId: nil, isMultiSelectMode: !selected.isEmpty,
                 selectedThreadIds: selected, isLoadingOlderRemote: isLoadingOlderRemote, hasMoreLocalPages: false,
                 canLoadOlder: false, destinationKey: "inbox",
                 swipeConfig: ThreadListSwipeConfig(
@@ -218,7 +218,7 @@ struct ListReloadTests {
         }
         let row = ThreadRowModel(
             threadId: "t1", latestEmailId: "t1", senderText: "Sender", avatarInitials: "S",
-            avatarColorToken: ThemePalette.labelColor(at: 0), subject: "Subject", preview: "", timestampText: "",
+            avatarColorToken: ThemePalette.labelColor(at: 0), subject: "Subject", preview: "",
             latestReceivedAt: 0, messageCount: 1, unreadCount: 0, isUnread: false, isPinned: false,
             hasAttachment: false, labels: [], allMailboxIds: []
         )
@@ -240,13 +240,13 @@ struct ListReloadTests {
         defer { window.isHidden = true }
         let row = ThreadRowModel(
             threadId: "t1", latestEmailId: "t1", senderText: "Sender", avatarInitials: "S",
-            avatarColorToken: ThemePalette.labelColor(at: 0), subject: "Subject", preview: "", timestampText: "",
+            avatarColorToken: ThemePalette.labelColor(at: 0), subject: "Subject", preview: "",
             latestReceivedAt: 0, messageCount: 1, unreadCount: 0, isUnread: false, isPinned: false,
             hasAttachment: false, labels: [], allMailboxIds: []
         )
         func apply(pinned: [ThreadRowModel] = [], regular: [ThreadRowModel] = [], footer: String, key: String) {
             controller.applyState(
-                pinned: pinned, regular: regular, activeThreadId: nil, isMultiSelectMode: false,
+                pinned: pinned, regular: regular, dates: DateDisplay(), activeThreadId: nil, isMultiSelectMode: false,
                 selectedThreadIds: [], isLoadingOlderRemote: false, hasMoreLocalPages: false,
                 canLoadOlder: false, destinationKey: key,
                 swipeConfig: ThreadListSwipeConfig(
@@ -686,7 +686,7 @@ private extension ThreadRowModel {
     func withPreview(_ preview: String) -> ThreadRowModel {
         ThreadRowModel(
             threadId: threadId, latestEmailId: latestEmailId, senderText: senderText, avatarInitials: avatarInitials,
-            avatarColorToken: avatarColorToken, subject: subject, preview: preview, timestampText: timestampText,
+            avatarColorToken: avatarColorToken, subject: subject, preview: preview,
             latestReceivedAt: latestReceivedAt, messageCount: messageCount, unreadCount: unreadCount,
             isUnread: isUnread, isPinned: isPinned, hasAttachment: hasAttachment, labels: labels,
             allMailboxIds: allMailboxIds
@@ -696,7 +696,7 @@ private extension ThreadRowModel {
     func withThreadId(_ threadId: String) -> ThreadRowModel {
         ThreadRowModel(
             threadId: threadId, latestEmailId: latestEmailId, senderText: senderText, avatarInitials: avatarInitials,
-            avatarColorToken: avatarColorToken, subject: subject, preview: preview, timestampText: timestampText,
+            avatarColorToken: avatarColorToken, subject: subject, preview: preview,
             latestReceivedAt: latestReceivedAt, messageCount: messageCount, unreadCount: unreadCount,
             isUnread: isUnread, isPinned: isPinned, hasAttachment: hasAttachment, labels: labels,
             allMailboxIds: allMailboxIds

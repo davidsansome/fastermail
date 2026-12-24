@@ -291,7 +291,7 @@ struct MessageCardView: View {
 
                     Spacer(minLength: DesignMetrics.spacingXS)
 
-                    Text(ThreadFormatting.compactTimestamp(for: email.receivedAt))
+                    Text(environment.dates.display.compact(Date(timeIntervalSince1970: email.receivedAt), .conversation))
                         .font(Typography.timestamp)
                         .foregroundStyle(ThemePalette.textTertiary)
                         .lineLimit(1)
@@ -432,7 +432,7 @@ struct MessageCardView: View {
             if !email.parsedCc.isEmpty {
                 detailRow(label: "Cc", value: ThreadFormatting.formattedAddressList(email.parsedCc))
             }
-            detailRow(label: "Date", value: ThreadFormatting.fullTimestamp(for: email.receivedAt))
+            detailRow(label: "Date", value: environment.dates.display.full(Date(timeIntervalSince1970: email.receivedAt)))
             if let dkimPass = email.dkimPass {
                 detailRow(
                     label: "Unsubscribe",
@@ -860,6 +860,7 @@ struct MessageCardView: View {
 /// Compact single-line collapsed message row: 22pt avatar, sender name, elided snippet,
 /// optional attachment paperclip, and compact date on one horizontal line.
 struct CollapsedMessageRowView: View {
+    @Environment(AppEnvironment.self) private var environment
     let email: EmailRecord
     var horizontalPadding: CGFloat = DesignMetrics.spacingMD
     let onExpand: () -> Void
@@ -918,7 +919,7 @@ struct CollapsedMessageRowView: View {
                         .accessibilityLabel("Has attachment")
                 }
 
-                Text(ThreadFormatting.compactTimestamp(for: email.receivedAt))
+                Text(environment.dates.display.compact(Date(timeIntervalSince1970: email.receivedAt), .conversation))
                     .font(Typography.timestamp)
                     .foregroundStyle(ThemePalette.textTertiary)
                     .lineLimit(1)

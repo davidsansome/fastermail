@@ -128,7 +128,6 @@ struct ThreadRowModel: Hashable, Sendable, Identifiable {
     let avatarColorToken: LabelColorToken
     let subject: String
     let preview: String
-    let timestampText: String
     let latestReceivedAt: Double
     let messageCount: Int
     let unreadCount: Int
@@ -293,12 +292,10 @@ struct ThreadListContent: Equatable, Sendable {
     var reach: MailboxHistory.Reach?
     /// What the rows' labels are drawn from, by mailbox.
     var labels: [String: ThreadLabelBadge] = [:]
-    /// Rows say a time or "Yesterday" as of this day.
-    let day: Date
 
     /// Whether this differs from `other` in nothing but, perhaps, the threads.
     func hasSameHeader(as other: ThreadListContent) -> Bool {
-        info == other.info && page == other.page && reach == other.reach && labels == other.labels && day == other.day
+        info == other.info && page == other.page && reach == other.reach && labels == other.labels
     }
 }
 
@@ -331,45 +328,6 @@ struct EmailMailboxUndoSnapshot: Sendable {
     let emailId: String
     let previousMailboxIds: Set<String>
     let isDraft: Bool
-}
-
-/// Fast, cached compact timestamp formatter matching Fastmail's thread list density.
-enum ThreadDateFormatter {
-    private static let timeFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateStyle = .none
-        f.timeStyle = .short
-        return f
-    }()
-
-    private static let monthDayFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.setLocalizedDateFormatFromTemplate("MMM d")
-        return f
-    }()
-
-    private static let monthDayYearFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.setLocalizedDateFormatFromTemplate("MMM d, yyyy")
-        return f
-    }()
-
-    static func format(timestamp: Double, referenceDate: Date = Date()) -> String {
-        let date = Date(timeIntervalSince1970: timestamp)
-        let calendar = Calendar.current
-        if calendar.isDate(date, inSameDayAs: referenceDate) {
-            return timeFormatter.string(from: date)
-        }
-        if let yesterday = calendar.date(byAdding: .day, value: -1, to: referenceDate),
-           calendar.isDate(date, inSameDayAs: yesterday)
-        {
-            return "Yesterday"
-        }
-        if calendar.component(.year, from: date) == calendar.component(.year, from: referenceDate) {
-            return monthDayFormatter.string(from: date)
-        }
-        return monthDayYearFormatter.string(from: date)
-    }
 }
 
 /// Local SQLite data queries for `ThreadListView` using `ThreadSummaryProjector` keyset pagination.
@@ -598,7 +556,7 @@ enum ThreadListDataLoader {
         in db: Database
     ) throws -> ThreadListContent {
         let info = try resolveDestination(destination, accountId: accountId, in: db)
-        var content = ThreadListContent(info: info, day: Calendar.current.startOfDay(for: Date()))
+        var content = ThreadListContent(info: info)
         guard info.savedSearch == nil, !info.isScheduled, let mailboxId = info.mailboxId else { return content }
         content.reach = try MailboxHistory.reach(accountId: accountId, mailboxId: mailboxId, in: db)
         content.page = ThreadListPageQuery(
@@ -626,21 +584,19 @@ enum ThreadListDataLoader {
     @concurrent
     static func buildRows(_ content: ThreadListContent, reusing previous: ShownThreadList?) async -> [ThreadRowModel] {
         var built: [String: (ThreadMailboxSummaryRecord, ThreadRowModel)] = [:]
-        if let previous, previous.content.labels == content.labels, previous.content.day == content.day,
+        if let previous, previous.content.labels == content.labels,
            previous.content.info.mailboxId == content.info.mailboxId
         {
             for (summary, row) in zip(previous.content.summaries, previous.rows) {
                 built[summary.threadId] = (summary, row)
             }
         }
-        let now = Date()
         return content.summaries.map { summary in
             if let (old, row) = built[summary.threadId], old == summary { return row }
             return makeRowModel(
                 from: summary,
                 currentMailboxId: content.info.mailboxId,
-                labels: content.labels,
-                referenceDate: now
+                labels: content.labels
             )
         }
     }
@@ -718,7 +674,6 @@ enum ThreadListDataLoader {
             summaryByThread[summary.threadId] = summary
         }
 
-        let now = Date()
         var seenThreads = Set<String>()
         var result: [ThreadRowModel] = []
 
@@ -731,8 +686,7 @@ enum ThreadListDataLoader {
                     makeRowModel(
                         from: summary,
                         currentMailboxId: nil,
-                        labels: labels,
-                        referenceDate: now
+                        labels: labels
                     )
                 )
             } else {
@@ -755,7 +709,6 @@ enum ThreadListDataLoader {
                         avatarColorToken: ThreadSenderAvatar.colorToken(for: primarySender),
                         subject: email.subject.isEmpty ? "(No Subject)" : email.subject,
                         preview: email.preview,
-                        timestampText: ThreadDateFormatter.format(timestamp: email.receivedAt, referenceDate: now),
                         latestReceivedAt: email.receivedAt,
                         messageCount: 1,
                         unreadCount: email.isUnread ? 1 : 0,
@@ -863,8 +816,7 @@ enum ThreadListDataLoader {
     private static func makeRowModel(
         from summary: ThreadMailboxSummaryRecord,
         currentMailboxId: String?,
-        labels: [String: ThreadLabelBadge],
-        referenceDate: Date
+        labels: [String: ThreadLabelBadge]
     ) -> ThreadRowModel {
         let participants = summary.parsedParticipants
         let primaryParticipant = participants.first
@@ -885,7 +837,6 @@ enum ThreadListDataLoader {
             avatarColorToken: ThreadSenderAvatar.colorToken(for: primaryParticipant),
             subject: summary.subject.isEmpty ? "(No Subject)" : summary.subject,
             preview: summary.preview,
-            timestampText: ThreadDateFormatter.format(timestamp: summary.latestReceivedAt, referenceDate: referenceDate),
             latestReceivedAt: summary.latestReceivedAt,
             messageCount: summary.messageCount,
             unreadCount: summary.unreadCount,

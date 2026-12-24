@@ -55,6 +55,7 @@ struct ThreadListPagingTests {
             controller.applyState(
                 pinned: [],
                 regular: rows,
+                dates: DateDisplay(),
                 activeThreadId: nil,
                 isMultiSelectMode: false,
                 selectedThreadIds: [],
@@ -107,7 +108,7 @@ struct ThreadListPagingTests {
     private static func row(_ id: String) -> ThreadRowModel {
         ThreadRowModel(
             threadId: id, latestEmailId: id, senderText: "Sender", avatarInitials: "S", avatarColorToken: ThemePalette.labelColor(at: 0),
-            subject: "Subject", preview: "", timestampText: "", latestReceivedAt: 0, messageCount: 1,
+            subject: "Subject", preview: "", latestReceivedAt: 0, messageCount: 1,
             unreadCount: 0, isUnread: false, isPinned: false, hasAttachment: false, labels: [], allMailboxIds: []
         )
     }

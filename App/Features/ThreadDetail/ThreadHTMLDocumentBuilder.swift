@@ -48,8 +48,7 @@ struct ThreadMessageRenderItem: Sendable, Equatable {
     let recipientSummary: String
     let toDisplay: String?
     let ccDisplay: String?
-    let fullDateDisplay: String
-    let compactTimestamp: String
+    let receivedAt: Double
     let collapsedSnippet: String
     let isUnread: Bool
     let isPinned: Bool
@@ -95,7 +94,7 @@ struct RenderedThreadMessageMeta: Sendable, Equatable {
 }
 
 struct RenderedThreadDocument: Sendable, Equatable {
-    let html: String
+    let page: DatedHTML
     let actionNonce: String
     let contentSecurityPolicy: String
     let messageMeta: [String: RenderedThreadMessageMeta]
@@ -140,7 +139,7 @@ enum ThreadHTMLDocumentBuilder {
         priorMessages.reserveCapacity(input.messages.count)
         var messageMeta: [String: RenderedThreadMessageMeta] = [:]
         messageMeta.reserveCapacity(input.messages.count)
-        var messageSections: [String] = []
+        var messageSections: [DatedHTML] = []
         messageSections.reserveCapacity(input.messages.count)
 
         #if DEBUG
@@ -255,7 +254,7 @@ enum ThreadHTMLDocumentBuilder {
         let colorScheme = input.isDarkMode ? "dark" : "light"
         let rootClass = input.isCompactWidth ? "fm-thread fm-compact" : "fm-thread fm-regular"
 
-        let html = """
+        let page: DatedHTML = """
         <!DOCTYPE html>
         <html>
         <head>\(cspMetaTag)<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"><meta name="color-scheme" content="\(colorScheme)"><meta name="fm-document" content="\(actionNonce)"><style id="fastermail-thread-chrome">\(chromeCSS)</style></head>
@@ -263,7 +262,7 @@ enum ThreadHTMLDocumentBuilder {
           <main class="\(rootClass)">
             \(headerHTML)
             <div class="fm-messages">
-              \(messageSections.joined(separator: "\n"))
+              \(lines: messageSections)
             </div>
           </main>
         </body>
@@ -293,14 +292,14 @@ enum ThreadHTMLDocumentBuilder {
                 assemblyMs,
                 totalInputHTMLBytes,
                 totalInputTextBytes,
-                html.utf8.count,
+                page.undated.utf8.count,
                 input.isDarkMode ? "true" : "false"
             )
         )
         #endif
 
         return RenderedThreadDocument(
-            html: html,
+            page: page,
             actionNonce: actionNonce,
             contentSecurityPolicy: sanitizer.contentSecurityPolicy,
             messageMeta: messageMeta
@@ -698,6 +697,24 @@ enum ThreadHTMLDocumentBuilder {
         """
     }
 
+    /// Changes the page's dates and nothing else, so that the scroll position, selection and open messages stay.
+    /// `texts` are in the order of the page. Emails can't be mistaken for it: they are in shadow roots.
+    static func updateDatesJS(_ texts: [String]) -> String {
+        """
+        (function() {
+          var texts = [\(texts.map(jsStringLiteral).joined(separator: ","))];
+          var els = document.querySelectorAll('[data-fm-date]');
+          if (els.length !== texts.length) return false;
+          els.forEach(function(el, i) {
+            if (el.textContent === texts[i]) return;
+            // The text node stays, and with it a selection that reaches into it.
+            if (el.firstChild) { el.firstChild.nodeValue = texts[i]; } else { el.textContent = texts[i]; }
+          });
+          return true;
+        })();
+        """
+    }
+
     /// Scrolls the specified message into view cleanly.
     static func scrollToMessageJS(emailId: String, animated: Bool = false) -> String {
         let idLit = jsStringLiteral(emailId)
@@ -745,7 +762,7 @@ enum ThreadHTMLDocumentBuilder {
         actionNonce: String,
         imageProxy: ImageProxy,
         isDarkMode: Bool
-    ) -> String {
+    ) -> DatedHTML {
         let encodedId = encodeActionSegment(item.emailId)
         let escapedId = escapeAttr(item.emailId)
 
@@ -764,7 +781,7 @@ enum ThreadHTMLDocumentBuilder {
         let attIcon = item.attachments.isEmpty ? "" : "<span class=\"fm-att-dot\" aria-label=\"Has attachments\">\(Self.paperclipIconSVG)</span>"
 
         // Collapsed single-line header row (full 36px avatar clipped at bottom beneath next row)
-        let collapsedHeader = """
+        let collapsedHeader: DatedHTML = """
         <div class="fm-collapsed-header">
           <a class="fm-collapsed-link" href="\(actionScheme)://\(actionNonce)/toggle-message/\(encodedId)">
             <span class="fm-avatar fm-avatar-sm fm-collapsed-avatar" style="\(avatarStyle)">\(escapeHTML(item.senderInitials))</span>
@@ -773,7 +790,7 @@ enum ThreadHTMLDocumentBuilder {
               <span class="fm-sender">\(escapeHTML(item.senderName))</span>
               <span class="fm-snippet">\(escapeHTML(item.collapsedSnippet))</span>
               \(pinChip)\(attIcon)
-              <span class="fm-time">\(escapeHTML(item.compactTimestamp))</span>
+              <span class="fm-time" data-fm-date>\(date: item.receivedAt, .compact)</span>
             </span>
           </a>
         </div>
@@ -787,7 +804,7 @@ enum ThreadHTMLDocumentBuilder {
 
         let recipientLineText = item.recipientSummary.isEmpty ? item.senderEmail : item.recipientSummary
 
-        var detailRows: [String] = []
+        var detailRows: [DatedHTML] = []
         detailRows.append("<div class=\"fm-detail-row\"><span class=\"fm-detail-k\">From</span><span class=\"fm-detail-v\">\(escapeHTML(item.senderName)) &lt;\(escapeHTML(item.senderEmail))&gt;</span></div>")
         if let to = item.toDisplay, !to.isEmpty {
             detailRows.append("<div class=\"fm-detail-row\"><span class=\"fm-detail-k\">To</span><span class=\"fm-detail-v\">\(escapeHTML(to))</span></div>")
@@ -795,7 +812,7 @@ enum ThreadHTMLDocumentBuilder {
         if let cc = item.ccDisplay, !cc.isEmpty {
             detailRows.append("<div class=\"fm-detail-row\"><span class=\"fm-detail-k\">Cc</span><span class=\"fm-detail-v\">\(escapeHTML(cc))</span></div>")
         }
-        detailRows.append("<div class=\"fm-detail-row\"><span class=\"fm-detail-k\">Date</span><span class=\"fm-detail-v\">\(escapeHTML(item.fullDateDisplay))</span></div>")
+        detailRows.append("<div class=\"fm-detail-row\"><span class=\"fm-detail-k\">Date</span><span class=\"fm-detail-v\" data-fm-date>\(date: item.receivedAt, .full)</span></div>")
         let trackerChipInner = renderTrackerChipInnerHTML(
             emailId: item.emailId,
             actionNonce: actionNonce,
@@ -803,7 +820,7 @@ enum ThreadHTMLDocumentBuilder {
         )
         detailRows.append("<div class=\"fm-detail-row fm-detail-trackers\">\(trackerChipInner)</div>")
 
-        let expandedHeader = """
+        let expandedHeader: DatedHTML = """
         <div class="fm-expanded-header">
           <div class="fm-expanded-row">
             \(senderToggleOpen)
@@ -818,7 +835,7 @@ enum ThreadHTMLDocumentBuilder {
               </span>
             \(senderToggleClose)
             <div class="fm-header-actions">
-              <span class="fm-time">\(escapeHTML(item.compactTimestamp))</span>
+              <span class="fm-time" data-fm-date>\(date: item.receivedAt, .compact)</span>
               <a class="fm-icon-btn" href="\(actionScheme)://\(actionNonce)/reply/\(encodedId)" aria-label="Reply">\(Self.replyIconSVG)</a>
               <a class="fm-icon-btn fm-menu-btn" data-fm-menu-id="\(escapedId)" href="\(actionScheme)://\(actionNonce)/menu/\(encodedId)" aria-label="More actions">\(Self.ellipsisIconSVG)</a>
             </div>
@@ -832,7 +849,7 @@ enum ThreadHTMLDocumentBuilder {
           <div class="fm-recipients-wrap">
             <div class="fm-recipients-inner">
               <div class="fm-recipients-box">
-                \(detailRows.joined(separator: "\n"))
+                \(lines: detailRows)
               </div>
             </div>
           </div>
@@ -1471,7 +1488,7 @@ enum ThreadHTMLDocumentBuilder {
         return raw.addingPercentEncoding(withAllowedCharacters: allowed) ?? raw
     }
 
-    private static func escapeHTML(_ raw: String) -> String {
+    static func escapeHTML(_ raw: String) -> String {
         raw
             .replacingOccurrences(of: "&", with: "&amp;")
             .replacingOccurrences(of: "<", with: "&lt;")

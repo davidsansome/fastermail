@@ -30,7 +30,7 @@ fastermail/
 ├── project.yml                         # XcodeGen spec (Swift 6, iOS 26.0, syncedFolder)
 ├── Fastermail.xcodeproj/               # Generated Xcode project
 ├── App/                                # Main iOS 26 app + NotificationService extension
-│   ├── Core/                           # AppEnvironment, AppRouter, AppSettings, LaunchConfiguration
+│   ├── Core/                           # AppEnvironment, AppRouter, AppSettings, CurrentDates, LaunchConfiguration
 │   ├── Navigation/                     # RootNavigationView, InitialSyncLoadingView
 │   ├── Features/                       # Onboarding, Sidebar, ThreadList, ThreadDetail, Compose, Search, Settings, Attachments
 │   ├── Services/PushAndBackground/     # AppAttest, PushSubscriptionManager, RFC8291Crypto, NSEPushPayloadVerifier, BGTasks

@@ -310,6 +310,7 @@ final class ThreadListCell: UICollectionViewListCell {
 
     func configure(
         with model: ThreadRowModel,
+        dates: DateDisplay,
         isActiveThread: Bool,
         isMultiSelectMode: Bool,
         isMultiSelected: Bool
@@ -346,7 +347,8 @@ final class ThreadListCell: UICollectionViewListCell {
 
         pinImageView.isHidden = !model.isPinned
         attachmentImageView.isHidden = !model.hasAttachment
-        timestampLabel.text = model.timestampText
+        let timestamp = dates.compact(Date(timeIntervalSince1970: model.latestReceivedAt), .threadList)
+        timestampLabel.text = timestamp
         timestampLabel.font = Typography.UIKit.timestamp
 
         subjectLabel.text = model.subject
@@ -369,7 +371,7 @@ final class ThreadListCell: UICollectionViewListCell {
         accessibilityParts.append(model.senderText)
         if model.messageCount > 1 { accessibilityParts.append("\(model.messageCount) messages") }
         accessibilityParts.append(model.subject)
-        accessibilityParts.append(model.timestampText)
+        accessibilityParts.append(timestamp)
         if isMultiSelectMode {
             accessibilityParts.append(isMultiSelected ? "Selected" : "Not selected")
         }

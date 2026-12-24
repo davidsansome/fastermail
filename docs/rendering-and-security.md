@@ -90,6 +90,7 @@ A tap must show the conversation on the next frame or two, so the main thread ne
 - **The view's body does no parsing and reads no Keychain.** `ThreadFacts` (labels, unsubscribe decisions, inline parts, delete plans) is made once per load, and `ThreadRenderSettingsCache` makes the settings again only when something observable they come from changes, or on returning to the app while the proxy is unavailable. A new input of `ThreadRenderSettings` belongs in the cache's `Inputs`, and the view takes the proxy's state from these settings, not from the Keychain again.
 - **A finished render is compared** with the state now, by cache key. If they differ it goes up only when nothing else is on screen, and the current state is rendered next. Starting or finding a newer render cancels the older.
 - **A failed read is retried** three times, then the ordinary empty state shows; returning to the app tries again.
+- **Rendered documents hold no dates**, only the places for them (`DatedHTML`), which are filled in as the page is loaded. So a document cached or prepared on another day, or under another time zone or date format, is as good as new and the day is no part of the cache key. When dates change under a page on screen, `ThreadWebView` replaces just those texts (`updateDatesJS`, elements with `data-fm-date`), which leaves the scroll position, open messages and selection alone.
 - **The header stays until the page is painted** (two animation frames), which is some frames after WebKit reports it loaded.
 
 ### Preparing What Is in View

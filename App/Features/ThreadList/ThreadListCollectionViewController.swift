@@ -38,6 +38,8 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
     }
 
     private var lastInput: Input?
+    /// Which the rows' dates are written by, as each cell is filled.
+    private var dates: DateDisplay?
     /// For tests: how often SwiftUI has updated the list, and how often that changed what is in it.
     private(set) var updateCount = 0
     private(set) var snapshotApplyCount = 0
@@ -165,12 +167,13 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
 
     private func configureDataSource() {
         let cellRegistration = UICollectionView.CellRegistration<ThreadListCell, String> { [weak self] cell, _, threadId in
-            guard let self, let model = self.rowModelsById[threadId] else {
+            guard let self, let dates = self.dates, let model = self.rowModelsById[threadId] else {
                 cell.configurePlaceholder()
                 return
             }
             cell.configure(
                 with: model,
+                dates: dates,
                 isActiveThread: !self.isMultiSelectMode && self.activeThreadId == threadId,
                 isMultiSelectMode: self.isMultiSelectMode,
                 isMultiSelected: self.isMultiSelectMode && self.selectedThreadIds.contains(threadId)
@@ -216,6 +219,7 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
     func applyState(
         pinned: [ThreadRowModel],
         regular: [ThreadRowModel],
+        dates: DateDisplay,
         activeThreadId: String?,
         isMultiSelectMode: Bool,
         selectedThreadIds: Set<String>,
@@ -240,7 +244,14 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
             hasMoreLocalPages: hasMoreLocalPages, canLoadOlder: canLoadOlder, destinationKey: destinationKey,
             swipeConfig: swipeConfig, footer: footer
         )
-        guard input != lastInput else { return }
+        let datesChanged = dates != self.dates
+        self.dates = dates
+        guard input != lastInput else {
+            if datesChanged {
+                rewriteDates()
+            }
+            return
+        }
         lastInput = input
 
         let previousModels = self.rowModelsById
@@ -340,6 +351,11 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
             }
         }
 
+        let rowsChanged = !itemsToReconfigure.isEmpty
+        if datesChanged {
+            itemsToReconfigure = newSnapshot.itemIdentifiers.filter(oldSet.contains)
+        }
+
         if previousPinnedIds == nextPinnedIds, previousRegularIds == nextRegularIds, itemsToReconfigure.isEmpty {
             if footerMoved {
                 collectionView.collectionViewLayout.invalidateLayout()
@@ -378,7 +394,7 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
             }
         }
         // Also covers rows that stay on screen but gained a message, which don't get `willDisplay`.
-        if destinationChanged || !itemsToReconfigure.isEmpty || newSnapshot.itemIdentifiers != oldSnapshot.itemIdentifiers {
+        if destinationChanged || rowsChanged || newSnapshot.itemIdentifiers != oldSnapshot.itemIdentifiers {
             scheduleVisibleThreadsReport()
         }
 
@@ -398,6 +414,15 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
                 header.configure(section: section, count: count)
             }
         }
+    }
+
+    /// Writes the dates again on the cells there are. The rows stay what they are, so nothing else follows.
+    private func rewriteDates() {
+        var snapshot = dataSource.snapshot()
+        guard !snapshot.itemIdentifiers.isEmpty else { return }
+        snapshot.reconfigureItems(snapshot.itemIdentifiers)
+        snapshotApplyCount += 1
+        dataSource.apply(snapshot, animatingDifferences: false)
     }
 
     /// The section whose end the footer marks.
@@ -635,6 +660,7 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
 struct ThreadListCollectionViewRepresentable: UIViewControllerRepresentable {
     let pinned: [ThreadRowModel]
     let regular: [ThreadRowModel]
+    let dates: DateDisplay
     let activeThreadId: String?
     let isMultiSelectMode: Bool
     let selectedThreadIds: Set<String>
@@ -654,6 +680,7 @@ struct ThreadListCollectionViewRepresentable: UIViewControllerRepresentable {
         uiViewController.applyState(
             pinned: pinned,
             regular: regular,
+            dates: dates,
             activeThreadId: activeThreadId,
             isMultiSelectMode: isMultiSelectMode,
             selectedThreadIds: selectedThreadIds,

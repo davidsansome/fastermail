@@ -142,10 +142,10 @@ struct ImageProxyTests {
         // "Load images" tapped while the proxy still worked is not permission to go direct.
         for asked in [Set<String>(), ["m1"]] {
             let rendered = document(fixture, emails: [email("m1", html: html)], asked: asked)
-            #expect(!rendered.html.contains("sender.example"))
+            #expect(!rendered.page.undated.contains("sender.example"))
             #expect(!rendered.contentSecurityPolicy.contains("https:"))
-            #expect(rendered.html.contains("Image proxy unavailable"))
-            #expect(rendered.html.contains("Load directly"))
+            #expect(rendered.page.undated.contains("Image proxy unavailable"))
+            #expect(rendered.page.undated.contains("Load directly"))
         }
     }
 
@@ -157,8 +157,8 @@ struct ImageProxyTests {
             email("m2", html: #"<img src="https://two.example/b.png">"#),
         ]
         let rendered = document(fixture, emails: emails, direct: ["m2"])
-        #expect(rendered.html.contains("https://two.example/b.png"))
-        #expect(!rendered.html.contains("one.example"))
+        #expect(rendered.page.undated.contains("https://two.example/b.png"))
+        #expect(!rendered.page.undated.contains("one.example"))
         #expect(rendered.messageMeta["m1"]?.hasRemoteImages == true)
         #expect(rendered.contentSecurityPolicy.contains("https:"))
     }
@@ -180,8 +180,8 @@ struct ImageProxyTests {
         #expect(try fixture.keychain.string(forKey: PushKeychainKey.workerDeviceId) == "att_server_device")
         #expect(environment.settings.deviceProxyKey == key)
         let rendered = document(fixture, emails: [email("m1", html: #"<img src="https://sender.example/a.png">"#)])
-        #expect(rendered.html.contains("https://\(fixture.host)/img?did=att_server_device"))
-        #expect(!rendered.html.contains("https://sender.example"))
+        #expect(rendered.page.undated.contains("https://\(fixture.host)/img?did=att_server_device"))
+        #expect(!rendered.page.undated.contains("https://sender.example"))
 
         // A later attestation forgets its deviceId; the stored key still signs with the one it was issued for.
         try fixture.keychain.delete(forKey: PushKeychainKey.workerDeviceId)
@@ -348,7 +348,7 @@ struct ImageProxyTests {
                 email("m1", html: "<img src=\"\(base)/allowed\" width=\"10\" height=\"10\">"),
                 email("m2", html: Self.craftedHTML(base: base)),
             ]
-            let html = document(fixture, emails: emails, direct: direct).html
+            let html = document(fixture, emails: emails, direct: direct).page.undated
                 .replacingOccurrences(of: #"<meta http-equiv="Content-Security-Policy"[^>]*>"#, with: "", options: .regularExpression)
             let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 400, height: 2000))
             let window = UIWindow(frame: webView.frame)

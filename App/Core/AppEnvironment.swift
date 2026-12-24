@@ -132,6 +132,8 @@ public final class AppEnvironment {
     private let isProtectedDataAvailable: @MainActor () -> Bool
     /// Removal of data left on the device, started at launch.
     private(set) var launchCleanupTask: Task<Void, Never>?
+    /// The day, time zone and format that dates are shown by. Replaced by tests.
+    @ObservationIgnored var dates = CurrentDates()
     /// Replaced by tests, which mustn't clear the app's own.
     @ObservationIgnored var searchHistory = SearchHistoryStore.shared
     /// The app's temporary directory, emptied at sign-out. `nil` in tests, which share it.

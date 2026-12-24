@@ -9,7 +9,7 @@ import UIKit
 @MainActor
 struct ThreadDocumentRenderCacheTests {
     private func doc(_ tag: String) -> RenderedThreadDocument {
-        RenderedThreadDocument(html: "<p>\(tag)</p>", actionNonce: "nonce-\(tag)", contentSecurityPolicy: "", messageMeta: [:])
+        RenderedThreadDocument(page: "<p>\(tag)</p>", actionNonce: "nonce-\(tag)", contentSecurityPolicy: "", messageMeta: [:])
     }
 
     @Test("Hit returns the same document including its action nonce")
@@ -201,7 +201,7 @@ struct ThreadDocumentRenderCacheTests {
         for _ in 0..<100 where ThreadDocumentRenderCache.shared.document(for: key) == nil {
             try await Task.sleep(for: .milliseconds(50))
         }
-        #expect(ThreadDocumentRenderCache.shared.document(for: key)?.html.contains("Preloaded body") == true)
+        #expect(ThreadDocumentRenderCache.shared.document(for: key)?.page.undated.contains("Preloaded body") == true)
         // So tapping it reads no bodies either.
         #expect(PreparedThreadCache.shared.current(accountId: "acc-preload", threadId: "t-cached", reader: database.reader) != nil)
 

@@ -457,15 +457,15 @@ struct VisibleThreadPreloaderTests {
             #expect(try list.openingDocument("t1") != before, "\(name)")
             #expect(try list.openingDocument("t1") != nil, "\(name)")
         }
-        #expect(try list.openingDocument("t1")?.html.contains("Jello") == true)
-        #expect(try list.openingDocument("t1")?.html.contains("Label") == true)
+        #expect(try list.openingDocument("t1")?.page.undated.contains("Jello") == true)
+        #expect(try list.openingDocument("t1")?.page.undated.contains("Label") == true)
 
         let newMessage = try await counting {
             try await write([email("t1", 2, body: "<p>Newest</p>")])
             list.report()
         }
         #expect(newMessage.reads == ["t1"])
-        #expect(try list.openingDocument("t1")?.html.contains("Newest") == true)
+        #expect(try list.openingDocument("t1")?.page.undated.contains("Newest") == true)
 
         // The name of a label concerns every thread's stamp, but the document of only those that have it.
         let renamed = try await counting {
@@ -473,7 +473,7 @@ struct VisibleThreadPreloaderTests {
             list.report()
         }
         #expect(renamed.renders == ["t1"])
-        #expect(try list.openingDocument("t1")?.html.contains("Renamed") == true)
+        #expect(try list.openingDocument("t1")?.page.undated.contains("Renamed") == true)
 
         // Counts change with every sync, and show in no thread.
         let counted = try await counting {
@@ -611,7 +611,7 @@ struct VisibleThreadPreloaderTests {
         #expect(downloads.asked == [ids])
         #expect(first.reads == ids + ["t1"])
         #expect(first.renders == ["t0", "t3", "t1"])
-        #expect(try list.openingDocument("t1")?.html.contains("Arrived") == true)
+        #expect(try list.openingDocument("t1")?.page.undated.contains("Arrived") == true)
 
         // Each change of the rows is one more try, for that one alone.
         downloads.asked = []

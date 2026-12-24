@@ -38,7 +38,7 @@ public struct ThreadListView: View {
     @State private var searchedDataChanges = 0
     /// Since when the local search has been waiting for the writes to stop.
     @State private var searchDueSince: ContinuousClock.Instant?
-    /// Counts returns to the app, so that the dates are looked at again.
+    /// Counts returns to the app, which read the list again.
     @State private var activationCount = 0
     /// What the saved search's rows were last read for, `nil` before the first read.
     @State private var searchedFor: SearchAsked?
@@ -397,6 +397,7 @@ public struct ThreadListView: View {
                     ThreadListCollectionViewRepresentable(
                         pinned: pinnedRows,
                         regular: regularRows,
+                        dates: environment.dates.display,
                         activeThreadId: router.selectedThreadID,
                         isMultiSelectMode: isMultiSelectMode,
                         selectedThreadIds: selectedThreadIds,

@@ -48,13 +48,6 @@ struct ScheduledSubmissionsView: View {
     @State private var alertMessage: String?
     @State private var alertDraftContext: ComposeContext?
 
-    private static let scheduledDateFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateStyle = .medium
-        f.timeStyle = .short
-        return f
-    }()
-
     var body: some View {
         Group {
             if items.isEmpty {
@@ -141,7 +134,7 @@ struct ScheduledSubmissionsView: View {
                     .foregroundStyle(ThemePalette.warning)
 
                 if let sendDate = item.sendDate {
-                    Text("Scheduled for \(Self.scheduledDateFormatter.string(from: sendDate))")
+                    Text("Scheduled for \(environment.dates.display.scheduled(sendDate))")
                         .font(Typography.labelPill)
                         .foregroundStyle(ThemePalette.warning)
                 } else {
@@ -522,7 +515,7 @@ struct ScheduledSubmissionsView: View {
 
             let displayDate = sendResult.effectiveScheduledSendAt ?? newDate
             router.showUndoBanner(
-                message: "Rescheduled for \(Self.scheduledDateFormatter.string(from: displayDate))",
+                message: "Rescheduled for \(environment.dates.display.scheduled(displayDate))",
                 systemImage: "clock"
             )
         } catch {
@@ -712,6 +705,7 @@ struct ScheduledSubmissionsView: View {
 
 /// Picker sheet for choosing a new future scheduled send time.
 private struct RescheduleSubmissionSheet: View {
+    @Environment(AppEnvironment.self) private var environment
     @Environment(\.dismiss) private var dismiss
 
     let item: ScheduledSubmissionItem
@@ -823,13 +817,13 @@ private struct RescheduleSubmissionSheet: View {
     }
 
     private func tomorrowMorning() -> Date {
-        let cal = Calendar.current
+        let cal = environment.dates.display.calendar
         let tomorrow = cal.date(byAdding: .day, value: 1, to: Date()) ?? Date().addingTimeInterval(86400)
         return cal.date(bySettingHour: 8, minute: 0, second: 0, of: tomorrow) ?? tomorrow
     }
 
     private func nextMondayMorning() -> Date {
-        let cal = Calendar.current
+        let cal = environment.dates.display.calendar
         let now = Date()
         return cal.nextDate(
             after: now,

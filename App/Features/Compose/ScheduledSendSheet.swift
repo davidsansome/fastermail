@@ -4,6 +4,7 @@ import SwiftUI
 /// Sheet allowing the user to schedule a message for later delivery (`HOLDUNTIL`),
 /// with quick presets clamped to the server session's `maxDelayedSend` plus a custom `DatePicker`.
 struct ScheduledSendSheet: View {
+    @Environment(AppEnvironment.self) private var environment
     @Environment(\.dismiss) private var dismiss
 
     let maxDelayedSendSeconds: Int
@@ -46,7 +47,8 @@ struct ScheduledSendSheet: View {
     private var presets: [ScheduledSendPreset] {
         ScheduledSendPreset.presets(
             now: Date(),
-            maxDelayedSendSeconds: maxDelayedSendSeconds
+            maxDelayedSendSeconds: maxDelayedSendSeconds,
+            dates: environment.dates.display
         )
     }
 
@@ -93,7 +95,8 @@ struct ScheduledSendSheet: View {
                                         let freshDate = ScheduledSendPreset.resolvedDate(
                                             forPresetId: preset.id,
                                             now: Date(),
-                                            maxDelayedSendSeconds: maxDelayedSendSeconds
+                                            maxDelayedSendSeconds: maxDelayedSendSeconds,
+                                            dates: environment.dates.display
                                         )
                                         onSchedule(freshDate)
                                         dismiss()

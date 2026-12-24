@@ -159,7 +159,8 @@ extension EmailRecord {
 /// Small in-memory LRU of fully rendered thread documents so reopening a thread (including large
 /// label/Sent threads over the synchronous Frame-0 size cap) skips the sanitize/render pass and
 /// paints immediately. `VisibleThreadPreloader` also fills it with the threads on screen in the list, so
-/// the capacity must comfortably exceed one screen of rows. Keys must capture every input that affects the rendered HTML.
+/// the capacity must comfortably exceed one screen of rows. Keys must capture every input that affects the rendered HTML,
+/// which the day doesn't: dates are left out of it (`DatedHTML`).
 @MainActor
 final class ThreadDocumentRenderCache {
     static let shared = ThreadDocumentRenderCache(capacity: 40, byteLimit: 16 * 1024 * 1024)
@@ -205,15 +206,15 @@ final class ThreadDocumentRenderCache {
            retiredAccountIds.contains(accountId) {
             return
         }
-        byteCount -= storage.removeValue(forKey: key)?.html.utf8.count ?? 0
+        byteCount -= storage.removeValue(forKey: key)?.page.undated.utf8.count ?? 0
         order.removeAll { $0 == key }
         // Keeping it would only push out everything else first.
-        guard document.html.utf8.count <= byteLimit else { return }
-        byteCount += document.html.utf8.count
+        guard document.page.undated.utf8.count <= byteLimit else { return }
+        byteCount += document.page.undated.utf8.count
         storage[key] = document
         order.append(key)
         while order.count > capacity || byteCount > byteLimit {
-            byteCount -= storage.removeValue(forKey: order.removeFirst())?.html.utf8.count ?? 0
+            byteCount -= storage.removeValue(forKey: order.removeFirst())?.page.undated.utf8.count ?? 0
         }
     }
 
@@ -451,23 +452,6 @@ enum ThreadFormatting {
             return String(prefix).uppercased()
         }
         return "?"
-    }
-
-    static func compactTimestamp(for epochSeconds: Double, now: Date = Date()) -> String {
-        let date = Date(timeIntervalSince1970: epochSeconds)
-        let calendar = Calendar.current
-        if calendar.isDateInToday(date) {
-            return date.formatted(date: .omitted, time: .shortened)
-        }
-        if calendar.isDate(date, equalTo: now, toGranularity: .year) {
-            return date.formatted(.dateTime.month(.abbreviated).day())
-        }
-        return date.formatted(.dateTime.month(.abbreviated).day().year())
-    }
-
-    static func fullTimestamp(for epochSeconds: Double) -> String {
-        let date = Date(timeIntervalSince1970: epochSeconds)
-        return date.formatted(date: .abbreviated, time: .shortened)
     }
 
     static func recipientSummary(to: [EmailAddressValue], cc: [EmailAddressValue], myEmail: String?) -> String {

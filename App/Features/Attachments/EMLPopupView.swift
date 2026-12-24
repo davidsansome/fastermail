@@ -70,7 +70,7 @@ public struct EMLPopupView: View {
 
     private var formattedDate: String? {
         if let date = parsedEmail.date {
-            return date.formatted(date: .abbreviated, time: .shortened)
+            return environment.dates.display.full(date)
         }
         let raw = parsedEmail.rawDate?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return raw.isEmpty ? nil : raw

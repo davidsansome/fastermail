@@ -341,8 +341,9 @@ struct ScheduledSendPreset: Identifiable, Equatable, Sendable {
     static func presets(
         now: Date = Date(),
         maxDelayedSendSeconds: Int,
-        calendar: Calendar = .current
+        dates: DateDisplay
     ) -> [ScheduledSendPreset] {
+        let calendar = dates.calendar
         let maxDate: Date? = maxDelayedSendSeconds > 0
             ? now.addingTimeInterval(TimeInterval(maxDelayedSendSeconds))
             : nil
@@ -405,9 +406,6 @@ struct ScheduledSendPreset: Identifiable, Equatable, Sendable {
             ("next-week", "Next week", "calendar", nextWeekCandidate),
         ]
 
-        let formatter = DateFormatter()
-        formatter.dateFormat = "EEE, MMM d 'at' h:mm a"
-
         var seenDates = Set<Int>()
         var results: [ScheduledSendPreset] = []
         for (id, title, icon, candidate) in specs {
@@ -418,7 +416,7 @@ struct ScheduledSendPreset: Identifiable, Equatable, Sendable {
                 ScheduledSendPreset(
                     id: id,
                     title: title,
-                    subtitle: formatter.string(from: date),
+                    subtitle: dates.suggested(date),
                     systemImage: icon,
                     date: date,
                     wasClamped: clamped
@@ -433,9 +431,9 @@ struct ScheduledSendPreset: Identifiable, Equatable, Sendable {
         forPresetId id: String,
         now: Date = Date(),
         maxDelayedSendSeconds: Int,
-        calendar: Calendar = .current
+        dates: DateDisplay
     ) -> Date {
-        let fresh = presets(now: now, maxDelayedSendSeconds: maxDelayedSendSeconds, calendar: calendar)
+        let fresh = presets(now: now, maxDelayedSendSeconds: maxDelayedSendSeconds, dates: dates)
         if let matched = fresh.first(where: { $0.id == id }) {
             return matched.date
         }

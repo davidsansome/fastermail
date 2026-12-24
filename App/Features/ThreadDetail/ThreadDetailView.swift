@@ -530,7 +530,8 @@ public struct ThreadDetailView: View {
                     threadId: threadId,
                     documentKey: renderedDocumentKey ?? documentBuildKey,
                     actionNonce: document.actionNonce,
-                    html: document.html,
+                    page: document.page,
+                    dates: environment.dates.display,
                     inlineParts: facts.inlineCIDParts,
                     webViewPool: environment.webViewPool,
                     loadsImagesDirectly: loadsImagesDirectly,
@@ -669,7 +670,7 @@ public struct ThreadDetailView: View {
             threadId: threadId,
             stage: "cache_lookup",
             durationMs: lookupMs,
-            details: "path=frame0 result=HIT htmlBytes=\(cached.html.utf8.count)"
+            details: "path=frame0 result=HIT htmlBytes=\(cached.page.undated.utf8.count)"
         )
         return true
     }
@@ -718,7 +719,7 @@ public struct ThreadDetailView: View {
             ThreadPerfLogger.log(
                 threadId: threadId,
                 stage: "cache_lookup",
-                details: "path=async_rebuild result=HIT htmlBytes=\(cached.html.utf8.count)"
+                details: "path=async_rebuild result=HIT htmlBytes=\(cached.page.undated.utf8.count)"
             )
             cancelInFlightRender()
             showDocument(
@@ -779,7 +780,7 @@ public struct ThreadDetailView: View {
                     renderNum,
                     dispatchDelayMs,
                     workerDurMs,
-                    doc.html.utf8.count,
+                    doc.page.undated.utf8.count,
                     isCurrent ? 0 : 1
                 )
             )
@@ -864,7 +865,7 @@ public struct ThreadDetailView: View {
             var updatedMeta = existing.messageMeta
             updatedMeta[emailId] = entry.meta
             renderedDocument = RenderedThreadDocument(
-                html: existing.html,
+                page: existing.page,
                 actionNonce: existing.actionNonce,
                 contentSecurityPolicy: existing.contentSecurityPolicy,
                 messageMeta: updatedMeta

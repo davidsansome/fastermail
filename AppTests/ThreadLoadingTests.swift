@@ -265,7 +265,7 @@ struct ThreadLoadingTests {
         let state = try #require(ThreadRenderState.initial(threadId: "t1", content: thread.content, settings: settings))
         let key = ThreadRenderState.CacheKey(state.cacheKey, accountId: "acc-late")
         ThreadDocumentRenderCache.shared.store(
-            RenderedThreadDocument(html: "late", actionNonce: "n", contentSecurityPolicy: "", messageMeta: [:]),
+            RenderedThreadDocument(page: "late", actionNonce: "n", contentSecurityPolicy: "", messageMeta: [:]),
             for: AnyHashable(key)
         )
         #expect(ThreadDocumentRenderCache.shared.document(for: AnyHashable(key)) == nil)
