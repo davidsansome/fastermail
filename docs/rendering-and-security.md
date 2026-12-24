@@ -128,7 +128,7 @@ A message without its body must never pass for the whole message (`MessageBodyFe
 
 ## Trailing-Only Quoted Reply Collapsing (`QuotedTextCollapser.swift`)
 
-Implemented in `Packages/HTMLRendering/Sources/HTMLRendering/QuotedTextCollapser.swift` and validated to **100/100** across a real 100-email Fastmail corpus (both HTML and plain text) plus 18 synthetic unit tests in `QuotedTextCollapserTests.swift`.
+Implemented in `Packages/HTMLRendering/Sources/HTMLRendering/QuotedTextCollapser.swift` (with `QuoteDOM.swift`, `PlainTextQuotes.swift` and `QuotePatterns.swift`) and validated to **100/100** across a real 100-email Fastmail corpus (both HTML and plain text) plus 18 synthetic unit tests in `QuotedTextCollapserTests.swift`.
 
 ### Design: Option A (Trailing-Only Collapse) + Thread-Aware + Balanced DOM
 
