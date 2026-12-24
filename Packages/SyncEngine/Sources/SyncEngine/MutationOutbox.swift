@@ -276,10 +276,7 @@ public actor MutationOutbox {
         )
         try MailboxCounts.remember(accountId: accountId, mutationId: record.id, emailIds: resolvedIds, in: db)
         // Whoever deletes it need not hear that it wasn't sent.
-        try db.execute(
-            sql: "DELETE FROM pending_mutations WHERE \(failedSends)",
-            arguments: [accountId, StorageJSON.encode(resolvedIds)]
-        )
+        try forgetUnsent(emailIds: resolvedIds, accountId: accountId, in: db)
         let affectedThreads = try applyDestroyLocally(accountId: accountId, ids: resolvedIds, from: sources, in: db)
         if !affectedThreads.isEmpty {
             try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
@@ -294,6 +291,12 @@ public actor MutationOutbox {
     static let failedSends = """
         accountId = ? AND mutationType = 'submitEmail' AND state = 'failed'
             AND targetId IN (SELECT value FROM json_each(?))
+        """
+
+    /// The unfinished cancels that would record one of these emails as not sent. Takes the same.
+    static let cancelsOfEmails = """
+        accountId = ? AND mutationType = 'cancelSubmission'
+            AND json_extract(payloadJson, '$.unsentEmailId') IN (SELECT value FROM json_each(?))
         """
 
     /// Queues the removal of server copies of a draft that `replacement` has taken over from, in the write
@@ -324,6 +327,13 @@ public actor MutationOutbox {
         if let replacement {
             try db.execute(
                 sql: "UPDATE pending_mutations SET targetId = ? WHERE \(failedSends)",
+                arguments: [replacement, accountId, StorageJSON.encode(replaced.sorted())]
+            )
+            try db.execute(
+                sql: """
+                    UPDATE pending_mutations SET payloadJson = json_set(payloadJson, '$.unsentEmailId', ?)
+                    WHERE \(cancelsOfEmails)
+                """,
                 arguments: [replacement, accountId, StorageJSON.encode(replaced.sorted())]
             )
         }
@@ -2511,19 +2521,17 @@ public actor MutationOutbox {
     /// to tell, and follows the email when an upload replaces it.
     /// - Parameters:
     ///   - cancel: Its row. Does nothing if a newer attempt has taken that over.
-    ///   - restorePatch: `nil` if the email is in Drafts already.
     ///   - isReported: The caller tells the user. Otherwise a send waiting on it that is not to go out again ends as
     ///     undone, so that the user hears of it.
-    ///   - moved: The answer to the move, if it has been made.
+    /// - Throws: `LocalDeferralSignal.overtaken`, with nothing written, if newer mail than `seen` has been stored.
     private func recordConfirmedCancel(
         _ cancel: PendingMutationRecord,
         submissionId: String,
         emailId: String,
-        restorePatch: PatchObject?,
+        restore: Restore,
         unsent: SubmitEmailPayload?,
         isReported: Bool,
-        hold: OutcomeHold?,
-        moved: (newState: String?, sentAfter: Int64)? = nil
+        hold: OutcomeHold?
     ) async throws -> (isCurrent: Bool, restore: PendingMutationRecord?) {
         let now = configuration.now()
         let idleDelay = configuration.draftRemoteSyncIdleDelay
@@ -2532,6 +2540,12 @@ public actor MutationOutbox {
             var restored: [String] = []
             var removesOldCopy = false
             guard let cancel = try Self.current(cancel, in: db) else { return (false, nil, [], false) }
+            if case .seen(let email, let before, let state) = restore {
+                guard try FetchGuard.isCurrent(since: before, responseState: state, accountId: accountId, in: db)
+                else { throw LocalDeferralSignal.overtaken }
+                // What is stored may still say sent, and `unsent` would be taken for settled.
+                try Self.storeFetched([email], accountId: accountId, projector: projector, in: db)
+            }
             try cancel.delete(db)
             try db.execute(
                 sql: "UPDATE email_submissions SET undoStatus = ?, updatedAt = ? WHERE accountId = ? AND id = ?",
@@ -2575,14 +2589,15 @@ public actor MutationOutbox {
                     restored.append(draftId)
                 }
             }
-            if let unsent {
+            let owed = StorageJSON.decode(CancelSubmissionPayload.self, from: cancel.payloadJson)
+            if let unsent, owed?.isUnsentSettled != true {
                 let id = "unsent-\(submissionId)"
                 hold?.cover(id)
                 try PendingMutationRecord(
                     accountId: accountId,
                     id: id,
                     mutationType: MutationType.submitEmail.rawValue,
-                    targetId: emailId,
+                    targetId: owed?.unsentEmailId ?? emailId,
                     payloadJson: StorageJSON.encode(unsent),
                     state: .failed,
                     attemptId: Self.unreportedFailureMarker,
@@ -2590,11 +2605,17 @@ public actor MutationOutbox {
                     updatedAt: now.timeIntervalSince1970
                 ).save(db)
             }
-            guard let restorePatch else { return (true, nil, restored, removesOldCopy) }
+            let patch: PatchObject
+            var moved: (newState: String?, sentAfter: Int64)?
+            switch restore {
+            case .seen: return (true, nil, restored, removesOldCopy)
+            case .move(let move): patch = move
+            case .moved(let move, let newState, let sentAfter): (patch, moved) = (move, (newState, sentAfter))
+            }
             var (record, affectedThreads) = try Self.applyAndInsertEmailPatch(
                 accountId: accountId,
                 emailIds: [emailId],
-                patch: restorePatch,
+                patch: patch,
                 dependsOnClientId: nil,
                 now: now,
                 in: db
@@ -2619,6 +2640,16 @@ public actor MutationOutbox {
         return (isCurrent, record)
     }
 
+    /// How a canceled email gets back to Drafts.
+    private enum Restore {
+        /// To be sent.
+        case move(PatchObject)
+        /// The server has made the move, which gave `newState`.
+        case moved(PatchObject, newState: String?, sentAfter: Int64)
+        /// The server has it there already, as fetched at `state` once `before` had been synced.
+        case seen(EmailRecord, before: String?, state: String)
+    }
+
     // MARK: - Canceling a Submission
 
     private static func cancelId(_ submissionId: String) -> String { "cancel-\(submissionId)" }
@@ -2639,7 +2670,8 @@ public actor MutationOutbox {
             mutationType: MutationType.cancelSubmission.rawValue,
             targetId: submissionId,
             payloadJson: StorageJSON.encode(CancelSubmissionPayload(
-                submissionId: submissionId, isToBeSentAgain: isToBeSentAgain, isUndoSend: isUndoSend,
+                submissionId: submissionId, isToBeSentAgain: isToBeSentAgain,
+                unsentEmailId: stored.flatMap { $0.emailId.isEmpty ? nil : $0.emailId }, isUndoSend: isUndoSend,
                 hasBeenAsked: hasBeenAsked
             )),
             state: .needsReconcile,
@@ -2772,8 +2804,8 @@ public actor MutationOutbox {
             }
             var current = try Self.current(cancel, in: db)
             let undone = try Self.undoneSends(of: submissionId, accountId: accountId, in: db)
-            if isAsked || !undone.isEmpty, !payload.hasBeenAsked {
-                var asked = payload
+            if isAsked || !undone.isEmpty, !payload.hasBeenAsked,
+               var asked = current.flatMap({ StorageJSON.decode(CancelSubmissionPayload.self, from: $0.payloadJson) }) {
                 asked.hasBeenAsked = true
                 current?.payloadJson = StorageJSON.encode(asked)
                 current?.updatedAt = now
@@ -2827,7 +2859,7 @@ public actor MutationOutbox {
         if case .canceledNow = standing, !payload.hasBeenAsked {
             // Durable before the submission, the only other proof of the cancel, is destroyed.
             let recorded = try await recordConfirmedCancel(
-                cancel, submissionId: submissionId, emailId: emailId, restorePatch: patch, unsent: unsent,
+                cancel, submissionId: submissionId, emailId: emailId, restore: .move(patch), unsent: unsent,
                 isReported: isAsked, hold: hold
             )
             guard recorded.isCurrent else { return nil }
@@ -2839,14 +2871,20 @@ public actor MutationOutbox {
         }
 
         // What is stored may be from the middle of a sync, so this goes by what the server says now.
+        var wasMoved = false
         for _ in 0..<5 {
-            let (isCurrent, sentAfter) = try await database.reader.read { [accountId] db in
-                (try Self.current(cancel, in: db) != nil, try Self.lastAckedOrder(accountId: accountId, in: db))
+            let (isCurrent, sentAfter, before) = try await database.reader.read { [accountId] db in
+                (
+                    try Self.current(cancel, in: db) != nil, try Self.lastAckedOrder(accountId: accountId, in: db),
+                    try FetchGuard.stateToken(accountId: accountId, in: db)
+                )
             }
             guard isCurrent else { return nil }
 
             // The email first: sending it again changes it, which `ifInState` then notices.
-            let check = try await client.getEmails(accountId: accountId, ids: [emailId], properties: Self.emailProofProperties)
+            let check = try await client.getEmails(
+                accountId: accountId, ids: [emailId], properties: SyncEmailProperties.metadata
+            )
             let submissionIds = try await client.listSubmissionIds(
                 accountId: accountId,
                 filter: .condition(EmailSubmissionFilterCondition(emailIds: [emailId]))
@@ -2858,30 +2896,40 @@ public actor MutationOutbox {
             else { return try await settleOvertakenCancel(cancel, submissionId: submissionId, undone: undone) }
             let isDraft = email.keywords?[EmailKeyword.draft] == true
             func isIn(_ mailboxId: String?) -> Bool { mailboxId.map { email.mailboxIds?[$0] == true } ?? false }
-            let isLeft = isDraft ? isIn(scheduled) : isIn(sent) && payload.isUndoSend
+            // Once seen in Drafts, whatever has moved it since wasn't waiting for this.
+            let isLeft = !wasMoved && (isDraft ? isIn(scheduled) : isIn(sent) && payload.isUndoSend)
             // Moved, by an earlier try whose answer was lost, or by another client.
             let isMoved = isDraft && isIn(drafts) && !isIn(scheduled)
             guard isLeft || isMoved else {
                 return try await settleOvertakenCancel(cancel, submissionId: submissionId, undone: undone)
             }
 
-            var newState: String?
-            if !isMoved {
+            let restore: Restore
+            if isMoved {
+                wasMoved = true
+                let record = SyncRecordMapper.emailRecord(from: email, accountId: accountId, bodyFetched: false)
+                restore = .seen(record, before: before, state: check.state)
+            } else {
                 do {
                     let response = try await client.setEmails(
                         accountId: accountId, ifInState: check.state, update: [emailId: patch]
                     )
                     try response.throwIfAnyErrors()
-                    newState = response.newState
+                    restore = .moved(patch, newState: response.newState, sentAfter: sentAfter)
                 } catch JMAPError.methodError(let error) where error.type == .stateMismatch {
                     continue
                 }
             }
-            let recorded = try await Self.runUninterruptible { [self, newState] in
-                try await recordConfirmedCancel(
-                    cancel, submissionId: submissionId, emailId: emailId, restorePatch: isMoved ? nil : patch,
-                    unsent: unsent, isReported: isAsked, hold: hold, moved: (newState, sentAfter)
-                )
+            let recorded: (isCurrent: Bool, restore: PendingMutationRecord?)
+            do {
+                recorded = try await Self.runUninterruptible { [self] in
+                    try await recordConfirmedCancel(
+                        cancel, submissionId: submissionId, emailId: emailId, restore: restore, unsent: unsent,
+                        isReported: isAsked, hold: hold
+                    )
+                }
+            } catch LocalDeferralSignal.overtaken {
+                continue
             }
             guard recorded.isCurrent else { return nil }
             // Nobody needs it any more, and the server forgets it by itself in time.
@@ -3292,7 +3340,7 @@ public actor MutationOutbox {
 
     private enum LocalDeferralSignal: Error {
         case holdUntil(Date)
-        /// Mail changed under every attempt of a destroy.
+        /// Mail changed under every attempt of a destroy, or while a canceled email was looked at.
         case overtaken
     }
 
@@ -4724,30 +4772,38 @@ public actor MutationOutbox {
             let responseState = resolvedIds.count <= limit ? fetched.state : nil
             return try await database.writer.write { [accountId, projector] db in
                 guard try isCurrent(db, responseState) else { return false }
-                var affectedThreads = Set<String>()
-                for record in records {
-                    if let threadId = try String.fetchOne(
-                        db,
-                        sql: "SELECT threadId FROM emails WHERE accountId = ? AND id = ?",
-                        arguments: [accountId, record.id]
-                    ) {
-                        affectedThreads.insert(threadId)
-                    }
-                    try record.upsert(in: db, preserveFetchedBody: true, syncMailboxIndex: true)
-                    affectedThreads.insert(record.threadId)
-                }
-                affectedThreads.formUnion(try EmailRecord.deleteEmails(accountId: accountId, ids: goneIds, in: db))
-                try MailboxCounts.serverHas(records, in: db)
-                try MailboxCounts.serverDestroyed(accountId: accountId, emailIds: goneIds, in: db)
-                let rebased = try Self.rebasePendingMutations(
-                    onto: .emails(records.map(\.id)), accountId: accountId, in: db
-                )
-                affectedThreads.formUnion(rebased)
-                if !affectedThreads.isEmpty {
-                    try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
-                }
+                try Self.storeFetched(records, goneIds: goneIds, accountId: accountId, projector: projector, in: db)
                 return true
             }
+        }
+    }
+
+    /// Stores emails as just fetched, without their bodies, with the pending changes on top. Call only if
+    /// `FetchGuard.isCurrent`.
+    private static func storeFetched(
+        _ records: [EmailRecord], goneIds: [String] = [], accountId: String, projector: ThreadSummaryProjector,
+        in db: Database
+    ) throws {
+        var affectedThreads = Set<String>()
+        for record in records {
+            if let threadId = try String.fetchOne(
+                db,
+                sql: "SELECT threadId FROM emails WHERE accountId = ? AND id = ?",
+                arguments: [accountId, record.id]
+            ) {
+                affectedThreads.insert(threadId)
+            }
+            try record.upsert(in: db, preserveFetchedBody: true, syncMailboxIndex: true)
+            affectedThreads.insert(record.threadId)
+        }
+        affectedThreads.formUnion(try EmailRecord.deleteEmails(accountId: accountId, ids: goneIds, in: db))
+        try MailboxCounts.serverHas(records, in: db)
+        try MailboxCounts.serverDestroyed(accountId: accountId, emailIds: goneIds, in: db)
+        affectedThreads.formUnion(
+            try rebasePendingMutations(onto: .emails(records.map(\.id)), accountId: accountId, in: db)
+        )
+        if !affectedThreads.isEmpty {
+            try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
         }
     }
 

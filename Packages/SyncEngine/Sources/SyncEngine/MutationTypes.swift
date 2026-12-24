@@ -95,6 +95,11 @@ struct CancelSubmissionPayload: Codable, Sendable, Equatable {
     let submissionId: String
     /// It was to be scheduled again, so the user has to hear that it won't go out.
     var isToBeSentAgain = false
+    /// The email the user would hear of: the submission's, or what an upload has since replaced it with.
+    var unsentEmailId: String?
+    /// Nothing is left to hear: before this was finished, the email was deleted, or sent again, and how that went
+    /// is told by that send.
+    var isUnsentSettled: Bool?
     /// Known to be a send held for undo, which leaves its email in Sent. Otherwise mail in Sent has been sent.
     let isUndoSend: Bool
     /// The server has been asked, whether or not it has heard.

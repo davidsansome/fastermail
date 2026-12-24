@@ -209,16 +209,29 @@ extension MutationOutbox {
             arguments: [accountId, StorageJSON.encode([localDraftId]), unreportedFailureMarker]
         )
         let serverEmailId = try LocalDraftRecord.serverEmailId(accountId: accountId, clientId: localDraftId, in: db)
-        try db.execute(
-            sql: "DELETE FROM pending_mutations WHERE \(failedSends)",
-            arguments: [accountId, StorageJSON.encode([serverEmailId].compactMap { $0 })]
-        )
+        if let serverEmailId, !serverEmailId.isEmpty {
+            try forgetUnsent(emailIds: [serverEmailId], accountId: accountId, in: db)
+        }
         try db.execute(
             sql: """
                 DELETE FROM pending_mutations
                 WHERE accountId = ? AND state = 'failed' AND id IN (SELECT value FROM json_each(?))
             """,
             arguments: [accountId, StorageJSON.encode(failures.sorted())]
+        )
+    }
+
+    /// That these emails on the server weren't sent is no news any more, nor if the cancel that would record it is
+    /// still to be finished.
+    static func forgetUnsent(emailIds: [String], accountId: String, in db: Database) throws {
+        let ids = StorageJSON.encode(emailIds)
+        try db.execute(sql: "DELETE FROM pending_mutations WHERE \(failedSends)", arguments: [accountId, ids])
+        try db.execute(
+            sql: """
+                UPDATE pending_mutations SET payloadJson = json_set(payloadJson, '$.isUnsentSettled', json('true'))
+                WHERE \(cancelsOfEmails)
+            """,
+            arguments: [accountId, ids]
         )
     }
 

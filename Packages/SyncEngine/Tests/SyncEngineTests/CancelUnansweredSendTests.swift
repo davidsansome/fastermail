@@ -113,6 +113,36 @@ struct CancelUnansweredSendTests {
             #expect(unresolved == [])
         }
 
+        /// A scheduled send that another client has canceled, and whose reschedule here is cut off. The phone has
+        /// heard that the email is in Drafts. Returns its ID.
+        func rescheduleCut() async throws -> String {
+            _ = try await engine.submissionManager.send(draft: draft(), mode: later)
+            let submission = try #require(await standing().first)
+            await cancelElsewhere(destroys: false)
+            await lose(.connection)
+            await #expect(throws: (any Error).self) {
+                _ = try await engine.submissionManager.cancelToReschedule(
+                    submissionId: submission.id, identityId: "id-1", address: "david@example.com",
+                    hold: OutcomeHold(on: engine.outbox)
+                )
+            }
+            await reconnect()
+            try await sync()
+            return try #require(submission.emailId)
+        }
+
+        func stored(_ emailId: String) async throws -> Set<String>? {
+            try await db.reader.read { try EmailFlags.fetch(accountId: "acc-test", ids: [emailId], in: $0).first?.mailboxIds }
+        }
+
+        func rows(_ type: String, state: String? = nil) async throws -> Int {
+            try await db.reader.read {
+                try Int.fetchOne($0, sql: """
+                    SELECT COUNT(*) FROM pending_mutations WHERE mutationType = ? AND state = IFNULL(?, state)
+                """, arguments: [type, state]) ?? 0
+            }
+        }
+
         func localDrafts() async throws -> [String] {
             try await db.reader.read { try String.fetchAll($0, sql: "SELECT clientId FROM local_drafts ORDER BY clientId") }
         }
@@ -612,6 +642,161 @@ struct CancelUnansweredSendTests {
         try await f.engine.acknowledgeFailures(ids: told.flatMap(\.ids))
         try await f.settle()
         #expect(try await f.engine.unreportedFailures().isEmpty)
+    }
+
+    @Test("Sent again before the cancel of a cut-off reschedule is finished, only that send is told of", arguments: [true, false])
+    func rescheduleCutAndSentAgain(isRefused: Bool) async throws {
+        let f = try await Fixture()
+        defer { Task { [backend = f.backend] in await backend.teardown() } }
+        // The email is in Drafts, from where the user schedules it again, and thinks better of it.
+        let again = f.draft("draft-2", serverEmailId: try await f.rescheduleCut())
+        if isRefused {
+            await f.backend.setCustomMethodHandler { call, _ in
+                guard ["Email/set", "EmailSubmission/set"].contains(call.name),
+                      let create = call.arguments["create"]?.objectValue
+                else { return nil }
+                return InvocationResponse(name: call.name, arguments: [
+                    "accountId": .string("acc-test"),
+                    "notCreated": .object(create.mapValues { _ in .object(["type": .string("forbidden")]) }),
+                ], callId: call.callId)
+            }
+            await #expect(throws: (any Error).self) {
+                try await f.engine.submissionManager.send(draft: again, mode: f.later)
+            }
+        } else {
+            try await f.sendUnanswered(again)
+            _ = try await f.engine.flushOutbox()
+            let second = try #require(await f.standing().first)
+            guard case .canceled = try await f.engine.submissionManager.cancelSubmission(submissionId: second.id) else {
+                Issue.record("Expected it to be canceled")
+                return
+            }
+        }
+        try await f.settle()
+
+        #expect(await f.standing().isEmpty)
+        #expect(await f.drafts() == 1)
+        let told = try await f.engine.unreportedFailures()
+        #expect(told.map(\.draftId) == (isRefused ? ["draft-2"] : []))
+    }
+
+    @Test("Sent and synced while a canceled email is looked at, it is neither put back in Drafts nor called unsent",
+          arguments: [true, false])
+    func syncedDuringLook(isScheduled: Bool) async throws {
+        let f = try await Fixture()
+        defer { Task { [backend = f.backend] in await backend.teardown() } }
+        _ = try await f.engine.submissionManager.send(
+            draft: f.draft(), mode: isScheduled ? f.later : .undoSend(holdForSeconds: 60)
+        )
+        try await f.sync()
+        let submission = try #require(await f.standing().first)
+        let emailId = try #require(submission.emailId)
+        await f.cancelElsewhere(destroys: false)
+        await f.backend.setEmailState("web-1")
+        let isFirst = Mutex(true)
+        await f.backend.setResponseGate { [backend = f.backend, engine = f.engine] request in
+            // The email has been fetched.
+            guard request.methodCalls.contains(where: { $0.name == "EmailSubmission/query" }),
+                  isFirst.withLock({ defer { $0 = false }; return $0 })
+            else { return }
+            await backend.patchElsewhere(emailId, [
+                "mailboxIds/mb-drafts": .null, "mailboxIds/mb-sent": .bool(true), "keywords/$draft": .null,
+            ])
+            await backend.setEmailState("web-2")
+            _ = try await engine.deltaSync.performDeltaSync()
+        }
+        let result = try await f.engine.submissionManager.cancelToReschedule(
+            submissionId: submission.id, identityId: "id-1", address: "david@example.com"
+        )
+        #expect(!isFirst.withLock { $0 })
+        #expect(result == .noLongerScheduled)
+        #expect(try await f.stored(emailId) == ["mb-sent"])
+        #expect(try await f.engine.unreportedFailures().isEmpty)
+        try await f.settle()
+        #expect(try await f.stored(emailId) == ["mb-sent"])
+        #expect(try await f.engine.unreportedFailures().isEmpty)
+    }
+
+    @Test("Moved to Trash before a cut-off reschedule is finished, it stays there")
+    func trashedDuringCancel() async throws {
+        let f = try await Fixture()
+        defer { Task { [backend = f.backend] in await backend.teardown() } }
+        let emailId = try await f.rescheduleCut()
+        _ = try await f.engine.outbox.moveToTrash(emailIds: [emailId])
+        await f.backend.setCustomMethodHandler { call, _ in
+            if call.name == "Email/set" { throw URLError(.networkConnectionLost) }
+            return nil
+        }
+        _ = try await f.engine.flushOutbox()
+        #expect(try await f.rows("cancelSubmission") == 0)
+        #expect(try await f.stored(emailId) == ["mb-trash"])
+        try await f.sync()
+        #expect(try await f.stored(emailId) == ["mb-trash"])
+
+        await f.backend.setCustomMethodHandler(nil)
+        try await f.settle()
+        #expect(await f.backend.emails[emailId]?.mailboxIds == ["mb-trash": true])
+        #expect(try await f.engine.unreportedFailures().isEmpty)
+    }
+
+    enum Meantime: CaseIterable { case replaced, replacedAndSent, discarded }
+
+    @Test("Replaced or discarded before the cancel of a cut-off reschedule is finished, only a copy that stays is told of",
+          arguments: Meantime.allCases)
+    func replacedDuringCancel(what: Meantime) async throws {
+        let f = try await Fixture()
+        defer { Task { [backend = f.backend] in await backend.teardown() } }
+        let emailId = try await f.rescheduleCut()
+        // Compose has it open.
+        let draft = f.draft("draft-2", serverEmailId: emailId)
+        _ = try await f.engine.draftSync.saveLocalDraft(draft)
+        // Nothing is heard of the cancel, nor is the old copy removed, before that is done.
+        let isDone = Mutex(false)
+        await f.backend.setCustomMethodHandler { call, _ in
+            if call.name == "EmailSubmission/get" && !isDone.withLock({ $0 }) || call.arguments["destroy"] != nil {
+                throw URLError(.networkConnectionLost)
+            }
+            return nil
+        }
+        var copy: String?
+        if what == .discarded {
+            try await f.engine.draftSync.discardDraft(clientId: "draft-2")
+        } else {
+            copy = try await f.engine.draftSync.syncDraftNow(clientId: "draft-2")
+            #expect(copy != nil && copy != emailId)
+        }
+        if what == .replacedAndSent {
+            _ = try await f.engine.submissionManager.send(draft: draft, mode: f.later, isOffline: true)
+        }
+        #expect(try await f.rows("cancelSubmission") == 1)
+        isDone.withLock { $0 = true }
+        f.clock.advance(6000)
+        _ = try await f.engine.flushOutbox()
+        #expect(try await f.rows("cancelSubmission") == 0)
+        #expect(try await f.rows("submitEmail", state: "failed") == (what == .replaced ? 1 : 0))
+        await f.backend.setCustomMethodHandler(nil)
+        try await f.settle()
+        #expect(await f.drafts() == (what == .replaced ? 1 : 0))
+        #expect(await f.standing().count == (what == .replacedAndSent ? 1 : 0))
+        #expect(try await f.engine.unreportedFailures().map(\.draftId) == (what == .replaced ? [copy] : []))
+    }
+
+    @Test("A draft without a server copy has nothing to do with the cancel of an email that isn't known")
+    func unknownEmailIsNoMatch() async throws {
+        let f = try await Fixture()
+        defer { Task { [backend = f.backend] in await backend.teardown() } }
+        try await f.db.writer.write {
+            try EmailSubmissionRecord(
+                accountId: "acc-test", id: "sub-1", identityId: "id-1", emailId: "", undoStatus: "pending"
+            ).save($0)
+        }
+        _ = try await f.engine.outbox.noteCancel(of: "sub-1", emailId: "", isToBeSentAgain: true)
+        _ = try await f.engine.submissionManager.send(draft: f.draft(serverEmailId: ""), mode: f.later, isOffline: true)
+        let payload = try await f.db.reader.read {
+            try String.fetchOne($0, sql: "SELECT payloadJson FROM pending_mutations WHERE mutationType = 'cancelSubmission'")
+        }
+        let cancel = try #require(StorageJSON.decode(CancelSubmissionPayload.self, from: payload ?? ""))
+        #expect(cancel.isToBeSentAgain && cancel.isUnsentSettled == nil)
     }
 
     @Test("A cancel without an answer is looked into by itself, however little else there is to do")

@@ -309,6 +309,51 @@ struct SendOutcomeToldTests {
         #expect(try await f.unsent() == (isStillDraft ? [emailId] : []))
     }
 
+    @Test("Canceled elsewhere before the phone heard of it, and then here to be scheduled again: told of as not sent once",
+          arguments: [(ComposeSendMode.undoSend(holdForSeconds: 60), false), (.undoSend(holdForSeconds: 60), true), (later, false)])
+    func alreadyCanceledElsewhere(mode: ComposeSendMode, staysInSent: Bool) async throws {
+        var f = try await Fixture()
+        let sent = try await f.send(mode)
+        guard case .submittedOnline(let submissionId, let emailId) = sent.state else {
+            Issue.record("Expected it to be held")
+            return
+        }
+        let held = try #require(await f.backend.submissions[submissionId])
+        await f.backend.putSubmission(EmailSubmission(
+            id: submissionId, identityId: held.identityId, emailId: emailId, threadId: held.threadId,
+            envelope: held.envelope, sendAt: held.sendAt, undoStatus: .canceled
+        ))
+        await f.backend.patchElsewhere(emailId, [
+            "mailboxIds/mb-scheduled": .null, "mailboxIds/mb-sent": staysInSent ? .bool(true) : .null,
+            "mailboxIds/mb-drafts": .bool(true), "keywords/$draft": .bool(true),
+        ])
+
+        let result = try await f.engine.submissionManager.cancelToReschedule(
+            submissionId: submissionId, identityId: "id-1", address: "david@example.com", hold: nil
+        )
+        #expect(result == .canceled(restoredEmailId: emailId))
+        if staysInSent {
+            let mailboxIds = try await f.db.reader.read {
+                try EmailFlags.fetch(accountId: "acc-test", ids: [emailId], in: $0).first?.mailboxIds
+            }
+            #expect(mailboxIds == ["mb-drafts", "mb-sent"])
+        }
+        // The app ends before it is sent again, and tells before it syncs.
+        await f.relaunch()
+        let failures = try await f.engine.unreportedFailures()
+        #expect(failures.filter(\.isUnsentEmail).map(\.draftId) == [emailId])
+        try await f.engine.acknowledgeFailures(ids: failures.flatMap(\.ids))
+
+        await f.relaunch()
+        _ = try await f.engine.deltaSync.performDeltaSync()
+        #expect(try await f.unsent() == [])
+        let isDraft = try await f.db.reader.read {
+            let email = try EmailFlags.fetch(accountId: "acc-test", ids: [emailId], in: $0).first
+            return email?.mailboxIds == (staysInSent ? ["mb-drafts", "mb-sent"] : ["mb-drafts"]) && email?.keywords["$draft"] == true
+        }
+        #expect(isDraft)
+    }
+
     @Test("What can be told changes with an upload or an email's arrival, though the row doesn't")
     func observed() async throws {
         let f = try await Fixture()

@@ -447,6 +447,12 @@ struct LeftoversRandomTests {
                 await finishFlush()
             case .sendStored(let n, let fault):
                 let open = (0..<4).map(clientId)
+                // Two sends of the same mail, each told of, would be counted as one. A send that couldn't be
+                // confirmed can leave two copies, and one of them may be scheduled.
+                let scheduled = try await database.reader.read {
+                    try String.fetchSet($0, sql: "SELECT emailId FROM email_submissions WHERE undoStatus = 'pending'")
+                }
+                let scheduledSubjects = await Set(backend.emails(scheduled).compactMap(\.subject))
                 let records = try await database.reader.read { db in
                     let local = try LocalDraftRecord.fetchAll(db)
                     let stored = try Row.fetchAll(db, sql: """
@@ -464,11 +470,10 @@ struct LeftoversRandomTests {
                             bodyMarkdown: row["textBody"] ?? ""
                         )
                     }
-                    // Two sends of the same mail, each told of, would be counted as one.
                     let sending = try Set(String.fetchAll(db, sql: """
                         SELECT json_extract(payloadJson, '$.draft.subject') FROM pending_mutations
                         WHERE mutationType = 'submitEmail' AND state NOT IN ('failed', 'acked')
-                    """))
+                    """)).union(scheduledSubjects)
                     let copies = Dictionary(grouping: local + stored, by: \.subject).filter { $0.value.count == 1 }
                     return copies.values.joined().filter { !sending.contains($0.subject) }.sorted { ($0.subject, $0.clientId) < ($1.subject, $1.clientId) }
                 }.filter { !open.contains($0.clientId) }
@@ -714,7 +719,8 @@ struct LeftoversRandomTests {
         return (result, life.cleaned)
     }
 
-    @Test("Random histories end with the same mail, drafts and messages to the user", arguments: 0..<40)
+    @Test("Random histories end with the same mail, drafts and messages to the user",
+          arguments: Array(0..<40) + [9704, 9997, 441_428, 442_013, 442_802, 500_442])
     func sameEnd(seed: Int) async throws {
         var random = SeededGenerator(seed: UInt64(seed))
         let steps = Self.history(&random, length: 150)
