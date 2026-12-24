@@ -43,14 +43,6 @@ public enum AppAuthError: LocalizedError, Sendable {
 @Observable
 @MainActor
 public final class AppEnvironment {
-    public enum CredentialKey {
-        public static let apiToken = "fastmail.apiToken"
-        public static let sessionURL = "fastmail.sessionURL"
-        public static let accountId = "fastmail.accountId"
-        public static let accountEmail = "fastmail.accountEmail"
-        public static let accountDisplayName = "fastmail.accountDisplayName"
-    }
-
     public let database: AppGroupDatabase
     public let keychain: any KeychainStoring
     public let attachmentCache: AttachmentDiskCache
@@ -197,7 +189,9 @@ public final class AppEnvironment {
         #endif
 
         let (database, storageError) = Self.openDefaultDatabase()
-        let keychain = Self.makeResilientKeychain()
+        let keychain = SharedKeychain.forThisBuild {
+            logger.warning("Shared Keychain access group unavailable (-34018) in DEBUG; falling back to app-private Keychain.")
+        }
         let cache = Self.openDefaultAttachmentCache(maxBytes: settings.attachmentCacheLimitBytes)
 
         let env = AppEnvironment(
@@ -1648,24 +1642,6 @@ public final class AppEnvironment {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("FastermailAttachments-\(UUID().uuidString)", isDirectory: true)
         return try! AttachmentDiskCache(rootDirectory: tempRoot, maxBytes: maxBytes)
-    }
-
-    private static func makeResilientKeychain() -> any KeychainStoring {
-        let shared = SharedKeychain()
-        #if DEBUG
-        // Probe shared access group; unsigned simulator runs may return errSecMissingEntitlement (-34018).
-        do {
-            _ = try shared.data(forKey: "__probe__")
-            return shared
-        } catch StorageError.keychainError(status: -34018) {
-            logger.warning("Shared Keychain access group unavailable (-34018) in DEBUG; falling back to app-private Keychain.")
-            return SharedKeychain(accessGroup: nil)
-        } catch {
-            return shared
-        }
-        #else
-        return shared
-        #endif
     }
 
     #if DEBUG

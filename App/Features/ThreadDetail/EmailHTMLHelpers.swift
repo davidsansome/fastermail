@@ -1,6 +1,7 @@
 import DesignSystem
 import Foundation
 import HTMLRendering
+import UIKit
 
 // MARK: - Quoted Text Detection & Collapse
 
@@ -75,6 +76,29 @@ struct SuspiciousLinkWarning: Identifiable, Sendable, Equatable {
     let destinationHost: String
     let displayedText: String
     let reason: String
+}
+
+extension AppRouter {
+    /// Opens a link tapped in a message, calling `leave` first if that happens in the app.
+    /// - Returns: a warning, with nothing opened, if the link says it goes elsewhere.
+    func openLink(
+        _ url: URL, anchorTexts: [String: [String]], leave: () -> Void = {}
+    ) -> SuspiciousLinkWarning? {
+        switch url.scheme?.lowercased() {
+        case "mailto":
+            leave()
+            _ = handleURL(url)
+        case "tel":
+            UIApplication.shared.open(url)
+        case "http", "https":
+            if let warning = LinkPhishingInspector.inspect(url: url, anchorTextMap: anchorTexts) {
+                return warning
+            }
+            UIApplication.shared.open(url)
+        default: break
+        }
+        return nil
+    }
 }
 
 enum LinkPhishingInspector {

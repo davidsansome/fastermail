@@ -8,21 +8,15 @@ import Testing
 
 @Suite("Undoing a send that may already be out")
 struct UndoQueuedSendTests {
-    private final class Clock: Sendable {
-        let value = Mutex(Date(timeIntervalSince1970: 1_750_000_000))
-        func now() -> Date { value.withLock { $0 } }
-        func advance() { value.withLock { $0 = $0.addingTimeInterval(10) } }
-    }
-
     private final class Fixture: Sendable {
         let backend: MockJMAPBackend
         let db: AppGroupDatabase
         let engine: SyncEngine
-        let clock: Clock
+        let clock: TestClock
         let mutationId: String
         let undoResult = Mutex<CancelSubmissionResult?>(nil)
 
-        init(backend: MockJMAPBackend, db: AppGroupDatabase, engine: SyncEngine, clock: Clock, mutationId: String) {
+        init(backend: MockJMAPBackend, db: AppGroupDatabase, engine: SyncEngine, clock: TestClock, mutationId: String) {
             (self.backend, self.db, self.engine, self.clock, self.mutationId) = (backend, db, engine, clock, mutationId)
         }
 
@@ -32,7 +26,7 @@ struct UndoQueuedSendTests {
         }
     }
 
-    private static func restart(_ backend: MockJMAPBackend, _ db: AppGroupDatabase, _ clock: Clock) async -> SyncEngine {
+    private static func restart(_ backend: MockJMAPBackend, _ db: AppGroupDatabase, _ clock: TestClock) async -> SyncEngine {
         SyncEngine(
             accountId: "acc-test",
             client: await backend.makeClient(),
@@ -43,7 +37,7 @@ struct UndoQueuedSendTests {
 
     /// A send queued while offline, ready to be flushed.
     private func queuedSend(_ mode: ComposeSendMode) async throws -> Fixture {
-        let clock = Clock()
+        let clock = TestClock()
         let backend = MockJMAPBackend()
         await backend.seedDefaultMailboxes()
         let db = try AppGroupDatabase.openInMemory()
@@ -115,7 +109,7 @@ struct UndoQueuedSendTests {
         #expect(try await draftServerIds(f.db).count == 1)
 
         cancelFails.withLock { $0 = false }
-        f.clock.advance()
+        f.clock.advance(10)
         let relaunched = await Self.restart(f.backend, f.db, f.clock)
         _ = try await relaunched.flushOutbox()
 
@@ -158,7 +152,7 @@ struct UndoQueuedSendTests {
 
         await f.backend.setCustomMethodHandler(nil)
         for _ in 0..<3 {
-            f.clock.advance()
+            f.clock.advance(10)
             _ = try await f.engine.flushOutbox()
         }
 
@@ -181,7 +175,7 @@ struct UndoQueuedSendTests {
         _ = try await f.engine.flushOutbox()
 
         await f.backend.setCustomMethodHandler(nil)
-        f.clock.advance()
+        f.clock.advance(10)
         let relaunched = await Self.restart(f.backend, f.db, f.clock)
         _ = try await relaunched.flushOutbox()
 
@@ -201,7 +195,7 @@ struct UndoQueuedSendTests {
         }
         _ = try await f.engine.flushOutbox()
         await f.backend.setCustomMethodHandler(nil)
-        f.clock.advance()
+        f.clock.advance(10)
     }
 
     @Test("A submission that disappears without confirming a cancel was not canceled, draft keyword or not")
@@ -239,7 +233,7 @@ struct UndoQueuedSendTests {
         }
         _ = try await f.engine.flushOutbox()
         await f.backend.setCustomMethodHandler(nil)
-        f.clock.advance()
+        f.clock.advance(10)
         let relaunched = await Self.restart(f.backend, f.db, f.clock)
         _ = try await relaunched.flushOutbox()
 
@@ -264,7 +258,7 @@ struct UndoQueuedSendTests {
         await f.backend.putSubmission(EmailSubmission(
             id: held.id, identityId: held.identityId, emailId: held.emailId, undoStatus: .canceled
         ))
-        f.clock.advance()
+        f.clock.advance(10)
         _ = try await f.engine.flushOutbox()
 
         let email = try #require(await f.backend.emails.values.first)

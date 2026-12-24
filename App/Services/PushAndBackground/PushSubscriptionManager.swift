@@ -3,6 +3,7 @@ import Foundation
 import HTMLRendering
 import JMAPClient
 import Storage
+import SyncEngine
 
 /// Errors thrown during two-step push registration and renewal.
 public enum PushRegistrationError: Error, Equatable, Sendable, LocalizedError {
@@ -168,15 +169,15 @@ public actor PushSubscriptionManager {
     /// The signed-in account's credentials, or nil if it is not on Fastmail's own server, which is
     /// the only one the Worker talks to.
     private func fastmailCredentials() -> WorkerFastmailCredentials? {
-        guard let token = try? keychain.string(forKey: AppEnvironment.CredentialKey.apiToken),
+        guard let token = try? keychain.string(forKey: CredentialKey.apiToken),
               !token.isEmpty,
-              let accountId = try? keychain.string(forKey: AppEnvironment.CredentialKey.accountId),
+              let accountId = try? keychain.string(forKey: CredentialKey.accountId),
               !accountId.isEmpty
         else {
             return nil
         }
         let fastmailURL = JMAPClientConfiguration.defaultFastmailSessionURL
-        let sessionURL = (try? keychain.string(forKey: AppEnvironment.CredentialKey.sessionURL)) ?? fastmailURL.absoluteString
+        let sessionURL = (try? keychain.string(forKey: CredentialKey.sessionURL)) ?? fastmailURL.absoluteString
         guard let url = URL(string: sessionURL), url.scheme == "https", url.host() == fastmailURL.host() else {
             return nil
         }

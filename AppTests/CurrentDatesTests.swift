@@ -247,12 +247,12 @@ struct CurrentDatesTests {
         func label() -> String {
             plain(find(ThreadListCell.self, in: window)?.accessibilityLabel) ?? ""
         }
-        try await wait { label().hasSuffix("6:36 PM") }
+        try await waitUntil { label().hasSuffix("6:36 PM") }
         try await Task.sleep(for: .milliseconds(500))
         let readsBefore = reads.withLock { $0 }
 
         device.become(seen("2025-12-25T00:00:00Z"))
-        try await wait { label().hasSuffix("Yesterday") }
+        try await waitUntil { label().hasSuffix("Yesterday") }
         try await Task.sleep(for: .milliseconds(300))
         #expect(reads.withLock { $0 } == readsBefore)
     }
@@ -263,9 +263,9 @@ struct CurrentDatesTests {
         _ database: AppGroupDatabase, _ directory: URL, _ device: Device
     ) throws -> AppEnvironment {
         let keychain = InMemoryKeychain()
-        try keychain.setString("tok", forKey: AppEnvironment.CredentialKey.apiToken)
-        try keychain.setString("acc", forKey: AppEnvironment.CredentialKey.accountId)
-        try keychain.setString("http://127.0.0.1:1/.well-known/jmap", forKey: AppEnvironment.CredentialKey.sessionURL)
+        try keychain.setString("tok", forKey: CredentialKey.apiToken)
+        try keychain.setString("acc", forKey: CredentialKey.accountId)
+        try keychain.setString("http://127.0.0.1:1/.well-known/jmap", forKey: CredentialKey.sessionURL)
         let environment = AppEnvironment(
             database: database, keychain: keychain,
             attachmentCache: try AttachmentDiskCache(rootDirectory: directory.appendingPathComponent("cache")),
@@ -351,14 +351,14 @@ struct CurrentDatesTests {
         // Another day begins while the page loads.
         window.layoutIfNeeded()
         host.rootView = page(device.now)
-        try await wait { loads == 1 }
+        try await waitUntil { loads == 1 }
         func times() async -> [String] {
             let texts = await evaluate(
                 "Array.from(document.querySelectorAll('[data-fm-date]')).map(e => e.textContent)", in: window
             )
             return (texts as? [String] ?? []).map { plain($0)! }
         }
-        try await wait { await times().suffix(3) == ["6:36 PM", "6:36 PM", "Dec 24, 2025 at 6:36 PM"] }
+        try await waitUntil { await times().suffix(3) == ["6:36 PM", "6:36 PM", "Dec 24, 2025 at 6:36 PM"] }
 
         _ = await evaluate("""
             document.body.dataset.same = 'yes';
@@ -371,21 +371,21 @@ struct CurrentDatesTests {
              document.documentElement.scrollHeight].join('|')
             """
         let scrollView = try #require(find(WKWebView.self, in: window)).scrollView
-        try await wait { scrollView.contentSize.height > 3000 }
+        try await waitUntil { scrollView.contentSize.height > 3000 }
         scrollView.contentOffset.y = 900
-        try await wait { (await evaluate("Math.round(window.scrollY)", in: window) as? Int) == 900 }
+        try await waitUntil { (await evaluate("Math.round(window.scrollY)", in: window) as? Int) == 900 }
         let before = await evaluate(state, in: window) as? String
         #expect(before?.hasPrefix("yes|900|") == true && before?.contains("|2|1|") == true)
         #expect(before?.contains("|zoe@example.com|") == true)
 
         device.become(seen("2025-12-25T00:00:00Z"))
         host.rootView = page(device.dates.display)
-        try await wait { await times().suffix(3) == ["Dec 24", "Dec 24", "Dec 24, 2025 at 6:36 PM"] }
+        try await waitUntil { await times().suffix(3) == ["Dec 24", "Dec 24", "Dec 24, 2025 at 6:36 PM"] }
         let after = await evaluate(state, in: window) as? String
         #expect(after == before)
 
         host.rootView = page(seen("2025-12-25T00:00:00Z", TimeZone(identifier: "Asia/Tokyo")!))
-        try await wait { await times().suffix(3) == ["3:36 AM", "3:36 AM", "Dec 25, 2025 at 3:36 AM"] }
+        try await waitUntil { await times().suffix(3) == ["3:36 AM", "3:36 AM", "Dec 25, 2025 at 3:36 AM"] }
         let abroad = await evaluate(state, in: window) as? String
         #expect(abroad == before)
         #expect(scrollView.contentOffset.y == 900)
@@ -410,7 +410,7 @@ struct CurrentDatesTests {
         let host = UIHostingController(rootView: page(device.now))
         let window = try window(host)
         defer { window.isHidden = true }
-        try await wait { loads == 1 }
+        try await waitUntil { loads == 1 }
         // One date too many, so the script answers that it did nothing.
         _ = await evaluate("""
             var extra = document.createElement('i'); extra.id = 'extra'; extra.dataset.fmDate = '';
@@ -424,7 +424,7 @@ struct CurrentDatesTests {
         #expect(plain(await evaluate(newest, in: window) as? String) == "6:36 PM")
 
         NotificationCenter.default.post(name: UIApplication.didBecomeActiveNotification, object: nil)
-        try await wait { await evaluate(newest, in: window) as? String == "Dec 24" }
+        try await waitUntil { await evaluate(newest, in: window) as? String == "Dec 24" }
     }
 
     // MARK: - Helpers
@@ -443,15 +443,5 @@ struct CurrentDatesTests {
 
     private func evaluate(_ script: String, in window: UIWindow) async -> Any? {
         try? await find(WKWebView.self, in: window)?.evaluateJavaScript(script, in: nil, contentWorld: .defaultClient)
-    }
-
-    private func wait(
-        sourceLocation: SourceLocation = #_sourceLocation, _ condition: () async -> Bool
-    ) async throws {
-        for _ in 0..<250 {
-            if await condition() { return }
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        Issue.record("Timed out", sourceLocation: sourceLocation)
     }
 }

@@ -732,7 +732,7 @@ private final class NotificationCenterDelegateProxy: NSObject, UNUserNotificatio
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
         // The extension's extra notifications of a batch go to the list only: one banner is enough.
-        let isQuiet = notification.request.content.userInfo["fmQuiet"] != nil
+        let isQuiet = notification.request.content.userInfo[NotificationKey.quiet] != nil
         completionHandler(isQuiet ? [.list, .badge] : [.banner, .list, .sound, .badge])
     }
 
@@ -744,18 +744,18 @@ private final class NotificationCenterDelegateProxy: NSObject, UNUserNotificatio
         let actionIdentifier = response.actionIdentifier
         let rawUserInfo = response.notification.request.content.userInfo
         var sendableUserInfo: [String: String] = [:]
-        if let emailId = rawUserInfo["emailId"] as? String, !emailId.isEmpty {
-            sendableUserInfo["emailId"] = emailId
+        if let emailId = rawUserInfo[NotificationKey.emailId] as? String, !emailId.isEmpty {
+            sendableUserInfo[NotificationKey.emailId] = emailId
         }
-        if let threadId = rawUserInfo["threadId"] as? String, !threadId.isEmpty {
-            sendableUserInfo["threadId"] = threadId
+        if let threadId = rawUserInfo[NotificationKey.threadId] as? String, !threadId.isEmpty {
+            sendableUserInfo[NotificationKey.threadId] = threadId
         }
-        if let accountId = rawUserInfo["accountId"] as? String, !accountId.isEmpty {
-            sendableUserInfo["accountId"] = accountId
+        if let accountId = rawUserInfo[NotificationKey.accountId] as? String, !accountId.isEmpty {
+            sendableUserInfo[NotificationKey.accountId] = accountId
         }
 
-        if let openInbox = rawUserInfo["openInbox"] as? String {
-            sendableUserInfo["openInbox"] = openInbox
+        if let openInbox = rawUserInfo[NotificationKey.openInbox] as? String {
+            sendableUserInfo[NotificationKey.openInbox] = openInbox
         }
 
         let userInfo = sendableUserInfo

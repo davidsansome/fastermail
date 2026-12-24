@@ -254,9 +254,9 @@ struct SignOutCleanupTests {
 
     private func signedInKeychain() throws -> InMemoryKeychain {
         let keychain = InMemoryKeychain()
-        try keychain.setString("tok", forKey: AppEnvironment.CredentialKey.apiToken)
-        try keychain.setString("acc-1", forKey: AppEnvironment.CredentialKey.accountId)
-        try keychain.setString("http://127.0.0.1:1/.well-known/jmap", forKey: AppEnvironment.CredentialKey.sessionURL)
+        try keychain.setString("tok", forKey: CredentialKey.apiToken)
+        try keychain.setString("acc-1", forKey: CredentialKey.accountId)
+        try keychain.setString("http://127.0.0.1:1/.well-known/jmap", forKey: CredentialKey.sessionURL)
         return keychain
     }
 
@@ -316,8 +316,8 @@ struct SignOutCleanupTests {
     func keychainReadableLater() async throws {
         let keychain = SwitchableKeychain()
         for (key, value) in [
-            (AppEnvironment.CredentialKey.apiToken, "tok"), (AppEnvironment.CredentialKey.accountId, "acc-1"),
-            (AppEnvironment.CredentialKey.sessionURL, "http://127.0.0.1:1/.well-known/jmap"),
+            (CredentialKey.apiToken, "tok"), (CredentialKey.accountId, "acc-1"),
+            (CredentialKey.sessionURL, "http://127.0.0.1:1/.well-known/jmap"),
         ] {
             try keychain.setString(value, forKey: key)
         }
@@ -425,8 +425,8 @@ struct SignOutCleanupTests {
     func keychainRefusesDeletes(alsoRefusesWrites: Bool) async throws {
         let keychain = SwitchableKeychain()
         for (key, value) in [
-            (AppEnvironment.CredentialKey.apiToken, "tok"), (AppEnvironment.CredentialKey.accountId, "acc-1"),
-            (AppEnvironment.CredentialKey.sessionURL, "http://127.0.0.1:1/.well-known/jmap"),
+            (CredentialKey.apiToken, "tok"), (CredentialKey.accountId, "acc-1"),
+            (CredentialKey.sessionURL, "http://127.0.0.1:1/.well-known/jmap"),
         ] {
             try keychain.setString(value, forKey: key)
         }
@@ -458,9 +458,9 @@ struct SignOutCleanupTests {
         _ worker: FakeWorker, keychain: any KeychainStoring
     ) throws -> (Fixture, PushAndBackgroundCoordinator) {
         let session = PushTestURLProtocol.makeSession()
-        try keychain.setString("tok", forKey: AppEnvironment.CredentialKey.apiToken)
-        try keychain.setString("acc-1", forKey: AppEnvironment.CredentialKey.accountId)
-        try keychain.setString(worker.sessionURL.absoluteString, forKey: AppEnvironment.CredentialKey.sessionURL)
+        try keychain.setString("tok", forKey: CredentialKey.apiToken)
+        try keychain.setString("acc-1", forKey: CredentialKey.accountId)
+        try keychain.setString(worker.sessionURL.absoluteString, forKey: CredentialKey.sessionURL)
         let coordinator = PushAndBackgroundCoordinator(
             registerForRemoteNotifications: {},
             unregisterForRemoteNotifications: {},
@@ -483,13 +483,6 @@ struct SignOutCleanupTests {
         return (fixture, coordinator)
     }
 
-    private func wait(until condition: () -> Bool) async throws {
-        for _ in 0..<500 where !condition() {
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        #expect(condition())
-    }
-
     @Test(
         "A registration under way at sign-out is cut short and leaves no channel on the Worker",
         arguments: ["/push/register", "/push/verification/"]
@@ -499,7 +492,7 @@ struct SignOutCleanupTests {
         let (fixture, coordinator) = try pushFixture(worker, keychain: InMemoryKeychain())
         worker.state.withLock { $0.holdAt = path }
         coordinator.didRegisterForRemoteNotifications(deviceTokenHex: String(repeating: "a1", count: 32))
-        try await wait { worker.state.withLock { $0.isHolding } }
+        try await waitUntil { worker.state.withLock { $0.isHolding } }
 
         let started = ContinuousClock.now
         let signOut = Task { await fixture.environment.signOut() }

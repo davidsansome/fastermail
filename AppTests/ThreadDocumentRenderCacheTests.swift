@@ -164,9 +164,9 @@ struct ThreadDocumentRenderCacheTests {
             settings: AppSettings(defaults: UserDefaults(suiteName: "preload-\(UUID().uuidString)")!),
             router: AppRouter()
         )
-        try keychain.setString("tok", forKey: AppEnvironment.CredentialKey.apiToken)
-        try keychain.setString("acc-preload", forKey: AppEnvironment.CredentialKey.accountId)
-        try keychain.setString("http://127.0.0.1:1/.well-known/jmap", forKey: AppEnvironment.CredentialKey.sessionURL)
+        try keychain.setString("tok", forKey: CredentialKey.apiToken)
+        try keychain.setString("acc-preload", forKey: CredentialKey.accountId)
+        try keychain.setString("http://127.0.0.1:1/.well-known/jmap", forKey: CredentialKey.sessionURL)
         environment.start()
 
         try await database.writer.write { db in

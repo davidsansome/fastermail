@@ -61,7 +61,7 @@ public enum BodyCacheQueries {
         }
         if !excludedIds.isEmpty {
             sql += " AND e.id NOT IN (SELECT value FROM json_each(?))"
-            arguments += [try jsonArray(excludedIds)]
+            arguments += [StorageJSON.encode(excludedIds)]
         }
         sql += " ORDER BY inInbox DESC, e.receivedAt DESC LIMIT ?"
         arguments += [limit]
@@ -85,7 +85,7 @@ public enum BodyCacheQueries {
                   AND threadId IN (SELECT value FROM json_each(?))
                 ORDER BY receivedAt DESC
             """,
-            arguments: [accountId, maxBodyBytes, try jsonArray(threadIds)]
+            arguments: [accountId, maxBodyBytes, StorageJSON.encode(threadIds)]
         )
     }
 
@@ -97,7 +97,7 @@ public enum BodyCacheQueries {
                 SELECT id FROM emails
                 WHERE accountId = ? AND bodyFetched = 0 AND id IN (SELECT value FROM json_each(?))
             """,
-            arguments: [accountId, try jsonArray(ids)]
+            arguments: [accountId, StorageJSON.encode(ids)]
         ))
     }
 
@@ -115,7 +115,7 @@ public enum BodyCacheQueries {
                 GROUP BY threadId
                 HAVING MIN(bodyFetched) = 1
             """,
-            arguments: [accountId, try jsonArray(threadIds)]
+            arguments: [accountId, StorageJSON.encode(threadIds)]
         ))
     }
 
@@ -155,7 +155,7 @@ public enum BodyCacheQueries {
                 SET bodyTruncatedAtBytes = MAX(COALESCE(bodyTruncatedAtBytes, 0), ?)
                 WHERE accountId = ? AND id IN (SELECT value FROM json_each(?))
             """,
-            arguments: [maxBodyBytes, accountId, try jsonArray(ids)]
+            arguments: [maxBodyBytes, accountId, StorageJSON.encode(ids)]
         )
     }
 
@@ -185,9 +185,5 @@ public enum BodyCacheQueries {
             arguments: [accountId, receivedBefore, fetchedBefore]
         )
         return db.changesCount
-    }
-
-    private static func jsonArray(_ values: some Collection<String>) throws -> String {
-        String(decoding: try JSONEncoder().encode(Array(values)), as: UTF8.self)
     }
 }

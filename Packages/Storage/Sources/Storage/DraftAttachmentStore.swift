@@ -256,6 +256,27 @@ extension LocalDraftRecord {
         )
     }
 
+    public static func isStored(accountId: String, clientId: String, in db: Database) throws -> Bool {
+        try Bool.fetchOne(
+            db, sql: "SELECT 1 FROM local_drafts WHERE accountId = ? AND clientId = ?", arguments: [accountId, clientId]
+        ) != nil
+    }
+
+    /// The ID of the stored draft's copy on the server.
+    public static func serverEmailId(accountId: String, clientId: String, in db: Database) throws -> String? {
+        try String.fetchOne(
+            db,
+            sql: "SELECT serverEmailId FROM local_drafts WHERE accountId = ? AND clientId = ?",
+            arguments: [accountId, clientId]
+        )
+    }
+
+    public static func delete(accountId: String, clientId: String, in db: Database) throws {
+        try db.execute(
+            sql: "DELETE FROM local_drafts WHERE accountId = ? AND clientId = ?", arguments: [accountId, clientId]
+        )
+    }
+
     /// The drafts with attached files on this device; of every account, if `accountId` is `nil`.
     public static func withLocalFiles(accountId: String? = nil, in db: Database) throws -> [LocalDraftRecord] {
         try fetchAll(

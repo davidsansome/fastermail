@@ -99,7 +99,7 @@ struct ThreadStamp: Equatable, Sendable {
 
     /// The stamps of many threads from one read, without those that hold no email.
     static func fetchAll(accountId: String, threadIds: [String], in db: Database) throws -> [String: ThreadStamp] {
-        let ids = String(decoding: try JSONEncoder().encode(threadIds), as: UTF8.self)
+        let ids = StorageJSON.encode(threadIds)
         let rows = try Row.fetchAll(
             db,
             sql: emailsSQL(where: "e.threadId IN (SELECT value FROM json_each(?))"),

@@ -1356,31 +1356,13 @@ public struct ThreadDetailView: View {
     }
 
     private func handleExternalLinkTap(_ url: URL) {
-        guard let scheme = url.scheme?.lowercased() else { return }
-
-        if scheme == "mailto" {
-            _ = router.handleURL(url)
-            return
-        }
-        if scheme == "tel" {
-            UIApplication.shared.open(url)
-            return
-        }
-        if scheme == "http" || scheme == "https" {
-            var mergedAnchorTexts: [String: [String]] = [:]
-            if let metas = renderedDocument?.messageMeta.values {
-                for meta in metas {
-                    for (key, texts) in meta.anchorTexts {
-                        mergedAnchorTexts[key, default: []].append(contentsOf: texts)
-                    }
-                }
-            }
-            if let warning = LinkPhishingInspector.inspect(url: url, anchorTextMap: mergedAnchorTexts) {
-                suspiciousLinkWarning = warning
-            } else {
-                UIApplication.shared.open(url)
+        var anchorTexts: [String: [String]] = [:]
+        if let renderedDocument {
+            for meta in renderedDocument.messageMeta.values {
+                anchorTexts.merge(meta.anchorTexts, uniquingKeysWith: +)
             }
         }
+        suspiciousLinkWarning = router.openLink(url, anchorTexts: anchorTexts)
     }
 
     private func buildNativeMessageMenu(for emailId: String) -> UIMenu? {
@@ -1732,6 +1714,49 @@ public struct ThreadDetailView: View {
 
     // MARK: - Local-First Observation & Background Hydration
 
+    /// Turns to another thread, or to none. Nothing of the last one may be shown, or acted on, while this one
+    /// loads.
+    private func showNothing(of threadId: String?, accountId: String?) {
+        shownThreadId = threadId
+        shownAccountId = accountId
+        startBodyVisit()
+        emails = []
+        mailboxes = []
+        digests = [:]
+        stamp = nil
+        facts = ThreadFacts(emails: [], mailboxes: [])
+        priorMessagesByEmailId = [:]
+        showsOpeningHeader = false
+        expandedEmailIds = []
+        quotedOpenEmailIds = []
+        recipientsOpenEmailIds = []
+        loadRemoteImagesEmailIds = []
+        directImagesEmailIds = []
+        initializedExpansionThreadId = nil
+        autoScrolledThreadId = nil
+        retargetsScrollOnLoad = false
+        webViewController.hasUserScrolled = false
+        userInteractedWithExpansion = false
+        autoRead.reset()
+        forceLightModeEmailIds = []
+        showDocument(nil)
+        inFlightRenderTask?.cancel()
+        inFlightRenderTask = nil
+        inFlightRenderKey = nil
+        inFlightRenderToken = nil
+        lazyHydrationTask?.cancel()
+        lazyHydrationTask = nil
+        terminationRetryCount = 0
+        terminationRetryTask?.cancel()
+        terminationRetryTask = nil
+        attachmentPrefetchTask?.cancel()
+        attachmentPrefetchTask = nil
+        prefetchedAttachmentEmailIds = []
+        cancelAllInPlaceUpdates()
+        webViewRenderFailure = nil
+        hasLoadedOnce = false
+    }
+
     private func startObservingThread(source: String = "unknown") {
         let key = ObservationKey(accountId: environment.accountId, threadId: threadId)
         if observingKey == key, loader.isOpen {
@@ -1743,85 +1768,12 @@ public struct ThreadDetailView: View {
 
         guard let accountId = environment.accountId, let threadId else {
             observingKey = nil
-            emails = []
-            mailboxes = []
-            digests = [:]
-            stamp = nil
-            facts = ThreadFacts(emails: [], mailboxes: [])
-            shownAccountId = nil
-            shownThreadId = nil
-            startBodyVisit()
-            showsOpeningHeader = false
-            expandedEmailIds = []
-            quotedOpenEmailIds = []
-            recipientsOpenEmailIds = []
-            loadRemoteImagesEmailIds = []
-            directImagesEmailIds = []
-            initializedExpansionThreadId = nil
-            autoScrolledThreadId = nil
-            retargetsScrollOnLoad = false
-            webViewController.hasUserScrolled = false
-            userInteractedWithExpansion = false
-            autoRead.reset()
-            forceLightModeEmailIds = []
-            showDocument(nil)
-            inFlightRenderTask?.cancel()
-            inFlightRenderTask = nil
-            inFlightRenderKey = nil
-            inFlightRenderToken = nil
-            lazyHydrationTask?.cancel()
-            lazyHydrationTask = nil
-            terminationRetryCount = 0
-            terminationRetryTask?.cancel()
-            terminationRetryTask = nil
-            attachmentPrefetchTask?.cancel()
-            attachmentPrefetchTask = nil
-            prefetchedAttachmentEmailIds = []
-            cancelAllInPlaceUpdates()
-            hasLoadedOnce = false
+            showNothing(of: nil, accountId: nil)
             return
         }
 
         if shownThreadId != threadId || shownAccountId != accountId {
-            shownThreadId = threadId
-            shownAccountId = accountId
-            startBodyVisit()
-            // Nothing of the last thread may be shown, or acted on, while this one loads.
-            emails = []
-            mailboxes = []
-            digests = [:]
-            stamp = nil
-            facts = ThreadFacts(emails: [], mailboxes: [])
-            priorMessagesByEmailId = [:]
-            showsOpeningHeader = false
-            expandedEmailIds = []
-            quotedOpenEmailIds = []
-            recipientsOpenEmailIds = []
-            loadRemoteImagesEmailIds = []
-            directImagesEmailIds = []
-            initializedExpansionThreadId = nil
-            autoScrolledThreadId = nil
-            retargetsScrollOnLoad = false
-            webViewController.hasUserScrolled = false
-            userInteractedWithExpansion = false
-            autoRead.reset()
-            forceLightModeEmailIds = []
-            showDocument(nil)
-            inFlightRenderTask?.cancel()
-            inFlightRenderTask = nil
-            inFlightRenderKey = nil
-            inFlightRenderToken = nil
-            lazyHydrationTask?.cancel()
-            lazyHydrationTask = nil
-            terminationRetryCount = 0
-            terminationRetryTask?.cancel()
-            terminationRetryTask = nil
-            attachmentPrefetchTask?.cancel()
-            attachmentPrefetchTask = nil
-            prefetchedAttachmentEmailIds = []
-            cancelAllInPlaceUpdates()
-            webViewRenderFailure = nil
-            hasLoadedOnce = false
+            showNothing(of: threadId, accountId: accountId)
         }
 
         ThreadPerfLogger.ensureTrace(threadId: threadId, source: "startObservingThread_\(source)")

@@ -199,14 +199,6 @@ struct LiveSyncTests {
         }
     }
 
-    private func waitUntil(_ condition: () async throws -> Bool) async throws -> Bool {
-        for _ in 0..<500 {
-            if try await condition() { return true }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        return false
-    }
-
     private func isListeningAndSynced(_ fixture: Fixture) async -> Bool {
         await fixture.engine.status == .listening
     }
@@ -271,26 +263,6 @@ struct LiveSyncTests {
 
     private func syncCount(_ backend: MockJMAPBackend) async -> Int {
         await backend.recordedRequests.flatMap(\.methodCalls).filter { $0.name == "Email/changes" }.count
-    }
-
-    /// Holds back requests calling `method` until the gate opens.
-    private func hold(_ method: String, on backend: MockJMAPBackend) async -> Gate {
-        let gate = Gate()
-        await backend.setCustomMethodHandler { call, _ in
-            if call.name == method, !gate.isOpen.withLock({ $0 }) {
-                gate.arrivals.withLock { $0 += 1 }
-                while !gate.isOpen.withLock({ $0 }) {
-                    try await Task.sleep(for: .milliseconds(10))
-                }
-            }
-            return nil
-        }
-        return gate
-    }
-
-    private final class Gate: Sendable {
-        let isOpen = Mutex(false)
-        let arrivals = Mutex(0)
     }
 
     /// Something for a sync to send before it reads anything.
@@ -453,7 +425,7 @@ struct LiveSyncTests {
         await fixture.engine.startListening()
         #expect(try await waitUntil { gate.arrivals.withLock { $0 } == 1 })
         #expect(try await waitUntil { await fixture.engine.isEventStreamConnected == true })
-        gate.isOpen.withLock { $0 = true }
+        gate.open()
         #expect(try await waitUntil { await isListeningAndSynced(fixture) })
         try await Task.sleep(for: .milliseconds(200))
         #expect(await syncCount(fixture.backend) == 1)
@@ -478,7 +450,7 @@ struct LiveSyncTests {
         #expect(!states.contains(PendingMutationState.failed.rawValue))
 
         // A start right after gets the change out.
-        gate.isOpen.withLock { $0 = true }
+        gate.open()
         await fixture.engine.startListening()
         #expect(try await waitUntil {
             try await fixture.database.reader.read { db in
@@ -557,7 +529,7 @@ struct LiveSyncTests {
         #expect(gate.arrivals.withLock { $0 } == 1)
         refresh.cancel()
         _ = await refresh.result
-        gate.isOpen.withLock { $0 = true }
+        gate.open()
 
         #expect(try await waitUntil { try await isStored("em-new", in: fixture.database) })
         await finish(fixture)

@@ -641,23 +641,7 @@ public struct HTMLAttachmentView: View {
     }
 
     private func handleLinkTap(_ url: URL) {
-        guard let scheme = url.scheme?.lowercased() else { return }
-        if scheme == "mailto" {
-            dismiss()
-            _ = router.handleURL(url)
-            return
-        }
-        if scheme == "tel" {
-            UIApplication.shared.open(url)
-            return
-        }
-        if scheme == "http" || scheme == "https" {
-            if let warning = LinkPhishingInspector.inspect(url: url, anchorTextMap: anchorTexts) {
-                suspiciousLinkWarning = warning
-            } else {
-                UIApplication.shared.open(url)
-            }
-        }
+        suspiciousLinkWarning = router.openLink(url, anchorTexts: anchorTexts) { dismiss() }
     }
 
     private func sandboxNoticeBar(rendered: RenderedEmailHTML?) -> some View {

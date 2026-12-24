@@ -980,7 +980,7 @@ struct PendingRebaseTests {
         }
         let stored = try await fixture.database.reader.read { db in try EmailRecord.fetchAll(db) }
         let missing = await backend.emails.values.filter { email in
-            email.receivedAt! > fixture.clock.read().addingTimeInterval(-30 * 86_400) && !stored.contains { $0.id == email.id }
+            email.receivedAt! > fixture.clock.now().addingTimeInterval(-30 * 86_400) && !stored.contains { $0.id == email.id }
         }
         #expect(missing.isEmpty, "\(missing.map(\.id)) after\n\(history.joined(separator: "\n"))")
         let mailboxes = try await fixture.database.reader.read { db in
@@ -1025,7 +1025,7 @@ struct PendingRebaseTests {
     private func push(to fixture: Fixture) async {
         let helper = NSESyncHelper(
             accountId: "acc-test", client: await fixture.backend.makeClient(),
-            configuration: SyncEngineConfiguration(now: { fixture.clock.read() })
+            configuration: SyncEngineConfiguration(now: { fixture.clock.now() })
         )
         _ = try? await helper.syncNewInboxMessages(using: fixture.database)
     }

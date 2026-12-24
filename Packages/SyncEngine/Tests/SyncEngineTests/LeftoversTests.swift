@@ -13,7 +13,7 @@ private let day: TimeInterval = 24 * 60 * 60
 private struct Fixture: Sendable {
     let backend = MockJMAPBackend()
     let database: AppGroupDatabase
-    let clock = CountingFixture.Clock()
+    let clock = TestClock(CountingFixture.start)
     let engine: SyncEngine
 
     init() async throws {
@@ -21,14 +21,14 @@ private struct Fixture: Sendable {
         database = try AppGroupDatabase.openInMemory(notificationCenter: NotificationCenter())
         engine = SyncEngine(
             accountId: account, client: await backend.makeClient(), database: database,
-            configuration: SyncEngineConfiguration(now: { [clock] in clock.read() })
+            configuration: SyncEngineConfiguration(now: { [clock] in clock.now() })
         )
         _ = try await engine.bootstrap()
         await engine.waitForOlderMail()
     }
 
     /// Seconds since 1970, this many days ago.
-    func ago(_ days: Double) -> Double { clock.read().timeIntervalSince1970 - days * day }
+    func ago(_ days: Double) -> Double { clock.now().timeIntervalSince1970 - days * day }
 
     func clean() async throws { try await engine.deltaSync.removeLeftovers() }
 
@@ -58,7 +58,7 @@ private struct Fixture: Sendable {
     func submission(_ id: String, _ status: UndoStatus = .final) -> EmailSubmissionRecord {
         SyncRecordMapper.submissionRecord(
             from: EmailSubmission(id: id, identityId: "id-1", emailId: "em-\(id)", undoStatus: status),
-            accountId: account, now: clock.read()
+            accountId: account, now: clock.now()
         )
     }
 }
@@ -218,7 +218,7 @@ struct LeftoversTests {
     ])
     func unresolvedStays(state: PendingMutationState) async throws {
         let f = try await Fixture()
-        let sendAt = f.clock.read().addingTimeInterval(60 * day)
+        let sendAt = f.clock.now().addingTimeInterval(60 * day)
         let payload = StorageJSON.encode(sendPayload("d", draft: draft("d"), submission: "sub-1", mode: .scheduled(sendAt: sendAt)))
         try await f.insert(
             f.submission("sub-1", .pending), draft("d"), mapping("c-send", to: "em-9"),

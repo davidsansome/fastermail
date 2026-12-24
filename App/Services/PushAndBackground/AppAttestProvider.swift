@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import Storage
+import SyncEngine
 #if canImport(DeviceCheck)
 import DeviceCheck
 #endif

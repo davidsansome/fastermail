@@ -28,7 +28,7 @@ public struct EmailFlags: Equatable, Sendable, FetchableRecord {
             WHERE accountId = ? AND id IN (SELECT value FROM json_each(?))
         """)
         return try fetchAll(
-            statement, arguments: [accountId, String(decoding: JSONEncoder().encode(ids), as: UTF8.self)]
+            statement, arguments: [accountId, StorageJSON.encode(ids)]
         )
     }
 

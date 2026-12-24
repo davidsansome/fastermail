@@ -87,9 +87,9 @@ struct VisibleThreadPreloaderTests {
             at: directory.appendingPathComponent("db.sqlite"), observesSuspensionNotifications: false,
             observesDarwinChanges: false, configuration: configuration
         )
-        try keychain.setString("tok", forKey: AppEnvironment.CredentialKey.apiToken)
-        try keychain.setString(Self.account, forKey: AppEnvironment.CredentialKey.accountId)
-        try keychain.setString("http://127.0.0.1:1/.well-known/jmap", forKey: AppEnvironment.CredentialKey.sessionURL)
+        try keychain.setString("tok", forKey: CredentialKey.apiToken)
+        try keychain.setString(Self.account, forKey: CredentialKey.accountId)
+        try keychain.setString("http://127.0.0.1:1/.well-known/jmap", forKey: CredentialKey.sessionURL)
         environment = AppEnvironment(
             database: database,
             keychain: keychain,

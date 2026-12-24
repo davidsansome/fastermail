@@ -15,7 +15,7 @@ struct CancelUnansweredSendTests {
     private final class Fixture {
         let backend = MockJMAPBackend()
         let db: AppGroupDatabase
-        let clock = CountingFixture.Clock()
+        let clock = TestClock(CountingFixture.start)
         private(set) var engine: SyncEngine
 
         init() async throws {
@@ -29,12 +29,12 @@ struct CancelUnansweredSendTests {
             await backend.setCannotCalculateChanges(["Email/changes"])
         }
 
-        private static func engine(_ client: JMAPClient, _ db: AppGroupDatabase, _ clock: CountingFixture.Clock) -> SyncEngine {
+        private static func engine(_ client: JMAPClient, _ db: AppGroupDatabase, _ clock: TestClock) -> SyncEngine {
             SyncEngine(
                 accountId: "acc-test", client: client, database: db,
                 configuration: SyncEngineConfiguration(
                     draftAutoSaveDebounce: 1e6, draftRemoteSyncIdleDelay: 5000, outboxBaseRetryDelay: 5000,
-                    outboxMaxRetryDelay: 5000, now: { clock.read() }
+                    outboxMaxRetryDelay: 5000, now: { clock.now() }
                 )
             )
         }
@@ -43,7 +43,7 @@ struct CancelUnansweredSendTests {
             engine = Self.engine(await backend.makeClient(), db, clock)
         }
 
-        var later: ComposeSendMode { .scheduled(sendAt: clock.read().addingTimeInterval(24 * 3600)) }
+        var later: ComposeSendMode { .scheduled(sendAt: clock.now().addingTimeInterval(24 * 3600)) }
 
         func draft(_ id: String = "draft-1", serverEmailId: String? = nil) -> LocalDraftRecord {
             LocalDraftRecord(
@@ -183,7 +183,7 @@ struct CancelUnansweredSendTests {
             )
             let again = try await engine.submissionManager.send(
                 draft: f.draft("draft-2", serverEmailId: submission.emailId),
-                mode: .scheduled(sendAt: f.clock.read().addingTimeInterval(48 * 3600)), hold: hold
+                mode: .scheduled(sendAt: f.clock.now().addingTimeInterval(48 * 3600)), hold: hold
             )
             if meanwhile == .nothing {
                 guard case .submittedOnline = again.state else { Issue.record("Not sent"); return }
@@ -699,7 +699,7 @@ struct CancelUnansweredSendTests {
         var payload = SubmitEmailPayload(
             emailCreationId: "send-1", existingServerEmailId: "e-1", identityId: "id-1", identityEmail: "david@example.com",
             rcptTo: ["alice@example.com"], messageIdHeader: "m-1@example.com",
-            sendMode: .scheduled(sendAt: f.clock.read().addingTimeInterval(24 * 3600)),
+            sendMode: .scheduled(sendAt: f.clock.now().addingTimeInterval(24 * 3600)),
             draftsMailboxId: "mb-drafts", sentMailboxId: "mb-sent", scheduledMailboxId: "mb-scheduled"
         )
         payload.refusedIdentityId = "gone"
@@ -746,7 +746,7 @@ struct CancelUnansweredSendTests {
         await f.lose(loss)
         _ = try await f.engine.submissionManager.send(
             draft: f.draft("draft-2", serverEmailId: first.emailId),
-            mode: .scheduled(sendAt: f.clock.read().addingTimeInterval(48 * 3600)), hold: hold
+            mode: .scheduled(sendAt: f.clock.now().addingTimeInterval(48 * 3600)), hold: hold
         )
         await f.engine.submissionManager.waitForOwnFlushes()
         await f.reconnect()

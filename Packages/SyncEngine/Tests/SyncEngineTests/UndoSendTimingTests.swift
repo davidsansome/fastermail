@@ -8,26 +8,11 @@ import Testing
 
 @Suite("Undo Send timing")
 struct UndoSendTimingTests {
-    private final class Clock: Sendable {
-        let now = Mutex(Date(timeIntervalSince1970: 1_750_000_000))
-        func advance(_ seconds: TimeInterval) { now.withLock { $0 += seconds } }
-        func read() -> Date { now.withLock { $0 } }
-    }
-
-    private final class Flag: Sendable {
-        let value = Mutex(false)
-        func set() { value.withLock { $0 = true } }
-        var isSet: Bool { value.withLock { $0 } }
-        func wait() async throws {
-            while !isSet { try await Task.sleep(for: .milliseconds(10)) }
-        }
-    }
-
     private struct Fixture {
         let backend: MockJMAPBackend
         let database: AppGroupDatabase
         let engine: SyncEngine
-        let clock: Clock
+        let clock: TestClock
     }
 
     private func makeFixture(maxDelayedSend: Int = 3600) async throws -> Fixture {
@@ -36,12 +21,12 @@ struct UndoSendTimingTests {
         await backend.setMaxDelayedSend(maxDelayedSend)
         await backend.setCannotCalculateChanges(["Email/changes"])
         let database = try AppGroupDatabase.openInMemory()
-        let clock = Clock()
+        let clock = TestClock()
         let engine = SyncEngine(
             accountId: "acc-test",
             client: await backend.makeClient(),
             database: database,
-            configuration: SyncEngineConfiguration(undoWindowBufferSeconds: 2, now: { clock.read() })
+            configuration: SyncEngineConfiguration(undoWindowBufferSeconds: 2, now: { clock.now() })
         )
         _ = try await engine.bootstrap()
         await engine.waitForOlderMail()
@@ -67,7 +52,7 @@ struct UndoSendTimingTests {
     func releaseTime(route: Route) async throws {
         let f = try await makeFixture(maxDelayedSend: route == .localHold ? 0 : 3600)
         defer { Task { await f.backend.teardown() } }
-        let start = f.clock.read()
+        let start = f.clock.now()
 
         if route == .retried {
             await f.backend.setDropNextBeforeCommit(true)
@@ -117,8 +102,8 @@ struct UndoSendTimingTests {
             draft: draft, mode: .undoSend(holdForSeconds: 10), undo: undo
         )
 
-        #expect(sent.undoWindowExpiresAt == f.clock.read() + 3)
-        #expect(window.withLock { $0 } == f.clock.read() + 3)
+        #expect(sent.undoWindowExpiresAt == f.clock.now() + 3)
+        #expect(window.withLock { $0 } == f.clock.now() + 3)
     }
 
     @Test("Undo before the send has made its request stops it making one")
@@ -209,15 +194,6 @@ struct UndoSendTimingTests {
 /// The `submitEmail` row decides what an undo does.
 @Suite("Undo Send and the outbox row")
 struct UndoSendRowTests {
-    private final class Flag: Sendable {
-        let value = Mutex(false)
-        func set() { value.withLock { $0 = true } }
-        var isSet: Bool { value.withLock { $0 } }
-        func wait() async throws {
-            while !isSet { try await Task.sleep(for: .milliseconds(10)) }
-        }
-    }
-
     private struct Fixture {
         let backend: MockJMAPBackend
         let database: AppGroupDatabase

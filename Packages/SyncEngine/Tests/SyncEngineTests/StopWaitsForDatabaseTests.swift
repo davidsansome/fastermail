@@ -99,14 +99,6 @@ struct StopWaitsForDatabaseTests {
         }
     }
 
-    private func waitUntil(_ condition: () async throws -> Bool) async throws -> Bool {
-        for _ in 0..<500 {
-            if try await condition() { return true }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        return false
-    }
-
     private final class Counter: Sendable {
         private let value = Mutex(0)
         var count: Int { value.withLock { $0 } }
@@ -235,12 +227,6 @@ struct StopWaitsForDatabaseTests {
             return nil
         }
         return isReleased
-    }
-
-    private final class Flag: Sendable {
-        private let value = Mutex(false)
-        var isSet: Bool { value.withLock { $0 } }
-        func set() { value.withLock { $0 = true } }
     }
 
     private func missingBodies(_ fixture: Fixture) async throws -> Int? {

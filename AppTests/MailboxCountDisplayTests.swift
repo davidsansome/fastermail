@@ -89,9 +89,9 @@ struct MailboxCountDisplayTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let defaults = try #require(UserDefaults(suiteName: "counts-\(UUID().uuidString)"))
         let keychain = InMemoryKeychain()
-        try keychain.setString("tok", forKey: AppEnvironment.CredentialKey.apiToken)
-        try keychain.setString("acc-counts", forKey: AppEnvironment.CredentialKey.accountId)
-        try keychain.setString("http://127.0.0.1:1/.well-known/jmap", forKey: AppEnvironment.CredentialKey.sessionURL)
+        try keychain.setString("tok", forKey: CredentialKey.apiToken)
+        try keychain.setString("acc-counts", forKey: CredentialKey.accountId)
+        try keychain.setString("http://127.0.0.1:1/.well-known/jmap", forKey: CredentialKey.sessionURL)
         let environment = AppEnvironment(
             database: database,
             keychain: keychain,
@@ -121,9 +121,9 @@ struct MailboxCountDisplayTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let defaults = try #require(UserDefaults(suiteName: "counts-\(UUID().uuidString)"))
         let keychain = InMemoryKeychain()
-        try keychain.setString("tok", forKey: AppEnvironment.CredentialKey.apiToken)
-        try keychain.setString("acc-counts", forKey: AppEnvironment.CredentialKey.accountId)
-        try keychain.setString("http://127.0.0.1:1/.well-known/jmap", forKey: AppEnvironment.CredentialKey.sessionURL)
+        try keychain.setString("tok", forKey: CredentialKey.apiToken)
+        try keychain.setString("acc-counts", forKey: CredentialKey.accountId)
+        try keychain.setString("http://127.0.0.1:1/.well-known/jmap", forKey: CredentialKey.sessionURL)
         let icon = Icon()
         let environment = AppEnvironment(
             database: database,

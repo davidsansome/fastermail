@@ -24,11 +24,11 @@ struct ComposeSenderTests {
             settings: AppSettings(defaults: UserDefaults(suiteName: "sender-\(UUID().uuidString)")!),
             router: AppRouter()
         )
-        try keychain.setString("tok", forKey: AppEnvironment.CredentialKey.apiToken)
-        try keychain.setString("acc", forKey: AppEnvironment.CredentialKey.accountId)
-        try keychain.setString("a@example.test", forKey: AppEnvironment.CredentialKey.accountEmail)
+        try keychain.setString("tok", forKey: CredentialKey.apiToken)
+        try keychain.setString("acc", forKey: CredentialKey.accountId)
+        try keychain.setString("a@example.test", forKey: CredentialKey.accountEmail)
         // Nothing listens here.
-        try keychain.setString("http://127.0.0.1:1/.well-known/jmap", forKey: AppEnvironment.CredentialKey.sessionURL)
+        try keychain.setString("http://127.0.0.1:1/.well-known/jmap", forKey: CredentialKey.sessionURL)
         environment.start()
         try store([own, shop])
     }
@@ -70,6 +70,31 @@ struct ComposeSenderTests {
             ).save($0)
         }
         return await open(.editDraft(localDraftId: "d", serverEmailId: nil))
+    }
+
+    @Test("Reply All writes to everybody once, however the address is spelled, and quotes who wrote")
+    func replyAllOnce() async throws {
+        try await database.writer.write {
+            try EmailRecord(
+                accountId: "acc", id: "m", threadId: "t", receivedAt: 1_750_000_000, subject: "Plans",
+                fromJson: StorageJSON.encode([EmailAddressValue(name: " ", email: "friend@münchen.test")]),
+                toJson: StorageJSON.encode([
+                    EmailAddressValue(email: "A@example.test"), EmailAddressValue(email: "Friend@xn--mnchen-3ya.test"),
+                    EmailAddressValue(email: "other@münchen.test"),
+                ]),
+                ccJson: StorageJSON.encode([EmailAddressValue(email: "other@xn--mnchen-3ya.test")]),
+                bodyFetched: true, textBody: "The text"
+            ).insert($0)
+        }
+        let viewModel = await open(.replyAll(emailId: "m"))
+        #expect(viewModel.toRecipients.map(\.email) == ["friend@münchen.test"])
+        #expect(viewModel.ccRecipients.map(\.email) == ["other@münchen.test"])
+        #expect(viewModel.bodyMarkdown.contains(", friend@münchen.test wrote:"))
+
+        viewModel.removeRecipient(
+            EmailAddressValue(email: "other@xn--mnchen-3ya.test"), from: .cc, environment: environment
+        )
+        #expect(viewModel.ccRecipients.isEmpty)
     }
 
     /// A refused send of "d", left to its caller by the hold returned.

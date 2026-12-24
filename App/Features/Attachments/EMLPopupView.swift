@@ -710,23 +710,7 @@ public struct EMLPopupView: View {
     }
 
     private func handleActivatedLink(_ url: URL) {
-        guard let scheme = url.scheme?.lowercased() else { return }
-        if scheme == "mailto" {
-            dismiss()
-            _ = router.handleURL(url)
-            return
-        }
-        if scheme == "tel" {
-            UIApplication.shared.open(url)
-            return
-        }
-        if scheme == "http" || scheme == "https" {
-            if let warning = LinkPhishingInspector.inspect(url: url, anchorTextMap: anchorTexts) {
-                suspiciousLinkWarning = warning
-            } else {
-                UIApplication.shared.open(url)
-            }
-        }
+        suspiciousLinkWarning = router.openLink(url, anchorTexts: anchorTexts) { dismiss() }
     }
 
     private static func makeCIDProvider(from parsedEmail: ParsedEmail) -> InMemoryCIDBlobProvider {

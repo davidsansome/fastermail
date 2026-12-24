@@ -39,7 +39,7 @@ The Xcode project is defined declaratively in [`project.yml`](../project.yml) (g
 - **Deployment Target:** `iOS 26.0`, Universal (`TARGETED_DEVICE_FAMILY: "1,2"` for iPhone + iPad; Mac Catalyst and VisionOS explicitly disabled)
 - **Swift:** `SWIFT_VERSION: "6.0"`, `SWIFT_STRICT_CONCURRENCY: complete`
 - **Source Discovery:** Uses `type: syncedFolder` for `App/`, `App/Extensions/NotificationService/`, and `AppTests/` so adding new Swift files in `App/` or `AppTests/` does not require regenerating `Fastermail.xcodeproj`.
-  - **Caveat:** `App/Extensions/**` is excluded from the `Fastermail` app target in `project.yml`. Keep NSE-specific entry code in `App/Extensions/NotificationService/NotificationService.swift` (shared push/crypto helpers live in `App/Services/PushAndBackground/` or `SyncEngine`). If adding new files under `App/Extensions/NotificationService/`, re-run `xcodegen generate`.
+  - **Caveat:** `App/Extensions/**` is excluded from the `Fastermail` app target in `project.yml`. Keep NSE-specific entry code in `App/Extensions/NotificationService/NotificationService.swift` (what the app and the extension share lives in `SyncEngine` or `Storage`, which both link). If adding new files under `App/Extensions/NotificationService/`, re-run `xcodegen generate`.
 - **Debug vs. Release Info.plist:**
   - `App/Resources/Info-Debug.plist` enables `NSAllowsLocalNetworking` so debug simulator builds can talk to `http://127.0.0.1:<port>` (`FakeJMAPServer`).
   - `App/Resources/Info.plist` (Release) keeps strict ATS enforced.

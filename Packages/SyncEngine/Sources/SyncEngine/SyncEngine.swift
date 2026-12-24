@@ -1288,7 +1288,7 @@ public actor SyncEngine {
         priority: BodyFetchPriority
     ) async throws -> (notFound: Set<String>, error: Error?) {
         guard !isShutDown else { throw CancellationError() }
-        let tStart = SyncPerfLogger.now()
+        let tStart = PerfLogger.now()
         // Deduplicate preserving order and dropping empty IDs.
         var seen = Set<String>()
         var uniqueIds: [String] = []
@@ -1302,7 +1302,7 @@ public actor SyncEngine {
         let immutableIds = uniqueIds
 
         // Filter out emails already cached with `bodyFetched == 1` in local SQLite.
-        let tCacheCheck = SyncPerfLogger.now()
+        let tCacheCheck = PerfLogger.now()
         let (uncachedIds, storedIds) = try await database.reader.read { db -> ([String], Set<String>) in
             let placeholders = Array(repeating: "?", count: immutableIds.count).joined(separator: ",")
             var arguments: [DatabaseValueConvertible] = [accountId]
@@ -1318,10 +1318,10 @@ public actor SyncEngine {
             let alreadyFetched = Set(rows.filter { $0["bodyFetched"] as Bool }.map { $0["id"] as String })
             return (immutableIds.filter { !alreadyFetched.contains($0) }, Set(rows.map { $0["id"] as String }))
         }
-        let cacheCheckMs = SyncPerfLogger.elapsedMs(since: tCacheCheck)
+        let cacheCheckMs = PerfLogger.elapsedMs(since: tCacheCheck)
         guard !uncachedIds.isEmpty else {
-            SyncPerfLogger.log(
-                "[ThreadPerf] SyncEngine.fetchEmailBodies requested=\(immutableIds.count) uncached=0 cacheCheckMs=\(SyncPerfLogger.formatMs(cacheCheckMs)) totalMs=\(SyncPerfLogger.formatMs(SyncPerfLogger.elapsedMs(since: tStart)))"
+            PerfLogger.log(
+                "[ThreadPerf] SyncEngine.fetchEmailBodies requested=\(immutableIds.count) uncached=0 cacheCheckMs=\(PerfLogger.formatMs(cacheCheckMs)) totalMs=\(PerfLogger.formatMs(PerfLogger.elapsedMs(since: tStart)))"
             )
             return ([], nil)
         }
@@ -1380,8 +1380,8 @@ public actor SyncEngine {
                 .map { (ids: $0, bodyOnly: bodyOnly) }
         }
         let plannedChunks = chunks.count
-        SyncPerfLogger.log(
-            "[ThreadPerf] SyncEngine.fetchEmailBodies.start requested=\(immutableIds.count) uncached=\(uncachedIds.count) joinedInFlight=\(joinedCount) toFetch=\(idsToFetchNow.count) chunks=\(plannedChunks) capped=\(!isUncappedRequest) cacheCheckMs=\(SyncPerfLogger.formatMs(cacheCheckMs))"
+        PerfLogger.log(
+            "[ThreadPerf] SyncEngine.fetchEmailBodies.start requested=\(immutableIds.count) uncached=\(uncachedIds.count) joinedInFlight=\(joinedCount) toFetch=\(idsToFetchNow.count) chunks=\(plannedChunks) capped=\(!isUncappedRequest) cacheCheckMs=\(PerfLogger.formatMs(cacheCheckMs))"
         )
 
         if !idsToFetchNow.isEmpty {
@@ -1390,7 +1390,7 @@ public actor SyncEngine {
                 let fetchToken = UUID()
 
                 let chunkTask = Task<Set<String>, Error> { [weak self, client, database, accountId, dkimValidator] in
-                    let tChunk = SyncPerfLogger.now()
+                    let tChunk = PerfLogger.now()
                     do {
                         var notFound = Set<String>()
                         var jmapRttMs = 0.0
@@ -1403,7 +1403,7 @@ public actor SyncEngine {
                         var totalTextBytes = 0
 
                         try await FetchGuard.retryingWhileOvertaken(guarded: !bodyOnly, accountId: accountId, database: database) { isCurrent in
-                            let tJmap = SyncPerfLogger.now()
+                            let tJmap = PerfLogger.now()
                             let response = try await client.getEmails(
                                 accountId: accountId,
                                 ids: chunk,
@@ -1412,7 +1412,7 @@ public actor SyncEngine {
                                 fetchHTMLBodyValues: true,
                                 maxBodyValueBytes: maxBodyValueBytes
                             )
-                            jmapRttMs = SyncPerfLogger.elapsedMs(since: tJmap)
+                            jmapRttMs = PerfLogger.elapsedMs(since: tJmap)
                             notFound = Set(response.notFound)
 
                             completeCount = 0
@@ -1422,7 +1422,7 @@ public actor SyncEngine {
                             var storedAll = true
 
                             if !response.list.isEmpty {
-                                let tMap = SyncPerfLogger.now()
+                                let tMap = PerfLogger.now()
                                 var completeRecords: [EmailRecord] = []
                                 var truncatedRecords: [EmailRecord] = []
 
@@ -1454,15 +1454,15 @@ public actor SyncEngine {
                                         completeRecords.append(record)
                                     }
                                 }
-                                mapMs = SyncPerfLogger.elapsedMs(since: tMap)
+                                mapMs = PerfLogger.elapsedMs(since: tMap)
                                 completeCount = completeRecords.count
                                 truncatedCount = truncatedRecords.count
 
                                 let immutableComplete = completeRecords
                                 let immutableTruncated = truncatedRecords
-                                let tDbWrite = SyncPerfLogger.now()
+                                let tDbWrite = PerfLogger.now()
                                 let write = try await database.writer.write { db -> (storedAll: Bool, upsertMs: Double) in
-                                    let tUpsert = SyncPerfLogger.now()
+                                    let tUpsert = PerfLogger.now()
                                     if bodyOnly {
                                         // Metadata is already stored, so save just the bodies.
                                         for record in immutableComplete {
@@ -1476,7 +1476,7 @@ public actor SyncEngine {
                                                 in: db
                                             )
                                         }
-                                        return (true, SyncPerfLogger.elapsedMs(since: tUpsert))
+                                        return (true, PerfLogger.elapsedMs(since: tUpsert))
                                     }
                                     let storedAll = try FetchGuard.storeBodies(
                                         of: immutableComplete + immutableTruncated,
@@ -1484,23 +1484,23 @@ public actor SyncEngine {
                                         isCurrent: try isCurrent(db, response.state),
                                         in: db
                                     )
-                                    return (storedAll, SyncPerfLogger.elapsedMs(since: tUpsert))
+                                    return (storedAll, PerfLogger.elapsedMs(since: tUpsert))
                                 }
-                                dbWriteMs = SyncPerfLogger.elapsedMs(since: tDbWrite)
+                                dbWriteMs = PerfLogger.elapsedMs(since: tDbWrite)
                                 upsertMs = write.upsertMs
                                 storedAll = write.storedAll
                             }
                             return storedAll
                         }
-                        let chunkTotalMs = SyncPerfLogger.elapsedMs(since: tChunk)
-                        SyncPerfLogger.log(
-                            "[ThreadPerf] SyncEngine.fetchEmailBodies.chunk idx=\(currentChunkIndex)/\(plannedChunks) reqIds=\(chunk.count) complete=\(completeCount) truncated=\(truncatedCount) notFound=\(notFound.count) htmlBytes=\(totalHtmlBytes) textBytes=\(totalTextBytes) jmapRttMs=\(SyncPerfLogger.formatMs(jmapRttMs)) mapMs=\(SyncPerfLogger.formatMs(mapMs)) dbWriteMs=\(SyncPerfLogger.formatMs(dbWriteMs)) upsertMs=\(SyncPerfLogger.formatMs(upsertMs)) chunkTotalMs=\(SyncPerfLogger.formatMs(chunkTotalMs))"
+                        let chunkTotalMs = PerfLogger.elapsedMs(since: tChunk)
+                        PerfLogger.log(
+                            "[ThreadPerf] SyncEngine.fetchEmailBodies.chunk idx=\(currentChunkIndex)/\(plannedChunks) reqIds=\(chunk.count) complete=\(completeCount) truncated=\(truncatedCount) notFound=\(notFound.count) htmlBytes=\(totalHtmlBytes) textBytes=\(totalTextBytes) jmapRttMs=\(PerfLogger.formatMs(jmapRttMs)) mapMs=\(PerfLogger.formatMs(mapMs)) dbWriteMs=\(PerfLogger.formatMs(dbWriteMs)) upsertMs=\(PerfLogger.formatMs(upsertMs)) chunkTotalMs=\(PerfLogger.formatMs(chunkTotalMs))"
                         )
                         await self?.bodyFetchEnded(fetchToken)
                         return notFound
                     } catch {
-                        SyncPerfLogger.log(
-                            "[ThreadPerf] SyncEngine.fetchEmailBodies.chunkError idx=\(currentChunkIndex)/\(plannedChunks) reqIds=\(chunk.count) ms=\(SyncPerfLogger.formatMs(SyncPerfLogger.elapsedMs(since: tChunk)))"
+                        PerfLogger.log(
+                            "[ThreadPerf] SyncEngine.fetchEmailBodies.chunkError idx=\(currentChunkIndex)/\(plannedChunks) reqIds=\(chunk.count) ms=\(PerfLogger.formatMs(PerfLogger.elapsedMs(since: tChunk)))"
                         )
                         await self?.bodyFetchEnded(fetchToken)
                         throw error
@@ -1538,9 +1538,9 @@ public actor SyncEngine {
                 }
             }
         }
-        let totalMs = SyncPerfLogger.elapsedMs(since: tStart)
-        SyncPerfLogger.log(
-            "[ThreadPerf] SyncEngine.fetchEmailBodies.done requested=\(immutableIds.count) uncached=\(uncachedIds.count) chunks=\(plannedChunks) failed=\(firstError != nil) totalMs=\(SyncPerfLogger.formatMs(totalMs))"
+        let totalMs = PerfLogger.elapsedMs(since: tStart)
+        PerfLogger.log(
+            "[ThreadPerf] SyncEngine.fetchEmailBodies.done requested=\(immutableIds.count) uncached=\(uncachedIds.count) chunks=\(plannedChunks) failed=\(firstError != nil) totalMs=\(PerfLogger.formatMs(totalMs))"
         )
         return (combinedNotFound, firstError)
     }
@@ -1887,15 +1887,15 @@ public actor SyncEngine {
     /// missing, so remote-only search results open seamlessly in `ThreadDetailView`.
     public func fetchAndCacheThread(threadId: String) async throws {
         guard !isShutDown else { throw CancellationError() }
-        let tStart = SyncPerfLogger.now()
+        let tStart = PerfLogger.now()
         _ = try await client.discoverSession()
 
         let stateBefore = try await database.reader.read { [accountId] db in
             try FetchGuard.stateToken(.thread, accountId: accountId, in: db)
         }
-        let tThread = SyncPerfLogger.now()
+        let tThread = PerfLogger.now()
         let threadResp = try await client.getThreads(accountId: accountId, ids: [threadId])
-        let threadGetMs = SyncPerfLogger.elapsedMs(since: tThread)
+        let threadGetMs = PerfLogger.elapsedMs(since: tThread)
         let emailIds = threadResp.list.first?.emailIds ?? []
         guard !emailIds.isEmpty else {
             throw SyncEngineError.invalidOperation("Thread '\(threadId)' not found on server.")
@@ -1911,9 +1911,9 @@ public actor SyncEngine {
         guard cachedCount > 0 else {
             throw SyncEngineError.invalidOperation("No emails returned for thread '\(threadId)'.")
         }
-        let totalMs = SyncPerfLogger.elapsedMs(since: tStart)
-        SyncPerfLogger.log(
-            "[ThreadPerf] SyncEngine.fetchAndCacheThread emails=\(cachedCount) threadGetMs=\(SyncPerfLogger.formatMs(threadGetMs)) totalMs=\(SyncPerfLogger.formatMs(totalMs))"
+        let totalMs = PerfLogger.elapsedMs(since: tStart)
+        PerfLogger.log(
+            "[ThreadPerf] SyncEngine.fetchAndCacheThread emails=\(cachedCount) threadGetMs=\(PerfLogger.formatMs(threadGetMs)) totalMs=\(PerfLogger.formatMs(totalMs))"
         )
     }
 
@@ -1926,24 +1926,24 @@ public actor SyncEngine {
         contentType: String = "application/octet-stream"
     ) async throws -> URL {
         guard !isShutDown else { throw CancellationError() }
-        let tStart = SyncPerfLogger.now()
+        let tStart = PerfLogger.now()
         if let cache = attachmentCache, let cachedURL = cache.url(forBlobId: blobId) {
             return cachedURL
         }
 
         if let existing = inFlightAttachmentDownloads[blobId] {
             let url = try await existing.task.value
-            SyncPerfLogger.log(
-                "[ThreadPerf] SyncEngine.downloadAttachment outcome=joinedInFlight totalMs=\(SyncPerfLogger.formatMs(SyncPerfLogger.elapsedMs(since: tStart)))"
+            PerfLogger.log(
+                "[ThreadPerf] SyncEngine.downloadAttachment outcome=joinedInFlight totalMs=\(PerfLogger.formatMs(PerfLogger.elapsedMs(since: tStart)))"
             )
             return url
         }
 
         let downloadToken = UUID()
         let task = Task<URL, Error> { [weak self, client, attachmentCache, accountId] in
-            let tTask = SyncPerfLogger.now()
+            let tTask = PerfLogger.now()
             do {
-                let tNet = SyncPerfLogger.now()
+                let tNet = PerfLogger.now()
                 let transfer = try await client.blobTransfer()
                 let (tempFileURL, _) = try await transfer.downloadToFile(
                     accountId: accountId,
@@ -1951,9 +1951,9 @@ public actor SyncEngine {
                     type: contentType,
                     name: filename
                 )
-                let netMs = SyncPerfLogger.elapsedMs(since: tNet)
+                let netMs = PerfLogger.elapsedMs(since: tNet)
 
-                let tStore = SyncPerfLogger.now()
+                let tStore = PerfLogger.now()
                 let finalURL: URL
                 if let cache = attachmentCache {
                     do {
@@ -1965,16 +1965,16 @@ public actor SyncEngine {
                 } else {
                     finalURL = tempFileURL
                 }
-                let storeMs = SyncPerfLogger.elapsedMs(since: tStore)
-                let taskTotalMs = SyncPerfLogger.elapsedMs(since: tTask)
-                SyncPerfLogger.log(
-                    "[ThreadPerf] SyncEngine.downloadAttachment outcome=downloaded netMs=\(SyncPerfLogger.formatMs(netMs)) storeMs=\(SyncPerfLogger.formatMs(storeMs)) totalMs=\(SyncPerfLogger.formatMs(taskTotalMs))"
+                let storeMs = PerfLogger.elapsedMs(since: tStore)
+                let taskTotalMs = PerfLogger.elapsedMs(since: tTask)
+                PerfLogger.log(
+                    "[ThreadPerf] SyncEngine.downloadAttachment outcome=downloaded netMs=\(PerfLogger.formatMs(netMs)) storeMs=\(PerfLogger.formatMs(storeMs)) totalMs=\(PerfLogger.formatMs(taskTotalMs))"
                 )
                 await self?.clearInFlightAttachmentDownload(blobId: blobId, token: downloadToken)
                 return finalURL
             } catch {
-                SyncPerfLogger.log(
-                    "[ThreadPerf] SyncEngine.downloadAttachment outcome=error ms=\(SyncPerfLogger.formatMs(SyncPerfLogger.elapsedMs(since: tTask)))"
+                PerfLogger.log(
+                    "[ThreadPerf] SyncEngine.downloadAttachment outcome=error ms=\(PerfLogger.formatMs(PerfLogger.elapsedMs(since: tTask)))"
                 )
                 await self?.clearInFlightAttachmentDownload(blobId: blobId, token: downloadToken)
                 throw error
@@ -2002,7 +2002,7 @@ public actor SyncEngine {
         maxAttachmentBytes: Int? = nil,
         maxInlineBytes: Int = 2_000_000
     ) async {
-        let tStart = SyncPerfLogger.now()
+        let tStart = PerfLogger.now()
         guard !Task.isCancelled, !isShutDown else { return }
         guard let cache = attachmentCache else { return }
         let env = currentPrefetchEnvironment()
@@ -2027,7 +2027,7 @@ public actor SyncEngine {
             let contentType: String
         }
 
-        let tDbRead = SyncPerfLogger.now()
+        let tDbRead = PerfLogger.now()
         let attachmentRows: [(attachmentsJson: String, inlinePartsJson: String)] = (try? await database.reader.read { db in
             let placeholders = Array(repeating: "?", count: immutableEmailIds.count).joined(separator: ",")
             var arguments: [DatabaseValueConvertible] = [accountId]
@@ -2042,9 +2042,9 @@ public actor SyncEngine {
             )
             return rows.map { ($0["attachmentsJson"] as? String ?? "[]", $0["inlinePartsJson"] as? String ?? "[]") }
         }) ?? []
-        let dbReadMs = SyncPerfLogger.elapsedMs(since: tDbRead)
+        let dbReadMs = PerfLogger.elapsedMs(since: tDbRead)
 
-        let tScan = SyncPerfLogger.now()
+        let tScan = PerfLogger.now()
         var seenBlobs = Set<String>()
         var candidates: [AttachmentCandidate] = []
         var totalParts = 0
@@ -2091,15 +2091,15 @@ public actor SyncEngine {
                 }
             }
         }
-        let scanMs = SyncPerfLogger.elapsedMs(since: tScan)
+        let scanMs = PerfLogger.elapsedMs(since: tScan)
 
-        SyncPerfLogger.log(
-            "[ThreadPerf] SyncEngine.prefetchAttachments.plan emails=\(immutableEmailIds.count) parts=\(totalParts) cacheHits=\(cacheHits) skippedSize=\(skippedSize) toDownload=\(candidates.count) dbReadMs=\(SyncPerfLogger.formatMs(dbReadMs)) scanMs=\(SyncPerfLogger.formatMs(scanMs))"
+        PerfLogger.log(
+            "[ThreadPerf] SyncEngine.prefetchAttachments.plan emails=\(immutableEmailIds.count) parts=\(totalParts) cacheHits=\(cacheHits) skippedSize=\(skippedSize) toDownload=\(candidates.count) dbReadMs=\(PerfLogger.formatMs(dbReadMs)) scanMs=\(PerfLogger.formatMs(scanMs))"
         )
 
         guard !candidates.isEmpty, !Task.isCancelled else { return }
 
-        let tDownload = SyncPerfLogger.now()
+        let tDownload = PerfLogger.now()
         let maxConcurrency = 3
         await withTaskGroup(of: Void.self) { group in
             var nextIndex = 0
@@ -2139,10 +2139,10 @@ public actor SyncEngine {
                 }
             }
         }
-        let downloadMs = SyncPerfLogger.elapsedMs(since: tDownload)
-        let totalMs = SyncPerfLogger.elapsedMs(since: tStart)
-        SyncPerfLogger.log(
-            "[ThreadPerf] SyncEngine.prefetchAttachments.done candidates=\(candidates.count) cancelled=\(Task.isCancelled) downloadMs=\(SyncPerfLogger.formatMs(downloadMs)) totalMs=\(SyncPerfLogger.formatMs(totalMs))"
+        let downloadMs = PerfLogger.elapsedMs(since: tDownload)
+        let totalMs = PerfLogger.elapsedMs(since: tStart)
+        PerfLogger.log(
+            "[ThreadPerf] SyncEngine.prefetchAttachments.done candidates=\(candidates.count) cancelled=\(Task.isCancelled) downloadMs=\(PerfLogger.formatMs(downloadMs)) totalMs=\(PerfLogger.formatMs(totalMs))"
         )
     }
 

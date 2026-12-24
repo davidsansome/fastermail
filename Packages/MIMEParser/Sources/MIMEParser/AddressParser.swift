@@ -16,7 +16,7 @@ public enum AddressParser: Sendable {
             return []
         }
 
-        let items = splitTopLevelAddresses(raw)
+        let items = splitAtCommas(raw, keepsGroups: true)
         var addresses: [EmailAddress] = []
         addresses.reserveCapacity(items.count)
 
@@ -91,7 +91,8 @@ public enum AddressParser: Sendable {
 
     // MARK: - Helpers
 
-    private static func splitTopLevelAddresses(_ input: String) -> [String] {
+    /// Splits at the commas between addresses. The commas of a group are within one item if `keepsGroups`.
+    private static func splitAtCommas(_ input: String, keepsGroups: Bool) -> [String] {
         var result: [String] = []
         var current = ""
         var inQuotes = false
@@ -137,7 +138,7 @@ public enum AddressParser: Sendable {
                     bracketDepth += 1
                 } else if ch == "]" && bracketDepth > 0 {
                     bracketDepth -= 1
-                } else if ch == ":" && angleDepth == 0 && bracketDepth == 0 {
+                } else if ch == ":" && keepsGroups && angleDepth == 0 && bracketDepth == 0 {
                     inGroup = true
                 } else if ch == ";" && inGroup && angleDepth == 0 && bracketDepth == 0 {
                     inGroup = false
@@ -201,7 +202,7 @@ public enum AddressParser: Sendable {
         }
         // RFC 5322 forbids nested groups; parse group members iteratively (never recurse into parseAddressList)
         // so adversarial inputs like `To: ::::...` stay O(n) with O(1) stack depth.
-        let members = splitCommaSeparatedMembers(body)
+        let members = splitAtCommas(body, keepsGroups: false)
         var result: [EmailAddress] = []
         result.reserveCapacity(members.count)
         for member in members {
@@ -210,65 +211,6 @@ public enum AddressParser: Sendable {
             if let addr = parseSingleAddress(trimmed) {
                 result.append(addr)
             }
-        }
-        return result
-    }
-
-    private static func splitCommaSeparatedMembers(_ input: String) -> [String] {
-        var result: [String] = []
-        var current = ""
-        var inQuotes = false
-        var escaped = false
-        var commentDepth = 0
-        var angleDepth = 0
-        var bracketDepth = 0
-
-        for ch in input {
-            if escaped {
-                current.append(ch)
-                escaped = false
-                continue
-            }
-            if ch == "\\" && (inQuotes || commentDepth > 0) {
-                current.append(ch)
-                escaped = true
-                continue
-            }
-            if commentDepth == 0 && ch == "\"" {
-                inQuotes.toggle()
-                current.append(ch)
-                continue
-            }
-            if !inQuotes {
-                if ch == "(" {
-                    commentDepth += 1
-                    current.append(ch)
-                    continue
-                } else if ch == ")" && commentDepth > 0 {
-                    commentDepth -= 1
-                    current.append(ch)
-                    continue
-                }
-            }
-            if !inQuotes && commentDepth == 0 {
-                if ch == "<" {
-                    angleDepth += 1
-                } else if ch == ">" && angleDepth > 0 {
-                    angleDepth -= 1
-                } else if ch == "[" {
-                    bracketDepth += 1
-                } else if ch == "]" && bracketDepth > 0 {
-                    bracketDepth -= 1
-                } else if ch == "," && angleDepth == 0 && bracketDepth == 0 {
-                    result.append(current)
-                    current = ""
-                    continue
-                }
-            }
-            current.append(ch)
-        }
-        if !current.isEmpty {
-            result.append(current)
         }
         return result
     }

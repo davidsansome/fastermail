@@ -382,34 +382,6 @@ struct SyncRequestTests {
 
     // MARK: A first sync and a delta sync never overlap
 
-    /// Holds back `method` until opened.
-    private final class Gate: Sendable {
-        let isOpen = Mutex(false)
-        let arrivals = Mutex(0)
-        func open() { isOpen.withLock { $0 = true } }
-    }
-
-    private func hold(_ method: String, on backend: MockJMAPBackend) async -> Gate {
-        let gate = Gate()
-        await backend.setCustomMethodHandler { call, _ in
-            guard call.name == method, !gate.isOpen.withLock({ $0 }) else { return nil }
-            gate.arrivals.withLock { $0 += 1 }
-            while !gate.isOpen.withLock({ $0 }) {
-                try await Task.sleep(for: .milliseconds(10))
-            }
-            return nil
-        }
-        return gate
-    }
-
-    private func waitUntil(_ condition: () async throws -> Bool) async throws -> Bool {
-        for _ in 0..<500 {
-            if try await condition() { return true }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        return false
-    }
-
     /// A first sync with its mail stored and its contacts still on the way.
     private func bootstrapHeldAtContacts() async throws -> (Fixture, Gate, Task<SyncBootstrapResult?, Error>) {
         let fixture = try await makeFixture(bootstrapped: false) { await $0.setContacts(2) }

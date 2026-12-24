@@ -8,13 +8,7 @@ import Testing
 
 @Suite("Outbox offline retries and permanent failures")
 struct OutboxOfflineAndFailureTests {
-    private final class Clock: Sendable {
-        let value = Mutex(Date(timeIntervalSince1970: 1_750_000_000))
-        func now() -> Date { value.withLock { $0 } }
-        func advance(_ seconds: TimeInterval = 600) { value.withLock { $0 = $0.addingTimeInterval(seconds) } }
-    }
-
-    private func makeEngine(clock: Clock) async throws -> (MockJMAPBackend, AppGroupDatabase, SyncEngine) {
+    private func makeEngine(clock: TestClock) async throws -> (MockJMAPBackend, AppGroupDatabase, SyncEngine) {
         let backend = MockJMAPBackend()
         await backend.seedDefaultMailboxes()
         await backend.putEmail(Email(
@@ -58,7 +52,7 @@ struct OutboxOfflineAndFailureTests {
 
     @Test("Archive and send survive being offline far beyond the retry limit, then happen exactly once")
     func offlineNeverFailsMutations() async throws {
-        let clock = Clock()
+        let clock = TestClock()
         let (backend, db, engine) = try await makeEngine(clock: clock)
         defer { Task { await backend.teardown() } }
 
@@ -90,7 +84,7 @@ struct OutboxOfflineAndFailureTests {
 
     @Test("A permanent failure whose refetch fails is reverted by a later flush, and reported once")
     func failedMutationIsRevertedLater() async throws {
-        let clock = Clock()
+        let clock = TestClock()
         let (backend, db, engine) = try await makeEngine(clock: clock)
         defer { Task { await backend.teardown() } }
 
@@ -134,7 +128,7 @@ struct OutboxOfflineAndFailureTests {
 
     @Test("A send that runs offline waits in needsReconcile without using retries, then goes out once")
     func offlineSendReconcilesLater() async throws {
-        let clock = Clock()
+        let clock = TestClock()
         let (backend, db, engine) = try await makeEngine(clock: clock)
         defer { Task { await backend.teardown() } }
 
@@ -171,7 +165,7 @@ struct OutboxOfflineAndFailureTests {
 
     @Test("Errors that say nothing about the change don't fail it", arguments: NoVerdict.allCases)
     func noVerdictErrorsDoNotFail(_ kind: NoVerdict) async throws {
-        let clock = Clock()
+        let clock = TestClock()
         let (backend, db, engine) = try await makeEngine(clock: clock)
         defer { Task { await backend.teardown() } }
         _ = try await engine.outbox.markRead(emailIds: ["em-1"], isRead: true)
@@ -197,7 +191,7 @@ struct OutboxOfflineAndFailureTests {
 
     @Test("A refetch that is refused is not retried forever")
     func refusedRestoreGivesUp() async throws {
-        let clock = Clock()
+        let clock = TestClock()
         let (backend, db, engine) = try await makeEngine(clock: clock)
         defer { Task { await backend.teardown() } }
         _ = try await engine.outbox.markRead(emailIds: ["em-1"], isRead: true)
@@ -219,7 +213,7 @@ struct OutboxOfflineAndFailureTests {
 
     @Test("A refused send is uploaded to Drafts with Bcc, even with no local draft left", arguments: [false, true])
     func refusedSendIsUploaded(localDraftMissing: Bool) async throws {
-        let clock = Clock()
+        let clock = TestClock()
         let (backend, db, engine) = try await makeEngine(clock: clock)
         defer { Task { await backend.teardown() } }
         _ = try await engine.submissionManager.send(draft: draft, mode: .immediate, isOffline: true)
@@ -246,7 +240,7 @@ struct OutboxOfflineAndFailureTests {
 
     @Test("Refused content is not uploaded again; the local draft is offered instead")
     func refusedContentKeepsLocalDraft() async throws {
-        let clock = Clock()
+        let clock = TestClock()
         let (backend, db, engine) = try await makeEngine(clock: clock)
         defer { Task { await backend.teardown() } }
         _ = try await engine.submissionManager.send(draft: draft, mode: .immediate, isOffline: true)
@@ -272,7 +266,7 @@ struct OutboxOfflineAndFailureTests {
 
     @Test("A refused submission keeps the draft the server already created, without a duplicate")
     func refusedSubmissionDoesNotDuplicate() async throws {
-        let clock = Clock()
+        let clock = TestClock()
         let (backend, db, engine) = try await makeEngine(clock: clock)
         defer { Task { await backend.teardown() } }
         _ = try await engine.submissionManager.send(draft: draft, mode: .immediate, isOffline: true)
@@ -291,7 +285,7 @@ struct OutboxOfflineAndFailureTests {
 
     @Test("A send whose draft upload is refused too is offered as a local draft until resolved")
     func doublyRefusedSendStaysReachable() async throws {
-        let clock = Clock()
+        let clock = TestClock()
         let (backend, db, engine) = try await makeEngine(clock: clock)
         defer { Task { await backend.teardown() } }
         _ = try await engine.submissionManager.send(draft: draft, mode: .immediate, isOffline: true)
@@ -314,7 +308,7 @@ struct OutboxOfflineAndFailureTests {
 
     @Test("A send with an uncertain outcome is not given up while lookups fail, and doesn't block the queue")
     func uncertainSendKeepsReconciling() async throws {
-        let clock = Clock()
+        let clock = TestClock()
         let (backend, db, engine) = try await makeEngine(clock: clock)
         defer { Task { await backend.teardown() } }
         _ = try await engine.submissionManager.send(draft: draft, mode: .immediate, isOffline: true)
@@ -338,7 +332,7 @@ struct OutboxOfflineAndFailureTests {
 
     @Test("A send is given up only after a lookup shows it was not submitted")
     func uncertainSendGivenUpAfterReconcile() async throws {
-        let clock = Clock()
+        let clock = TestClock()
         let (backend, db, engine) = try await makeEngine(clock: clock)
         defer { Task { await backend.teardown() } }
         _ = try await engine.submissionManager.send(draft: draft, mode: .immediate, isOffline: true)
@@ -361,7 +355,7 @@ struct OutboxOfflineAndFailureTests {
 
     @Test("A server outage does not revert a change until it has gone on for a day, and holds back no other email")
     func serverOutageKeepsChange() async throws {
-        let clock = Clock()
+        let clock = TestClock()
         let (backend, db, engine) = try await makeEngine(clock: clock)
         defer { Task { await backend.teardown() } }
         await backend.putEmail(Email(id: "em-2", threadId: "th-2", mailboxIds: ["mb-inbox": true], keywords: [:], receivedAt: clock.now()))
@@ -392,7 +386,7 @@ struct OutboxOfflineAndFailureTests {
 
     @Test("A change already old when the server fails gets as long a chance")
     func oldChangeSurvivesShortOutage() async throws {
-        let clock = Clock()
+        let clock = TestClock()
         let (backend, db, engine) = try await makeEngine(clock: clock)
         defer { Task { await backend.teardown() } }
         _ = try await engine.outbox.markRead(emailIds: ["em-1"], isRead: true)

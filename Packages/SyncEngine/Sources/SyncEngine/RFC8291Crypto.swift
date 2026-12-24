@@ -142,7 +142,8 @@ public struct RFC8291KeyPair: Equatable, Sendable {
     }
 }
 
-/// Pure-CryptoKit RFC 8291 + RFC 8188 (`aes128gcm`) Web Push encryption and decryption.
+/// Pure-CryptoKit RFC 8291 + RFC 8188 (`aes128gcm`) Web Push encryption and decryption, for the app and the
+/// Notification Service Extension.
 ///
 /// Wire-compatible with Fastmail JMAP Web Push and `Tools/FakeJMAPServer/src/webpush.ts`:
 /// - ECDH on P-256 (`prime256v1`)

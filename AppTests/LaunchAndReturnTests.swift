@@ -20,9 +20,9 @@ struct LaunchAndReturnTests {
         init(pushCoordinator: PushAndBackgroundCoordinator? = nil) throws {
             database = try AppGroupDatabase.openMainApp(at: directory.appendingPathComponent("mail.sqlite"))
             let keychain = InMemoryKeychain()
-            try keychain.setString("tok", forKey: AppEnvironment.CredentialKey.apiToken)
-            try keychain.setString("acc-1", forKey: AppEnvironment.CredentialKey.accountId)
-            try keychain.setString("http://127.0.0.1:1/.well-known/jmap", forKey: AppEnvironment.CredentialKey.sessionURL)
+            try keychain.setString("tok", forKey: CredentialKey.apiToken)
+            try keychain.setString("acc-1", forKey: CredentialKey.accountId)
+            try keychain.setString("http://127.0.0.1:1/.well-known/jmap", forKey: CredentialKey.sessionURL)
             let settings = AppSettings(defaults: UserDefaults(suiteName: suiteName)!)
             settings.workerBaseURLString = ""
             environment = AppEnvironment(
@@ -39,13 +39,6 @@ struct LaunchAndReturnTests {
             UserDefaults.standard.removePersistentDomain(forName: suiteName)
             try? FileManager.default.removeItem(at: directory)
         }
-    }
-
-    private func waitUntil(_ condition: () throws -> Bool) async throws {
-        for _ in 0..<500 where try !condition() {
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        #expect(try condition())
     }
 
     @Test("A launch with a stored account checks the push registration once")

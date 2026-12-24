@@ -24,11 +24,11 @@ struct ComposeIdentityDefaultsTests {
             settings: AppSettings(defaults: UserDefaults(suiteName: "compose-\(UUID().uuidString)")!),
             router: AppRouter()
         )
-        try keychain.setString("tok", forKey: AppEnvironment.CredentialKey.apiToken)
-        try keychain.setString("acc", forKey: AppEnvironment.CredentialKey.accountId)
-        try keychain.setString("a@example.test", forKey: AppEnvironment.CredentialKey.accountEmail)
+        try keychain.setString("tok", forKey: CredentialKey.apiToken)
+        try keychain.setString("acc", forKey: CredentialKey.accountId)
+        try keychain.setString("a@example.test", forKey: CredentialKey.accountEmail)
         // Nothing listens here.
-        try keychain.setString("http://127.0.0.1:1/.well-known/jmap", forKey: AppEnvironment.CredentialKey.sessionURL)
+        try keychain.setString("http://127.0.0.1:1/.well-known/jmap", forKey: CredentialKey.sessionURL)
         environment.start()
 
         try database.writer.write { db in

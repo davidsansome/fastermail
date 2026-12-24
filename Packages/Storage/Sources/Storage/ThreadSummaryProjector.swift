@@ -94,7 +94,7 @@ public struct ThreadSummaryProjector: Sendable {
         guard !uniqueThreadIds.isEmpty else { return }
 
         #if DEBUG
-        let t0 = StoragePerfLogger.now()
+        let t0 = PerfLogger.now()
         #endif
         let trashOrJunkIds = try Self.trashAndJunkIds(accountId: accountId, in: db)
 
@@ -121,9 +121,9 @@ public struct ThreadSummaryProjector: Sendable {
             }
         }
         #if DEBUG
-        let elapsed = StoragePerfLogger.elapsedMs(since: t0)
-        StoragePerfLogger.log(
-            "[ThreadPerf] Storage.projector.recompute threads=\(uniqueThreadIds.count) ms=\(StoragePerfLogger.formatMs(elapsed))"
+        let elapsed = PerfLogger.elapsedMs(since: t0)
+        PerfLogger.log(
+            "[ThreadPerf] Storage.projector.recompute threads=\(uniqueThreadIds.count) ms=\(PerfLogger.formatMs(elapsed))"
         )
         #endif
     }

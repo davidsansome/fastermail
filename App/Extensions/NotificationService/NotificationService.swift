@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import GRDB
 import JMAPClient
@@ -9,9 +8,8 @@ import SyncEngine
 
 /// Production Notification Service Extension for Fastermail.
 ///
-/// Note: All extension-side RFC 8291 decryption and payload formatting helpers live in this file
-/// because `Fastermail.xcodeproj` excludes `Extensions/NotificationService/NotificationService.swift`
-/// explicitly from the main `Fastermail` app target's `syncedFolder` membership.
+/// Note: The app target does not contain this file. What both need, such as RFC 8291 decryption and Keychain
+/// keys, is in `SyncEngine` and `Storage`, which the extension links anyway.
 ///
 /// Safety & Privacy Invariants:
 /// 1. Enforces a **20-second hard internal deadline** (inside Apple's 30s NSE window) and handles
@@ -44,7 +42,7 @@ public final class NotificationService: UNNotificationServiceExtension, @uncheck
     private let state = Mutex(DeliveryState())
 
     private enum KeyPairLoadOutcome {
-        case loaded(NSERFC8291KeyPair)
+        case loaded(RFC8291KeyPair)
         case missing
         case keychainError(Error)
     }
@@ -72,10 +70,10 @@ public final class NotificationService: UNNotificationServiceExtension, @uncheck
         }
         state.withLock { $0.deadlineTask = deadlineTask }
 
-        let keychain = Self.makeResilientKeychain()
+        let keychain = SharedKeychain.forThisBuild()
         let keyPairLoad: KeyPairLoadOutcome
         do {
-            if let loaded = try NSERFC8291Crypto.loadKeyPair(keychain: keychain) {
+            if let loaded = try RFC8291Crypto.loadKeyPair(keychain: keychain) {
                 keyPairLoad = .loaded(loaded)
             } else {
                 keyPairLoad = .missing
@@ -152,9 +150,9 @@ public final class NotificationService: UNNotificationServiceExtension, @uncheck
             }
         }
 
-        guard let token = try? keychain.string(forKey: "fastmail.apiToken"),
+        guard let token = try? keychain.string(forKey: CredentialKey.apiToken),
               !token.isEmpty,
-              let accountId = try? keychain.string(forKey: "fastmail.accountId"),
+              let accountId = try? keychain.string(forKey: CredentialKey.accountId),
               !accountId.isEmpty
         else {
             if isAuthenticatedPush {
@@ -175,7 +173,7 @@ public final class NotificationService: UNNotificationServiceExtension, @uncheck
             return
         }
 
-        let sessionURL = (try? keychain.string(forKey: "fastmail.sessionURL"))
+        let sessionURL = (try? keychain.string(forKey: CredentialKey.sessionURL))
             .flatMap(URL.init(string:))
             ?? JMAPClientConfiguration.defaultFastmailSessionURL
 
@@ -272,7 +270,7 @@ public final class NotificationService: UNNotificationServiceExtension, @uncheck
         // Signed out, or in to another account, during the fetch: say nothing about that account's mail.
         // An unreadable Keychain says neither.
         do {
-            if try Self.makeResilientKeychain().string(forKey: "fastmail.accountId") != accountId {
+            if try SharedKeychain.forThisBuild().string(forKey: CredentialKey.accountId) != accountId {
                 return NSEPayloadProcessor.downgrade(bestAttempt, neutralBody: "You may have new mail")
             }
         } catch {}
@@ -370,269 +368,6 @@ public final class NotificationService: UNNotificationServiceExtension, @uncheck
         workTask?.cancel()
         delivery?.deliver(content)
     }
-
-    // MARK: - Extension-Safe Helpers
-
-    private static func makeResilientKeychain() -> any KeychainStoring {
-        let shared = SharedKeychain()
-        #if DEBUG
-        do {
-            _ = try shared.data(forKey: "__probe__")
-            return shared
-        } catch StorageError.keychainError(status: -34018) {
-            return SharedKeychain(accessGroup: nil)
-        } catch {
-            return shared
-        }
-        #else
-        return shared
-        #endif
-    }
-}
-
-// MARK: - Pure-CryptoKit RFC 8291 Decryption (Mirrored from App/Services/PushAndBackground/RFC8291Crypto.swift)
-
-struct NSERFC8291KeyPair: Equatable, Sendable {
-    let privateKeyData: Data
-    let publicKeyData: Data
-    let authSecret: Data
-
-    init(privateKeyData: Data, authSecret: Data) throws {
-        guard authSecret.count == 16 else { throw NSERFC8291Error.invalidAuthSecret }
-        guard let privateKey = try? P256.KeyAgreement.PrivateKey(rawRepresentation: privateKeyData) else {
-            throw NSERFC8291Error.invalidPrivateKey
-        }
-        let pub = privateKey.publicKey.x963Representation
-        guard pub.count == 65, pub.first == 0x04 else {
-            throw NSERFC8291Error.invalidPublicKey
-        }
-        self.privateKeyData = privateKey.rawRepresentation
-        self.publicKeyData = pub
-        self.authSecret = authSecret
-    }
-}
-
-enum NSERFC8291Error: Error, Sendable {
-    case invalidPrivateKey
-    case invalidPublicKey
-    case invalidAuthSecret
-    case invalidBase64
-    case payloadTooShort
-    case payloadTooLarge
-    case invalidRecordSize
-    case invalidKeyIDLength
-    case decryptionFailed
-    case invalidPaddingDelimiter
-    case trailingRecordsAfterFinal
-}
-
-enum NSERFC8291Crypto: Sendable {
-    private static let privateKeyKeychainKey = "push.rfc8291.privateKey"
-    private static let authSecretKeychainKey = "push.rfc8291.authSecret"
-
-    private static let maxPayloadBytes = 4200
-    private static let maxEncodedPayloadLength = ((maxPayloadBytes + 2) / 3) * 4 + 4
-    private static let saltLength = 16
-    private static let recordSizeOffset = 16
-    private static let keyIDLengthOffset = 20
-    private static let keyIDOffset = 21
-    private static let uncompressedP256KeyLength = 65
-    private static let gcmTagLength = 16
-    private static let minimumRecordSize: UInt32 = 18
-
-    private static let webPushInfoPrefix = Data("WebPush: info".utf8) + Data([0x00])
-    private static let cekInfo = Data("Content-Encoding: aes128gcm".utf8) + Data([0x00])
-    private static let nonceInfo = Data("Content-Encoding: nonce".utf8) + Data([0x00])
-
-    static func loadKeyPair(keychain: any KeychainStoring) throws -> NSERFC8291KeyPair? {
-        guard let privateKeyData = try keychain.data(forKey: privateKeyKeychainKey),
-              let authSecret = try keychain.data(forKey: authSecretKeychainKey)
-        else {
-            return nil
-        }
-        return try NSERFC8291KeyPair(privateKeyData: privateKeyData, authSecret: authSecret)
-    }
-
-    static func decrypt(encodedPayload: String, keyPair: NSERFC8291KeyPair) throws -> Data {
-        let trimmed = encodedPayload.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count <= maxEncodedPayloadLength else {
-            throw NSERFC8291Error.payloadTooLarge
-        }
-        guard let rawPayload = decodeBase64Flexible(trimmed) else {
-            throw NSERFC8291Error.invalidBase64
-        }
-        return try decrypt(
-            payload: rawPayload,
-            privateKeyData: keyPair.privateKeyData,
-            authSecret: keyPair.authSecret
-        )
-    }
-
-    static func decrypt(
-        payload: Data,
-        privateKeyData: Data,
-        authSecret: Data
-    ) throws -> Data {
-        guard authSecret.count == 16 else { throw NSERFC8291Error.invalidAuthSecret }
-        guard let uaPrivateKey = try? P256.KeyAgreement.PrivateKey(rawRepresentation: privateKeyData) else {
-            throw NSERFC8291Error.invalidPrivateKey
-        }
-        guard payload.count <= maxPayloadBytes else {
-            throw NSERFC8291Error.payloadTooLarge
-        }
-        guard payload.count >= keyIDOffset else {
-            throw NSERFC8291Error.payloadTooShort
-        }
-
-        let bytes = [UInt8](payload)
-        let salt = Data(bytes[0..<saltLength])
-        let recordSize: UInt32 =
-            (UInt32(bytes[recordSizeOffset]) << 24) |
-            (UInt32(bytes[recordSizeOffset + 1]) << 16) |
-            (UInt32(bytes[recordSizeOffset + 2]) << 8) |
-            UInt32(bytes[recordSizeOffset + 3])
-
-        guard recordSize >= minimumRecordSize else {
-            throw NSERFC8291Error.invalidRecordSize
-        }
-
-        let keyIDLength = Int(bytes[keyIDLengthOffset])
-        guard keyIDLength == uncompressedP256KeyLength else {
-            throw NSERFC8291Error.invalidKeyIDLength
-        }
-
-        let bodyOffset = keyIDOffset + keyIDLength
-        guard bytes.count >= bodyOffset + gcmTagLength + 1 else {
-            throw NSERFC8291Error.payloadTooShort
-        }
-
-        let asPublicData = Data(bytes[keyIDOffset..<bodyOffset])
-        guard asPublicData.first == 0x04,
-              let asPublicKey = try? P256.KeyAgreement.PublicKey(x963Representation: asPublicData)
-        else {
-            throw NSERFC8291Error.invalidPublicKey
-        }
-
-        let uaPublicData = uaPrivateKey.publicKey.x963Representation
-        let sharedSecret: SharedSecret
-        do {
-            sharedSecret = try uaPrivateKey.sharedSecretFromKeyAgreement(with: asPublicKey)
-        } catch {
-            throw NSERFC8291Error.decryptionFailed
-        }
-
-        var keyInfo = Data()
-        keyInfo.reserveCapacity(webPushInfoPrefix.count + uaPublicData.count + asPublicData.count)
-        keyInfo.append(webPushInfoPrefix)
-        keyInfo.append(uaPublicData)
-        keyInfo.append(asPublicData)
-
-        let ikm = sharedSecret.hkdfDerivedSymmetricKey(
-            using: SHA256.self,
-            salt: authSecret,
-            sharedInfo: keyInfo,
-            outputByteCount: 32
-        )
-        let cek = HKDF<SHA256>.deriveKey(
-            inputKeyMaterial: ikm,
-            salt: salt,
-            info: cekInfo,
-            outputByteCount: 16
-        )
-        let nonceKey = HKDF<SHA256>.deriveKey(
-            inputKeyMaterial: ikm,
-            salt: salt,
-            info: nonceInfo,
-            outputByteCount: 12
-        )
-        let baseNonce = nonceKey.withUnsafeBytes { Data($0) }
-
-        let recordSizeInt = Int(recordSize)
-        var offset = bodyOffset
-        var seqNo: UInt64 = 0
-        var plaintext = Data()
-        var sawFinalRecord = false
-
-        while offset < bytes.count {
-            if sawFinalRecord {
-                throw NSERFC8291Error.trailingRecordsAfterFinal
-            }
-            let remaining = bytes.count - offset
-            let chunkLen = min(recordSizeInt, remaining)
-            guard chunkLen > gcmTagLength else {
-                throw NSERFC8291Error.payloadTooShort
-            }
-
-            let ciphertextEnd = offset + chunkLen - gcmTagLength
-            let ciphertext = Data(bytes[offset..<ciphertextEnd])
-            let tag = Data(bytes[ciphertextEnd..<(offset + chunkLen)])
-            let nonceData = xorNonce(baseNonce, sequenceNumber: seqNo)
-
-            let decryptedRecord: Data
-            do {
-                let nonce = try AES.GCM.Nonce(data: nonceData)
-                let sealedBox = try AES.GCM.SealedBox(nonce: nonce, ciphertext: ciphertext, tag: tag)
-                decryptedRecord = try AES.GCM.open(sealedBox, using: cek)
-            } catch {
-                throw NSERFC8291Error.decryptionFailed
-            }
-
-            var end = decryptedRecord.count - 1
-            while end >= 0 && decryptedRecord[end] == 0x00 {
-                end -= 1
-            }
-            guard end >= 0 else {
-                throw NSERFC8291Error.invalidPaddingDelimiter
-            }
-            let delimiter = decryptedRecord[end]
-            let isLastSlice = (offset + chunkLen) == bytes.count
-
-            if delimiter == 0x02 {
-                guard isLastSlice else { throw NSERFC8291Error.trailingRecordsAfterFinal }
-                sawFinalRecord = true
-            } else if delimiter == 0x01 {
-                guard !isLastSlice else { throw NSERFC8291Error.invalidPaddingDelimiter }
-            } else {
-                throw NSERFC8291Error.invalidPaddingDelimiter
-            }
-
-            if end > 0 {
-                plaintext.append(decryptedRecord.subdata(in: 0..<end))
-            }
-
-            offset += chunkLen
-            seqNo += 1
-        }
-
-        guard sawFinalRecord else {
-            throw NSERFC8291Error.invalidPaddingDelimiter
-        }
-        return plaintext
-    }
-
-    private static func xorNonce(_ baseNonce: Data, sequenceNumber: UInt64) -> Data {
-        guard sequenceNumber != 0 else { return baseNonce }
-        var result = [UInt8](baseNonce)
-        for i in 0..<8 {
-            let shift = (7 - i) * 8
-            result[4 + i] ^= UInt8((sequenceNumber >> shift) & 0xff)
-        }
-        return Data(result)
-    }
-
-    private static func decodeBase64Flexible(_ string: String) -> Data? {
-        let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        var normalized = trimmed
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        let remainder = normalized.count % 4
-        if remainder == 1 { return nil }
-        if remainder > 0 {
-            normalized.append(String(repeating: "=", count: 4 - remainder))
-        }
-        return Data(base64Encoded: normalized)
-    }
 }
 
 // MARK: - Payload Verification, DB-Free Fallback & Notification Formatting
@@ -645,11 +380,9 @@ enum NSEVerificationOutcome: Equatable, Sendable {
 }
 
 enum NSEPayloadProcessor: Sendable {
-    static let emailCategoryIdentifier = "EMAIL_NOTIFICATION"
-
     static func verifyAlertPayload(
         userInfo: [AnyHashable: Any],
-        keyPair: NSERFC8291KeyPair?
+        keyPair: RFC8291KeyPair?
     ) -> NSEVerificationOutcome {
         let fm = userInfo["fm"] as? [AnyHashable: Any]
 
@@ -665,7 +398,7 @@ enum NSEPayloadProcessor: Sendable {
 
         guard let ciphertext, !ciphertext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let keyPair,
-              let plaintext = try? NSERFC8291Crypto.decrypt(encodedPayload: ciphertext, keyPair: keyPair),
+              let plaintext = try? RFC8291Crypto.decrypt(encodedPayload: ciphertext, keyPair: keyPair),
               let json = try? JSONSerialization.jsonObject(with: plaintext) as? [String: Any],
               let type = json["@type"] as? String
         else {
@@ -724,22 +457,22 @@ enum NSEPayloadProcessor: Sendable {
         }
 
         copy.threadIdentifier = email.threadId
-        copy.categoryIdentifier = emailCategoryIdentifier
+        copy.categoryIdentifier = NotificationPlan.emailCategory
         copy.interruptionLevel = .active
         if let inboxUnreadCount {
             copy.badge = NSNumber(value: max(0, inboxUnreadCount))
         }
 
         var updatedUserInfo = sanitizedBaseUserInfo(from: copy.userInfo)
-        updatedUserInfo["threadId"] = email.threadId
-        updatedUserInfo["emailId"] = email.id
-        updatedUserInfo["accountId"] = accountId
+        updatedUserInfo[NotificationKey.threadId] = email.threadId
+        updatedUserInfo[NotificationKey.emailId] = email.id
+        updatedUserInfo[NotificationKey.accountId] = accountId
         copy.userInfo = updatedUserInfo
         return copy
     }
 
     /// A notification the extension adds itself. No sound, and no banner of its own in the foreground
-    /// (`fmQuiet`): the push's notification alerts for the batch.
+    /// (`NotificationKey.quiet`): the push's notification alerts for the batch.
     static func addedNotification(
         _ announcement: NotificationPlan.Announcement,
         accountId: String,
@@ -760,10 +493,13 @@ enum NSEPayloadProcessor: Sendable {
             case let count?: "\(count) more new messages"
             case nil: "More new messages"
             }
-            content.userInfo = ["accountId": accountId, "openInbox": "1", "cutoff": newest.receivedAt]
+            content.userInfo = [
+                NotificationKey.accountId: accountId, NotificationKey.openInbox: "1",
+                NotificationKey.cutoff: newest.receivedAt,
+            ]
             content.badge = inboxUnreadCount.map { NSNumber(value: max(0, $0)) }
         }
-        content.userInfo["fmQuiet"] = "1"
+        content.userInfo[NotificationKey.quiet] = "1"
         return content
     }
 
@@ -802,16 +538,7 @@ enum NSEPayloadProcessor: Sendable {
         }
         guard let profileURL = bundle.url(forResource: "embedded", withExtension: "mobileprovision"),
               let data = try? Data(contentsOf: profileURL),
-              let raw = String(data: data, encoding: .isoLatin1),
-              let startRange = raw.range(of: "<?xml"),
-              let endRange = raw.range(of: "</plist>", range: startRange.lowerBound..<raw.endIndex),
-              let plistData = raw[startRange.lowerBound..<endRange.upperBound].data(using: .utf8),
-              let plist = try? PropertyListSerialization.propertyList(
-                from: plistData,
-                options: [],
-                format: nil
-              ) as? [String: Any],
-              let entitlements = plist["Entitlements"] as? [String: Any],
+              let entitlements = ProvisioningProfile.entitlements(in: data),
               let enabled = entitlements["com.apple.developer.usernotifications.filtering"] as? Bool
         else {
             return false

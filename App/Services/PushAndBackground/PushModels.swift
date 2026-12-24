@@ -1,5 +1,6 @@
 import Foundation
 import Storage
+import SyncEngine
 
 /// APNs push delivery environment detected at runtime from entitlements/provisioning profile.
 public enum APNsEnvironment: String, Codable, Hashable, Sendable {
@@ -30,25 +31,7 @@ public enum APNsEnvironment: String, Codable, Hashable, Sendable {
     /// Parses `aps-environment` (`development` -> `.sandbox`, `production` -> `.production`)
     /// from an embedded CMS-wrapped `.mobileprovision` plist payload.
     public static func parse(fromProvisioningProfileData data: Data) -> APNsEnvironment? {
-        guard let raw = String(data: data, encoding: .isoLatin1),
-              let startRange = raw.range(of: "<?xml"),
-              let endRange = raw.range(of: "</plist>", range: startRange.lowerBound..<raw.endIndex)
-        else {
-            return nil
-        }
-        let xmlSubstring = raw[startRange.lowerBound..<endRange.upperBound]
-        guard let plistData = xmlSubstring.data(using: .utf8),
-              let plist = try? PropertyListSerialization.propertyList(
-                from: plistData,
-                options: [],
-                format: nil
-              ) as? [String: Any],
-              let entitlements = plist["Entitlements"] as? [String: Any],
-              let apsEnv = entitlements["aps-environment"] as? String
-        else {
-            return nil
-        }
-
+        guard let apsEnv = ProvisioningProfile.entitlements(in: data)?["aps-environment"] as? String else { return nil }
         switch apsEnv.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "development", "sandbox":
             return .sandbox

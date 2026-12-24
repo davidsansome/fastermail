@@ -2,10 +2,25 @@ import Foundation
 import GRDB
 import Storage
 
+/// What the extension leaves in a notification's `userInfo` for the app, and for its own later runs.
+public enum NotificationKey {
+    public static let accountId = "accountId"
+    public static let threadId = "threadId"
+    public static let emailId = "emailId"
+    /// On the summary of several emails, which opens the Inbox.
+    public static let openInbox = "openInbox"
+    /// On the summary: when the newest email it stands for was received.
+    public static let cutoff = "cutoff"
+    /// On one that alerts nobody by itself.
+    public static let quiet = "fmQuiet"
+}
+
 /// What one push announces: the newest new emails on their own, and one summary for the rest.
 public struct NotificationPlan: Sendable, Equatable {
     /// Enough to see what came in without filling Notification Center.
     public static let individualLimit = 5
+    /// The category of a notification about one email, whose actions the app registers.
+    public static let emailCategory = "EMAIL_NOTIFICATION"
 
     /// Newest first. The first becomes the push's own notification.
     public let individual: [EmailRecord]
@@ -100,9 +115,9 @@ public struct ShownNotifications: Sendable, Equatable {
     public init() {}
 
     public init(userInfos: [[AnyHashable: Any]], accountId: String) {
-        for userInfo in userInfos where userInfo["accountId"] as? String == accountId {
-            if let emailId = userInfo["emailId"] as? String { emailIds.insert(emailId) }
-            if let cutoff = userInfo["cutoff"] as? Double { summaryCutoff = max(summaryCutoff ?? cutoff, cutoff) }
+        for userInfo in userInfos where userInfo[NotificationKey.accountId] as? String == accountId {
+            if let emailId = userInfo[NotificationKey.emailId] as? String { emailIds.insert(emailId) }
+            if let cutoff = userInfo[NotificationKey.cutoff] as? Double { summaryCutoff = max(summaryCutoff ?? cutoff, cutoff) }
         }
     }
 

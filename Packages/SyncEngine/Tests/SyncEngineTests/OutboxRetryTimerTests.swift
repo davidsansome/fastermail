@@ -58,14 +58,6 @@ struct OutboxRetryTimerTests {
         }
     }
 
-    private func waitUntil(_ condition: () async throws -> Bool) async throws -> Bool {
-        for _ in 0..<500 {
-            if try await condition() { return true }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        return false
-    }
-
     private func allAcked(_ db: AppGroupDatabase) async throws -> Bool {
         try await rows(db).allSatisfy { $0 == PendingMutationState.acked.rawValue }
     }

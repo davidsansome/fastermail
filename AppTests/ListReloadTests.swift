@@ -153,7 +153,7 @@ struct ListReloadTests {
             }
         }
         defer { watch.cancel() }
-        try await wait { seen.withLock { $0.count } == 1 }
+        try await waitUntil { seen.withLock { $0.count } == 1 }
         for sql in bookkeeping {
             try await database.writer.write { try $0.execute(sql: sql) }
         }
@@ -165,7 +165,7 @@ struct ListReloadTests {
             try insertThread("t4", mailboxes: ["mb-label"], in: $0)
             try $0.execute(sql: "UPDATE mailboxes SET totalThreads = 1 WHERE id = 'mb-label'")
         }
-        try await wait { seen.withLock { $0.count } == 2 }
+        try await waitUntil { seen.withLock { $0.count } == 2 }
         #expect(seen.withLock { $0.last?.userMailboxTree.first?.totalCount } == 1)
     }
 
@@ -192,10 +192,10 @@ struct ListReloadTests {
             }
         }
         defer { watch.cancel() }
-        try await wait { seen.withLock { $0 } == [0] }
+        try await waitUntil { seen.withLock { $0 } == [0] }
         try await other.writer.write { try seedMailboxes(in: $0) }
         other.postCrossProcessChangeNotification()
-        try await wait { seen.withLock { $0 } == [0, 3] }
+        try await waitUntil { seen.withLock { $0 } == [0, 3] }
     }
 
     @Test("An update with nothing new for the list applies no snapshot")
@@ -261,7 +261,7 @@ struct ListReloadTests {
         }
         func footers() -> [String] { texts(window).filter { $0.hasPrefix("Footer") } }
         func shows(_ text: String) async throws {
-            try await wait { footers().contains(text) && footers().allSatisfy { $0 == text } }
+            try await waitUntil { footers().contains(text) && footers().allSatisfy { $0 == text } }
         }
 
         apply(regular: [row], footer: "Footer unread", key: "unread")
@@ -305,19 +305,19 @@ struct ListReloadTests {
         }
         func shows(_ text: String) -> Bool { texts(window).contains { $0.contains(text) } }
 
-        try await wait { shows("Subject t2") && shows("Work") }
+        try await waitUntil { shows("Subject t2") && shows("Work") }
         try await database.writer.write { try $0.execute(sql: "UPDATE mailboxes SET name = 'Play' WHERE id = 'mb-label'") }
-        try await wait { shows("Play") }
+        try await waitUntil { shows("Play") }
 
         // Mail moved away, as an archive does.
         try await database.writer.write { try insertThread("t1", mailboxes: ["mb-archive"], in: $0) }
-        try await wait { !shows("Subject t1") }
+        try await waitUntil { !shows("Subject t1") }
 
         // The notification extension's mail.
         let other = try AppGroupDatabase.openMainApp(at: url, observesDarwinChanges: false, darwinNotificationName: name)
         try await other.writer.write { try insertThread("t3", in: $0) }
         other.postCrossProcessChangeNotification()
-        try await wait { shows("Subject t3") }
+        try await waitUntil { shows("Subject t3") }
 
         try await Task.sleep(for: .milliseconds(500))
         let list = try #require(controller(window.rootViewController))
@@ -373,10 +373,10 @@ struct ListReloadTests {
         defer { window.isHidden = true }
         func shows(_ text: String) -> Bool { texts(window).contains { $0.contains(text) } }
 
-        try await wait { shows("Only on the server") && shows("Subject t1") }
+        try await waitUntil { shows("Only on the server") && shows("Subject t1") }
         #expect(answered.withLock { $0 })
         try await database.writer.write { try insertThread("t2", in: $0) }
-        try await wait { shows("Subject t2") }
+        try await waitUntil { shows("Subject t2") }
         try await Task.sleep(for: .milliseconds(1500))
         #expect(shows("Only on the server"))
         await environment.syncEngine?.shutDown()
@@ -486,11 +486,11 @@ struct ListReloadTests {
             }
         }
         defer { watch.cancel() }
-        try await wait { seen.withLock { $0 } == [0] }
+        try await waitUntil { seen.withLock { $0 } == [0] }
         environment.handleScenePhaseChange(.background)
         try await other.writer.write { try seedMailboxes(in: $0) }
         environment.handleScenePhaseChange(.active)
-        try await wait { seen.withLock { $0 } == [0, 3] }
+        try await waitUntil { seen.withLock { $0 } == [0, 3] }
         await environment.syncEngine?.shutDown()
     }
 
@@ -516,7 +516,7 @@ struct ListReloadTests {
         let before = statements.count(of: threadPage)
         let window = try show(.mailbox(id: inboxId), in: environment)
         defer { window.isHidden = true }
-        try await wait { texts(window).contains { $0.contains("Subject t40") } }
+        try await waitUntil { texts(window).contains { $0.contains("Subject t40") } }
         try await Task.sleep(for: .milliseconds(500))
         #expect(statements.count(of: threadPage) - before == 1)
         await environment.syncEngine?.shutDown()
@@ -551,7 +551,7 @@ struct ListReloadTests {
             try LocalDraftRecord(accountId: "acc", clientId: "d1", serverEmailId: "e1", identityId: "a").insert(db)
         }
         let asking = "SELECT * FROM pending_mutations WHERE accountId = ? AND state = ? AND attemptId IN"
-        try await wait { statements.count(of: asking) > 0 }
+        try await waitUntil { statements.count(of: asking) > 0 }
         try await Task.sleep(for: .milliseconds(300))
         // What there is to tell is read along with the metrics. A report would read it once more.
         let metrics = "SELECT lastSuccessfulNSEWriteAt FROM accounts"
@@ -582,7 +582,7 @@ struct ListReloadTests {
         await app?.triggerSync()
         await app?.syncEngine?.shutDown()
         app = nil
-        try await wait { released == nil }
+        try await waitUntil { released == nil }
         try await Task.sleep(for: .milliseconds(300))
         let metrics = "SELECT lastSuccessfulNSEWriteAt FROM accounts"
         let read = statements.count(of: metrics)
@@ -647,13 +647,6 @@ struct ListReloadTests {
         if view.isHidden { return [] }
         let own = [(view as? UILabel)?.text, view.accessibilityLabel].compactMap { $0 }
         return own + view.subviews.flatMap { texts($0) }
-    }
-
-    private func wait(sourceLocation: SourceLocation = #_sourceLocation, _ condition: () -> Bool) async throws {
-        for _ in 0..<250 where !condition() {
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        #expect(condition(), sourceLocation: sourceLocation)
     }
 }
 

@@ -84,14 +84,6 @@ struct DraftAttachmentTests {
         }
     }
 
-    private func waitUntil(_ condition: () async throws -> Bool) async throws -> Bool {
-        for _ in 0..<2000 {
-            if try await condition() { return true }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        return false
-    }
-
     private func refuseUploads(_ fixture: Fixture) async {
         await fixture.backend.setUploadGate { throw URLError(.notConnectedToInternet) }
     }
@@ -126,7 +118,7 @@ struct DraftAttachmentTests {
         let fixture = try await makeFixture()
         let gate = Gate()
         await fixture.backend.setUploadGate {
-            while !gate.isOpen.withLock({ $0 }) { try await Task.sleep(for: .milliseconds(10)) }
+            try await gate.wait()
             return nil
         }
         let attachment = try attach("photo", as: photo, in: fixture)
@@ -137,14 +129,10 @@ struct DraftAttachmentTests {
         compose.cancel()
         await fixture.drafts.tendAttachments()
 
-        gate.isOpen.withLock { $0 = true }
+        gate.open()
         #expect(try await waitUntil { await onServer(fixture) == [["photo"]] })
         #expect(await fixture.backend.uploadAttempts == 1)
         await finish(fixture)
-    }
-
-    private final class Gate: Sendable {
-        let isOpen = Mutex(false)
     }
 
     @Test("A snapshot from before the upload ended doesn't undo it")
@@ -293,7 +281,7 @@ struct DraftAttachmentTests {
         let fixture = try await makeFixture()
         let gate = Gate()
         await fixture.backend.setUploadGate {
-            while !gate.isOpen.withLock({ $0 }) { try await Task.sleep(for: .milliseconds(10)) }
+            try await gate.wait()
             return nil
         }
         let attachment = try attach("photo", as: photo, in: fixture)
@@ -303,7 +291,7 @@ struct DraftAttachmentTests {
 
         let stopping = Task { await fixture.engine.stopForBackground(within: .seconds(5)) }
         try await Task.sleep(for: .milliseconds(200))
-        gate.isOpen.withLock { $0 = true }
+        gate.open()
         #expect(await stopping.value == false)
         #expect(await onServer(fixture) == [["photo"]])
         await finish(fixture)
@@ -362,7 +350,7 @@ struct DraftAttachmentTests {
         let fixture = try await makeFixture()
         let gate = Gate()
         await fixture.backend.setUploadGate {
-            while !gate.isOpen.withLock({ $0 }) { try await Task.sleep(for: .milliseconds(10)) }
+            try await gate.wait()
             return nil
         }
         let attachment = try attach("photo", as: photo, in: fixture)
@@ -375,7 +363,7 @@ struct DraftAttachmentTests {
         } else {
             #expect(await fixture.engine.stopForBackground(within: .milliseconds(200)))
         }
-        gate.isOpen.withLock { $0 = true }
+        gate.open()
         await fixture.drafts.tendAttachments()
         try await Task.sleep(for: .milliseconds(200))
         #expect(await fixture.backend.uploadAttempts == 1)

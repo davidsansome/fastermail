@@ -208,15 +208,8 @@ public actor DraftSyncManager {
         guard try !MutationOutbox.hasUnresolvedSend(accountId: accountId, localDraftId: clientId, in: db) else {
             return nil
         }
-        let serverId = try String.fetchOne(
-            db,
-            sql: "SELECT serverEmailId FROM local_drafts WHERE accountId = ? AND clientId = ?",
-            arguments: [accountId, clientId]
-        )
-        try db.execute(
-            sql: "DELETE FROM local_drafts WHERE accountId = ? AND clientId = ?",
-            arguments: [accountId, clientId]
-        )
+        let serverId = try LocalDraftRecord.serverEmailId(accountId: accountId, clientId: clientId, in: db)
+        try LocalDraftRecord.delete(accountId: accountId, clientId: clientId, in: db)
         try MutationOutbox.moveUploadsInDoubt(accountId: accountId, from: clientId, to: newClientId, in: db)
         // The banner about a refused send offers the draft, and says nothing of one that is gone.
         try db.execute(
@@ -380,11 +373,7 @@ public actor DraftSyncManager {
         // The row to judge by afterwards: older ones are only history.
         let owed = try await database.writer.write { [accountId, outbox] db -> String? in
             if isUnasked { try Self.checkNotHalted(outbox) }
-            guard try Int.fetchOne(
-                db,
-                sql: "SELECT 1 FROM local_drafts WHERE accountId = ? AND clientId = ?",
-                arguments: [accountId, clientId]
-            ) != nil else {
+            guard try LocalDraftRecord.isStored(accountId: accountId, clientId: clientId, in: db) else {
                 throw SyncEngineError.draftNotFound(clientId)
             }
             try MutationOutbox.hastenDraftUpload(accountId: accountId, localDraftId: clientId, threading: threading, in: db)
@@ -400,16 +389,8 @@ public actor DraftSyncManager {
 
         let (row, serverEmailId) = try await database.reader.read {
             [accountId] db -> (PendingMutationRecord?, String?) in
-            let row = try PendingMutationRecord.fetchOne(
-                db,
-                sql: "SELECT * FROM pending_mutations WHERE accountId = ? AND id = ?",
-                arguments: [accountId, owed]
-            )
-            let serverEmailId = try String.fetchOne(
-                db,
-                sql: "SELECT serverEmailId FROM local_drafts WHERE accountId = ? AND clientId = ?",
-                arguments: [accountId, clientId]
-            )
+            let row = try owed.flatMap { try PendingMutationRecord.fetchOne(accountId: accountId, id: $0, in: db) }
+            let serverEmailId = try LocalDraftRecord.serverEmailId(accountId: accountId, clientId: clientId, in: db)
             return (row, serverEmailId)
         }
         switch row?.parsedState {
@@ -431,15 +412,8 @@ public actor DraftSyncManager {
         let now = configuration.now()
         // In one write, so that the server copy is never forgotten before its removal is queued.
         try await database.writer.write { [accountId, projector] db in
-            let serverId = try String.fetchOne(
-                db,
-                sql: "SELECT serverEmailId FROM local_drafts WHERE accountId = ? AND clientId = ?",
-                arguments: [accountId, clientId]
-            )
-            try db.execute(
-                sql: "DELETE FROM local_drafts WHERE accountId = ? AND clientId = ?",
-                arguments: [accountId, clientId]
-            )
+            let serverId = try LocalDraftRecord.serverEmailId(accountId: accountId, clientId: clientId, in: db)
+            try LocalDraftRecord.delete(accountId: accountId, clientId: clientId, in: db)
             try MutationOutbox.supersedeDraftUploads(accountId: accountId, localDraftId: clientId, in: db)
             if let serverId, !serverId.isEmpty {
                 try MutationOutbox.applyAndInsertEmailDestroy(
@@ -683,11 +657,7 @@ public actor DraftSyncManager {
     /// Fetches a local draft by `clientId`.
     public func fetchLocalDraft(clientId: String) async throws -> LocalDraftRecord? {
         try await database.reader.read { db in
-            try LocalDraftRecord.fetchOne(
-                db,
-                sql: "SELECT * FROM local_drafts WHERE accountId = ? AND clientId = ?",
-                arguments: [accountId, clientId]
-            )
+            try LocalDraftRecord.fetchOne(accountId: accountId, clientId: clientId, in: db)
         }
     }
 

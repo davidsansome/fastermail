@@ -24,10 +24,34 @@ extension KeychainStoring {
     }
 }
 
+/// Where the account's credentials are kept in the Keychain.
+public enum CredentialKey {
+    public static let apiToken = "fastmail.apiToken"
+    public static let sessionURL = "fastmail.sessionURL"
+    public static let accountId = "fastmail.accountId"
+    public static let accountEmail = "fastmail.accountEmail"
+    public static let accountDisplayName = "fastmail.accountDisplayName"
+}
+
 /// Shared App Group Keychain wrapper using `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`
 /// so both the main app and the Notification Service Extension can access Fastmail credentials
 /// and RFC 8291 push decryption keys in the background after first unlock.
 public struct SharedKeychain: KeychainStoring, Sendable {
+    /// The shared Keychain. Debug builds without a signature, as in the simulator, have no access to it
+    /// (`errSecMissingEntitlement`, -34018) and get one of their own.
+    public static func forThisBuild(onFallback: () -> Void = {}) -> SharedKeychain {
+        let shared = SharedKeychain()
+        #if DEBUG
+        do {
+            _ = try shared.data(forKey: "__probe__")
+        } catch StorageError.keychainError(status: -34018) {
+            onFallback()
+            return SharedKeychain(accessGroup: nil)
+        } catch {}
+        #endif
+        return shared
+    }
+
     public let service: String
     public let accessGroup: String?
 

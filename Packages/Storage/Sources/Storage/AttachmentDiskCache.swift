@@ -132,7 +132,7 @@ public final class AttachmentDiskCache: Sendable {
     /// The caller must balance every non-nil return with a matching `unpin(blobId:)`.
     public func pinnedURL(forBlobId blobId: String) -> URL? {
         #if DEBUG
-        let t0 = StoragePerfLogger.now()
+        let t0 = PerfLogger.now()
         #endif
         let timestamp = now().timeIntervalSince1970
         let result: URL? = state.withLock { state in
@@ -149,10 +149,10 @@ public final class AttachmentDiskCache: Sendable {
             return fileURL
         }
         #if DEBUG
-        let elapsed = StoragePerfLogger.elapsedMs(since: t0)
+        let elapsed = PerfLogger.elapsedMs(since: t0)
         if elapsed >= 1.0 {
-            StoragePerfLogger.log(
-                "[ThreadPerf] Storage.attachmentCache.pinnedURL hit=\(result != nil) ms=\(StoragePerfLogger.formatMs(elapsed))"
+            PerfLogger.log(
+                "[ThreadPerf] Storage.attachmentCache.pinnedURL hit=\(result != nil) ms=\(PerfLogger.formatMs(elapsed))"
             )
         }
         #endif
@@ -196,7 +196,7 @@ public final class AttachmentDiskCache: Sendable {
         movingFileAt sourceURL: URL
     ) throws -> URL {
         #if DEBUG
-        let t0 = StoragePerfLogger.now()
+        let t0 = PerfLogger.now()
         #endif
         try validateBlobID(blobId)
         let sanitizedName = Self.sanitizeFilename(filename)
@@ -252,14 +252,14 @@ public final class AttachmentDiskCache: Sendable {
         }
 
         #if DEBUG
-        let tPersist = StoragePerfLogger.now()
+        let tPersist = PerfLogger.now()
         #endif
         persistMetadata()
         #if DEBUG
-        let persistMs = StoragePerfLogger.elapsedMs(since: tPersist)
-        let totalMs = StoragePerfLogger.elapsedMs(since: t0)
-        StoragePerfLogger.log(
-            "[ThreadPerf] Storage.attachmentCache.store bytes=\(byteSize) entries=\(entryCount) persistMs=\(StoragePerfLogger.formatMs(persistMs)) totalMs=\(StoragePerfLogger.formatMs(totalMs))"
+        let persistMs = PerfLogger.elapsedMs(since: tPersist)
+        let totalMs = PerfLogger.elapsedMs(since: t0)
+        PerfLogger.log(
+            "[ThreadPerf] Storage.attachmentCache.store bytes=\(byteSize) entries=\(entryCount) persistMs=\(PerfLogger.formatMs(persistMs)) totalMs=\(PerfLogger.formatMs(totalMs))"
         )
         #endif
         return destinationURL

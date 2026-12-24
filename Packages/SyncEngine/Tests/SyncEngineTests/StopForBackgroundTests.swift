@@ -14,13 +14,6 @@ struct StopForBackgroundTests {
         let engine: SyncEngine
     }
 
-    /// Holds back requests calling `method` until opened.
-    private final class Gate: Sendable {
-        let isOpen = Mutex(false)
-        let arrivals = Mutex(0)
-        func open() { isOpen.withLock { $0 = true } }
-    }
-
     private func makeFixture(
         maxDelayedSend: Int? = nil, retryDelay: TimeInterval = 0.1, autoSaveDelay: TimeInterval = 1.5, draftSyncDelay: TimeInterval = 10,
         emailIds: [String] = ["em-1", "em-2"], gate: DatabaseGate? = nil
@@ -55,28 +48,6 @@ struct StopForBackgroundTests {
         await engine.stopBackgroundFetches()
         await backend.clearRecordedRequests()
         return Fixture(backend: backend, database: database, engine: engine)
-    }
-
-    private func hold(_ method: String, on backend: MockJMAPBackend) async -> Gate {
-        let gate = Gate()
-        await backend.setCustomMethodHandler { call, _ in
-            if call.name == method, !gate.isOpen.withLock({ $0 }) {
-                gate.arrivals.withLock { $0 += 1 }
-                while !gate.isOpen.withLock({ $0 }) {
-                    try await Task.sleep(for: .milliseconds(10))
-                }
-            }
-            return nil
-        }
-        return gate
-    }
-
-    private func waitUntil(_ condition: () async throws -> Bool) async throws -> Bool {
-        for _ in 0..<500 {
-            if try await condition() { return true }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        return false
     }
 
     private func states(_ database: AppGroupDatabase) async throws -> [String] {
@@ -682,8 +653,8 @@ struct StopForBackgroundTests {
 
     @Test("A change being taken up when time runs out is left for later")
     func haltDuringDequeue() async throws {
-        // Only taking up a row reads this in a write.
-        let gate = DatabaseGate("SELECT * FROM sync_states WHERE accountId", isForWrites: true)
+        // In a flush of a change, only taking up its row reads this in a write.
+        let gate = DatabaseGate("SELECT stateToken FROM sync_states WHERE accountId", isForWrites: true)
         let database = try gate.database()
         let backend = MockJMAPBackend()
         defer {

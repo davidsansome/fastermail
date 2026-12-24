@@ -8,13 +8,7 @@ import Testing
 
 @Suite("Outbox ordering of changes to the same object")
 struct OutboxOrderingTests {
-    private final class Clock: Sendable {
-        let value = Mutex(Date(timeIntervalSince1970: 1_750_000_000))
-        func now() -> Date { value.withLock { $0 } }
-        func advance(_ seconds: TimeInterval = 600) { value.withLock { $0 = $0.addingTimeInterval(seconds) } }
-    }
-
-    private func makeEngine(clock: Clock) async throws -> (MockJMAPBackend, AppGroupDatabase, SyncEngine) {
+    private func makeEngine(clock: TestClock) async throws -> (MockJMAPBackend, AppGroupDatabase, SyncEngine) {
         let backend = MockJMAPBackend()
         await backend.seedDefaultMailboxes()
         for id in ["em-1", "em-2"] {
@@ -57,7 +51,7 @@ struct OutboxOrderingTests {
 
     @Test("Undo waits for the archive it reverses, while other emails still go out")
     func undoFollowsBackedOffArchive() async throws {
-        let clock = Clock()
+        let clock = TestClock()
         let (backend, db, engine) = try await makeEngine(clock: clock)
         defer { Task { await backend.teardown() } }
         let failing = Flag()
@@ -86,7 +80,7 @@ struct OutboxOrderingTests {
 
     @Test("A draft awaiting reconciliation holds back later changes to that draft only")
     func needsReconcileDraftBlocksOnlyItself() async throws {
-        let clock = Clock()
+        let clock = TestClock()
         let (backend, db, engine) = try await makeEngine(clock: clock)
         defer { Task { await backend.teardown() } }
 
@@ -127,7 +121,7 @@ struct OutboxOrderingTests {
 
     @Test("A lookup that always times out does not stop other changes going out")
     func timingOutReconcileDoesNotStarveQueue() async throws {
-        let clock = Clock()
+        let clock = TestClock()
         let (backend, db, engine) = try await makeEngine(clock: clock)
         defer { Task { await backend.teardown() } }
         await backend.setCustomMethodHandler { call, _ in
@@ -155,7 +149,7 @@ struct OutboxOrderingTests {
 
     @Test("Deleting a label waits for emails to be moved out of it")
     func mailboxDestroyFollowsEmailChanges() async throws {
-        let clock = Clock()
+        let clock = TestClock()
         let (backend, _, engine) = try await makeEngine(clock: clock)
         defer { Task { await backend.teardown() } }
         await backend.putMailbox(Mailbox(id: "mb-label", name: "Label"))
@@ -177,7 +171,7 @@ struct OutboxOrderingTests {
 
     @Test("A failed label creation fails everything built on it, so nothing is left waiting")
     func failedCreateCascadesThroughDescendants() async throws {
-        let clock = Clock()
+        let clock = TestClock()
         let (backend, db, engine) = try await makeEngine(clock: clock)
         defer { Task { await backend.teardown() } }
         await backend.setCustomMethodHandler { call, _ in
@@ -208,7 +202,7 @@ struct OutboxOrderingTests {
 
     @Test("A newer draft upload is not reconciled ahead of an older one")
     func reconcileKeepsDraftOrder() async throws {
-        let clock = Clock()
+        let clock = TestClock()
         let (backend, db, engine) = try await makeEngine(clock: clock)
         defer { Task { await backend.teardown() } }
         try await db.writer.write { db in
@@ -246,7 +240,7 @@ struct OutboxOrderingTests {
 
     @Test("A change that always times out does not stay ahead of the others")
     func timingOutRowDoesNotStarveQueue() async throws {
-        let clock = Clock()
+        let clock = TestClock()
         let (backend, _, engine) = try await makeEngine(clock: clock)
         defer { Task { await backend.teardown() } }
         await backend.setCustomMethodHandler { call, _ in

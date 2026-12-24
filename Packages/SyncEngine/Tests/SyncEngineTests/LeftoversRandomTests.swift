@@ -216,7 +216,7 @@ struct LeftoversRandomTests {
     private final class Life {
         let backend = MockJMAPBackend()
         let database: AppGroupDatabase
-        let clock = CountingFixture.Clock()
+        let clock = TestClock(CountingFixture.start)
         let log = Log()
         var engine: SyncEngine
         /// The Undo on offer: a queued send, or a submission.
@@ -263,13 +263,13 @@ struct LeftoversRandomTests {
             await backend.setResponseGate { try log.fail(on: [.unanswered, .cutOff, .secondUnanswered], $0.methodCalls) }
         }
 
-        static func engine(_ client: JMAPClient, _ database: AppGroupDatabase, _ clock: CountingFixture.Clock) -> SyncEngine {
+        static func engine(_ client: JMAPClient, _ database: AppGroupDatabase, _ clock: TestClock) -> SyncEngine {
             // Nothing by itself: retries and uploads are the history's to make.
             SyncEngine(
                 accountId: "acc-test", client: client, database: database,
                 configuration: SyncEngineConfiguration(
                     draftAutoSaveDebounce: 1e6, draftRemoteSyncIdleDelay: 5000, outboxBaseRetryDelay: 5000,
-                    outboxMaxRetryDelay: 5000, now: { clock.read() }
+                    outboxMaxRetryDelay: 5000, now: { clock.now() }
                 )
             )
         }
@@ -374,7 +374,7 @@ struct LeftoversRandomTests {
                 guard let record = try await stored(clientId(draft)) else { return }
                 log.set(fault)
                 var mode = mode
-                if case .scheduled = mode { mode = .scheduled(sendAt: clock.read().addingTimeInterval(20 * 60 * 60)) }
+                if case .scheduled = mode { mode = .scheduled(sendAt: clock.now().addingTimeInterval(20 * 60 * 60)) }
                 try await send(
                     record, of: draft, mode, isOffline: isOffline, closes: closes, dies: dies,
                     hold: OutcomeHold(on: engine.outbox)
@@ -426,7 +426,7 @@ struct LeftoversRandomTests {
                 copies[draft] = record.clientId
                 log.set([.lost, .unanswered, .cutOff, .none, .none][n % 5])
                 try await send(
-                    record, of: draft, .scheduled(sendAt: clock.read().addingTimeInterval(30 * 60 * 60)),
+                    record, of: draft, .scheduled(sendAt: clock.now().addingTimeInterval(30 * 60 * 60)),
                     isOffline: false, closes: true, dies: dies, hold: hold
                 )
                 await finishFlush()
@@ -483,7 +483,7 @@ struct LeftoversRandomTests {
                 copies[draft] = record.clientId
                 log.set(fault)
                 try await send(
-                    record, of: draft, .scheduled(sendAt: clock.read().addingTimeInterval(20 * 60 * 60)),
+                    record, of: draft, .scheduled(sendAt: clock.now().addingTimeInterval(20 * 60 * 60)),
                     isOffline: false, closes: true, dies: nil, hold: OutcomeHold(on: engine.outbox)
                 )
                 await finishFlush()

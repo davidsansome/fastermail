@@ -572,7 +572,7 @@ public struct FTS5Indexer: Sendable {
         // Resolve `in:` mailbox filters.
         var explicitlyTargetingTrashOrJunk = false
         for target in parsedQuery.inMailboxes {
-            let resolved = try resolveMailboxIds(accountId: accountId, target: target, in: db)
+            let resolved = try Self.resolveMailboxIds(accountId: accountId, target: target, in: db)
             guard !resolved.ids.isEmpty else {
                 return []
             }
@@ -594,19 +594,7 @@ public struct FTS5Indexer: Sendable {
         }
 
         if !includeTrashAndJunk && !explicitlyTargetingTrashOrJunk {
-            let trashOrJunkIds = try String.fetchAll(
-                db,
-                sql: """
-                    SELECT id FROM mailboxes
-                    WHERE accountId = ?
-                      AND LOWER(COALESCE(role, '')) IN (?, ?)
-                """,
-                arguments: [
-                    accountId,
-                    StorageConstants.MailboxRole.trash,
-                    StorageConstants.MailboxRole.junk,
-                ]
-            )
+            let trashOrJunkIds = try ThreadSummaryProjector.trashAndJunkIds(accountId: accountId, in: db)
             if !trashOrJunkIds.isEmpty {
                 let placeholders = Array(repeating: "?", count: trashOrJunkIds.count).joined(separator: ", ")
                 whereClauses.append("""
@@ -663,7 +651,8 @@ public struct FTS5Indexer: Sendable {
 
     // MARK: - Helpers
 
-    private func resolveMailboxIds(
+    /// The mailboxes that `in:` followed by `target` names: by ID, role or name.
+    public static func resolveMailboxIds(
         accountId: String,
         target: String,
         in db: Database

@@ -78,18 +78,6 @@ final class PushTestURLProtocol: URLProtocol, @unchecked Sendable {
     override func stopLoading() {}
 }
 
-private func hexToData(_ hex: String) -> Data {
-    var data = Data()
-    var index = hex.startIndex
-    while index < hex.endIndex {
-        let next = hex.index(index, offsetBy: 2)
-        let byte = UInt8(hex[index..<next], radix: 16)!
-        data.append(byte)
-        index = next
-    }
-    return data
-}
-
 // MARK: - Suite
 
 @Suite("Push, RFC 8291, Background & NSE Tests")
@@ -97,59 +85,10 @@ struct PushAndNSETests {
 
     // MARK: 1. RFC 8291 Keygen, FakeJMAPServer Interop & Forgery Detection
 
-    @Test("RFC 8291 keypair generation, Keychain round-trip, and FakeJMAPServer webpush.ts interop")
-    func rfc8291KeygenAndWebPushTSInterop() throws {
-        // 1. Keypair generation & shared Keychain persistence
-        let keychain = InMemoryKeychain()
-        let generated = try RFC8291Crypto.loadOrGenerateKeyPair(keychain: keychain)
-        #expect(generated.privateKeyData.count == 32)
-        #expect(generated.publicKeyData.count == 65)
-        #expect(generated.publicKeyData.first == 0x04)
-        #expect(generated.authSecret.count == 16)
-        #expect(!generated.p256dhBase64URL.contains("+"))
-        #expect(!generated.p256dhBase64URL.contains("/"))
-        #expect(!generated.p256dhBase64URL.contains("="))
-
-        let reloaded = try RFC8291Crypto.loadOrGenerateKeyPair(keychain: keychain)
-        #expect(reloaded == generated)
-
-        // 2. Real cross-language vector encrypted by `Tools/FakeJMAPServer/src/webpush.ts`
-        let uaPriv = hexToData("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")
-        let auth = hexToData("a1a2a3a4a5a6a7a8b1b2b3b4b5b6b7b8")
-        let keyPair = try RFC8291KeyPair(privateKeyData: uaPriv, authSecret: auth)
-
-        #expect(keyPair.p256dhBase64URL == "BFFcPW6545a5BNP-yn9U_c0MwemXvzddylFa0KbDtANfRTa-OlDzGPv5pUdZAqIhUCvvDVfgjFOyzApW8X2fk1Q")
-        #expect(keyPair.authBase64URL == "oaKjpKWmp6ixsrO0tba3uA")
-
-        let expectedPlaintext = #"{"@type":"StateChange","changed":{"acc-1":{"EmailDelivery":"e42"}}}"#
-        let vectorBase64 = "9SbMUfShvNRLwntrFYFsiQAAEABBBG6FDiZdsDGbhCTtf4Ol6J4lS2m8JiwHfdqGLUgFGuqS0SnxGe0dq/ZHthlVZXTriRJ+1aNULS50pqyApab8GJvUVTYoPjBF7wVfRUFGvOUBA4LtW05JI0wEnYt83DbIsmO0AiOcO9m4r429TA5CDm17HgQNsOTbPgZk2HUAxEKNajezT1sHEQdec03n7Ph0E/9jNX0="
-        let vectorBase64URL = "9SbMUfShvNRLwntrFYFsiQAAEABBBG6FDiZdsDGbhCTtf4Ol6J4lS2m8JiwHfdqGLUgFGuqS0SnxGe0dq_ZHthlVZXTriRJ-1aNULS50pqyApab8GJvUVTYoPjBF7wVfRUFGvOUBA4LtW05JI0wEnYt83DbIsmO0AiOcO9m4r429TA5CDm17HgQNsOTbPgZk2HUAxEKNajezT1sHEQdec03n7Ph0E_9jNX0"
-
-        let decryptedFromB64 = try RFC8291Crypto.decrypt(encodedPayload: vectorBase64, keyPair: keyPair)
-        #expect(String(data: decryptedFromB64, encoding: .utf8) == expectedPlaintext)
-
-        let decryptedFromB64URL = try RFC8291Crypto.decrypt(encodedPayload: vectorBase64URL, keyPair: keyPair)
-        #expect(String(data: decryptedFromB64URL, encoding: .utf8) == expectedPlaintext)
-
-        // 3. Pure Swift CryptoKit encrypt -> decrypt round-trip
-        let sample = Data(#"{"@type":"PushVerification","pushSubscriptionId":"ps-1","verificationCode":"verify-abc123"}"#.utf8)
-        let encrypted = try RFC8291Crypto.encrypt(
-            plaintext: sample,
-            recipientPublicKeyData: generated.publicKeyData,
-            authSecret: generated.authSecret
-        )
-        let roundTripped = try RFC8291Crypto.decrypt(payload: encrypted, keyPair: generated)
-        #expect(roundTripped == sample)
-    }
-
     @Test("Tampered RFC 8291 ciphertext is rejected and NSE downgrades forged alert push")
     func tamperedCiphertextAndForgedPushDowngrade() throws {
         let keyPair = RFC8291Crypto.generateKeyPair()
         let wrongKeyPair = RFC8291Crypto.generateKeyPair()
-        let nseKeyPair = try NSERFC8291KeyPair(privateKeyData: keyPair.privateKeyData, authSecret: keyPair.authSecret)
-        let wrongNSEKeyPair = try NSERFC8291KeyPair(
-            privateKeyData: wrongKeyPair.privateKeyData, authSecret: wrongKeyPair.authSecret
-        )
 
         let plaintext = Data(#"{"@type":"StateChange","changed":{"acc-1":{"EmailDelivery":"e99"}}}"#.utf8)
         var encrypted = try RFC8291Crypto.encrypt(
@@ -168,11 +107,11 @@ struct PushAndNSETests {
             ]
         ]
         #expect(
-            NSEPayloadProcessor.verifyAlertPayload(userInfo: validUserInfo, keyPair: nseKeyPair)
+            NSEPayloadProcessor.verifyAlertPayload(userInfo: validUserInfo, keyPair: keyPair)
                 == .verifiedStateChange(accountIds: ["acc-1"])
         )
         #expect(
-            NSEPayloadProcessor.verifyAlertPayload(userInfo: validUserInfo, keyPair: wrongNSEKeyPair)
+            NSEPayloadProcessor.verifyAlertPayload(userInfo: validUserInfo, keyPair: wrongKeyPair)
                 == .forgeryOrInvalid
         )
 
@@ -195,7 +134,7 @@ struct PushAndNSETests {
                 "ciphertext": encrypted.base64EncodedString(),
             ]
         ]
-        let forgedResult = NSEPayloadProcessor.verifyAlertPayload(userInfo: forgedUserInfo, keyPair: nseKeyPair)
+        let forgedResult = NSEPayloadProcessor.verifyAlertPayload(userInfo: forgedUserInfo, keyPair: keyPair)
         if case .forgeryOrInvalid = forgedResult {
             let content = UNMutableNotificationContent()
             content.title = "Loud Alert"
@@ -219,7 +158,7 @@ struct PushAndNSETests {
             "fm": ["v": 1, "kind": "alert", "truncated": true]
         ]
         #expect(
-            NSEPayloadProcessor.verifyAlertPayload(userInfo: truncatedUserInfo, keyPair: nseKeyPair)
+            NSEPayloadProcessor.verifyAlertPayload(userInfo: truncatedUserInfo, keyPair: keyPair)
                 == .unauthenticatedTruncated
         )
 
@@ -232,7 +171,7 @@ struct PushAndNSETests {
         )
         let emptyChangedResult = NSEPayloadProcessor.verifyAlertPayload(
             userInfo: ["fm": ["ciphertext": emptyChangedEnc.base64EncodedString()]],
-            keyPair: nseKeyPair
+            keyPair: keyPair
         )
         if case .forgeryOrInvalid = emptyChangedResult {
             // expected
@@ -240,10 +179,22 @@ struct PushAndNSETests {
             Issue.record("Expected .forgeryOrInvalid for empty StateChange changed map, got \(emptyChangedResult)")
         }
 
-        // Oversized RFC 8291 payloads (> 4200 bytes) are rejected before decryption.
-        let hugePayload = Data(repeating: 0xAA, count: RFC8291Crypto.maxPayloadBytes + 1)
-        #expect(throws: RFC8291CryptoError.payloadTooLarge) {
-            _ = try RFC8291Crypto.decrypt(payload: hugePayload, keyPair: keyPair)
+        // One past the size cap is not decrypted, though its key and content are right.
+        for (count, expected) in [
+            (RFC8291Crypto.maxPayloadBytes, NSEVerificationOutcome.verifiedStateChange(accountIds: ["acc-1"])),
+            (RFC8291Crypto.maxPayloadBytes + 1, .forgeryOrInvalid),
+        ] {
+            let framing = 103 // header, delimiter and tag
+            let payload = try RFC8291Crypto.encrypt(
+                plaintext: plaintext + Data(repeating: 0x20, count: count - framing - plaintext.count),
+                recipientPublicKeyData: keyPair.publicKeyData, authSecret: keyPair.authSecret
+            )
+            #expect(payload.count == count)
+            #expect(
+                NSEPayloadProcessor.verifyAlertPayload(
+                    userInfo: ["fm": ["ciphertext": payload.base64EncodedString()]], keyPair: keyPair
+                ) == expected
+            )
         }
     }
 
@@ -797,7 +748,7 @@ struct PushAndNSETests {
             if case .reRegistered = outcome { return true }
             return false
         }
-        let credentials = AppEnvironment.CredentialKey.self
+        let credentials = CredentialKey.self
         try keychain.setString("u1", forKey: credentials.accountId)
         try keychain.setString("https://api.fastmail.com/jmap/session", forKey: credentials.sessionURL)
         for token in ["first-token", "second-token"] {
@@ -888,9 +839,9 @@ struct PushAndNSETests {
             settings: AppSettings(defaults: UserDefaults(suiteName: "push-act-\(UUID().uuidString)")!),
             router: AppRouter()
         )
-        try keychain.setString("tok", forKey: AppEnvironment.CredentialKey.apiToken)
-        try keychain.setString("acc-act", forKey: AppEnvironment.CredentialKey.accountId)
-        try keychain.setString("http://127.0.0.1:1/.well-known/jmap", forKey: AppEnvironment.CredentialKey.sessionURL)
+        try keychain.setString("tok", forKey: CredentialKey.apiToken)
+        try keychain.setString("acc-act", forKey: CredentialKey.accountId)
+        try keychain.setString("http://127.0.0.1:1/.well-known/jmap", forKey: CredentialKey.sessionURL)
         env.pushCoordinator.configure(environment: env)
         env.start()
 
@@ -984,17 +935,7 @@ struct PushAndNSETests {
         PushTestURLProtocol.register(host: host) { request in
             let url = request.url!
             if url.path == "/.well-known/jmap" {
-                let sessionObj: [String: Any] = [
-                    "capabilities": [JMAPCapability.core: [:], JMAPCapability.mail: [:]],
-                    "accounts": ["acc-exp": ["name": "exp@example.com", "isPersonal": true, "isReadOnly": false, "accountCapabilities": [JMAPCapability.mail: [:]]]],
-                    "primaryAccounts": [JMAPCapability.mail: "acc-exp"],
-                    "username": "exp@example.com",
-                    "apiUrl": "https://\(host)/jmap/api",
-                    "downloadUrl": "https://\(host)/dl/{accountId}/{blobId}/{name}",
-                    "uploadUrl": "https://\(host)/ul/{accountId}/",
-                    "eventSourceUrl": "https://\(host)/es",
-                    "state": "s1",
-                ]
+                let sessionObj: [String: Any] = jmapSession(host: host, accountId: "acc-exp", email: "exp@example.com")
                 let data = try JSONSerialization.data(withJSONObject: sessionObj)
                 return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, data)
             }
@@ -1074,17 +1015,7 @@ struct PushAndNSETests {
             }
 
             if url.path == "/.well-known/jmap" {
-                return try jsonResp([
-                    "capabilities": [JMAPCapability.core: [:], JMAPCapability.mail: [:]],
-                    "accounts": ["acc-mm": ["name": "mm@example.com", "isPersonal": true, "isReadOnly": false, "accountCapabilities": [JMAPCapability.mail: [:]]]],
-                    "primaryAccounts": [JMAPCapability.mail: "acc-mm"],
-                    "username": "mm@example.com",
-                    "apiUrl": "https://\(host)/jmap/api",
-                    "downloadUrl": "https://\(host)/dl/{accountId}/{blobId}/{name}",
-                    "uploadUrl": "https://\(host)/ul/{accountId}/",
-                    "eventSourceUrl": "https://\(host)/es",
-                    "state": "s1",
-                ])
+                return try jsonResp(jmapSession(host: host, accountId: "acc-mm", email: "mm@example.com"))
             }
 
             let bodyObj = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as! [String: Any]
@@ -1244,17 +1175,7 @@ struct PushAndNSETests {
             }
 
             if path == "/.well-known/jmap" {
-                return try jsonResp([
-                    "capabilities": [JMAPCapability.core: [:], JMAPCapability.mail: [:]],
-                    "accounts": ["acc-rb": ["name": "rb@example.com", "isPersonal": true, "isReadOnly": false, "accountCapabilities": [JMAPCapability.mail: [:]]]],
-                    "primaryAccounts": [JMAPCapability.mail: "acc-rb"],
-                    "username": "rb@example.com",
-                    "apiUrl": "https://\(host)/jmap/api",
-                    "downloadUrl": "https://\(host)/dl/{accountId}/{blobId}/{name}",
-                    "uploadUrl": "https://\(host)/ul/{accountId}/",
-                    "eventSourceUrl": "https://\(host)/es",
-                    "state": "s1",
-                ])
+                return try jsonResp(jmapSession(host: host, accountId: "acc-rb", email: "rb@example.com"))
             }
 
             if path == "/jmap/api" {
@@ -1418,17 +1339,7 @@ struct PushAndNSETests {
             }
 
             if path == "/.well-known/jmap" {
-                return try jsonResp([
-                    "capabilities": [JMAPCapability.core: [:], JMAPCapability.mail: [:]],
-                    "accounts": ["acc-rot": ["name": "rot@example.com", "isPersonal": true, "isReadOnly": false, "accountCapabilities": [JMAPCapability.mail: [:]]]],
-                    "primaryAccounts": [JMAPCapability.mail: "acc-rot"],
-                    "username": "rot@example.com",
-                    "apiUrl": "https://\(host)/jmap/api",
-                    "downloadUrl": "https://\(host)/dl/{accountId}/{blobId}/{name}",
-                    "uploadUrl": "https://\(host)/ul/{accountId}/",
-                    "eventSourceUrl": "https://\(host)/es",
-                    "state": "s1",
-                ])
+                return try jsonResp(jmapSession(host: host, accountId: "acc-rot", email: "rot@example.com"))
             }
 
             if path == "/jmap/api" {
@@ -1617,17 +1528,7 @@ struct PushAndNSETests {
             }
 
             if path == "/.well-known/jmap" {
-                return try jsonResp([
-                    "capabilities": [JMAPCapability.core: [:], JMAPCapability.mail: [:]],
-                    "accounts": ["acc-so": ["name": "so@example.com", "isPersonal": true, "isReadOnly": false, "accountCapabilities": [JMAPCapability.mail: [:]]]],
-                    "primaryAccounts": [JMAPCapability.mail: "acc-so"],
-                    "username": "so@example.com",
-                    "apiUrl": "https://\(host)/jmap/api",
-                    "downloadUrl": "https://\(host)/dl/{accountId}/{blobId}/{name}",
-                    "uploadUrl": "https://\(host)/ul/{accountId}/",
-                    "eventSourceUrl": "https://\(host)/es",
-                    "state": "s1",
-                ])
+                return try jsonResp(jmapSession(host: host, accountId: "acc-so", email: "so@example.com"))
             }
             if path == "/jmap/api" {
                 let bodyObj = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as! [String: Any]
@@ -1665,9 +1566,9 @@ struct PushAndNSETests {
         settings.workerBaseURLString = "https://\(host)"
         settings.deviceProxyKey = "in-memory-proxy-key"
 
-        try keychain.setString("tok-so", forKey: AppEnvironment.CredentialKey.apiToken)
-        try keychain.setString("acc-so", forKey: AppEnvironment.CredentialKey.accountId)
-        try keychain.setString("http://127.0.0.1:1/.well-known/jmap", forKey: AppEnvironment.CredentialKey.sessionURL)
+        try keychain.setString("tok-so", forKey: CredentialKey.apiToken)
+        try keychain.setString("acc-so", forKey: CredentialKey.accountId)
+        try keychain.setString("http://127.0.0.1:1/.well-known/jmap", forKey: CredentialKey.sessionURL)
         try keychain.setString("ch_signout_1", forKey: PushKeychainKey.workerChannelId)
         try keychain.setString("ps-so-alert", forKey: PushKeychainKey.jmapAlertSubscriptionId)
         try keychain.setString("ps-so-sync", forKey: PushKeychainKey.jmapSyncSubscriptionId)
@@ -1697,7 +1598,7 @@ struct PushAndNSETests {
         #expect(env.isAuthenticated == false)
         #expect(env.settings.deviceProxyKey.isEmpty)
         #expect(try keychain.string(forKey: PushKeychainKey.workerChannelId) == nil)
-        #expect(try keychain.string(forKey: AppEnvironment.CredentialKey.apiToken) == nil)
+        #expect(try keychain.string(forKey: CredentialKey.apiToken) == nil)
 
         // Also verify direct unregister tears down both JMAP subscriptions and Worker channel via mock JMAPClient
         try keychain.setString("ch_signout_2", forKey: PushKeychainKey.workerChannelId)
@@ -1848,9 +1749,9 @@ struct PushAndNSETests {
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        try keychain.setString("tok-boot", forKey: AppEnvironment.CredentialKey.apiToken)
-        try keychain.setString("acc-boot", forKey: AppEnvironment.CredentialKey.accountId)
-        try keychain.setString("http://127.0.0.1:1/.well-known/jmap", forKey: AppEnvironment.CredentialKey.sessionURL)
+        try keychain.setString("tok-boot", forKey: CredentialKey.apiToken)
+        try keychain.setString("acc-boot", forKey: CredentialKey.accountId)
+        try keychain.setString("http://127.0.0.1:1/.well-known/jmap", forKey: CredentialKey.sessionURL)
 
         let settings = AppSettings(defaults: defaults)
         var registerCount = 0
@@ -1997,11 +1898,11 @@ struct PushAndNSETests {
         try await db.writer.write { db in
             try account.save(db)
         }
-        try keychain.setString("tok-cold", forKey: AppEnvironment.CredentialKey.apiToken)
-        try keychain.setString("acc-cold", forKey: AppEnvironment.CredentialKey.accountId)
-        try keychain.setString("https://\(host)/jmap/session", forKey: AppEnvironment.CredentialKey.sessionURL)
-        try keychain.setString("alex@example.com", forKey: AppEnvironment.CredentialKey.accountEmail)
-        try keychain.setString("Alex Example", forKey: AppEnvironment.CredentialKey.accountDisplayName)
+        try keychain.setString("tok-cold", forKey: CredentialKey.apiToken)
+        try keychain.setString("acc-cold", forKey: CredentialKey.accountId)
+        try keychain.setString("https://\(host)/jmap/session", forKey: CredentialKey.sessionURL)
+        try keychain.setString("alex@example.com", forKey: CredentialKey.accountEmail)
+        try keychain.setString("Alex Example", forKey: CredentialKey.accountDisplayName)
 
         let env = AppEnvironment(
             database: db,
@@ -2078,17 +1979,7 @@ struct PushAndNSETests {
                 return (resp, data)
             }
             if path == "/.well-known/jmap" {
-                return try jsonResp([
-                    "capabilities": ["urn:ietf:params:jmap:core": [:], "urn:ietf:params:jmap:mail": [:]],
-                    "accounts": ["acc-nse": ["name": "NSE", "isPersonal": true, "isReadOnly": false, "accountCapabilities": ["urn:ietf:params:jmap:mail": [:]]]],
-                    "primaryAccounts": ["urn:ietf:params:jmap:mail": "acc-nse"],
-                    "username": "nse@example.com",
-                    "apiUrl": "https://\(host)/jmap/api",
-                    "downloadUrl": "https://\(host)/dl/{accountId}/{blobId}/{name}",
-                    "uploadUrl": "https://\(host)/ul/{accountId}/",
-                    "eventSourceUrl": "https://\(host)/es",
-                    "state": "s1",
-                ])
+                return try jsonResp(jmapSession(host: host, accountId: "acc-nse", email: "nse@example.com"))
             }
             if path == "/jmap/api" {
                 let bodyObj = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as! [String: Any]

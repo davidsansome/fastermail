@@ -75,12 +75,6 @@ struct ThreadLoadingTests {
         try await Task.sleep(for: .milliseconds(300))
     }
 
-    private func wait(until condition: () -> Bool) async throws {
-        for _ in 0..<200 where !condition() {
-            try await Task.sleep(for: .milliseconds(10))
-        }
-    }
-
     @Test("A prepared thread is served until anything about it changes")
     func currency() async throws {
         let cache = PreparedThreadCache(byteLimit: 1 << 20)
@@ -152,7 +146,7 @@ struct ThreadLoadingTests {
             loads.append($0)
         }
         #expect(cold == nil)
-        try await wait { !loads.isEmpty }
+        try await waitUntil { !loads.isEmpty }
         #expect(loads.first?.content.emails.map(\.id) == ["e1"])
         #expect(loads.first?.digests["e1"] == EmailDigest(email("e1")))
 
@@ -173,7 +167,7 @@ struct ThreadLoadingTests {
         }
 
         try await write(email("e2"))
-        try await wait { !loads.isEmpty }
+        try await waitUntil { !loads.isEmpty }
         #expect(loads.last?.content.emails.count == 2)
     }
 
@@ -187,7 +181,7 @@ struct ThreadLoadingTests {
 
         var loads: [LoadedThread] = []
         _ = loader.open(accountId: "acc", threadId: "t1", showing: shown, reader: database.reader) { loads.append($0) }
-        try await wait { !loads.isEmpty }
+        try await waitUntil { !loads.isEmpty }
         #expect(loads.first?.content.emails.first?.htmlBody == "<p>Arrived since</p>")
     }
 
@@ -242,9 +236,9 @@ struct ThreadLoadingTests {
         let defaults = UserDefaults(suiteName: "late-\(UUID().uuidString)")!
         let keychain = InMemoryKeychain()
         // Its own account, as the shared caches remember which were signed out.
-        try keychain.setString("tok", forKey: AppEnvironment.CredentialKey.apiToken)
-        try keychain.setString("acc-late", forKey: AppEnvironment.CredentialKey.accountId)
-        try keychain.setString("http://127.0.0.1:1/.well-known/jmap", forKey: AppEnvironment.CredentialKey.sessionURL)
+        try keychain.setString("tok", forKey: CredentialKey.apiToken)
+        try keychain.setString("acc-late", forKey: CredentialKey.accountId)
+        try keychain.setString("http://127.0.0.1:1/.well-known/jmap", forKey: CredentialKey.sessionURL)
         let environment = AppEnvironment(
             database: database,
             keychain: keychain,
@@ -328,7 +322,7 @@ struct ThreadLoadingTests {
         }
         var loads: [LoadedThread] = []
         _ = loader.open(accountId: "acc", threadId: "t1", showing: nil, reader: database.reader) { loads.append($0) }
-        try await wait { !loads.isEmpty }
+        try await waitUntil { !loads.isEmpty }
         #expect(reads.withLock { $0 } == 1)
 
         try await write(email("other", thread: "t2", body: "<p>Changed</p>"), email("new", thread: "t3"))
@@ -364,7 +358,7 @@ struct ThreadLoadingTests {
             latest = $0
             count += 1
         }
-        try await wait { count == 1 }
+        try await waitUntil { count == 1 }
 
         let changes: [(String, String)] = [
             // Same sizes throughout: only the version can tell.
@@ -378,17 +372,17 @@ struct ThreadLoadingTests {
         ]
         for (index, change) in changes.enumerated() {
             try await database.writer.write { try $0.execute(sql: change.1) }
-            try await wait { count == index + 2 }
+            try await waitUntil { count == index + 2 }
             #expect(count == index + 2, "\(change.0) count=\(count)")
         }
         #expect(latest?.content.emails.first?.htmlBody == "<p>Jello</p>")
         #expect(latest?.content.mailboxes.first?.name == "Lobel")
 
         try await write(email("e2"))
-        try await wait { latest?.content.emails.count == 2 }
+        try await waitUntil { latest?.content.emails.count == 2 }
         #expect(latest?.content.emails.count == 2)
         try await database.writer.write { try $0.execute(sql: "DELETE FROM emails WHERE id = 'e2'") }
-        try await wait { latest?.content.emails.count == 1 }
+        try await waitUntil { latest?.content.emails.count == 1 }
         #expect(latest?.content.emails.count == 1)
     }
 
@@ -488,7 +482,7 @@ struct ThreadLoadingTests {
         _ = loader.open(accountId: "acc", threadId: "t1", showing: nil, reader: pool.reader) { thread in
             shown.append(thread.content.emails.first?.keywordsJson ?? "")
         }
-        try await wait { !shown.isEmpty }
+        try await waitUntil { !shown.isEmpty }
         @MainActor func write(_ states: String...) async throws {
             for state in states {
                 try await pool.writer.write {
@@ -508,7 +502,7 @@ struct ThreadLoadingTests {
             try await Task.sleep(for: .seconds(1))
             #expect(shown() == [Self.unread])
             try await write(Self.read)
-            try await wait { shown().count > 1 }
+            try await waitUntil { shown().count > 1 }
             #expect(shown() == [Self.unread, Self.read])
         }
     }
@@ -521,7 +515,7 @@ struct ThreadLoadingTests {
             try await Task.sleep(for: .seconds(1))
             #expect(shown() == [Self.unread, Self.pinned])
             try await write(Self.read)
-            try await wait { shown().count > 2 }
+            try await waitUntil { shown().count > 2 }
             #expect(shown() == [Self.unread, Self.pinned, Self.read])
         }
     }
@@ -559,13 +553,13 @@ struct ThreadLoadingTests {
                 ) { _ in loads += 1 }
             }
             open()
-            try await wait { loads > 0 || gaveUp }
+            try await waitUntil { loads > 0 || gaveUp }
             #expect(loads == (recovers ? 1 : 0))
             #expect(gaveUp != recovers)
             #expect(loader.isOpen == recovers)
             if !recovers {
                 open()
-                try await wait { loads > 0 }
+                try await waitUntil { loads > 0 }
                 #expect(loads == 1)
             }
         }
@@ -591,7 +585,7 @@ struct ThreadLoadingTests {
         #expect(current(cache, "t4") == nil)
 
         NotificationCenter.default.post(name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
-        try await wait { cache.byteCount == 0 }
+        try await waitUntil { cache.byteCount == 0 }
         #expect(cache.byteCount == 0)
     }
 }

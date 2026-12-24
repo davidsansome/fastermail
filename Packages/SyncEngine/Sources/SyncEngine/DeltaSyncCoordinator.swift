@@ -1625,22 +1625,7 @@ public actor DeltaSyncCoordinator {
         ahead: FirstPage<EmailSubmission>?
     ) async throws -> (updated: Int, scheduledFinalized: Int, recalculated: Bool) {
         guard var sinceState = try await readStateToken(for: .emailSubmission), !sinceState.isEmpty else {
-            let all = try await fetchAllSubmissions()
-            let finalized = try await applySubmissions(
-                all.list,
-                destroyedIds: [],
-                previousState: nil,
-                newState: all.state,
-                syncStartedAt: syncStartedAt,
-                isFullReconcile: true,
-                isFinalPage: true
-            )
-            let reconciled = try await reconcilePendingSubmissions(
-                onlyOverdue: false,
-                syncStartedAt: syncStartedAt,
-                maxObjectsInGet: maxObjectsInGet
-            )
-            return (all.list.count, finalized + reconciled, true)
+            return try await syncAllSubmissions(syncStartedAt: syncStartedAt, maxObjectsInGet: maxObjectsInGet)
         }
 
         var totalUpdated = 0
@@ -1658,22 +1643,9 @@ public actor DeltaSyncCoordinator {
                     try await client.getEmailSubmissionChanges(accountId: accountId, sinceState: sinceState, maxChanges: maxChanges)
                 }
             } catch let error as JMAPError where isCannotCalculateChanges(error) {
-                let all = try await fetchAllSubmissions()
-                let finalized = try await applySubmissions(
-                    all.list,
-                    destroyedIds: [],
-                    previousState: nil,
-                    newState: all.state,
-                    syncStartedAt: syncStartedAt,
-                    isFullReconcile: true,
-                    isFinalPage: true
-                )
-                let reconciled = try await reconcilePendingSubmissions(
-                    onlyOverdue: false,
-                    syncStartedAt: syncStartedAt,
-                    maxObjectsInGet: maxObjectsInGet
-                )
-                return (all.list.count, totalFinalized + finalized + reconciled, true)
+                var all = try await syncAllSubmissions(syncStartedAt: syncStartedAt, maxObjectsInGet: maxObjectsInGet)
+                all.scheduledFinalized += totalFinalized
+                return all
             }
 
             let fetchIds = page?.fetched == nil ? Array(Set(changes.created + changes.updated)) : []
@@ -1710,6 +1682,28 @@ public actor DeltaSyncCoordinator {
             maxObjectsInGet: maxObjectsInGet
         )
         return (totalUpdated, totalFinalized, false)
+    }
+
+    /// For when there is no state to ask for changes since.
+    private func syncAllSubmissions(
+        syncStartedAt: Double, maxObjectsInGet: Int
+    ) async throws -> (updated: Int, scheduledFinalized: Int, recalculated: Bool) {
+        let all = try await fetchAllSubmissions()
+        let finalized = try await applySubmissions(
+            all.list,
+            destroyedIds: [],
+            previousState: nil,
+            newState: all.state,
+            syncStartedAt: syncStartedAt,
+            isFullReconcile: true,
+            isFinalPage: true
+        )
+        let reconciled = try await reconcilePendingSubmissions(
+            onlyOverdue: false,
+            syncStartedAt: syncStartedAt,
+            maxObjectsInGet: maxObjectsInGet
+        )
+        return (all.list.count, finalized + reconciled, true)
     }
 
     /// Re-checks locally `pending` submissions with the server, deleting those it no longer has.
@@ -2264,7 +2258,7 @@ public actor DeltaSyncCoordinator {
                         SELECT MIN(receivedAt) FROM emails
                         WHERE accountId = ? AND id IN (SELECT value FROM json_each(?))
                     """,
-                    arguments: [accountId, String(decoding: JSONEncoder().encode(mailbox.ids), as: UTF8.self)]
+                    arguments: [accountId, StorageJSON.encode(mailbox.ids)]
                 ).map(MailboxHistory.Reach.since)
             }
             if let reached {

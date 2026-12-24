@@ -26,7 +26,7 @@ public enum StaleEmails {
                 FROM emails AS e
                 WHERE e.accountId = ? AND e.id NOT GLOB 'c-*' AND e.id NOT IN (SELECT value FROM json_each(?))
             """,
-            arguments: [recentSince, accountId, String(decoding: JSONEncoder().encode(current), as: UTF8.self)]
+            arguments: [recentSince, accountId, StorageJSON.encode(current)]
         )
     }
 
@@ -60,7 +60,7 @@ public enum StaleEmails {
                 DELETE FROM stale_emails
                 WHERE accountId = ? AND priority IN (0, 1) AND emailId IN (SELECT value FROM json_each(?))
             """,
-            arguments: [accountId, String(decoding: JSONEncoder().encode(ids), as: UTF8.self)]
+            arguments: [accountId, StorageJSON.encode(ids)]
         )
     }
 }

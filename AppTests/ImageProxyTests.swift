@@ -4,6 +4,7 @@ import HTMLRendering
 import Network
 import Storage
 import Synchronization
+import SyncEngine
 import Testing
 import WebKit
 @testable import Fastermail
@@ -44,9 +45,9 @@ struct ImageProxyTests {
         @MainActor
         func signIn(worker: @escaping PushTestURLProtocol.Handler) throws {
             PushTestURLProtocol.register(host: host, handler: worker)
-            try keychain.setString("tok", forKey: AppEnvironment.CredentialKey.apiToken)
-            try keychain.setString("acc-proxy", forKey: AppEnvironment.CredentialKey.accountId)
-            try keychain.setString("http://127.0.0.1:1/.well-known/jmap", forKey: AppEnvironment.CredentialKey.sessionURL)
+            try keychain.setString("tok", forKey: CredentialKey.apiToken)
+            try keychain.setString("acc-proxy", forKey: CredentialKey.accountId)
+            try keychain.setString("http://127.0.0.1:1/.well-known/jmap", forKey: CredentialKey.sessionURL)
             environment.pushCoordinator.configure(environment: environment)
             environment.pushCoordinator.setSubscriptionManager(
                 PushSubscriptionManager(
@@ -64,12 +65,6 @@ struct ImageProxyTests {
             HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!,
             try! JSONSerialization.data(withJSONObject: body)
         )
-    }
-
-    private func wait(until condition: () -> Bool) async throws {
-        for _ in 0..<200 where !condition() {
-            try await Task.sleep(for: .milliseconds(25))
-        }
     }
 
     private func email(_ id: String, html: String) -> EmailRecord {
@@ -173,7 +168,7 @@ struct ImageProxyTests {
             return Self.response(request, status: 200, ["deviceId": "att_server_device", "deviceKey": key])
         }
         let environment = fixture.environment
-        try await wait { ThreadProxyFactory.imageProxy(environment: environment) != .unavailable }
+        try await waitUntil { ThreadProxyFactory.imageProxy(environment: environment) != .unavailable }
 
         #expect(paths.withLock { $0 } == ["/push/proxy-key"])
         #expect(WorkerProxyKey.load(from: fixture.keychain) == WorkerProxyKey(deviceId: "att_server_device", deviceKey: key))
@@ -197,7 +192,7 @@ struct ImageProxyTests {
             return Self.response(request, status: 404, ["error": "Not found"])
         }
         let environment = fixture.environment
-        try await wait { environment.settings.proxyKeyRetryAfter != nil }
+        try await waitUntil { environment.settings.proxyKeyRetryAfter != nil }
         await environment.pushCoordinator.fetchProxyKeyIfNeeded(.becameActive)
         await environment.pushCoordinator.fetchProxyKeyIfNeeded(.cameOnline)
 
@@ -219,7 +214,7 @@ struct ImageProxyTests {
             Thread.sleep(forTimeInterval: 0.3)
             return Self.response(request, status: 200, ["deviceId": "att_server_device", "deviceKey": key])
         }
-        try await wait { started.withLock { $0 } }
+        try await waitUntil { started.withLock { $0 } }
         #expect(started.withLock { $0 })
         await fixture.environment.signOut()
         try await Task.sleep(for: .milliseconds(500))
@@ -322,10 +317,10 @@ struct ImageProxyTests {
             return Self.response(request, status: 200, [:])
         }
         let coordinator = fixture.environment.pushCoordinator
-        try await wait { keyRequests.withLock { $0 } == 1 }
+        try await waitUntil { keyRequests.withLock { $0 } == 1 }
 
         let unregister = Task { await coordinator.unregisterPushOnSignOut() }
-        try await wait { deleting.withLock { $0 } }
+        try await waitUntil { deleting.withLock { $0 } }
         #expect(deleting.withLock { $0 })
         // Coming online clears the backoff from the failure above.
         await coordinator.fetchProxyKeyIfNeeded(.cameOnline)
@@ -355,7 +350,7 @@ struct ImageProxyTests {
             window.addSubview(webView)
             window.isHidden = false
             webView.loadHTMLString(html, baseURL: nil)
-            try await wait { server.paths.contains("/allowed") }
+            try await waitUntil { server.paths.contains("/allowed") }
             try await Task.sleep(for: .seconds(1))
             window.isHidden = true
             return server.paths
@@ -445,5 +440,4 @@ private final class RequestRecorder: Sendable {
 
     func reset() { recorded.withLock { $0 = [] } }
     func stop() { listener.cancel() }
-
 }

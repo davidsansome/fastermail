@@ -213,7 +213,7 @@ final class ComposeViewModel {
     }
 
     private var typedBccRecipients: [EmailAddressValue] {
-        bccRecipients.filter { !identityBccKeys.contains($0.email.lowercased()) }
+        bccRecipients.filter { !identityBccKeys.contains(MailAddress.key($0.email)) }
     }
 
     private var bodyWithoutSignatureIsEmpty: Bool {
@@ -554,11 +554,7 @@ final class ComposeViewModel {
         // 1. Try loading from `local_drafts` first (by localDraftId, or by serverEmailId)
         let localDraft: LocalDraftRecord? = try await environment.database.reader.read { db in
             if let requestedLocalId,
-               let found = try LocalDraftRecord.fetchOne(
-                   db,
-                   sql: "SELECT * FROM local_drafts WHERE accountId = ? AND clientId = ?",
-                   arguments: [accountId, requestedLocalId]
-               ) {
+               let found = try LocalDraftRecord.fetchOne(accountId: accountId, clientId: requestedLocalId, in: db) {
                 return found
             }
             if let requestedServerId,
@@ -655,8 +651,8 @@ final class ComposeViewModel {
 
         if case .editDraft = context.mode {
             // Recognised so that switching From swaps them; nothing is added to a draft on opening.
-            identityBccKeys = Set(bccRecipients.map { $0.email.lowercased() })
-                .intersection(identityBcc.map { $0.email.lowercased() })
+            identityBccKeys = Set(bccRecipients.map { MailAddress.key($0.email) })
+                .intersection(identityBcc.map { MailAddress.key($0.email) })
         } else {
             followsIdentityBcc = true
             applyIdentityBcc()
@@ -667,17 +663,17 @@ final class ComposeViewModel {
     }
 
     private var identityBcc: [EmailAddressValue] {
-        deduplicateAddresses(StorageJSON.parseAddresses(from: selectedIdentity?.bccJson ?? "[]"))
+        StorageJSON.parseAddresses(from: selectedIdentity?.bccJson ?? "[]").withoutDuplicates()
     }
 
     /// Replaces the previous identity's automatic Bcc with the selected one's, leaving what the user typed.
     private func applyIdentityBcc() {
-        bccRecipients.removeAll { identityBccKeys.contains($0.email.lowercased()) }
-        let taken = Set((toRecipients + ccRecipients + bccRecipients).map { $0.email.lowercased() })
+        bccRecipients.removeAll { identityBccKeys.contains(MailAddress.key($0.email)) }
+        let taken = Set((toRecipients + ccRecipients + bccRecipients).map { MailAddress.key($0.email) })
         let added = identityBcc.filter {
-            !taken.contains($0.email.lowercased()) && !removedBccKeys.contains($0.email.lowercased())
+            !taken.contains(MailAddress.key($0.email)) && !removedBccKeys.contains(MailAddress.key($0.email))
         }
-        identityBccKeys = Set(added.map { $0.email.lowercased() })
+        identityBccKeys = Set(added.map { MailAddress.key($0.email) })
         bccRecipients += added
         if !added.isEmpty {
             showCcBcc = true
@@ -685,9 +681,9 @@ final class ComposeViewModel {
     }
 
     private func applyPrepopulatedContextFields() {
-        toRecipients = deduplicateAddresses(context.to.compactMap(ComposeHelpers.parseAddressInput))
-        ccRecipients = deduplicateAddresses(context.cc.compactMap(ComposeHelpers.parseAddressInput))
-        bccRecipients = deduplicateAddresses(context.bcc.compactMap(ComposeHelpers.parseAddressInput))
+        toRecipients = context.to.compactMap(ComposeHelpers.parseAddressInput).withoutDuplicates()
+        ccRecipients = context.cc.compactMap(ComposeHelpers.parseAddressInput).withoutDuplicates()
+        bccRecipients = context.bcc.compactMap(ComposeHelpers.parseAddressInput).withoutDuplicates()
         if !ccRecipients.isEmpty || !bccRecipients.isEmpty {
             showCcBcc = true
         }
@@ -814,20 +810,21 @@ final class ComposeViewModel {
         let toAddrs = source.parsedTo
         let ccAddrs = source.parsedCc
 
+        let primaryTargets: [EmailAddressValue]
+        if !replyToAddrs.isEmpty {
+            primaryTargets = replyToAddrs
+        } else if !fromAddrs.isEmpty, (fromAddrs.allSatisfy(isSelfAddress) || isInSentMailbox), !toAddrs.isEmpty {
+            // Replying to our own sent message -> reply to its recipients
+            primaryTargets = toAddrs
+        } else {
+            primaryTargets = fromAddrs
+        }
+
         switch mode {
         case .reply:
             inReplyToEmailId = source.id
 
-            let primaryTargets: [EmailAddressValue]
-            if !replyToAddrs.isEmpty {
-                primaryTargets = replyToAddrs
-            } else if !fromAddrs.isEmpty, (fromAddrs.allSatisfy(isSelfAddress) || isInSentMailbox), !toAddrs.isEmpty {
-                // Replying to our own sent message -> reply to its recipients
-                primaryTargets = toAddrs
-            } else {
-                primaryTargets = fromAddrs
-            }
-            toRecipients = deduplicateAddresses(primaryTargets)
+            toRecipients = primaryTargets.withoutDuplicates()
             subject = prefixSubject(source.subject, with: "Re:")
 
             setReplyBody(to: source, quoting: quoting)
@@ -835,16 +832,8 @@ final class ComposeViewModel {
         case .replyAll:
             inReplyToEmailId = source.id
 
-            let primaryTargets: [EmailAddressValue]
-            if !replyToAddrs.isEmpty {
-                primaryTargets = replyToAddrs
-            } else if !fromAddrs.isEmpty, (fromAddrs.allSatisfy(isSelfAddress) || isInSentMailbox), !toAddrs.isEmpty {
-                primaryTargets = toAddrs
-            } else {
-                primaryTargets = fromAddrs
-            }
-            toRecipients = deduplicateAddresses(primaryTargets)
-            let toKeys = Set(toRecipients.map { $0.email.lowercased() })
+            toRecipients = primaryTargets.withoutDuplicates()
+            let toKeys = Set(toRecipients.map { MailAddress.key($0.email) })
 
             // Combine To + Cc (+ From if Reply-To differed), deduplicated excluding To and excluding self
             var ccPool: [EmailAddressValue] = []
@@ -854,9 +843,8 @@ final class ComposeViewModel {
             ccPool.append(contentsOf: toAddrs)
             ccPool.append(contentsOf: ccAddrs)
 
-            ccRecipients = deduplicateAddresses(ccPool).filter { addr in
-                let key = addr.email.lowercased()
-                return !toKeys.contains(key) && !isSelfAddress(addr)
+            ccRecipients = ccPool.withoutDuplicates().filter { addr in
+                !toKeys.contains(MailAddress.key(addr.email)) && !isSelfAddress(addr)
             }
             if !ccRecipients.isEmpty {
                 showCcBcc = true
@@ -947,9 +935,9 @@ final class ComposeViewModel {
         } else if let address = from ?? serverCopy?.parsedFrom.first?.email, !address.isEmpty {
             setSender(address, chosenId: draft.identityId)
         }
-        toRecipients = deduplicateAddresses(StorageJSON.parseAddresses(from: draft.toJson))
-        ccRecipients = deduplicateAddresses(StorageJSON.parseAddresses(from: draft.ccJson))
-        bccRecipients = deduplicateAddresses(StorageJSON.parseAddresses(from: draft.bccJson))
+        toRecipients = StorageJSON.parseAddresses(from: draft.toJson).withoutDuplicates()
+        ccRecipients = StorageJSON.parseAddresses(from: draft.ccJson).withoutDuplicates()
+        bccRecipients = StorageJSON.parseAddresses(from: draft.bccJson).withoutDuplicates()
         draftReplyToJson = draft.replyToJson
         if !ccRecipients.isEmpty || !bccRecipients.isEmpty {
             showCcBcc = true
@@ -1007,9 +995,9 @@ final class ComposeViewModel {
     ) {
         serverEmailId = draftEmail.id
         threadId = draftEmail.threadId
-        toRecipients = deduplicateAddresses(draftEmail.parsedTo)
-        ccRecipients = deduplicateAddresses(draftEmail.parsedCc)
-        bccRecipients = deduplicateAddresses(StorageJSON.parseAddresses(from: draftEmail.bccJson))
+        toRecipients = draftEmail.parsedTo.withoutDuplicates()
+        ccRecipients = draftEmail.parsedCc.withoutDuplicates()
+        bccRecipients = StorageJSON.parseAddresses(from: draftEmail.bccJson).withoutDuplicates()
         if !ccRecipients.isEmpty || !bccRecipients.isEmpty {
             showCcBcc = true
         }
@@ -1435,23 +1423,23 @@ final class ComposeViewModel {
         triggerAutoSave: Bool = true
     ) {
         let trimmedEmail = address.email.trimmingCharacters(in: .whitespacesAndNewlines)
-        let key = trimmedEmail.lowercased()
+        let key = MailAddress.key(trimmedEmail)
         guard !key.isEmpty else { return }
         let normalized = EmailAddressValue(name: address.name, email: trimmedEmail)
 
         switch field {
         case .to:
-            if !toRecipients.contains(where: { $0.email.lowercased() == key }) {
+            if !toRecipients.contains(where: { MailAddress.key($0.email) == key }) {
                 toRecipients.append(normalized)
             }
         case .cc:
             showCcBcc = true
-            if !ccRecipients.contains(where: { $0.email.lowercased() == key }) {
+            if !ccRecipients.contains(where: { MailAddress.key($0.email) == key }) {
                 ccRecipients.append(normalized)
             }
         case .bcc:
             showCcBcc = true
-            if !bccRecipients.contains(where: { $0.email.lowercased() == key }) {
+            if !bccRecipients.contains(where: { MailAddress.key($0.email) == key }) {
                 bccRecipients.append(normalized)
             }
             // Typed, so it stays whatever the identity.
@@ -1468,14 +1456,14 @@ final class ComposeViewModel {
     }
 
     func removeRecipient(_ address: EmailAddressValue, from field: ComposeRecipientFieldKind, environment: AppEnvironment) {
-        let key = address.email.lowercased()
+        let key = MailAddress.key(address.email)
         switch field {
         case .to:
-            toRecipients.removeAll { $0.email.lowercased() == key }
+            toRecipients.removeAll { MailAddress.key($0.email) == key }
         case .cc:
-            ccRecipients.removeAll { $0.email.lowercased() == key }
+            ccRecipients.removeAll { MailAddress.key($0.email) == key }
         case .bcc:
-            bccRecipients.removeAll { $0.email.lowercased() == key }
+            bccRecipients.removeAll { MailAddress.key($0.email) == key }
             identityBccKeys.remove(key)
             removedBccKeys.insert(key)
         }
@@ -1974,26 +1962,22 @@ final class ComposeViewModel {
         return true
     }
 
-    /// Sends with Undo Send (`HOLDFOR`), immediately dismissing Compose and showing the floating `UndoToastView`.
-    func sendWithUndo(
-        environment: AppEnvironment,
-        router: AppRouter,
-        dismiss: DismissAction
-    ) {
+    /// Whether it can be sent is decided here. From then on Compose changes nothing more.
+    private func closeToSend(environment: AppEnvironment) -> (accountId: String, engine: SyncEngine)? {
         guard isReady, !isSending, !isClosed else {
             endSendPreparation()
-            return
+            return nil
         }
         guard validateForSend(environment: environment) else {
             endSendPreparation()
-            return
+            return nil
         }
         guard let accountId = environment.accountId,
               let engine = environment.syncEngine
         else {
             validationError = "Account not connected."
             endSendPreparation()
-            return
+            return nil
         }
 
         isClosed = true
@@ -2003,6 +1987,16 @@ final class ComposeViewModel {
         autoSaveDebounceTask = nil
         statusBadgeResetTask?.cancel()
         statusBadgeResetTask = nil
+        return (accountId, engine)
+    }
+
+    /// Sends with Undo Send (`HOLDFOR`), immediately dismissing Compose and showing the floating `UndoToastView`.
+    func sendWithUndo(
+        environment: AppEnvironment,
+        router: AppRouter,
+        dismiss: DismissAction
+    ) {
+        guard let (accountId, engine) = closeToSend(environment: environment) else { return }
 
         let draftSnapshot = makeLocalDraftRecord(accountId: accountId)
         let fromOverride = effectiveFromEmail.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2112,29 +2106,7 @@ final class ComposeViewModel {
         router: AppRouter,
         dismiss: DismissAction
     ) {
-        guard isReady, !isSending, !isClosed else {
-            endSendPreparation()
-            return
-        }
-        guard validateForSend(environment: environment) else {
-            endSendPreparation()
-            return
-        }
-        guard let accountId = environment.accountId,
-              let engine = environment.syncEngine
-        else {
-            validationError = "Account not connected."
-            endSendPreparation()
-            return
-        }
-
-        isClosed = true
-        isSending = true
-        isPreparingSend = false
-        autoSaveDebounceTask?.cancel()
-        autoSaveDebounceTask = nil
-        statusBadgeResetTask?.cancel()
-        statusBadgeResetTask = nil
+        guard let (accountId, engine) = closeToSend(environment: environment) else { return }
 
         var draftSnapshot = makeLocalDraftRecord(accountId: accountId)
         draftSnapshot.scheduledSendAt = date.timeIntervalSince1970
@@ -2442,20 +2414,6 @@ final class ComposeViewModel {
         }
     }
 
-    private func deduplicateAddresses(_ addresses: [EmailAddressValue]) -> [EmailAddressValue] {
-        var seen = Set<String>()
-        var result: [EmailAddressValue] = []
-        for addr in addresses {
-            let trimmedEmail = addr.email.trimmingCharacters(in: .whitespacesAndNewlines)
-            let key = trimmedEmail.lowercased()
-            guard !key.isEmpty else { continue }
-            if seen.insert(key).inserted {
-                result.append(EmailAddressValue(name: addr.name, email: trimmedEmail))
-            }
-        }
-        return result
-    }
-
     private func prefixSubject(_ raw: String, with prefix: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
@@ -2487,55 +2445,43 @@ final class ComposeViewModel {
     }
 
     private func formatQuotedReply(source: EmailRecord, bodyText: String) -> String {
-        let date = Date(timeIntervalSince1970: source.sentAt ?? source.receivedAt)
-        let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .short
-        let sender = source.parsedFrom.first.map { addr -> String in
-            if let name = addr.name, !name.isEmpty {
-                return "\(name) <\(addr.email)>"
-            }
-            return addr.email
-        } ?? "Sender"
-
-        let attribution = "On \(formatter.string(from: date)), \(sender) wrote:"
         let quotedLines = bodyText
             .replacingOccurrences(of: "\r\n", with: "\n")
             .split(separator: "\n", omittingEmptySubsequences: false)
             .map { $0.isEmpty ? ">" : "> \($0)" }
             .joined(separator: "\n")
 
-        return "\(attribution)\n\(quotedLines)"
+        return "\(Self.attribution(of: source))\n\(quotedLines)"
     }
 
     private func formatForwardedBlock(source: EmailRecord, bodyText: String) -> String {
-        let date = Date(timeIntervalSince1970: source.sentAt ?? source.receivedAt)
+        (Self.forwardedHeader(of: source) + ["", bodyText]).joined(separator: "\n")
+    }
+
+    private static func attribution(of source: EmailRecord) -> String {
+        let sender = source.parsedFrom.first.map { ThreadFormatting.formattedAddressList([$0]) } ?? "Sender"
+        return "On \(shownDate(of: source)), \(sender) wrote:"
+    }
+
+    private static func forwardedHeader(of source: EmailRecord) -> [String] {
+        var lines = [
+            "---------- Forwarded message ----------",
+            "From: \(ThreadFormatting.formattedAddressList(source.parsedFrom))",
+            "Date: \(shownDate(of: source))",
+            "Subject: \(source.subject)",
+            "To: \(ThreadFormatting.formattedAddressList(source.parsedTo))",
+        ]
+        if !source.parsedCc.isEmpty {
+            lines.append("Cc: \(ThreadFormatting.formattedAddressList(source.parsedCc))")
+        }
+        return lines
+    }
+
+    private static func shownDate(of source: EmailRecord) -> String {
         let formatter = DateFormatter()
         formatter.dateStyle = .medium
         formatter.timeStyle = .short
-
-        func formatList(_ list: [EmailAddressValue]) -> String {
-            list.map { addr in
-                if let name = addr.name, !name.isEmpty {
-                    return "\(name) <\(addr.email)>"
-                }
-                return addr.email
-            }.joined(separator: ", ")
-        }
-
-        var lines: [String] = [
-            "---------- Forwarded message ----------",
-            "From: \(formatList(source.parsedFrom))",
-            "Date: \(formatter.string(from: date))",
-            "Subject: \(source.subject)",
-            "To: \(formatList(source.parsedTo))",
-        ]
-        if !source.parsedCc.isEmpty {
-            lines.append("Cc: \(formatList(source.parsedCc))")
-        }
-        lines.append("")
-        lines.append(bodyText)
-        return lines.joined(separator: "\n")
+        return formatter.string(from: Date(timeIntervalSince1970: source.sentAt ?? source.receivedAt))
     }
 
     // MARK: - Clean Fastmail-Style HTML & Verbatim Quoting Helpers
@@ -2630,55 +2576,18 @@ final class ComposeViewModel {
     /// Builds a Fastmail-compatible quoted reply block preserving the original email's sanitized HTML
     /// verbatim inside `<blockquote type="cite" id="qt">` (or HTML-escaped plain text for plain-text emails).
     static func formatQuotedReplyHTML(source: EmailRecord, plainBodyText: String) -> String {
-        let date = Date(timeIntervalSince1970: source.sentAt ?? source.receivedAt)
-        let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .short
-        let sender = source.parsedFrom.first.map { addr -> String in
-            if let name = addr.name, !name.isEmpty {
-                return "\(name) <\(addr.email)>"
-            }
-            return addr.email
-        } ?? "Sender"
-
-        let attribution = "On \(formatter.string(from: date)), \(sender) wrote:"
         let quotedInner: String
         if let rawHTML = source.htmlBody, !rawHTML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             quotedInner = sanitizeAndExtractBodyHTML(rawHTML, stripCIDImages: true, stripQuoteIds: true)
         } else {
             quotedInner = escapePlainTextToHTML(plainBodyText)
         }
-        return "<div>\(escapeHTML(attribution))</div><blockquote type=\"cite\" id=\"qt\">\(quotedInner)</blockquote>"
+        return "<div>\(escapeHTML(attribution(of: source)))</div><blockquote type=\"cite\" id=\"qt\">\(quotedInner)</blockquote>"
     }
 
     /// Builds a clean HTML forwarded message block preserving the original email's sanitized HTML verbatim.
     static func formatForwardedHTML(source: EmailRecord, plainBodyText: String) -> String {
-        let date = Date(timeIntervalSince1970: source.sentAt ?? source.receivedAt)
-        let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .short
-
-        func formatList(_ list: [EmailAddressValue]) -> String {
-            list.map { addr in
-                if let name = addr.name, !name.isEmpty {
-                    return "\(name) <\(addr.email)>"
-                }
-                return addr.email
-            }.joined(separator: ", ")
-        }
-
-        var headerLines: [String] = [
-            "---------- Forwarded message ----------",
-            "From: \(formatList(source.parsedFrom))",
-            "Date: \(formatter.string(from: date))",
-            "Subject: \(source.subject)",
-            "To: \(formatList(source.parsedTo))",
-        ]
-        if !source.parsedCc.isEmpty {
-            headerLines.append("Cc: \(formatList(source.parsedCc))")
-        }
-
-        let headersHTML = headerLines.map { "<div>\(escapeHTML($0))</div>" }.joined()
+        let headersHTML = forwardedHeader(of: source).map { "<div>\(escapeHTML($0))</div>" }.joined()
         let forwardedInner: String
         if let rawHTML = source.htmlBody, !rawHTML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             forwardedInner = sanitizeAndExtractBodyHTML(rawHTML, stripCIDImages: true, stripQuoteIds: true)

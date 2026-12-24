@@ -208,11 +208,7 @@ extension MutationOutbox {
             sql: "UPDATE pending_mutations SET attemptId = NULL WHERE \(failedSends) AND attemptId = ?",
             arguments: [accountId, StorageJSON.encode([localDraftId]), unreportedFailureMarker]
         )
-        let serverEmailId = try String.fetchOne(
-            db,
-            sql: "SELECT serverEmailId FROM local_drafts WHERE accountId = ? AND clientId = ?",
-            arguments: [accountId, localDraftId]
-        )
+        let serverEmailId = try LocalDraftRecord.serverEmailId(accountId: accountId, clientId: localDraftId, in: db)
         try db.execute(
             sql: "DELETE FROM pending_mutations WHERE \(failedSends)",
             arguments: [accountId, StorageJSON.encode([serverEmailId].compactMap { $0 })]

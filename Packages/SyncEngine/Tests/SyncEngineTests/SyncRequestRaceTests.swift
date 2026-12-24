@@ -65,14 +65,6 @@ struct SyncRequestRaceTests {
         return fixture
     }
 
-    private func waitUntil(_ condition: () async throws -> Bool) async throws -> Bool {
-        for _ in 0..<500 {
-            if try await condition() { return true }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        return false
-    }
-
     /// Asks in the step on the engine's actor that follows the one ending a sync. The new status wakes this
     /// on that actor during the last step of the sync, so before anyone who was waiting for its result.
     private static func askAsSyncEnds(
@@ -180,15 +172,6 @@ struct SyncRequestRaceTests {
     }
 
     // MARK: Cancelled callers, and stopping
-
-    /// Holds back answers until opened.
-    private final class Gate: Sendable {
-        private let isOpen = Mutex(false)
-        func open() { isOpen.withLock { $0 = true } }
-        func wait() async throws {
-            while !isOpen.withLock({ $0 }) { try await Task.sleep(for: .milliseconds(5)) }
-        }
-    }
 
     /// Requests that only a first sync makes.
     private func firstSyncs(_ backend: MockJMAPBackend) async -> Int {

@@ -14,13 +14,7 @@ struct CountingFixture: Sendable {
     let backend: MockJMAPBackend
     let database: AppGroupDatabase
     let engine: SyncEngine
-    let clock: Clock
-
-    final class Clock: Sendable {
-        private let now = Mutex(CountingFixture.start)
-        func read() -> Date { now.withLock { $0 } }
-        func advance(_ seconds: TimeInterval) { now.withLock { $0 += seconds } }
-    }
+    let clock: TestClock
 
     static func email(
         _ id: String, thread: String, in mailboxes: [String], isRead: Bool = false, age: TimeInterval = 60
@@ -40,11 +34,11 @@ struct CountingFixture: Sendable {
             await backend.putEmail(email)
         }
         database = try AppGroupDatabase.openInMemory(notificationCenter: NotificationCenter())
-        let clock = Clock()
+        let clock = TestClock(CountingFixture.start)
         self.clock = clock
         engine = SyncEngine(
             accountId: "acc-test", client: await backend.makeClient(), database: database,
-            configuration: SyncEngineConfiguration(now: { clock.read() })
+            configuration: SyncEngineConfiguration(now: { clock.now() })
         )
         _ = try await engine.bootstrap()
         await engine.waitForOlderMail()

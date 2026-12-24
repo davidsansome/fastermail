@@ -140,22 +140,12 @@ struct ComposeAttachmentTests {
         }
     }
 
-    private func wait(
-        _ what: Comment, sourceLocation: SourceLocation = #_sourceLocation, until condition: () throws -> Bool
-    ) async throws {
-        for _ in 0..<500 {
-            if try condition() { return }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        Issue.record(what, sourceLocation: sourceLocation)
-    }
-
     /// A message with the file attached, its upload having failed.
     private func attachOffline(_ app: App) async throws -> ComposeViewModel {
         let viewModel = await app.open()
         viewModel.addRecipient(EmailAddressValue(email: "you@example.test"), to: .to, environment: app.environment)
         viewModel.attachFiles(urls: [app.original], environment: app.environment)
-        try await wait("upload fails") { viewModel.attachments.first?.state.isFailed == true }
+        try await waitUntil("upload fails") { viewModel.attachments.first?.state.isFailed == true }
         return viewModel
     }
 
@@ -172,7 +162,7 @@ struct ComposeAttachmentTests {
         let reopened = await app.open(first.localDraftId)
         #expect(reopened.attachments.map(\.filename) == ["Plans.txt"])
         #expect(reopened.attachments.map(\.byteCount) == [9])
-        try await wait("still offline") { reopened.attachments.first?.state.isFailed == true }
+        try await waitUntil("still offline") { reopened.attachments.first?.state.isFailed == true }
 
         app.takeUploads()
         if isRelaunched {
@@ -186,7 +176,7 @@ struct ComposeAttachmentTests {
             let item = try #require(reopened.attachments.first)
             reopened.retryAttachment(item, environment: app.environment)
         }
-        try await wait("uploaded") { reopened.attachments.first?.state.blobId != nil }
+        try await waitUntil("uploaded") { reopened.attachments.first?.state.blobId != nil }
         await reopened.close(.save, environment: app.environment)
         #expect(try app.stored().first?.isUploaded == true)
         #expect(FileManager.default.contents(atPath: app.original.path) == Data("the plans".utf8))
@@ -200,7 +190,7 @@ struct ComposeAttachmentTests {
         app.holdUploads(true)
         let viewModel = await app.open()
         viewModel.attachFiles(urls: [app.original], environment: app.environment)
-        try await wait("copied") { viewModel.attachments.first?.byteCount == 9 }
+        try await waitUntil("copied") { viewModel.attachments.first?.byteCount == 9 }
         await viewModel.close(.save, environment: app.environment)
         #expect(try app.stored().map(\.isUploaded) == [false])
         // Opened again and changed.
@@ -209,7 +199,7 @@ struct ComposeAttachmentTests {
         }
 
         app.holdUploads(false)
-        try await wait("stored") { try app.stored().map(\.isUploaded) == [true] }
+        try await waitUntil("stored") { try app.stored().map(\.isUploaded) == [true] }
         // As long as an auto-save of the closed message would take.
         try await Task.sleep(for: .milliseconds(2300))
         let subject = try await app.environment.database.reader.read { db in
@@ -223,7 +213,7 @@ struct ComposeAttachmentTests {
     func endedWhileOpen() async throws {
         let app = try await App()
         let viewModel = try await attachOffline(app)
-        try await wait("auto-saved") { try app.stored().map(\.name) == ["Plans.txt"] }
+        try await waitUntil("auto-saved") { try app.stored().map(\.name) == ["Plans.txt"] }
         #expect(!viewModel.validateForSend(environment: app.environment))
         try await app.relaunch()
         #expect(app.files == [try #require(try app.stored().first?.localFile)])
@@ -242,12 +232,12 @@ struct ComposeAttachmentTests {
 
         let reopened = await app.open(first.localDraftId)
         let item = try #require(reopened.attachments.first)
-        try await wait("told") { reopened.validationError != nil }
+        try await waitUntil("told") { reopened.validationError != nil }
         #expect(item.filename == "Plans.txt" && reopened.attachments.first?.state.isFailed == true)
         #expect(reopened.validationError?.contains("no longer on this device") == true)
         reopened.validationError = nil
         reopened.retryAttachment(item, environment: app.environment)
-        try await wait("told again") { reopened.validationError != nil }
+        try await waitUntil("told again") { reopened.validationError != nil }
         #expect(reopened.validationError?.contains("no longer on this device") == true)
         #expect(!reopened.validateForSend(environment: app.environment))
 
@@ -260,7 +250,7 @@ struct ComposeAttachmentTests {
     func cleanup(isDiscarded: Bool) async throws {
         let app = try await App()
         let viewModel = try await attachOffline(app)
-        try await wait("auto-saved") { try !app.stored().isEmpty }
+        try await waitUntil("auto-saved") { try !app.stored().isEmpty }
         #expect(app.files.count == 1)
         if isDiscarded {
             await viewModel.close(.discard, environment: app.environment)
@@ -271,7 +261,7 @@ struct ComposeAttachmentTests {
             // As Cancel does with a message that is now empty.
             await viewModel.close(.leave, environment: app.environment)
         }
-        try await wait("removed") { app.files.isEmpty }
+        try await waitUntil("removed") { app.files.isEmpty }
         #expect(try app.stored().isEmpty)
         #expect(FileManager.default.fileExists(atPath: app.original.path))
         await app.finish()
@@ -285,7 +275,7 @@ struct ComposeAttachmentTests {
         let large = app.original.deletingLastPathComponent().appendingPathComponent("Large.bin")
         try Data(count: 1001).write(to: large)
         viewModel.attachFiles(urls: [large], environment: app.environment)
-        try await wait("refused") { viewModel.attachments.first?.state.isFailed == true }
+        try await waitUntil("refused") { viewModel.attachments.first?.state.isFailed == true }
         #expect(viewModel.validationError?.contains("upload limit") == true)
         #expect(app.files.isEmpty)
         await app.finish()
@@ -302,7 +292,7 @@ struct ComposeAttachmentTests {
             return url
         }
         viewModel.attachFiles(urls: urls, environment: app.environment)
-        try await wait("copied") { viewModel.attachments.count { $0.localFile != nil || $0.state.isFailed } == 4 }
+        try await waitUntil("copied") { viewModel.attachments.count { $0.localFile != nil || $0.state.isFailed } == 4 }
         #expect(viewModel.attachments.count { $0.localFile != nil } == 2)
         #expect(viewModel.validationError?.contains("Total attachments exceed") == true)
 
@@ -338,7 +328,7 @@ struct ComposeAttachmentTests {
         let hold = app.environment.database.draftAttachments.makeHold(keepingEverything: true)
         let read = try app.stored()
         app.holdUploads(false)
-        try await wait("uploaded") { try app.stored().map(\.isUploaded) == [true] }
+        try await waitUntil("uploaded") { try app.stored().map(\.isUploaded) == [true] }
         try await app.environment.database.writer.write { db in
             var sent = try #require(try LocalDraftRecord.fetchOne(db))
             var attachments = sent.parsedAttachments
@@ -348,7 +338,7 @@ struct ComposeAttachmentTests {
         }
         #expect(app.files == [file])
         hold.releaseAll()
-        try await wait("removed") { app.files.isEmpty }
+        try await waitUntil("removed") { app.files.isEmpty }
         let uploaded = try await app.environment.syncEngine?.draftSync.uploadAttachment(read[0])
         #expect(uploaded?.blobId == "blob-1")
         #expect(app.uploads.count == 1)
@@ -400,11 +390,11 @@ struct ComposeAttachmentTests {
             let viewModel = await app.open()
             viewModel.addRecipient(EmailAddressValue(email: "you@example.test"), to: .to, environment: app.environment)
             viewModel.attachFiles(urls: [app.original], environment: app.environment)
-            try await wait("uploaded") { viewModel.attachments.first?.state.blobId != nil }
+            try await waitUntil("uploaded") { viewModel.attachments.first?.state.blobId != nil }
             let router = AppRouter()
             viewModel.sendWithUndo(environment: app.environment, router: router, dismiss: EnvironmentValues().dismiss)
             router.activeUndoBanner?.onUndo?()
-            try await wait("back") { router.composeContext != nil }
+            try await waitUntil("back") { router.composeContext != nil }
             await app.environment.syncEngine?.draftSync.tendAttachments()
             let stored = try #require(try app.stored().first)
             #expect(stored.isUploaded)
@@ -413,7 +403,7 @@ struct ComposeAttachmentTests {
             #expect(reopened.attachments.map(\.state.blobId) == [stored.blobId])
             await reopened.close(.discard, environment: app.environment)
             router.dismissUndoBanner()
-            try await wait("removed") { app.files.isEmpty }
+            try await waitUntil("removed") { app.files.isEmpty }
         }
         #expect(app.uploads.count == 30)
         await app.finish()
@@ -427,7 +417,7 @@ struct ComposeAttachmentTests {
         let viewModel = await app.open()
         viewModel.addRecipient(EmailAddressValue(email: "you@example.test"), to: .to, environment: app.environment)
         viewModel.attachFiles(urls: [app.original], environment: app.environment)
-        try await wait("uploaded") { viewModel.attachments.first?.state.blobId != nil }
+        try await waitUntil("uploaded") { viewModel.attachments.first?.state.blobId != nil }
         // Something for the clean-up to do.
         try database.draftAttachments.add(app.original, as: UUID().uuidString)
 
@@ -451,7 +441,7 @@ struct ComposeAttachmentTests {
         undo?()
         _ = try await (first.value, second.value, cleaning.value)
 
-        try await wait("back") { router.composeContext != nil }
+        try await waitUntil("back") { router.composeContext != nil }
         let stored = try #require(try app.stored().first)
         #expect(app.files == [stored.localFile])
         await app.finish()
@@ -630,7 +620,7 @@ struct ComposeAttachmentTests {
         for task in late { await task.value }
         // As long as the engine waits before storing an auto-save.
         try await Task.sleep(for: .milliseconds(1600))
-        try await wait("all uploaded, and only what is needed kept: \(steps)") {
+        try await waitUntil("all uploaded, and only what is needed kept: \(steps)") {
             Task { await engine.draftSync.tendAttachments() }
             let stored = try app.stored()
             return stored.allSatisfy(\.isUploaded) && Set(app.files).isSubset(of: stored.compactMap(\.localFile))

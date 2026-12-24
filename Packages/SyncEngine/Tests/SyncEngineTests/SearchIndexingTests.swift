@@ -50,14 +50,6 @@ struct SearchIndexingTests {
         }
     }
 
-    private func waitUntil(_ condition: () async throws -> Bool) async throws -> Bool {
-        for _ in 0..<500 {
-            if try await condition() { return true }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        return false
-    }
-
     @Test("A backlog of several batches is indexed in full, newest first, as is mail that arrives later")
     func drainsBacklogNewestFirst() async throws {
         let fixture = try await Fixture(batchSize: 4)

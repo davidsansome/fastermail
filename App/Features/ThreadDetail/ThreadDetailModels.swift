@@ -5,6 +5,7 @@ import HTMLRendering
 import OSLog
 import Storage
 import SwiftUI
+import SyncEngine
 import UIKit
 
 // MARK: - EmailRecord Thread Detail Helpers
@@ -662,24 +663,7 @@ enum ThreadUnsubscribeEvaluator {
         guard !urls.isEmpty else { return .unavailable }
 
         let validator = DKIMUnsubscribeValidator()
-        let parsedURLs = urls.compactMap { raw -> URL? in
-            let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !cleaned.isEmpty, let url = URL(string: cleaned), let scheme = url.scheme?.lowercased() else {
-                return nil
-            }
-            if scheme == "https" || scheme == "http" {
-                guard let host = url.host, !host.isEmpty else { return nil }
-                return url
-            }
-            if scheme == "mailto" {
-                return url
-            }
-            return nil
-        }
-
-        let httpsURL = parsedURLs.first { $0.scheme?.lowercased() == "https" }
-        let httpURL = parsedURLs.first { $0.scheme?.lowercased() == "http" }
-        let mailtoURL = parsedURLs.first { $0.scheme?.lowercased() == "mailto" }
+        let (httpsURL, httpURL, mailtoURL) = DKIMUnsubscribeValidator.targets(in: urls)
 
         // Production path: SyncRecordMapper validated Authentication-Results + DKIM-Signature
         // with DKIMUnsubscribeValidator and persisted `dkimPass == true`.

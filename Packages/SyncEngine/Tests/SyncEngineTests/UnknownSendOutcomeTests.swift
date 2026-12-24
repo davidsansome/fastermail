@@ -251,8 +251,8 @@ struct UnknownSendOutcomeTests {
                     destroyed.append("sub-stranger")
                 case .otherDestroyed:
                     try await db.writer.write { db in
-                        try MutationOutbox.rememberSubmission(
-                            "sub-other", of: "send-other", accountId: "acc-test", now: 0, in: db
+                        try MutationOutbox.remember(
+                            .emailSubmission, "sub-other", as: "send-other", accountId: "acc-test", now: 0, in: db
                         )
                     }
                     destroyed.append("sub-other")

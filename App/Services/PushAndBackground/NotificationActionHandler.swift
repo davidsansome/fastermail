@@ -5,10 +5,8 @@ import SyncEngine
 import UIKit
 #endif
 
-/// Shared notification category and interactive action identifiers used across
-/// the main app (`UNUserNotificationCenter`) and the Notification Service Extension.
+/// The actions of `NotificationPlan.emailCategory`.
 public enum EmailNotificationCategory: Sendable {
-    public static let categoryIdentifier = "EMAIL_NOTIFICATION"
     public static let archiveActionIdentifier = "EMAIL_ACTION_ARCHIVE"
     public static let markReadActionIdentifier = "EMAIL_ACTION_MARK_READ"
     public static let deleteActionIdentifier = "EMAIL_ACTION_DELETE"
@@ -38,7 +36,7 @@ public enum EmailNotificationCategory: Sendable {
         )
 
         return UNNotificationCategory(
-            identifier: categoryIdentifier,
+            identifier: NotificationPlan.emailCategory,
             actions: [archive, markRead, delete],
             intentIdentifiers: [],
             options: [.customDismissAction]
@@ -74,12 +72,12 @@ public final class NotificationActionHandler {
         actionIdentifier: String,
         userInfo: [AnyHashable: Any]
     ) -> EmailNotificationActionKind {
-        let emailId = (userInfo["emailId"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-        let threadId = (userInfo["threadId"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let emailId = (userInfo[NotificationKey.emailId] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let threadId = (userInfo[NotificationKey.threadId] as? String).flatMap { $0.isEmpty ? nil : $0 }
 
         switch actionIdentifier {
         case UNNotificationDefaultActionIdentifier:
-            if userInfo["openInbox"] != nil {
+            if userInfo[NotificationKey.openInbox] != nil {
                 return .openInbox
             }
             if let threadId {
@@ -113,12 +111,12 @@ public final class NotificationActionHandler {
         case .dismissed, .unknown:
             return
         case .openInbox:
-            if let payloadAccountId = userInfo["accountId"] as? String {
+            if let payloadAccountId = userInfo[NotificationKey.accountId] as? String {
                 environment.openInboxFromNotification(accountId: payloadAccountId)
             }
             return
         case .openThread(let threadId):
-            if let payloadAccountId = userInfo["accountId"] as? String, !payloadAccountId.isEmpty {
+            if let payloadAccountId = userInfo[NotificationKey.accountId] as? String, !payloadAccountId.isEmpty {
                 environment.openThreadFromNotification(threadId: threadId, accountId: payloadAccountId)
             }
             return
@@ -129,7 +127,7 @@ public final class NotificationActionHandler {
         // Security check: require verified `accountId` in `userInfo` to match the currently signed-in account.
         guard let activeAccountId = environment.accountId,
               !activeAccountId.isEmpty,
-              let payloadAccountId = userInfo["accountId"] as? String,
+              let payloadAccountId = userInfo[NotificationKey.accountId] as? String,
               !payloadAccountId.isEmpty,
               payloadAccountId == activeAccountId
         else {

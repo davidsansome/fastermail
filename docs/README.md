@@ -33,7 +33,7 @@ fastermail/
 │   ├── Core/                           # AppEnvironment, AppRouter, AppSettings, CurrentDates, LaunchConfiguration
 │   ├── Navigation/                     # RootNavigationView, InitialSyncLoadingView
 │   ├── Features/                       # Onboarding, Sidebar, ThreadList, ThreadDetail, Compose, Search, Settings, Attachments
-│   ├── Services/PushAndBackground/     # AppAttest, PushSubscriptionManager, RFC8291Crypto, BGTasks
+│   ├── Services/PushAndBackground/     # AppAttest, PushSubscriptionManager, BGTasks
 │   ├── Extensions/NotificationService/ # NotificationService.swift (NSE target — see syncedFolder note!)
 │   └── Resources/                      # Info.plist, Info-Debug.plist, Entitlements, Assets.xcassets
 ├── AppTests/                           # FastermailTests target (AppShellCoreTests, PushAndNSETests)
@@ -41,7 +41,7 @@ fastermail/
 │   ├── DesignSystem/                   # ThemePalette.swift (ALL colors live here), Typography, DesignMetrics, Components
 │   ├── JMAPClient/                     # RFC 8620/8621/9610 JMAP client, blob transfer, SSE EventSource
 │   ├── Storage/                        # AppGroupDatabase (GRDB WAL), Migrations, FTS5, SharedKeychain, AttachmentDiskCache
-│   ├── SyncEngine/                     # DeltaSyncCoordinator, MutationOutbox, DraftSyncManager, ComposeSubmissionManager, HybridSearch, NSESyncHelper
+│   ├── SyncEngine/                     # DeltaSyncCoordinator, MutationOutbox, DraftSyncManager, ComposeSubmissionManager, HybridSearch, NSESyncHelper, RFC8291Crypto
 │   ├── HTMLRendering/                  # HTMLTokenizer, HTMLSanitizer, TrackerStripper, ImageProxyRewriter, DarkModeStyler, QuotedTextCollapser, WebViewPool
 │   └── MIMEParser/                     # Pure-Swift RFC 5322/2047/MIME parser for offline .eml & DKIM/Auth-Results parsing
 ├── Tools/FakeJMAPServer/               # Zero-dependency Node 22+ TypeScript fake JMAP + SSE + proxy server

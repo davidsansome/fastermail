@@ -1174,4 +1174,10 @@ public struct PendingMutationRecord: Codable, Equatable, Sendable, FetchableReco
     public var parsedState: PendingMutationState {
         PendingMutationState(rawValue: state) ?? .queued
     }
+
+    public static func fetchOne(accountId: String, id: String, in db: Database) throws -> PendingMutationRecord? {
+        try fetchOne(
+            db, sql: "SELECT * FROM pending_mutations WHERE accountId = ? AND id = ?", arguments: [accountId, id]
+        )
+    }
 }

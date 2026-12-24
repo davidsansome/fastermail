@@ -72,6 +72,15 @@ public struct DKIMUnsubscribeValidator: Sendable, Equatable {
         self.trustedAuthservDomains = trustedAuthservDomains.map { $0.lowercased() }
     }
 
+    /// The first usable `List-Unsubscribe` URL of each kind.
+    public static func targets(in rawURLs: [String]) -> (https: URL?, http: URL?, mailto: URL?) {
+        let urls = rawURLs.compactMap { URL(string: $0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        func first(_ scheme: String) -> URL? {
+            urls.first { $0.scheme?.lowercased() == scheme && (scheme == "mailto" || $0.host?.isEmpty == false) }
+        }
+        return (first("https"), first("http"), first("mailto"))
+    }
+
     /// Evaluates unsubscribe headers and decides whether RFC 8058 one-click POST is safe,
     /// or falls back to `mailto:` / interactive web link.
     ///
@@ -91,24 +100,8 @@ public struct DKIMUnsubscribeValidator: Sendable, Equatable {
         listUnsubscribePost: String?,
         fromDomain: String? = nil
     ) -> UnsubscribeDecision {
-        let parsedURLs = listUnsubscribeURLs.compactMap { raw -> URL? in
-            let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !cleaned.isEmpty, let url = URL(string: cleaned), let scheme = url.scheme?.lowercased() else {
-                return nil
-            }
-            if scheme == "https" || scheme == "http" {
-                guard let host = url.host, !host.isEmpty else { return nil }
-                return url
-            }
-            if scheme == "mailto" {
-                return url
-            }
-            return nil
-        }
-
-        let httpsURL = parsedURLs.first { $0.scheme?.lowercased() == "https" }
-        let webURL = httpsURL ?? parsedURLs.first { $0.scheme?.lowercased() == "http" }
-        let mailtoURL = parsedURLs.first { $0.scheme?.lowercased() == "mailto" }
+        let (httpsURL, httpURL, mailtoURL) = Self.targets(in: listUnsubscribeURLs)
+        let webURL = httpsURL ?? httpURL
 
         guard webURL != nil || mailtoURL != nil else {
             return .unavailable

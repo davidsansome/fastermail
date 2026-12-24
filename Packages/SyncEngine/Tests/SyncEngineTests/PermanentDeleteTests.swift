@@ -8,17 +8,11 @@ import Testing
 
 @Suite("Permanent deletion only destroys what is still there")
 struct PermanentDeleteTests {
-    private final class Clock: Sendable {
-        let value = Mutex(Date(timeIntervalSince1970: 1_750_000_000))
-        func now() -> Date { value.withLock { $0 } }
-        func advance(_ seconds: TimeInterval = 600) { value.withLock { $0 = $0.addingTimeInterval(seconds) } }
-    }
-
     private struct Fixture {
         let backend: MockJMAPBackend
         let db: AppGroupDatabase
         let engine: SyncEngine
-        let clock: Clock
+        let clock: TestClock
 
         func goOffline() {
             MockURLProtocol.register(host: backend.host) { _ in throw URLError(.notConnectedToInternet) }
@@ -70,7 +64,7 @@ struct PermanentDeleteTests {
         maxObjectsInGet: Int = 50,
         pageSize: Int = 200
     ) async throws -> Fixture {
-        let clock = Clock()
+        let clock = TestClock()
         let backend = MockJMAPBackend()
         await backend.seedDefaultMailboxes()
         await backend.setMaxObjectsInGet(maxObjectsInGet)

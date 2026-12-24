@@ -351,25 +351,12 @@ public actor HybridSearchCoordinator {
 
         var explicitlyTargetingTrashOrJunk = false
         for target in parsed.inMailboxes {
-            let rows = try Row.fetchAll(
-                db,
-                sql: """
-                    SELECT id, LOWER(COALESCE(role, '')) AS lowerRole
-                    FROM mailboxes
-                    WHERE accountId = ?
-                      AND (id = ? OR LOWER(COALESCE(role, '')) = LOWER(?) OR LOWER(name) = LOWER(?))
-                """,
-                arguments: [accountId, target, target, target]
-            )
-            let ids: [String] = rows.map { $0["id"] }
+            let (ids, isTrashOrJunk) = try FTS5Indexer.resolveMailboxIds(accountId: accountId, target: target, in: db)
             guard !ids.isEmpty else {
                 // Unknown mailbox target cannot match anything.
                 return nil
             }
-            if rows.contains(where: {
-                let role: String = $0["lowerRole"]
-                return role == StorageConstants.MailboxRole.trash || role == StorageConstants.MailboxRole.junk
-            }) {
+            if isTrashOrJunk {
                 explicitlyTargetingTrashOrJunk = true
             }
             if ids.count == 1 {
@@ -380,17 +367,9 @@ public actor HybridSearchCoordinator {
         }
 
         if !includeTrashAndJunk && !explicitlyTargetingTrashOrJunk {
-            let trashOrJunkIds = try String.fetchAll(
-                db,
-                sql: """
-                    SELECT id FROM mailboxes
-                    WHERE accountId = ?
-                      AND LOWER(COALESCE(role, '')) IN (?, ?)
-                """,
-                arguments: [accountId, StorageConstants.MailboxRole.trash, StorageConstants.MailboxRole.junk]
-            )
+            let trashOrJunkIds = try ThreadSummaryProjector.trashAndJunkIds(accountId: accountId, in: db)
             if !trashOrJunkIds.isEmpty {
-                filters.append(.condition(EmailFilterCondition(inMailboxOtherThan: trashOrJunkIds)))
+                filters.append(.condition(EmailFilterCondition(inMailboxOtherThan: trashOrJunkIds.sorted())))
             }
         }
 
@@ -547,16 +526,8 @@ public actor HybridSearchCoordinator {
                 """,
                 arguments: StatementArguments(args)
             )
-            let trashOrJunkIds: Set<String> = includeTrashAndJunk ? [] : Set(
-                try String.fetchAll(
-                    db,
-                    sql: """
-                        SELECT id FROM mailboxes
-                        WHERE accountId = ? AND LOWER(COALESCE(role, '')) IN (?, ?)
-                    """,
-                    arguments: [accountId, StorageConstants.MailboxRole.trash, StorageConstants.MailboxRole.junk]
-                )
-            )
+            let trashOrJunkIds = includeTrashAndJunk
+                ? [] : try ThreadSummaryProjector.trashAndJunkIds(accountId: accountId, in: db)
 
             for row in rows {
                 if row.mutationType == MutationType.emailDestroy.rawValue,

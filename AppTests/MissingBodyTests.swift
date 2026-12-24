@@ -98,7 +98,7 @@ struct MissingBodyTests {
         next.run(priority: .userInitiated) { await slow.value } finish: { finished.append("new") }
         #expect(next.fetches.isIdle)
         open.yield()
-        try await wait { finished.contains("new") }
+        try await waitUntil { finished.contains("new") }
         try await Task.sleep(for: .milliseconds(50))
         #expect(finished == ["new"])
     }
@@ -366,16 +366,6 @@ struct MissingBodyTests {
         _ = await evaluate("document.querySelector('\(selector)').click()", in: window)
     }
 
-    private func wait(
-        sourceLocation: SourceLocation = #_sourceLocation, _ condition: () async -> Bool
-    ) async throws {
-        for _ in 0..<250 {
-            if await condition() { return }
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        Issue.record("Timed out", sourceLocation: sourceLocation)
-    }
-
     private static let failedNote = "This is only a preview. The rest of the message couldn’t be loaded."
 
     @Test("Trying again fails, then succeeds, in place")
@@ -386,33 +376,33 @@ struct MissingBodyTests {
         let window = try open(app)
         defer { window.isHidden = true }
 
-        try await wait { await shown(in: window).hasPrefix(Self.failedNote) }
+        try await waitUntil { await shown(in: window).hasPrefix(Self.failedNote) }
         #expect(await shown(in: window).hasSuffix("|Only the start"))
         _ = await evaluate("window.samePage = true", in: window)
 
         let before = app.asked.count
         app.answer(.fail, delay: 0.5)
         await tap(".fm-body-note a", in: window)
-        try await wait { await shown(in: window) == "This is only a preview. Loading the rest…|Only the start" }
-        try await wait { await shown(in: window).hasPrefix(Self.failedNote) }
+        try await waitUntil { await shown(in: window) == "This is only a preview. Loading the rest…|Only the start" }
+        try await waitUntil { await shown(in: window).hasPrefix(Self.failedNote) }
         #expect(app.asked.count == before + 1)
 
         // Cut off by the server, a body is no more whole than none.
         app.answer(.cutOff)
         await tap(".fm-body-note a", in: window)
-        try await wait { app.asked.count == before + 2 }
-        try await wait { await shown(in: window).hasPrefix(Self.failedNote) }
+        try await waitUntil { app.asked.count == before + 2 }
+        try await waitUntil { await shown(in: window).hasPrefix(Self.failedNote) }
 
         app.answer(.whole)
         await tap(".fm-body-note a", in: window)
-        try await wait { await shown(in: window) == "|m: \(Self.whole)" }
+        try await waitUntil { await shown(in: window) == "|m: \(Self.whole)" }
         #expect(await evaluate("window.samePage === true", in: window) as? Bool == true)
 
         // Opened again, nothing is left of the failure.
         window.isHidden = true
         let reopened = try open(app)
         defer { reopened.isHidden = true }
-        try await wait { await shown(in: reopened) == "|m: \(Self.whole)" }
+        try await waitUntil { await shown(in: reopened) == "|m: \(Self.whole)" }
     }
 
     @Test("Offline it says that it will load, and it does")
@@ -424,19 +414,19 @@ struct MissingBodyTests {
         let window = try open(app)
         defer { window.isHidden = true }
         let note = "This is only a preview. The rest will load when you’re back online.|Only the start"
-        try await wait { await shown(in: window) == note }
+        try await waitUntil { await shown(in: window) == note }
 
         // The server still fails on the first return.
         let before = app.asked.count
         app.environment.networkDidChange(isOffline: false)
-        try await wait { app.asked.count > before }
-        try await wait { await shown(in: window).hasPrefix(Self.failedNote) }
+        try await waitUntil { app.asked.count > before }
+        try await waitUntil { await shown(in: window).hasPrefix(Self.failedNote) }
         app.environment.networkDidChange(isOffline: true)
-        try await wait { await shown(in: window) == note }
+        try await waitUntil { await shown(in: window) == note }
 
         app.answer(.whole)
         app.environment.networkDidChange(isOffline: false)
-        try await wait { await shown(in: window) == "|m: \(Self.whole)" }
+        try await waitUntil { await shown(in: window) == "|m: \(Self.whole)" }
     }
 
     @Test("A message the server no longer has says so")
@@ -447,7 +437,7 @@ struct MissingBodyTests {
         try app.store(email())
         let window = try open(app)
         defer { window.isHidden = true }
-        try await wait {
+        try await waitUntil {
             await shown(in: window) == "This is only a preview. The message is no longer on the server.|Only the start"
         }
     }
@@ -460,29 +450,29 @@ struct MissingBodyTests {
         try app.store(email("a"), email("b", at: 1_750_000_100, fetched: true, text: "Second"))
         let window = try open(app)
         defer { window.isHidden = true }
-        try await wait { await shown("b", in: window) == "|Second" }
-        try await wait { app.asked.contains(["a"]) }
+        try await waitUntil { await shown("b", in: window) == "|Second" }
+        try await waitUntil { app.asked.contains(["a"]) }
         #expect(await shown("a", in: window) == "collapsed")
 
         app.answer(.fail, delay: 0.5)
         let toggle = "[data-fm-email-id=\"a\"] .fm-collapsed-link"
         await tap(toggle, in: window)
-        try await wait { await shown("a", in: window) == "loading" }
+        try await waitUntil { await shown("a", in: window) == "loading" }
         // Closed, and still closed once the download fails.
         await tap("[data-fm-email-id=\"a\"] .fm-expanded-toggle", in: window)
-        try await wait { await shown("a", in: window) == "collapsed" }
+        try await waitUntil { await shown("a", in: window) == "collapsed" }
         try await Task.sleep(for: .seconds(1))
         #expect(await shown("a", in: window) == "collapsed")
 
         await tap(toggle, in: window)
-        try await wait { await shown("a", in: window) == "loading" }
-        try await wait { await shown("a", in: window).hasPrefix(Self.failedNote) }
+        try await waitUntil { await shown("a", in: window) == "loading" }
+        try await waitUntil { await shown("a", in: window).hasPrefix(Self.failedNote) }
 
         // Only that message is asked for.
         let before = app.asked.count
         app.answer(.whole)
         await tap("[data-fm-email-id=\"a\"] .fm-body-note a", in: window)
-        try await wait { await shown("a", in: window) == "|a: \(Self.whole)" }
+        try await waitUntil { await shown("a", in: window) == "|a: \(Self.whole)" }
         #expect(Array(app.asked.dropFirst(before)) == [["a"]])
     }
 
@@ -498,19 +488,22 @@ struct MissingBodyTests {
         try app.store(unread, second)
         let window = try open(app)
         defer { window.isHidden = true }
-        try await wait { await shown("a", in: window).hasPrefix(Self.failedNote) }
+        try await waitUntil { await shown("a", in: window).hasPrefix(Self.failedNote) }
 
         let top = "Math.round(document.querySelector('[data-fm-email-id=\"b\"]').getBoundingClientRect().top)"
-        _ = await evaluate("window.scrollTo(0, document.querySelector('[data-fm-email-id=\"b\"]').offsetTop + 300)", in: window)
-        try await Task.sleep(for: .milliseconds(300))
+        // Again if the thread only then scrolls to where it opens.
+        try await waitUntil {
+            _ = await evaluate("window.scrollTo(0, document.querySelector('[data-fm-email-id=\"b\"]').offsetTop + 300)", in: window)
+            try await Task.sleep(for: .milliseconds(300))
+            return try #require(await evaluate(top, in: window) as? Int) < -200
+        }
         let before = try #require(await evaluate(top, in: window) as? Int)
-        #expect(before < -200)
 
         app.answer(.whole)
         app.environment.networkDidChange(isOffline: true)
-        try await wait { await shown("a", in: window).contains("when you’re back online") }
+        try await waitUntil { await shown("a", in: window).contains("when you’re back online") }
         app.environment.networkDidChange(isOffline: false)
-        try await wait { await shown("a", in: window) == "|a: \(Self.whole)" }
+        try await waitUntil { await shown("a", in: window) == "|a: \(Self.whole)" }
         try await Task.sleep(for: .milliseconds(300))
         let after = try #require(await evaluate(top, in: window) as? Int)
         #expect(abs(after - before) <= 2)
@@ -525,7 +518,7 @@ struct MissingBodyTests {
         let window = try open(app)
         defer { window.isHidden = true }
         let note = isGone ? "This is only a preview. The message is no longer on the server." : Self.failedNote
-        try await wait { await shown(in: window).hasPrefix(note) }
+        try await waitUntil { await shown(in: window).hasPrefix(note) }
         // The thread's own mark as read may still be under way.
         try await Task.sleep(for: .milliseconds(300))
 
@@ -552,11 +545,11 @@ struct MissingBodyTests {
         try app.store(email())
         let window = try open(app)
         defer { window.isHidden = true }
-        try await wait { await shown(in: window).hasPrefix(Self.failedNote) }
+        try await waitUntil { await shown(in: window).hasPrefix(Self.failedNote) }
         try await app.environment.database.writer.write { db in
             try db.execute(sql: "UPDATE emails SET bodyFetched = 1, textBody = 'Backfilled' WHERE id = 'm'")
         }
-        try await wait { await shown(in: window) == "|Backfilled" }
+        try await waitUntil { await shown(in: window) == "|Backfilled" }
         let stored = try await app.environment.database.reader.read { db in
             try ThreadContent.fetch(accountId: Self.accountId, threadId: "t", in: db)
         }
@@ -566,7 +559,7 @@ struct MissingBodyTests {
             settings: ThreadRenderSettings(environment: app.environment, isDarkMode: dark, isCompactWidth: compact),
             threadId: "t", emails: stored.emails, mailboxes: stored.mailboxes, expandedIds: ["m"]
         ).cacheKey
-        try await wait { ThreadDocumentRenderCache.shared.document(for: AnyHashable(key)) != nil }
+        try await waitUntil { ThreadDocumentRenderCache.shared.document(for: AnyHashable(key)) != nil }
     }
 
     @Test("Reopened offline again and again, it never stays loading")
@@ -577,7 +570,7 @@ struct MissingBodyTests {
         app.environment.networkDidChange(isOffline: true)
         for _ in 0..<8 {
             let window = try open(app)
-            try await wait { await shown(in: window).contains("when you’re back online") }
+            try await waitUntil { await shown(in: window).contains("when you’re back online") }
             window.isHidden = true
             window.rootViewController = nil
         }
@@ -596,12 +589,12 @@ struct MissingBodyTests {
             try await Task.sleep(for: .milliseconds(150))
             selection.threadId = threadId
         }
-        try await wait { await shown("m", in: window).hasPrefix(Self.failedNote) }
+        try await waitUntil { await shown("m", in: window).hasPrefix(Self.failedNote) }
         app.answer(.whole)
         selection.threadId = "u"
-        try await wait { await shown("n", in: window) == "|n: \(Self.whole)" }
+        try await waitUntil { await shown("n", in: window) == "|n: \(Self.whole)" }
         selection.threadId = "t"
-        try await wait { await shown("m", in: window) == "|m: \(Self.whole)" }
+        try await waitUntil { await shown("m", in: window) == "|m: \(Self.whole)" }
     }
 
     // MARK: - The appearance
@@ -629,7 +622,7 @@ struct MissingBodyTests {
         defer { window.isHidden = true }
         let (style, other): (UIUserInterfaceStyle, UIUserInterfaceStyle) = startsDark ? (.dark, .light) : (.light, .dark)
         window.overrideUserInterfaceStyle = style
-        try await wait { await scheme(in: window)?.hasPrefix(startsDark ? "dark" : "light") == true }
+        try await waitUntil { await scheme(in: window)?.hasPrefix(startsDark ? "dark" : "light") == true }
         try await Task.sleep(for: .milliseconds(500))
         _ = await evaluate("window.samePage = true", in: window)
 
@@ -641,7 +634,7 @@ struct MissingBodyTests {
 
         // One that stays is followed.
         window.overrideUserInterfaceStyle = other
-        try await wait { await scheme(in: window)?.hasPrefix(startsDark ? "light" : "dark") == true }
+        try await waitUntil { await scheme(in: window)?.hasPrefix(startsDark ? "light" : "dark") == true }
     }
 
     @Test("A first page that is out of date is replaced though the appearance comes and goes")
@@ -658,13 +651,13 @@ struct MissingBodyTests {
         let window = try open(app)
         defer { window.isHidden = true }
         window.overrideUserInterfaceStyle = .light
-        try await wait { await !shown(in: window).isEmpty }
+        try await waitUntil { await !shown(in: window).isEmpty }
         #expect(await shown(in: window) != "|m: \(Self.whole)")
 
         window.overrideUserInterfaceStyle = .dark
         try await Task.sleep(for: .milliseconds(60))
         window.overrideUserInterfaceStyle = .light
-        try await wait { await shown(in: window) == "|m: \(Self.whole)" }
+        try await waitUntil { await shown(in: window) == "|m: \(Self.whole)" }
         #expect(await scheme(in: window)?.hasPrefix("light") == true)
     }
 
@@ -705,16 +698,16 @@ struct MissingBodyTests {
         window.rootViewController = host
         window.isHidden = false
         defer { window.isHidden = true }
-        try await wait { await shown(in: window) == "collapsed" }
+        try await waitUntil { await shown(in: window) == "collapsed" }
         controller.toggleMessageExpanded(emailId: "m", expanded: true)
-        try await wait { await shown(in: window) == "|New" }
+        try await waitUntil { await shown(in: window) == "|New" }
         #expect(await evaluate("document.querySelector('.is-recipients-open') === null", in: window) as? Bool == true)
 
         // Another document is up, but the page still has the last.
         controller.showDocument(nonce: old.actionNonce)
         update("Newer")
         host.rootView = AnyView(page(old, key: "2"))
-        try await wait { await shown(in: window) == "|Newer" }
+        try await waitUntil { await shown(in: window) == "|Newer" }
     }
 
     @Test("The previous document finishing before the next one starts to load isn't taken for the next", arguments: [false, true])
@@ -778,11 +771,11 @@ struct MissingBodyTests {
         }
         defer { observation.invalidate() }
 
-        try await wait {
+        try await waitUntil {
             let isNext = await evaluate("document.documentElement.outerHTML.includes('\(next.actionNonce)')", in: window)
             return isNext as? Bool == true && !webView.isLoading && !loaded.nonces.isEmpty
         }
-        try await wait { await shown(in: window) == "|New" }
+        try await waitUntil { await shown(in: window) == "|New" }
         // Once, and for the document that is there.
         #expect(loaded.nonces == [next.actionNonce])
     }
@@ -844,7 +837,7 @@ struct MissingBodyTests {
         app.answer(.whole, delay: 0.5)
         let viewModel = ComposeViewModel(context: ComposeContext(mode: .reply(emailId: "m")))
         let loading = Task { await viewModel.loadInitialData(environment: app.environment) }
-        try await wait { viewModel.phase == .loading && viewModel.canReplyWithoutQuoting }
+        try await waitUntil { viewModel.phase == .loading && viewModel.canReplyWithoutQuoting }
         await viewModel.replyWithoutQuoting(environment: app.environment)
         #expect(viewModel.canSend && viewModel.toRecipients.map(\.email) == ["friend@example.test"])
         viewModel.bodyMarkdown = "Typed meanwhile"
@@ -944,12 +937,12 @@ struct MissingBodyTests {
         window.isHidden = false
         defer { window.isHidden = true }
         // The page is there first, as when the original has to be downloaded.
-        try await wait { viewModel.editorController.isReady }
+        try await waitUntil { viewModel.editorController.isReady }
         let page = try #require(webView(in: window))
         #expect(page.alpha == 0)
 
         await viewModel.loadInitialData(environment: app.environment)
-        try await wait { page.alpha == 1 }
+        try await waitUntil { page.alpha == 1 }
         let text = await viewModel.editorController.captureSnapshot()?.plainText
         #expect(text?.contains(Self.whole) == (mode != .new))
     }
@@ -979,7 +972,7 @@ struct MissingBodyTests {
         app.answer(.fail, delay: 0.5)
         let viewModel = ComposeViewModel(context: ComposeContext(mode: .reply(emailId: "m")))
         let loading = Task { await viewModel.loadInitialData(environment: app.environment) }
-        try await wait { app.asked.count == 1 }
+        try await waitUntil { app.asked.count == 1 }
         for isOffline in [true, false] {
             app.environment.networkDidChange(isOffline: isOffline)
             await viewModel.connectionChanged(environment: app.environment)

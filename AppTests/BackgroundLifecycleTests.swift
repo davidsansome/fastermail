@@ -65,13 +65,6 @@ struct BackgroundLifecycleTests {
         }
     }
 
-    private func waitUntil(_ condition: () -> Bool) async throws {
-        for _ in 0..<500 where !condition() {
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        #expect(condition())
-    }
-
     /// Lets anything wrongly started show itself.
     private func settle() async throws {
         try await Task.sleep(for: .milliseconds(50))

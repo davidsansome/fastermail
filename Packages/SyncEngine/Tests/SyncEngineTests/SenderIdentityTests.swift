@@ -347,6 +347,17 @@ struct SenderIdentityTests {
             draft: draft(), mode: .scheduled(sendAt: Date().addingTimeInterval(3600)), isOffline: how.isOffline
         )
         guard case .queuedOffline = result.state else { return #expect(Bool(false), "\(result.state)") }
+        if !how.isOffline {
+            // An ordinary retry, not one held for Undo.
+            let row = try #require(try await engine.database.reader.read { db in
+                try PendingMutationRecord.fetchOne(
+                    db, sql: "SELECT * FROM pending_mutations WHERE mutationType = ?",
+                    arguments: [MutationType.submitEmail.rawValue]
+                )
+            })
+            #expect(row.lastError != nil)
+            #expect(error == nil || row.retryCount > 0)
+        }
         for _ in 0..<5 {
             // Longer than the least it waits.
             try await Task.sleep(for: .milliseconds(60))
