@@ -114,6 +114,8 @@ public struct SyncEngineConfiguration: Sendable {
     public var outboxMaxRetryCount: Int
     /// Backoff for retrying a failed sync and reconnecting the live event stream.
     public var liveRetryPolicy: JMAPEventSource.ReconnectPolicy
+    /// How often the server is asked to ping the live event stream, which shows that it is still connected.
+    public var livePingSeconds: Int
     /// Clock provider for deterministic testing.
     public var now: @Sendable () -> Date
 
@@ -133,6 +135,7 @@ public struct SyncEngineConfiguration: Sendable {
         outboxMaxRetryDelay: TimeInterval = 300.0,
         outboxMaxRetryCount: Int = 8,
         liveRetryPolicy: JMAPEventSource.ReconnectPolicy = .init(initialDelay: 2, maxDelay: 60),
+        livePingSeconds: Int = 60,
         now: @escaping @Sendable () -> Date = Date.init
     ) {
         self.rollingWindowSeconds = max(60, rollingWindowSeconds)
@@ -150,6 +153,7 @@ public struct SyncEngineConfiguration: Sendable {
         self.outboxMaxRetryDelay = max(outboxBaseRetryDelay, outboxMaxRetryDelay)
         self.outboxMaxRetryCount = max(1, outboxMaxRetryCount)
         self.liveRetryPolicy = liveRetryPolicy
+        self.livePingSeconds = max(1, livePingSeconds)
         self.now = now
     }
 

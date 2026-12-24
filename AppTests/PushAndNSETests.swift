@@ -1853,7 +1853,7 @@ struct PushAndNSETests {
         coordinator.configure(environment: env)
         env.start()
         #expect(env.isAuthenticated == true)
-        // Let the unstructured Task spawned by `env.start()` -> `registerBackgroundTasks()` settle while denied.
+        // Let the tasks spawned by `env.start()` settle while denied.
         for _ in 0..<5 { await Task.yield() }
 
         // Denied on launch -> syncs notificationsEnabled to false without registering for APNs

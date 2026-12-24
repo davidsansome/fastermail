@@ -51,6 +51,13 @@ final class MockServerControl: Sendable {
         }
     }
 
+    /// Has the server ping the open streams.
+    func ping() {
+        for stream in state.withLock({ $0.streams }) {
+            stream.client?.urlProtocol(stream, didLoad: Data("event: ping\ndata: {\"interval\":1}\n\n".utf8))
+        }
+    }
+
     static func intercept(_ request: MockURLProtocol, host: String, path: String) -> Bool {
         guard let control = controls.withLock({ $0[host] }) else { return false }
         if path == "/.well-known/jmap" {
@@ -132,7 +139,8 @@ struct LiveSyncTests {
 
     private func makeFixture(
         bootstrapped: Bool = true,
-        retry: JMAPEventSource.ReconnectPolicy = quickRetry
+        retry: JMAPEventSource.ReconnectPolicy = quickRetry,
+        pingSeconds: Int = 60
     ) async throws -> Fixture {
         let backend = MockJMAPBackend()
         await backend.seedDefaultMailboxes()
@@ -142,7 +150,8 @@ struct LiveSyncTests {
             client: await backend.makeClient(),
             database: database,
             configuration: SyncEngineConfiguration(
-                liveRetryPolicy: retry
+                liveRetryPolicy: retry,
+                livePingSeconds: pingSeconds
             )
         )
         if bootstrapped {
@@ -314,6 +323,125 @@ struct LiveSyncTests {
         #expect(try await waitUntil { await isListeningAndSynced(fixture) })
         try await Task.sleep(for: .milliseconds(200))
         #expect(await syncCount(fixture.backend) == 2)
+        await finish(fixture)
+    }
+
+    @Test("A launch, a return or a reconnect makes one pass, and one more for what came before the stream", arguments: ["launch", "return", "online"])
+    func passesPerStart(start: String) async throws {
+        let fixture = try await makeFixture()
+        switch start {
+        case "return":
+            await fixture.engine.startListening()
+            #expect(try await waitUntil { await isListeningAndSynced(fixture) })
+            await fixture.engine.stopForBackground(within: .seconds(1))
+        case "online":
+            await fixture.engine.setNetworkAvailable(false)
+            await fixture.engine.startListening()
+        default:
+            break
+        }
+        await fixture.backend.clearRecordedRequests()
+        let streams = fixture.server.streamRequests
+        fixture.server.failEvents(nil)
+        await deliver("em-away", to: fixture.backend)
+
+        if start == "online" {
+            await fixture.engine.setNetworkAvailable(true)
+        }
+        // The account becoming active, and then the scene.
+        await fixture.engine.startListening()
+        await fixture.engine.startListening()
+        #expect(try await waitUntil { try await isStored("em-away", in: fixture.database) })
+        #expect(try await waitUntil { await hasNoSyncRunning(fixture.engine) })
+        #expect(await syncCount(fixture.backend) == 1)
+
+        // Too late for the pass, and before the server had anyone to announce it to.
+        await deliver("em-between", to: fixture.backend)
+        fixture.server.answerStreams()
+        #expect(try await waitUntil { try await isStored("em-between", in: fixture.database) })
+        #expect(try await waitUntil { await isListeningAndSynced(fixture) })
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(await syncCount(fixture.backend) == 2)
+        #expect(fixture.server.streamRequests == streams + 1)
+        await finish(fixture)
+    }
+
+    @Test("Coming back from a glance elsewhere asks for nothing while the stream is connected")
+    func glanceAsksForNothing() async throws {
+        let fixture = try await makeFixture()
+        await fixture.engine.startListening()
+        #expect(try await waitUntil { await isListeningAndSynced(fixture) })
+        await fixture.engine.waitForOlderMail()
+        try await Task.sleep(for: .milliseconds(100))
+        let (jmap, streams) = (fixture.server.jmapRequests, fixture.server.streamRequests)
+        for _ in 0..<3 {
+            await fixture.engine.startListening()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(fixture.server.jmapRequests == jmap)
+        #expect(fixture.server.streamRequests == streams)
+        await finish(fixture)
+    }
+
+    @Test("Coming back while the stream is down catches up at once, without waiting out its backoff")
+    func glanceWithoutStreamCatchesUp() async throws {
+        let fixture = try await makeFixture(retry: .init(initialDelay: 60, maxDelay: 60))
+        fixture.server.failEvents(503)
+        await fixture.engine.startListening()
+        #expect(try await waitUntil {
+            let isDown = await fixture.engine.isEventStreamConnected == false
+            let idle = await hasNoSyncRunning(fixture.engine)
+            return isDown && idle
+        })
+
+        await deliver("em-missed", to: fixture.backend)
+        fixture.server.failEvents(200)
+        await fixture.engine.startListening()
+        #expect(try await waitUntil { try await isStored("em-missed", in: fixture.database) })
+        #expect(try await waitUntil { await isListeningAndSynced(fixture) })
+        await finish(fixture)
+    }
+
+    @Test("A stream whose pings stopped is not trusted on coming back, one that pings is")
+    func silentStreamIsReplaced() async throws {
+        let fixture = try await makeFixture(pingSeconds: 1)
+        await fixture.engine.startListening()
+        #expect(try await waitUntil { await isListeningAndSynced(fixture) })
+        for _ in 0..<4 {
+            try await Task.sleep(for: .milliseconds(500))
+            fixture.server.ping()
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        await fixture.engine.startListening()
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(fixture.server.streamRequests == 1)
+
+        await deliver("em-missed", to: fixture.backend)
+        try await Task.sleep(for: .milliseconds(1_500))
+        await fixture.engine.startListening()
+        #expect(try await waitUntil { try await isStored("em-missed", in: fixture.database) })
+        #expect(try await waitUntil { await isListeningAndSynced(fixture) })
+        #expect(fixture.server.streamRequests == 2)
+        await finish(fixture)
+    }
+
+    @Test("A stream left over from when time in the background ran out is not trusted")
+    func streamFromBeforeExpiryIsReplaced() async throws {
+        let fixture = try await makeFixture()
+        await fixture.engine.startListening()
+        #expect(try await waitUntil { await isListeningAndSynced(fixture) })
+        await deliver("em-missed", to: fixture.backend)
+
+        // Suspended before the task ran, and back before it does.
+        let abandoning = fixture.engine.abandonForExpiry()
+        abandoning.cancel()
+        fixture.engine.resumeSending()
+        await abandoning.value
+        #expect(await fixture.engine.isListening)
+
+        await fixture.engine.startListening()
+        #expect(try await waitUntil { try await isStored("em-missed", in: fixture.database) })
+        #expect(fixture.server.streamRequests == 2)
         await finish(fixture)
     }
 

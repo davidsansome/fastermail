@@ -239,6 +239,8 @@ public struct JMAPEventSource: Sendable {
     public let types: [String]
     public let closeAfter: CloseAfter
     public let pingInterval: Int
+    /// A connection on which nothing arrives for this long, not even a ping, is taken for dead and replaced.
+    public let silenceTimeout: TimeInterval
     public let reconnectPolicy: ReconnectPolicy
     public let userAgent: String
 
@@ -249,6 +251,7 @@ public struct JMAPEventSource: Sendable {
         types: [String] = ["*"],
         closeAfter: CloseAfter = .no,
         pingInterval: Int = 60,
+        silenceTimeout: TimeInterval? = nil,
         reconnectPolicy: ReconnectPolicy = .default,
         userAgent: String = "Fastermail-JMAPClient/1.0"
     ) {
@@ -258,6 +261,7 @@ public struct JMAPEventSource: Sendable {
         self.types = types
         self.closeAfter = closeAfter
         self.pingInterval = pingInterval
+        self.silenceTimeout = silenceTimeout ?? TimeInterval(max(pingInterval * 2, 120))
         self.reconnectPolicy = reconnectPolicy
         self.userAgent = userAgent
     }
@@ -278,12 +282,16 @@ public struct JMAPEventSource: Sendable {
     /// Opens a reconnecting SSE stream yielding decoded `StateChange` events.
     /// - Parameter onConnectionChange: Told `true` on every (re)connection, before its events, and
     ///   `false` when a connection is lost or can't be made.
+    /// - Parameter onActivity: Told whenever something arrives, the server's pings included.
     public func stateChanges(
-        onConnectionChange: @escaping @Sendable (Bool) async -> Void = { _ in }
+        onConnectionChange: @escaping @Sendable (Bool) async -> Void = { _ in },
+        onActivity: @escaping @Sendable () -> Void = {}
     ) -> AsyncThrowingStream<StateChange, Error> {
         AsyncThrowingStream { continuation in
             let runner = Task {
-                await self.runLoop(continuation: continuation, onConnectionChange: onConnectionChange)
+                await self.runLoop(
+                    continuation: continuation, onConnectionChange: onConnectionChange, onActivity: onActivity
+                )
             }
             continuation.onTermination = { _ in
                 runner.cancel()
@@ -293,7 +301,8 @@ public struct JMAPEventSource: Sendable {
 
     private func runLoop(
         continuation: AsyncThrowingStream<StateChange, Error>.Continuation,
-        onConnectionChange: @Sendable (Bool) async -> Void
+        onConnectionChange: @Sendable (Bool) async -> Void,
+        onActivity: @Sendable () -> Void
     ) async {
         let url: URL
         do {
@@ -320,7 +329,7 @@ public struct JMAPEventSource: Sendable {
             do {
                 var request = URLRequest(url: url)
                 request.httpMethod = "GET"
-                request.timeoutInterval = TimeInterval(max(pingInterval * 2, 120))
+                request.timeoutInterval = silenceTimeout
                 request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
                 request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
                 request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
@@ -369,6 +378,7 @@ public struct JMAPEventSource: Sendable {
                     }
                     chunk.append(byte)
                     if byte == 0x0A || byte == 0x0D || chunk.count >= 4096 {
+                        onActivity()
                         let events = try parser.feed(chunk)
                         chunk.removeAll(keepingCapacity: true)
                         if let parsedId = parser.lastEventId {

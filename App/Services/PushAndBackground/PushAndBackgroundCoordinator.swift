@@ -148,8 +148,8 @@ public final class PushAndBackgroundCoordinator {
     }
 
     /// Registers `BGTaskScheduler` tasks (`refresh` and `maintenance`), configures notification
-    /// categories (`"EMAIL_NOTIFICATION"`), attaches `UNUserNotificationCenterDelegate`, and triggers
-    /// a proactive launch-time push subscription health/renewal check.
+    /// categories (`"EMAIL_NOTIFICATION"`), and attaches `UNUserNotificationCenterDelegate`. The push
+    /// subscription check is `bootstrapPushOnAuthenticatedLaunch`, which a restored session gets too.
     public func registerBackgroundTasks() {
         registerNotificationCategoriesAndDelegate()
 
@@ -159,9 +159,7 @@ public final class PushAndBackgroundCoordinator {
         }
 
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            await self.refreshAuthorizationStatus()
-            await self.checkAndRenewOnLaunchIfAuthenticated()
+            await self?.refreshAuthorizationStatus()
         }
     }
 

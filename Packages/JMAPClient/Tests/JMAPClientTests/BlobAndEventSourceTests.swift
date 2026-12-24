@@ -1,4 +1,6 @@
 import Foundation
+import Network
+import Synchronization
 import Testing
 @testable import JMAPClient
 
@@ -249,5 +251,69 @@ struct BlobAndEventSourceTests {
             #expect(error == .httpStatus(code: 403, body: nil))
             #expect(transport403.requests.count == 1)
         }
+    }
+
+    /// Accepts connections and answers each with the start of an event stream, then says no more.
+    private final class SilentServer: Sendable {
+        private let listener: NWListener
+        let connections = Mutex<[NWConnection]>([])
+
+        init() throws {
+            listener = try NWListener(using: .tcp, on: .any)
+        }
+
+        func start() async throws -> UInt16 {
+            let queue = DispatchQueue(label: "silent-server")
+            listener.newConnectionHandler = { [weak self] connection in
+                self?.connections.withLock { $0.append(connection) }
+                connection.start(queue: queue)
+                connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { _, _, _, _ in
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n: connected\n\n"
+                    connection.send(content: Data(head.utf8), completion: .contentProcessed { _ in })
+                }
+            }
+            listener.start(queue: queue)
+            for _ in 0..<500 {
+                if let port = listener.port?.rawValue, port != 0 { return port }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            throw URLError(.cannotConnectToHost)
+        }
+
+        func stop() {
+            listener.cancel()
+            connections.withLock { $0 }.forEach { $0.cancel() }
+        }
+    }
+
+    @Test("A connection that has gone silent, pings included, is taken for dead and replaced")
+    func silentConnectionIsReplaced() async throws {
+        let server = try SilentServer()
+        let port = try await server.start()
+        defer { server.stop() }
+        func source(silenceTimeout: TimeInterval?) -> JMAPEventSource {
+            JMAPEventSource(
+                eventSourceUrlTemplate: "http://127.0.0.1:\(port)/events?types={types}&closeafter={closeafter}&ping={ping}",
+                authProvider: BearerTokenAuthProvider(token: "token"),
+                urlSession: URLSession(configuration: .ephemeral),
+                silenceTimeout: silenceTimeout,
+                reconnectPolicy: .init(initialDelay: 0.05, maxDelay: 0.05)
+            )
+        }
+        // Two pings missed.
+        #expect(source(silenceTimeout: nil).pingInterval == 60)
+        #expect(source(silenceTimeout: nil).silenceTimeout == 120)
+
+        let reports = Mutex<[Bool]>([])
+        let changes = source(silenceTimeout: 1).stateChanges { isConnected in
+            reports.withLock { $0.append(isConnected) }
+        }
+        let reading = Task { for try await _ in changes {} }
+        for _ in 0..<1_000 where reports.withLock({ $0.count }) < 3 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        reading.cancel()
+        #expect(reports.withLock { Array($0.prefix(3)) } == [true, false, true])
+        #expect(server.connections.withLock { $0.count } >= 2)
     }
 }

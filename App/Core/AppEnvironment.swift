@@ -572,7 +572,6 @@ public final class AppEnvironment {
             refreshLocalMetrics()
             resumeLaunchWork()
             if isAuthenticated {
-                refreshLocalMetrics()
                 startLiveSync()
                 Task { await pushCoordinator.fetchProxyKeyIfNeeded(.becameActive) }
             }

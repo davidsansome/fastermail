@@ -162,6 +162,9 @@ public actor SyncEngine {
     private var eventStreamToken: UUID?
     /// `nil` until the first attempt to connect has succeeded or failed.
     private(set) var isEventStreamConnected: Bool?
+    /// When the event stream was opened or last brought anything, pings included. The clock runs on while
+    /// the app is suspended. `nil` once time in the background ran out: what it says then proves nothing.
+    private let eventStreamHeardAt = Mutex<ContinuousClock.Instant?>(nil)
     /// This and `activeSync` are cleared by the sync itself, in the step on the actor that ends it. So a
     /// sync found here still takes requests, and nothing can join one that no longer looks for them.
     private var initialSync: SharedRun<SyncBootstrapResult>?
@@ -332,9 +335,8 @@ public actor SyncEngine {
     // MARK: - Bootstrap & Sync
 
     /// Bootstraps the account on startup:
-    /// 1. Recovers any `inFlight` outbox mutations from a prior crash/Jetsam kill.
-    /// 2. Runs initial 90-day rolling sync if not yet bootstrapped, or incremental delta sync if already synced.
-    /// 3. Flushes the mutation outbox.
+    /// 1. Runs initial 90-day rolling sync if not yet bootstrapped, or incremental delta sync if already synced.
+    /// 2. Flushes the mutation outbox, which first recovers any `inFlight` mutations from a prior crash/Jetsam kill.
     @discardableResult
     public func bootstrap(
         onProgress: (@Sendable (Int, Int) async -> Void)? = nil
@@ -352,7 +354,6 @@ public actor SyncEngine {
         isStopped = false
         startOutboxRetries()
         startSearchIndexing()
-        _ = try await outbox.recoverFromCrash()
 
         while true {
             try checkStillWanted()
@@ -746,7 +747,8 @@ public actor SyncEngine {
 
     /// Keeps the mail synced and listens for changes until `stopListening`: syncs now, opens the JMAP
     /// `EventSource`, syncs on every (re)connection and advertised change, and retries what fails with
-    /// backoff. Only a rejected token ends the retries. Call it again to retry a failure at once.
+    /// backoff. Only a rejected token ends the retries. Call it again on returning to the app: that catches up
+    /// at once if a sync failed or the stream may have missed something, and otherwise asks for nothing.
     public func startListening() {
         guard !isShutDown else { return }
         resumeSending()
@@ -758,7 +760,7 @@ public actor SyncEngine {
             await draftSync.tendAttachments()
         }
         if isListening {
-            if syncFailures > 0 {
+            if syncFailures > 0 || isEventStreamConnected == false || isEventStreamSilent {
                 catchUpAndListen()
             }
             return
@@ -879,6 +881,8 @@ public actor SyncEngine {
     /// `resumeSending` comes first.
     public nonisolated func abandonForExpiry() -> Task<Void, Never> {
         let resumption = outbox.haltFlush()
+        // The app may be suspended before the task runs, and resume sending before it does.
+        eventStreamHeardAt.withLock { $0 = nil }
         return Task { await abandon(since: resumption) }
     }
 
@@ -1006,6 +1010,14 @@ public actor SyncEngine {
         return (woken, timer)
     }
 
+    /// Whether a ping is overdue, so that the connection may have died without a word, e.g. while the app was
+    /// suspended. Left alone, that is noticed only at `JMAPEventSource.silenceTimeout`.
+    private var isEventStreamSilent: Bool {
+        guard eventStreamToken != nil else { return false }
+        guard let heardAt = eventStreamHeardAt.withLock({ $0 }) else { return true }
+        return .now - heardAt > .seconds(Double(configuration.livePingSeconds) * 1.25)
+    }
+
     private var restingStatus: SyncStatus {
         isEventStreamConnected == true ? .listening : .idle
     }
@@ -1081,8 +1093,10 @@ public actor SyncEngine {
         guard isListening, isNetworkAvailable else { return }
         let token = UUID()
         eventStreamToken = token
+        eventStreamHeardAt.withLock { $0 = .now }
         let previous = sseTask
         let policy = configuration.liveRetryPolicy
+        let pingInterval = configuration.livePingSeconds
         sseTask = Task { [weak self, client] in
             await previous?.value
             var failures = 0
@@ -1091,11 +1105,15 @@ public actor SyncEngine {
                 do {
                     let eventSource = try await client.eventSource(
                         types: ["Mailbox", "Thread", "Email", "EmailSubmission", "Identity"],
+                        pingInterval: pingInterval,
                         reconnectPolicy: policy
                     )
-                    let changes = eventSource.stateChanges { [weak self] isConnected in
-                        await self?.eventStreamConnectionChanged(isConnected, token: token)
-                    }
+                    let changes = eventSource.stateChanges(
+                        onConnectionChange: { [weak self] isConnected in
+                            await self?.eventStreamConnectionChanged(isConnected, token: token)
+                        },
+                        onActivity: { [weak self] in self?.eventStreamHeardAt.withLock { if $0 != nil { $0 = .now } } }
+                    )
                     for try await stateChange in changes {
                         guard !Task.isCancelled else { return }
                         await self?.handleStateChange(stateChange)
