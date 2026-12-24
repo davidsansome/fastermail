@@ -197,10 +197,33 @@ extension MutationOutbox {
     }
 
     /// For a send just recorded: drops the queued uploads, and has one in doubt looked up at once, as the
-    /// send waits for it.
-    static func makeWayForSend(accountId: String, localDraftId: String, in db: Database) throws {
+    /// send waits for it. That an earlier one failed is no news any more: `failures`, which this send is made
+    /// for, one of the draft, or one of its server copy.
+    static func makeWayForSend(
+        accountId: String, localDraftId: String, instead failures: Set<String> = [], in db: Database
+    ) throws {
         try supersedeDraftUploads(accountId: accountId, localDraftId: localDraftId, in: db)
         try hastenDraftUpload(accountId: accountId, localDraftId: localDraftId, threading: nil, in: db)
+        try db.execute(
+            sql: "UPDATE pending_mutations SET attemptId = NULL WHERE \(failedSends) AND attemptId = ?",
+            arguments: [accountId, StorageJSON.encode([localDraftId]), unreportedFailureMarker]
+        )
+        let serverEmailId = try String.fetchOne(
+            db,
+            sql: "SELECT serverEmailId FROM local_drafts WHERE accountId = ? AND clientId = ?",
+            arguments: [accountId, localDraftId]
+        )
+        try db.execute(
+            sql: "DELETE FROM pending_mutations WHERE \(failedSends)",
+            arguments: [accountId, StorageJSON.encode([serverEmailId].compactMap { $0 })]
+        )
+        try db.execute(
+            sql: """
+                DELETE FROM pending_mutations
+                WHERE accountId = ? AND state = 'failed' AND id IN (SELECT value FROM json_each(?))
+            """,
+            arguments: [accountId, StorageJSON.encode(failures.sorted())]
+        )
     }
 
     /// Drops the uploads a send or discard makes pointless, and those done with. One that may have reached

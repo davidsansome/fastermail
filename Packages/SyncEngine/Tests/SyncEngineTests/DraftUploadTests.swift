@@ -443,11 +443,15 @@ struct DraftUploadTests {
         defer { Task { await fixture.backend.teardown() } }
         try await loseAnUpload(fixture)
 
+        let begun = ContinuousClock.now
         _ = try await fixture.engine.submissionManager.send(draft: draft("Hello"), mode: .undoSend(holdForSeconds: 10))
 
         #expect(try await waitUntil { await fixture.backend.submissions.count == 1 })
         let held = await fixture.backend.submissions.values.first?.envelope?.mailFrom.parameters?["HOLDFOR"]
-        #expect(held == "10")
+        // Less the time it really waited.
+        let waited = Int((ContinuousClock.now - begun).components.seconds)
+        let seconds = try #require(Int((held ?? "") ?? ""))
+        #expect((10 - waited...10).contains(seconds))
     }
 
     @Test("A draft discarded while its upload is being looked up leaves no copy")

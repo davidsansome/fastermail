@@ -66,6 +66,12 @@ public actor DeltaSyncCoordinator {
     private let projector = ThreadSummaryProjector()
     private let dkimValidator = DKIMUnsubscribeValidator()
 
+    /// Numbers the delta syncs, and the last of them to have finished.
+    private(set) var syncsBegun = 0
+    private(set) var lastSyncFinished = 0
+    /// Submissions (server IDs) found to be gone when `syncsBegun` was this; see `removeLeftovers`.
+    var goneSubmissions: (ids: Set<String>, syncsBegun: Int) = ([], 0)
+
     public init(
         accountId: String,
         client: JMAPClient,
@@ -710,6 +716,8 @@ public actor DeltaSyncCoordinator {
         onProgress: (@Sendable (SyncProgress?) async -> Void)? = nil
     ) async throws -> DeltaSyncResult {
         let syncStartedAt = configuration.now().timeIntervalSince1970
+        syncsBegun += 1
+        let syncNumber = syncsBegun
         let session = try await client.discoverSession()
 
         var mailboxesUpdated = 0
@@ -794,6 +802,7 @@ public actor DeltaSyncCoordinator {
         contactsUpdated = contactRes.updated
         contactsSupported = contactRes.supported
         if contactRes.recalculated { recalculatedTypes.insert(.contactCard) }
+        lastSyncFinished = max(lastSyncFinished, syncNumber)
 
         return DeltaSyncResult(
             mailboxesUpdated: mailboxesUpdated,

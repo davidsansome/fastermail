@@ -288,7 +288,10 @@ struct UndoSendRowTests {
         let undo = UndoableSend()
         let outcome = Mutex<CancelSubmissionResult?>(nil)
         let tap: @Sendable () async throws -> Void = {
-            let result = try await f.engine.submissionManager.undoSend(undo, draft: draft)
+            // As Compose does, which leaves what is pending to the banner.
+            let hold = OutcomeHold(on: f.engine.outbox)
+            let result = try await f.engine.submissionManager.undoSend(undo, draft: draft, hold: hold)
+            if result != .cancelPending { try await hold.callerHasTold() }
             outcome.withLock { $0 = result }
         }
         let isSubmit: @Sendable ([MethodInvocation]) -> Bool = { calls in

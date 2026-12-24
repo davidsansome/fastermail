@@ -38,6 +38,13 @@ public actor MutationOutbox {
     public static let unreportedFailureMarker = "unreported"
     /// The same, for a send that may or may not have gone out.
     public static let unconfirmedSendMarker = "unconfirmed-send"
+    /// Every `attemptId` by which a `failed` row says that the user has yet to be told.
+    public static let untoldMarkers = [
+        unreportedFailureMarker, unconfirmedSendMarker,
+        OutboxFailure.UndoOutcome.canceled.rawValue,
+        OutboxFailure.UndoOutcome.alreadySent.rawValue,
+        OutboxFailure.UndoOutcome.cancelFailed.rawValue,
+    ]
 
     /// What an error says about the mutation that hit it.
     enum Verdict {
@@ -125,6 +132,9 @@ public actor MutationOutbox {
     let uploadedFiles = Mutex<[String: EmailAttachmentValue]>([:])
     /// Drafts being sent or discarded, whose saves are ignored.
     private let retiredDrafts = Mutex<Set<String>>([])
+    /// By `OutcomeHold`, the rows whose outcome its owner is about to show. Only in memory: if the app ends
+    /// before that, the banner says it at the next launch.
+    nonisolated let heldRows = Mutex<[UUID: Set<String>]>([:])
     private var heldUpFlushes = 0
     /// Earliest time for an unprompted retry after held up flushes.
     private var notBefore: Date?
@@ -329,6 +339,11 @@ public actor MutationOutbox {
             updatedAt: now.timeIntervalSince1970
         )
         try MailboxCounts.remember(accountId: accountId, mutationId: record.id, emailIds: resolvedIds, in: db)
+        // Whoever deletes it need not hear that it wasn't sent.
+        try db.execute(
+            sql: "DELETE FROM pending_mutations WHERE \(failedSends)",
+            arguments: [accountId, StorageJSON.encode(resolvedIds)]
+        )
         let affectedThreads = try applyDestroyLocally(accountId: accountId, ids: resolvedIds, from: sources, in: db)
         if !affectedThreads.isEmpty {
             try projector.recompute(accountId: accountId, threadIds: affectedThreads, in: db)
@@ -337,6 +352,13 @@ public actor MutationOutbox {
         try record.insert(db)
         return record
     }
+
+    /// The failed sends of drafts here, or of emails on the server (`recordConfirmedCancel`). Takes the account and
+    /// their IDs.
+    static let failedSends = """
+        accountId = ? AND mutationType = 'submitEmail' AND state = 'failed'
+            AND targetId IN (SELECT value FROM json_each(?))
+        """
 
     /// Queues the removal of server copies of a draft that `replacement` has taken over from, in the write
     /// that records it, so that each is checked like any permanent deletion. Once per copy. Stored copies
@@ -365,6 +387,12 @@ public actor MutationOutbox {
             replaced.remove(replacement)
         }
         guard !replaced.isEmpty else { return false }
+        if let replacement {
+            try db.execute(
+                sql: "UPDATE pending_mutations SET targetId = ? WHERE \(failedSends)",
+                arguments: [replacement, accountId, StorageJSON.encode(replaced.sorted())]
+            )
+        }
         for json in try String.fetchAll(
             db,
             sql: "SELECT payloadJson FROM pending_mutations WHERE accountId = ? AND mutationType = ? AND state <> ?",
@@ -1125,12 +1153,15 @@ public actor MutationOutbox {
     public func enqueueSubmitEmail(
         payload: SubmitEmailPayload,
         nextAttemptAt: Date? = nil,
-        undo: UndoableSend? = nil
+        undo: UndoableSend? = nil,
+        hold: OutcomeHold? = nil
     ) async throws -> PendingMutationRecord {
         let now = configuration.now()
         return try await database.writer.write { db in
             if let localDraftId = payload.localDraftId {
-                try Self.makeWayForSend(accountId: accountId, localDraftId: localDraftId, in: db)
+                try Self.makeWayForSend(
+                    accountId: accountId, localDraftId: localDraftId, instead: hold?.rowIds ?? [], in: db
+                )
             }
             let record = PendingMutationRecord(
                 accountId: accountId,
@@ -1152,7 +1183,9 @@ public actor MutationOutbox {
     /// Undoes a send in one write, going by what its row says: a send not yet requested is deleted and its
     /// draft given back; one that may be out is marked for the outbox to cancel; one the server accepted is
     /// marked too, and its submission ID returned for the caller to cancel at once.
-    func cancelOrMarkSubmissionForCancel(mutationId: String) async throws -> SubmissionCancelPreparation {
+    func cancelOrMarkSubmissionForCancel(
+        mutationId: String, hold: OutcomeHold? = nil
+    ) async throws -> SubmissionCancelPreparation {
         let now = configuration.now().timeIntervalSince1970
         let idleDelay = configuration.draftRemoteSyncIdleDelay
         let (outcome, restored) = try await database.writer.write {
@@ -1186,6 +1219,7 @@ public actor MutationOutbox {
                     return (.unconfirmed, nil)
                 }
                 if let undone = row.attemptId.flatMap(OutboxFailure.UndoOutcome.init), undone != .canceled {
+                    hold?.cover(mutationId)
                     return (.notFoundOrFinal, nil)
                 }
                 isUnsent = true
@@ -1205,6 +1239,7 @@ public actor MutationOutbox {
 
             payload.cancelRequested = true
             let accepted = row.parsedState == .acked ? payload.serverSubmissionId : nil
+            if accepted != nil { hold?.cover(mutationId) }
             // Due at once: the sooner it is looked up, the likelier it can still be stopped.
             try db.execute(
                 sql: """
@@ -2607,11 +2642,15 @@ public actor MutationOutbox {
 
     /// The server has confirmed a cancel. In one write, so that the confirmation can't be lost once the
     /// submission is destroyed: records it, finishes an undone send waiting on it (which then no longer
-    /// holds back the restore), and queues the move back to Drafts.
+    /// holds back the restore), and queues the move back to Drafts. `unsent` is recorded as a send that failed,
+    /// for one that is to go out again: it is dropped once that is stored (`makeWayForSend`). It is for `hold`
+    /// to tell, and follows the email when an upload replaces it.
     func recordConfirmedCancel(
         submissionId: String,
         emailId: String,
-        restorePatch: PatchObject
+        restorePatch: PatchObject,
+        unsent: SubmitEmailPayload? = nil,
+        hold: OutcomeHold? = nil
     ) async throws -> PendingMutationRecord {
         let now = configuration.now()
         let idleDelay = configuration.draftRemoteSyncIdleDelay
@@ -2655,6 +2694,21 @@ public actor MutationOutbox {
                 now: now,
                 in: db
             )
+            if let unsent {
+                let id = "unsent-\(submissionId)"
+                hold?.cover(id)
+                try PendingMutationRecord(
+                    accountId: accountId,
+                    id: id,
+                    mutationType: MutationType.submitEmail.rawValue,
+                    targetId: emailId,
+                    payloadJson: StorageJSON.encode(unsent),
+                    state: .failed,
+                    attemptId: Self.unreportedFailureMarker,
+                    createdAt: now.timeIntervalSince1970,
+                    updatedAt: now.timeIntervalSince1970
+                ).save(db)
+            }
             // The caller sends it itself, right after this.
             record.sentAfter = try Self.lastAckedOrder(accountId: accountId, in: db)
             try record.update(db)
@@ -4161,100 +4215,137 @@ public actor MutationOutbox {
     /// email with only a local draft stays listed until it gets a server copy, is sent or is discarded.
     /// Emails still uploading or sending are left for later.
     public func unreportedFailures() async throws -> [OutboxFailure] {
-        try await database.writer.write { [accountId] db in
-            let rows = try PendingMutationRecord.fetchAll(
-                db,
-                sql: """
-                    SELECT * FROM pending_mutations
-                    WHERE accountId = ? AND state = ? AND attemptId = ?
-                    ORDER BY createdAt ASC, rowid ASC
-                """,
-                arguments: [accountId, PendingMutationState.failed.rawValue, Self.unreportedFailureMarker]
-            )
-            let emailTypes = [MutationType.submitEmail.rawValue, MutationType.draftSync.rawValue]
-            let undone = try PendingMutationRecord.fetchAll(
-                db,
-                sql: "SELECT * FROM pending_mutations WHERE accountId = ? AND state = ? AND attemptId IN (?, ?, ?) ORDER BY rowid",
-                arguments: [
-                    accountId,
-                    PendingMutationState.failed.rawValue,
-                    OutboxFailure.UndoOutcome.canceled.rawValue,
-                    OutboxFailure.UndoOutcome.alreadySent.rawValue,
-                    OutboxFailure.UndoOutcome.cancelFailed.rawValue,
-                ]
-            )
-            var failures = rows
-                .filter { !emailTypes.contains($0.mutationType) }
-                .map { OutboxFailure(ids: [$0.id], isUnsentEmail: false, draftId: nil, isLocalOnly: false) }
-
-            let unconfirmed = try PendingMutationRecord.fetchAll(
-                db,
-                sql: "SELECT * FROM pending_mutations WHERE accountId = ? AND state = ? AND attemptId = ? ORDER BY rowid",
-                arguments: [accountId, PendingMutationState.failed.rawValue, Self.unconfirmedSendMarker]
-            )
-            for row in unconfirmed {
-                let target = row.targetId ?? row.id
-                // Not in Drafts until it has been uploaded.
-                if try Self.isSendOrUploadPending(target: target, accountId: accountId, in: db) { continue }
-                guard let draft = try LocalDraftRecord.fetchOne(
-                    db,
-                    sql: "SELECT * FROM local_drafts WHERE accountId = ? AND clientId = ?",
-                    arguments: [accountId, target]
-                ) else {
-                    // Sent or discarded since.
-                    try Self.markReported(ids: [row.id], accountId: accountId, in: db)
-                    continue
-                }
-                failures.append(OutboxFailure(
-                    ids: [row.id],
-                    isUnsentEmail: false,
-                    draftId: target,
-                    isLocalOnly: draft.serverEmailId?.isEmpty != false,
-                    unconfirmedSubject: draft.subject
-                ))
-            }
-
-            let emailRows = Dictionary(grouping: rows.filter { emailTypes.contains($0.mutationType) }) { $0.targetId ?? $0.id }
-            for (target, group) in emailRows {
-                if try Self.isSendOrUploadPending(target: target, accountId: accountId, in: db) { continue }
-
-                let ids = group.map(\.id)
-                // The draft may have been changed and sent again since the first.
-                let send = group.last { $0.mutationType == MutationType.submitEmail.rawValue }
-                let draft = try LocalDraftRecord.fetchOne(
-                    db,
-                    sql: "SELECT * FROM local_drafts WHERE accountId = ? AND clientId = ?",
-                    arguments: [accountId, target]
-                )
-                let sent = send.flatMap { StorageJSON.decode(SubmitEmailPayload.self, from: $0.payloadJson) }
-                let isLocalOnly = draft.map { $0.serverEmailId?.isEmpty != false } ?? false
-                if draft != nil || sent?.existingServerEmailId != nil {
-                    failures.append(OutboxFailure(
-                        ids: ids, isUnsentEmail: send != nil, draftId: target, isLocalOnly: isLocalOnly,
-                        unavailableSender: sent?.isSenderUnavailable == true ? sent?.identityEmail : nil
-                    ))
-                } else {
-                    // Sent or discarded since: nothing left to say.
-                    try Self.markReported(ids: ids, accountId: accountId, in: db)
-                }
-            }
-            for row in undone {
-                guard let outcome = row.attemptId.flatMap(OutboxFailure.UndoOutcome.init) else { continue }
-                // A draft still uploading is not in Drafts yet, and editing it now would be overwritten.
-                if outcome == .canceled, let target = row.targetId,
-                   try Self.isSendOrUploadPending(target: target, accountId: accountId, in: db) {
-                    continue
-                }
-                failures.append(OutboxFailure(
-                    ids: [row.id],
-                    isUnsentEmail: false,
-                    draftId: outcome == .canceled ? row.targetId : nil,
-                    isLocalOnly: false,
-                    undo: outcome
-                ))
-            }
-            return failures
+        try await database.writer.write { [self, accountId] db in
+            let held = heldRows.withLock { Set($0.values.joined()) }
+            let untold = try Self.untoldOutcomes(accountId: accountId, except: held, in: db)
+            try Self.markReported(ids: untold.settledIds, accountId: accountId, in: db)
+            return untold.failures
         }
+    }
+
+    /// What can be told now. It also changes without its rows, e.g. when an upload finishes or an email arrives,
+    /// so whoever wants to know when to ask observes this. Only reads, and next to nothing without untold rows.
+    public static func untoldOutcomes(
+        accountId: String, except held: Set<String> = [], in db: Database
+    ) throws -> UntoldOutcomes {
+        let untold = "accountId = ? AND state = ? AND attemptId IN (SELECT value FROM json_each(?))"
+        let arguments: StatementArguments = [
+            accountId, PendingMutationState.failed.rawValue, StorageJSON.encode(untoldMarkers),
+        ]
+        var result = UntoldOutcomes()
+        // Selects little, so that an observer isn't woken by every change of a row.
+        guard try Int.fetchOne(
+            db, sql: "SELECT 1 FROM pending_mutations WHERE \(untold) LIMIT 1", arguments: arguments
+        ) != nil else { return result }
+        let rows = try PendingMutationRecord.fetchAll(
+            db,
+            sql: "SELECT * FROM pending_mutations WHERE \(untold) ORDER BY createdAt ASC, rowid ASC",
+            arguments: arguments
+        )
+        let emailTypes = [MutationType.submitEmail.rawValue, MutationType.draftSync.rawValue]
+        let unreported = rows.filter { $0.attemptId == unreportedFailureMarker }
+        result.failures = unreported
+            .filter { !emailTypes.contains($0.mutationType) }
+            .map { OutboxFailure(ids: [$0.id], isUnsentEmail: false, draftId: nil, isLocalOnly: false) }
+
+        for row in rows where row.attemptId == unconfirmedSendMarker && !held.contains(row.id) {
+            let target = row.targetId ?? row.id
+            // Not in Drafts until it has been uploaded.
+            if try isSendOrUploadPending(target: target, accountId: accountId, in: db) { continue }
+            guard let draft = try LocalDraftRecord.fetchOne(
+                db,
+                sql: "SELECT * FROM local_drafts WHERE accountId = ? AND clientId = ?",
+                arguments: [accountId, target]
+            ) else {
+                // Sent or discarded since.
+                result.settledIds.append(row.id)
+                continue
+            }
+            result.failures.append(OutboxFailure(
+                ids: [row.id],
+                isUnsentEmail: false,
+                draftId: target,
+                isLocalOnly: draft.serverEmailId?.isEmpty != false,
+                unconfirmedSubject: draft.subject
+            ))
+        }
+
+        let emailRows = Dictionary(grouping: unreported.filter { emailTypes.contains($0.mutationType) }) {
+            $0.targetId ?? $0.id
+        }
+        // In a fixed order, so that the same outcomes compare equal.
+        for (target, group) in emailRows.sorted(by: { $0.key < $1.key }) where held.isDisjoint(with: group.map(\.id)) {
+            if try isSendOrUploadPending(target: target, accountId: accountId, in: db) { continue }
+
+            let ids = group.map(\.id)
+            // The draft may have been changed and sent again since the first.
+            let send = group.last { $0.mutationType == MutationType.submitEmail.rawValue }
+            let draft = try LocalDraftRecord.fetchOne(
+                db,
+                sql: "SELECT * FROM local_drafts WHERE accountId = ? AND clientId = ?",
+                arguments: [accountId, target]
+            )
+            let sent = send.flatMap { StorageJSON.decode(SubmitEmailPayload.self, from: $0.payloadJson) }
+            let isLocalOnly = draft.map { $0.serverEmailId?.isEmpty != false } ?? false
+            var isUnsent = draft != nil
+            if !isUnsent, sent?.existingServerEmailId != nil {
+                // Gone from here, it may have been sent, edited or deleted elsewhere: nothing to say, unless
+                // it turns up.
+                guard let isDraft = try isStillDraft(target, accountId: accountId, in: db) else { continue }
+                isUnsent = isDraft
+            }
+            if isUnsent {
+                result.failures.append(OutboxFailure(
+                    ids: ids, isUnsentEmail: send != nil, draftId: target, isLocalOnly: isLocalOnly,
+                    unavailableSender: sent?.isSenderUnavailable == true ? sent?.identityEmail : nil
+                ))
+            } else {
+                // Sent or discarded since: nothing left to say.
+                result.settledIds += ids
+            }
+        }
+        for row in rows where !held.contains(row.id) {
+            guard let outcome = row.attemptId.flatMap(OutboxFailure.UndoOutcome.init) else { continue }
+            // A draft still uploading is not in Drafts yet, and editing it now would be overwritten.
+            if outcome == .canceled, let target = row.targetId,
+               try isSendOrUploadPending(target: target, accountId: accountId, in: db) {
+                continue
+            }
+            result.failures.append(OutboxFailure(
+                ids: [row.id],
+                isUnsentEmail: false,
+                draftId: outcome == .canceled ? row.targetId : nil,
+                isLocalOnly: false,
+                undo: outcome
+            ))
+        }
+        return result
+    }
+
+    /// Whether an email on the server is still a draft: not deleted, and neither sent nor scheduled, here or by
+    /// another client. `nil` if that can't be told from what is stored.
+    private static func isStillDraft(_ emailId: String, accountId: String, in db: Database) throws -> Bool? {
+        if try Int.fetchOne(
+            db,
+            sql: "SELECT 1 FROM email_submissions WHERE accountId = ? AND emailId = ? AND undoStatus != ? LIMIT 1",
+            arguments: [accountId, emailId, SubmissionUndoStatus.canceled.rawValue]
+        ) != nil { return false }
+        guard let email = try EmailFlags.fetch(accountId: accountId, ids: [emailId], in: db).first else {
+            // Just uploaded, and not synced yet.
+            return try Int.fetchOne(
+                db,
+                sql: "SELECT 1 FROM local_drafts WHERE accountId = ? AND serverEmailId = ?",
+                arguments: [accountId, emailId]
+            ) != nil ? true : nil
+        }
+        func isIn(_ roles: [String]) throws -> Bool {
+            try !discardMailboxIds(accountId: accountId, roles: roles, in: db).isDisjoint(with: email.mailboxIds)
+        }
+        guard email.keywords[EmailKeyword.draft] == true, try !isIn(binRoles) else { return false }
+        if try isIn([draftsRole]) { return true }
+        if try isIn([StorageConstants.MailboxRole.sent]) { return false }
+        // Its submission is still to be synced, or it is still to be moved back to Drafts.
+        return try isIn([StorageConstants.MailboxRole.scheduled]) ? nil : true
     }
 
     private static func isSendOrUploadPending(target: String, accountId: String, in db: Database) throws -> Bool {
@@ -4287,9 +4378,26 @@ public actor MutationOutbox {
                 ]
             )
             try db.execute(
-                sql: "UPDATE pending_mutations SET attemptId = NULL WHERE accountId = ? AND id = ?",
+                sql: "UPDATE pending_mutations SET attemptId = NULL WHERE accountId = ? AND id = ? AND state = 'failed'",
                 arguments: [accountId, id]
             )
+        }
+    }
+
+    func isAnyUntold(_ ids: Set<String>) async throws -> Bool {
+        try await database.reader.read { [accountId] db in
+            try Int.fetchOne(
+                db,
+                sql: """
+                    SELECT 1 FROM pending_mutations
+                    WHERE accountId = ? AND state = ? AND id IN (SELECT value FROM json_each(?))
+                        AND attemptId IN (SELECT value FROM json_each(?))
+                """,
+                arguments: [
+                    accountId, PendingMutationState.failed.rawValue,
+                    StorageJSON.encode(ids.sorted()), StorageJSON.encode(Self.untoldMarkers),
+                ]
+            ) != nil
         }
     }
 

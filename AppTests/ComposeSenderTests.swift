@@ -1,6 +1,6 @@
 import Foundation
 import Storage
-import SyncEngine
+@testable import SyncEngine
 import Testing
 @testable import Fastermail
 
@@ -70,6 +70,160 @@ struct ComposeSenderTests {
             ).save($0)
         }
         return await open(.editDraft(localDraftId: "d", serverEmailId: nil))
+    }
+
+    /// A refused send of "d", left to its caller by the hold returned.
+    private func refusedSend() async throws -> OutcomeHold {
+        let hold = environment.makeOutcomeHold(on: try #require(environment.syncEngine))
+        try await database.writer.write {
+            hold.cover("send")
+            try LocalDraftRecord(accountId: "acc", clientId: "d", serverEmailId: "e", identityId: "a").insert($0)
+            try PendingMutationRecord(
+                accountId: "acc", id: "send", mutationType: MutationType.submitEmail.rawValue, targetId: "d",
+                payloadJson: "{}", state: .failed, attemptId: MutationOutbox.unreportedFailureMarker
+            ).insert($0)
+        }
+        // The banner asks as soon as it is recorded.
+        try await Task.sleep(for: .seconds(1))
+        #expect(environment.router.activeUndoBanner == nil)
+        return hold
+    }
+
+    private func bannerAppears() async throws -> Bool {
+        for _ in 0..<50 where environment.router.activeUndoBanner == nil { try await Task.sleep(for: .milliseconds(100)) }
+        return environment.router.activeUndoBanner != nil
+    }
+
+    @Test("A refused send is told by whoever asked for it if that can be seen, and else by the banner once it can")
+    func refusedSendIsToldOnce() async throws {
+        let untold = try await refusedSend()
+        var shown = 0
+        environment.router.presentCompose(.new())
+        await environment.tellOutcome(of: untold) { shown += 1 }
+        #expect(shown == 0)
+        // Nothing is recorded of this one, so no banner would say it.
+        let early = environment.makeOutcomeHold(on: try #require(environment.syncEngine))
+        await environment.tellOutcome(of: early) { shown += 1 }
+        #expect(shown == 1)
+
+        environment.router.composeContext = nil
+        await environment.tellOutcome(of: untold) { shown += 1 }
+        #expect(shown == 2)
+        #expect(try await !untold.isAnythingUntold())
+    }
+
+    @Test("An outcome that its caller drops is the banner's at once")
+    func droppedOutcome() async throws {
+        var hold: OutcomeHold? = try await refusedSend()
+        await environment.tellOutcome(of: try #require(hold), isOnScreen: false) { Issue.record("Not on screen") }
+        hold = nil
+        #expect(try await bannerAppears())
+    }
+
+    @Test("An error while asking what is recorded doesn't count as nothing to tell")
+    func errorIsNotTold() async throws {
+        let hold = try await refusedSend()
+        try await database.writer.write { try $0.execute(sql: "ALTER TABLE pending_mutations RENAME TO hidden") }
+        await environment.tellOutcome(of: hold, isOnScreen: false) { Issue.record("Not on screen") }
+    }
+
+    @Test("Asked for a report while one is running, another follows")
+    func reportWhileReporting() async throws {
+        let engine = try #require(environment.syncEngine)
+        // Without the environment being told of its end.
+        var hold: OutcomeHold? = OutcomeHold(on: engine.outbox)
+        hold?.cover("send")
+        _ = try await refusedSend()
+        // Once those asked for by now are done.
+        try await Task.sleep(for: .seconds(1))
+        environment.reportOutboxFailures()
+        await Task.yield()
+        // The report reads what there is, and can't come back to this thread before the next is asked for.
+        usleep(500_000)
+        hold = nil
+        environment.reportOutboxFailures()
+        #expect(try await bannerAppears())
+    }
+
+    @Test("A failure that can't be told yet is told once its draft is uploaded or its email arrives",
+          arguments: [true, false])
+    func toldOnceItCanBe(isUploading: Bool) async throws {
+        var hold: OutcomeHold? = try await refusedSend()
+        try await database.writer.write { db in
+            if isUploading {
+                try PendingMutationRecord(
+                    accountId: "acc", id: "upload", mutationType: MutationType.draftSync.rawValue, targetId: "d",
+                    payloadJson: "{}", state: .queued, nextAttemptAt: Date().timeIntervalSince1970 + 3600
+                ).insert(db)
+            } else {
+                // As a send canceled to be scheduled again leaves it.
+                try db.execute(sql: "DELETE FROM local_drafts")
+                try db.execute(sql: """
+                    UPDATE pending_mutations SET targetId = 'e', payloadJson = ? WHERE id = 'send'
+                    """, arguments: [StorageJSON.encode(SubmitEmailPayload(
+                        emailCreationId: "c", existingServerEmailId: "e", identityId: "a",
+                        identityEmail: "a@example.test", rcptTo: ["friend@example.test"], messageIdHeader: "m",
+                        sendMode: .immediate, draftsMailboxId: "dr", sentMailboxId: "se"
+                    ))])
+            }
+        }
+        hold = nil
+        #expect(hold == nil)
+        try await Task.sleep(for: .seconds(1))
+        #expect(environment.router.activeUndoBanner == nil)
+
+        try await database.writer.write { db in
+            if isUploading {
+                try db.execute(sql: "UPDATE pending_mutations SET state = 'acked' WHERE id = 'upload'")
+            } else {
+                try EmailRecord(
+                    accountId: "acc", id: "e", threadId: "t", receivedAt: 1, keywordsJson: #"{"$draft":true}"#
+                ).insert(db)
+            }
+        }
+        #expect(try await bannerAppears())
+    }
+
+    @Test("What came while the app wasn't active is told when it is again, though it never was in the background")
+    func toldWhenActiveAgain() async throws {
+        var hold: OutcomeHold? = try await refusedSend()
+        // Makes `isActive` false without the scene phase `.background`, which starts everything over.
+        environment.lifecycle.sceneDidEnterBackground()
+        await environment.tellOutcome(of: try #require(hold)) { Issue.record("Not active") }
+        hold = nil
+        try await Task.sleep(for: .seconds(1))
+        #expect(environment.router.activeUndoBanner == nil)
+        environment.handleScenePhaseChange(.active)
+        #expect(try await bannerAppears())
+    }
+
+    @Test("A failure recorded while a report is running is told after it")
+    func recordedWhileReporting() async throws {
+        let engine = try #require(environment.syncEngine)
+        let hold = try await refusedSend()
+        let read = DispatchSemaphore(value: 0), end = DispatchSemaphore(value: 0)
+        // The report waits for the database, and then, having read it, for the engine.
+        let writing = Task.detached { [database] in try await database.writer.write { _ in read.wait() } }
+        try await Task.sleep(for: .milliseconds(200))
+        environment.reportOutboxFailures()
+        try await Task.sleep(for: .milliseconds(200))
+        let holding = Task.detached { await engine.stall(until: end) }
+        try await Task.sleep(for: .milliseconds(200))
+        read.signal()
+        try await writing.value
+        try await Task.sleep(for: .milliseconds(200))
+        try await database.writer.write {
+            try PendingMutationRecord(
+                accountId: "acc", id: "change", mutationType: MutationType.emailPatch.rawValue, targetId: "x",
+                payloadJson: "{}", state: .failed, attemptId: MutationOutbox.unreportedFailureMarker
+            ).insert($0)
+        }
+        try await Task.sleep(for: .seconds(1))
+        #expect(environment.router.activeUndoBanner == nil)
+        end.signal()
+        await holding.value
+        #expect(try await bannerAppears())
+        withExtendedLifetime(hold) {}
     }
 
     @Test("Gone while writing: nothing is sent until the user chooses another, and the message stays")
@@ -245,4 +399,8 @@ struct ComposeSenderTests {
         #expect(viewModel.unavailableSender == "old@shop.test")
         #expect(!viewModel.isSenderGone)
     }
+}
+
+private extension SyncEngine {
+    func stall(until end: DispatchSemaphore) { end.wait() }
 }

@@ -343,6 +343,17 @@ public struct OutboxFailure: Sendable, Equatable {
     public var unavailableSender: String? = nil
 }
 
+/// What the outbox has to tell the user at one moment.
+public struct UntoldOutcomes: Sendable, Equatable {
+    public var failures: [OutboxFailure] = []
+    /// Rows with nothing left to tell, to be marked as told.
+    var settledIds: [String] = []
+
+    public init() {}
+
+    public var isEmpty: Bool { failures.isEmpty && settledIds.isEmpty }
+}
+
 /// Summary returned after flushing the mutation outbox.
 public struct OutboxFlushResult: Sendable, Equatable {
     public let processedCount: Int

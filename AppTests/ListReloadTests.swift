@@ -3,7 +3,7 @@ import Foundation
 import GRDB
 import Storage
 import SwiftUI
-import SyncEngine
+@testable import SyncEngine
 import Synchronization
 import Testing
 import UIKit
@@ -522,8 +522,8 @@ struct ListReloadTests {
         await environment.syncEngine?.shutDown()
     }
 
-    @Test("A failure left unreported is not looked into again after every write")
-    func failuresAskedOnce() async throws {
+    @Test("A failure left unreported is not asked about again after every write", arguments: [true, false])
+    func failuresAskedOnce(isHeld: Bool) async throws {
         let directory = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let statements = Statements()
@@ -532,27 +532,37 @@ struct ListReloadTests {
         )
         let (environment, host) = try await connectedEnvironment(database, directory: directory)
         defer { PushTestURLProtocol.unregister(host: host) }
-        // A banner is up, so the failure waits.
-        environment.router.showUndoBanner(message: "Busy", systemImage: "clock", duration: 60)
+        // Whoever asked for it is still to tell it, or a banner is up, so the failure waits.
+        let hold = environment.makeOutcomeHold(on: try #require(environment.syncEngine))
+        if isHeld {
+            hold.cover("m1")
+        } else {
+            environment.router.showUndoBanner(message: "Busy", systemImage: "clock", duration: 60)
+        }
         try await database.writer.write { db in
             try seedMailboxes(in: db)
             try db.execute(
                 sql: """
                     INSERT INTO pending_mutations (id, accountId, mutationType, targetId, payloadJson, state, attemptId, createdAt, updatedAt)
-                    VALUES ('m1', 'acc', 'setKeywords', 't1', '{}', 'failed', ?, 1, 1)
+                    VALUES ('m1', 'acc', 'submitEmail', 'd1', '{}', 'failed', ?, 1, 1)
                     """,
                 arguments: [MutationOutbox.unreportedFailureMarker]
             )
+            try LocalDraftRecord(accountId: "acc", clientId: "d1", serverEmailId: "e1", identityId: "a").insert(db)
         }
         let asking = "SELECT * FROM pending_mutations WHERE accountId = ? AND state = ? AND attemptId IN"
         try await wait { statements.count(of: asking) > 0 }
         try await Task.sleep(for: .milliseconds(300))
-        let asked = statements.count(of: asking)
+        // What there is to tell is read along with the metrics. A report would read it once more.
+        let metrics = "SELECT lastSuccessfulNSEWriteAt FROM accounts"
+        let asked = statements.count(of: asking), read = statements.count(of: metrics)
         for id in ["t1", "t2", "t3"] {
             try await database.writer.write { try insertThread(id, in: $0) }
             try await Task.sleep(for: .milliseconds(200))
         }
-        #expect(statements.count(of: asking) == asked)
+        #expect(statements.count(of: metrics) > read)
+        #expect(statements.count(of: asking) - asked == statements.count(of: metrics) - read)
+        withExtendedLifetime(hold) {}
         await environment.syncEngine?.shutDown()
     }
 

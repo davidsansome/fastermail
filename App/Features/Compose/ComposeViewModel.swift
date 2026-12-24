@@ -2025,6 +2025,7 @@ final class ComposeViewModel {
 
         // Retire any pending draft auto-save/remote-sync timers BEFORE submitting so no stale
         // draft copy can be written or uploaded after Send.
+        let outcome = environment.makeOutcomeHold(on: engine)
         let sendTask = Task<SendSubmissionResult, Error> {
             try await engine.submissionManager.send(
                 draft: draftSnapshot,
@@ -2033,7 +2034,8 @@ final class ComposeViewModel {
                 sender: sender,
                 threading: threading,
                 isOffline: isOffline,
-                undo: undo
+                undo: undo,
+                hold: outcome
             )
         }
 
@@ -2060,7 +2062,9 @@ final class ComposeViewModel {
                     error: error,
                     actionVerb: "send",
                     originalDraft: draftSnapshot,
+                    outcome: outcome,
                     engine: engine,
+                    environment: environment,
                     router: router,
                     coordinator: coordinator
                 )
@@ -2085,6 +2089,7 @@ final class ComposeViewModel {
                             undo: undo,
                             originalDraft: draftSnapshot,
                             engine: engine,
+                            environment: environment,
                             router: router,
                             coordinator: coordinator
                         )
@@ -2153,6 +2158,7 @@ final class ComposeViewModel {
         formatter.timeStyle = .short
         let formattedWhen = formatter.string(from: date)
 
+        let outcome = environment.makeOutcomeHold(on: engine)
         let sendTask = Task<SendSubmissionResult, Error> {
             try await engine.submissionManager.send(
                 draft: capturedDraft,
@@ -2161,7 +2167,8 @@ final class ComposeViewModel {
                 sender: sender,
                 threading: threading,
                 isOffline: isOffline,
-                undo: undo
+                undo: undo,
+                hold: outcome
             )
         }
 
@@ -2180,7 +2187,9 @@ final class ComposeViewModel {
                     error: error,
                     actionVerb: "schedule",
                     originalDraft: capturedDraft,
+                    outcome: outcome,
                     engine: engine,
+                    environment: environment,
                     router: router,
                     coordinator: coordinator
                 )
@@ -2204,6 +2213,7 @@ final class ComposeViewModel {
                         undo: undo,
                         originalDraft: capturedDraft,
                         engine: engine,
+                        environment: environment,
                         router: router,
                         coordinator: coordinator
                     )
@@ -2228,7 +2238,9 @@ final class ComposeViewModel {
         error: Error,
         actionVerb: String,
         originalDraft: LocalDraftRecord,
+        outcome: OutcomeHold,
         engine: SyncEngine,
+        environment: AppEnvironment,
         router: AppRouter,
         coordinator: SendUndoCoordinator
     ) async {
@@ -2240,23 +2252,27 @@ final class ComposeViewModel {
         let friendlyError = friendlySendErrorMessage(for: error)
         do {
             let saved = try await engine.draftSync.saveLocalDraft(restored, replacing: originalDraft.clientId)
-            router.showUndoBanner(
-                message: "Couldn't \(actionVerb): \(friendlyError)",
-                systemImage: "exclamationmark.triangle.fill",
-                undoTitle: "Edit Draft",
-                duration: 8.0,
-                onUndo: {
-                    guard coordinator.claimComposePresentation() else { return }
-                    router.presentCompose(
-                        .editDraft(
-                            localDraftId: saved.clientId,
-                            serverEmailId: saved.serverEmailId,
-                            threadId: saved.threadId
+            await environment.tellOutcome(of: outcome) {
+                router.showUndoBanner(
+                    message: "Couldn't \(actionVerb): \(friendlyError)",
+                    systemImage: "exclamationmark.triangle.fill",
+                    undoTitle: "Edit Draft",
+                    duration: 8.0,
+                    onUndo: {
+                        guard coordinator.claimComposePresentation() else { return }
+                        router.presentCompose(
+                            .editDraft(
+                                localDraftId: saved.clientId,
+                                serverEmailId: saved.serverEmailId,
+                                threadId: saved.threadId
+                            )
                         )
-                    )
-                }
-            )
+                    }
+                )
+            }
         } catch let saveError {
+            // If it is recorded, the banner tells it, and offers the draft as it was sent.
+            guard (try? await outcome.isAnythingUntold()) != true else { return }
             router.showUndoBanner(
                 message: "Couldn't \(actionVerb) or restore draft: \(saveError.localizedDescription)",
                 systemImage: "exclamationmark.triangle.fill",
@@ -2271,29 +2287,35 @@ final class ComposeViewModel {
         undo: UndoableSend,
         originalDraft: LocalDraftRecord,
         engine: SyncEngine,
+        environment: AppEnvironment,
         router: AppRouter,
         coordinator: SendUndoCoordinator
     ) async {
+        let outcome = environment.makeOutcomeHold(on: engine)
         do {
             // Doesn't wait for the send to finish: a stalled one must not use up the undo window.
-            let cancelResult = try await engine.submissionManager.undoSend(undo, draft: originalDraft)
+            let cancelResult = try await engine.submissionManager.undoSend(undo, draft: originalDraft, hold: outcome)
 
             coordinator.markUndone()
 
             switch cancelResult {
             case .alreadySent, .noLongerScheduled:
-                router.showUndoBanner(
-                    message: "Already sent",
-                    systemImage: "checkmark.circle",
-                    duration: 3.0
-                )
+                await environment.tellOutcome(of: outcome) {
+                    router.showUndoBanner(
+                        message: "Already sent",
+                        systemImage: "checkmark.circle",
+                        duration: 3.0
+                    )
+                }
 
             case .canceled, .canceledOffline:
                 // The draft is back under its own ID, complete.
-                if coordinator.claimComposePresentation() {
-                    router.presentCompose(
-                        .editDraft(localDraftId: originalDraft.clientId, threadId: originalDraft.threadId)
-                    )
+                await environment.tellOutcome(of: outcome) {
+                    if coordinator.claimComposePresentation() {
+                        router.presentCompose(
+                            .editDraft(localDraftId: originalDraft.clientId, threadId: originalDraft.threadId)
+                        )
+                    }
                 }
 
             case .unconfirmed:

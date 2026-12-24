@@ -1656,7 +1656,8 @@ public actor SyncEngine {
     }
 
     /// Checks mail a resync didn't fetch, then fetches the older mail that should be on the phone, then the
-    /// rest of stored threads. In its own task, so that neither the first screen nor new mail waits for old mail.
+    /// rest of stored threads, and on the way clears out what is no longer needed. In its own task, so that
+    /// neither the first screen nor new mail waits for old mail.
     private func scheduleOlderMailFetch() {
         guard !isStopped else { return }
         isOlderMailFetchRequested = true
@@ -1675,6 +1676,7 @@ public actor SyncEngine {
                 try? await deltaSync.refreshStaleEmails { false }
                 try? await deltaSync.fetchOlderEmailsIfNeeded()
                 try? await deltaSync.completePendingThreads { false }
+                try? await deltaSync.removeLeftovers()
                 try? await deltaSync.refreshStaleEmails(mayCheckRest: maySpare)
                 try? await deltaSync.completePendingThreads(maySweep: maySpare)
             }

@@ -218,6 +218,17 @@ public actor DraftSyncManager {
             arguments: [accountId, clientId]
         )
         try MutationOutbox.moveUploadsInDoubt(accountId: accountId, from: clientId, to: newClientId, in: db)
+        // The banner about a refused send offers the draft, and says nothing of one that is gone.
+        try db.execute(
+            sql: """
+                UPDATE pending_mutations SET targetId = ?
+                WHERE accountId = ? AND mutationType = ? AND targetId = ? AND state = ? AND attemptId = ?
+            """,
+            arguments: [
+                newClientId, accountId, MutationType.submitEmail.rawValue, clientId,
+                PendingMutationState.failed.rawValue, MutationOutbox.unreportedFailureMarker,
+            ]
+        )
         try MutationOutbox.supersedeDraftUploads(accountId: accountId, localDraftId: clientId, in: db)
         return serverId.flatMap { $0.isEmpty ? nil : $0 }
     }

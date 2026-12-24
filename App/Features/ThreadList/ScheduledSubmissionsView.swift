@@ -44,6 +44,7 @@ struct ScheduledSubmissionsView: View {
     @State private var activeActionSubmissionId: String?
     @State private var reschedulingItem: ScheduledSubmissionItem?
     @State private var alertTitle: String?
+    @State private var isOnScreen = false
     @State private var alertMessage: String?
     @State private var alertDraftContext: ComposeContext?
 
@@ -121,6 +122,8 @@ struct ScheduledSubmissionsView: View {
                 Text(alertMessage)
             }
         }
+        .onAppear { isOnScreen = true }
+        .onDisappear { isOnScreen = false }
         .task(id: environment.accountId) {
             await followScheduledItems()
         }
@@ -379,6 +382,7 @@ struct ScheduledSubmissionsView: View {
         activeActionSubmissionId = item.id
         defer { activeActionSubmissionId = nil }
 
+        let outcome = environment.makeOutcomeHold(on: engine)
         let cancelResult: CancelSubmissionResult
         do {
             // Step 1: Cancel existing scheduled submission via strict two-step protocol. Not if it is known
@@ -398,7 +402,8 @@ struct ScheduledSubmissionsView: View {
             cancelResult = try await engine.submissionManager.cancelToReschedule(
                 submissionId: item.submission.id,
                 identityId: planned.draft.identityId,
-                address: planned.fromEmailOverride
+                address: planned.fromEmailOverride,
+                hold: outcome
             )
         } catch SyncEngineError.senderUnavailable(let address) {
             alertDraftContext = nil
@@ -458,6 +463,7 @@ struct ScheduledSubmissionsView: View {
                 rebuilt: rebuilt,
                 restoredServerEmailId: rebuilt.draft.serverEmailId,
                 newDate: newDate,
+                outcome: outcome,
                 engine: engine
             )
 
@@ -470,9 +476,11 @@ struct ScheduledSubmissionsView: View {
                 scheduledSendAt: newDate,
                 engine: engine
             ) else {
+                await environment.tellOutcome(of: outcome, isOnScreen: isOnScreen) {
                     alertDraftContext = .editDraft(serverEmailId: restoredEmailId, threadId: item.email?.threadId)
-                alertTitle = "Moved to Drafts"
-                alertMessage = "The original scheduled send was canceled and moved to Drafts, but its contents could not be loaded for rescheduling."
+                    alertTitle = "Moved to Drafts"
+                    alertMessage = "The original scheduled send was canceled and moved to Drafts, but its contents could not be loaded for rescheduling."
+                }
                 return
             }
 
@@ -480,6 +488,7 @@ struct ScheduledSubmissionsView: View {
                 rebuilt: rebuilt,
                 restoredServerEmailId: restoredEmailId,
                 newDate: newDate,
+                outcome: outcome,
                 engine: engine
             )
         }
@@ -497,6 +506,7 @@ struct ScheduledSubmissionsView: View {
         rebuilt: RebuiltScheduledDraft,
         restoredServerEmailId: String?,
         newDate: Date,
+        outcome: OutcomeHold,
         engine: SyncEngine
     ) async {
         do {
@@ -506,7 +516,8 @@ struct ScheduledSubmissionsView: View {
                 fromEmailOverride: rebuilt.fromEmailOverride,
                 sender: rebuilt.sender,
                 threading: rebuilt.threading,
-                isOffline: environment.isOffline
+                isOffline: environment.isOffline,
+                hold: outcome
             )
 
             let displayDate = sendResult.effectiveScheduledSendAt ?? newDate
@@ -524,16 +535,18 @@ struct ScheduledSubmissionsView: View {
             let savedDraft = (try? await engine.draftSync.saveLocalDraft(fallbackDraft, replacing: rebuilt.draft.clientId))
                 ?? fallbackDraft
 
-            alertDraftContext = .editDraft(
-                localDraftId: savedDraft.clientId,
-                serverEmailId: savedDraft.serverEmailId ?? restoredServerEmailId,
-                threadId: savedDraft.threadId
-            )
-            alertTitle = "Moved to Drafts"
-            alertMessage = if case SyncEngineError.senderUnavailable = error {
-                "\(error.localizedDescription) Your message is safely saved in Drafts."
-            } else {
-                "Could not reschedule (\(error.localizedDescription)). Your message is safely saved in Drafts."
+            await environment.tellOutcome(of: outcome, isOnScreen: isOnScreen) {
+                alertDraftContext = .editDraft(
+                    localDraftId: savedDraft.clientId,
+                    serverEmailId: savedDraft.serverEmailId ?? restoredServerEmailId,
+                    threadId: savedDraft.threadId
+                )
+                alertTitle = "Moved to Drafts"
+                alertMessage = if case SyncEngineError.senderUnavailable = error {
+                    "\(error.localizedDescription) Your message is safely saved in Drafts."
+                } else {
+                    "Could not reschedule (\(error.localizedDescription)). Your message is safely saved in Drafts."
+                }
             }
         }
     }

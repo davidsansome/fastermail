@@ -115,10 +115,11 @@ public final class AppEnvironment {
     /// Says when the database may be open in the background, and winds the app down.
     @ObservationIgnored private(set) lazy var lifecycle = BackgroundLifecycle(host: makeLifecycleHost())
     private var isReportingFailures = false
+    private var isReportDueAgain = false
     private var offeredFailureIds: Set<String> = []
     @ObservationIgnored private var metricsTask: Task<Void, Never>?
-    /// The unreported failures last offered to the user, so that only a change to them asks again.
-    private var seenFailureIds: [String] = []
+    /// What can be told now, whether or not whoever asked for it still means to. Follows the database.
+    @ObservationIgnored private var untoldOutcomes = UntoldOutcomes()
     private var backgroundSyncTask: Task<Void, Never>?
     private var statusStreamTask: Task<Void, Never>?
     private var statusStreamReadyTask: Task<Void, Never>?
@@ -225,6 +226,12 @@ public final class AppEnvironment {
             forName: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.resumeLaunchWork() }
+        }
+        // The scene phase may say so before the application does (`isActive`).
+        _ = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.reportOutboxFailures() }
         }
         #endif
         pushCoordinator.registerBackgroundTasks()
@@ -426,7 +433,7 @@ public final class AppEnvironment {
         nextBadge = nil
         queuedOutboxCount = 0
         offeredFailureIds = []
-        seenFailureIds = []
+        untoldOutcomes = UntoldOutcomes()
         lastSuccessfulNSEWriteAt = nil
         authErrorMessage = areCredentialsRemoved
             ? nil
@@ -561,7 +568,6 @@ public final class AppEnvironment {
         switch phase {
         case .background:
             offeredFailureIds = []
-            seenFailureIds = []
             lifecycle.sceneDidEnterBackground()
 
         case .active:
@@ -570,6 +576,7 @@ public final class AppEnvironment {
             // A notification may have set the icon meanwhile, so it is set again even to the same count.
             badgedCount = nil
             refreshLocalMetrics()
+            reportOutboxFailures()
             resumeLaunchWork()
             if isAuthenticated {
                 startLiveSync()
@@ -705,8 +712,7 @@ public final class AppEnvironment {
         let nseAt: Double?
         let inboxId: String?
         let hasInboxThread: Bool
-        /// Which failures, so that a later one is a change too.
-        let unreportedFailures: [String]
+        let untoldOutcomes: UntoldOutcomes
     }
 
     /// Refreshes Inbox unread count, pending outbox count, NSE timestamp, default destination,
@@ -750,22 +756,7 @@ public final class AppEnvironment {
             nseAt: nseAt,
             inboxId: inbox?.id,
             hasInboxThread: hasInboxThread,
-            unreportedFailures: try unreportedFailureRows(accountId: accountId, in: db)
-        )
-    }
-
-    private nonisolated static func unreportedFailureRows(accountId: String, in db: Database) throws -> [String] {
-        try String.fetchAll(
-            db,
-            sql: "SELECT id || ' ' || attemptId FROM pending_mutations WHERE accountId = ? AND state = 'failed' AND attemptId IN (?, ?, ?, ?, ?) ORDER BY rowid",
-            arguments: [
-                accountId,
-                MutationOutbox.unreportedFailureMarker,
-                MutationOutbox.unconfirmedSendMarker,
-                OutboxFailure.UndoOutcome.canceled.rawValue,
-                OutboxFailure.UndoOutcome.alreadySent.rawValue,
-                OutboxFailure.UndoOutcome.cancelFailed.rawValue,
-            ]
+            untoldOutcomes: try MutationOutbox.untoldOutcomes(accountId: accountId, in: db)
         )
     }
 
@@ -775,18 +766,51 @@ public final class AppEnvironment {
             || router.presentedAttachment != nil
     }
 
-    /// Tells the user about outbox failures. A failure stays unreported until a banner can be seen;
-    /// this runs again on database changes, activation, and when a banner or sheet goes away.
+    /// Tells the user about outbox failures, if there are any and a banner can be seen now. Call it whenever
+    /// either may have become true: what can be told has changed, the app is active again, a banner or sheet
+    /// has gone, or a hold has ended. During a report it is noted, and done after.
     func reportOutboxFailures() {
-        guard isActive, !isReportingFailures, let engine = syncEngine else { return }
+        guard !untoldOutcomes.isEmpty, isActive, !isBannerCovered, router.activeUndoBanner == nil,
+              let engine = syncEngine
+        else { return }
+        guard !isReportingFailures else {
+            isReportDueAgain = true
+            return
+        }
         isReportingFailures = true
         Task { @MainActor [weak self] in
-            defer { self?.isReportingFailures = false }
+            defer {
+                if let self {
+                    isReportingFailures = false
+                    // It may have read what there was before the one now to be told.
+                    if isReportDueAgain {
+                        isReportDueAgain = false
+                        reportOutboxFailures()
+                    }
+                }
+            }
             guard let failures = try? await engine.unreportedFailures(),
                   let self, self.syncEngine === engine, self.isActive, !self.isBannerCovered
             else { return }
             await self.showFailureBanner(for: failures, engine: engine)
         }
+    }
+
+    /// For who is about to ask for a send, its undo or a reschedule, and shows how it went (`tellOutcome`).
+    func makeOutcomeHold(on engine: SyncEngine) -> OutcomeHold {
+        OutcomeHold(on: engine.outbox) { [weak self] in
+            Task { @MainActor in self?.reportOutboxFailures() }
+        }
+    }
+
+    /// Shows how the operation of `hold` went if that can be seen. Otherwise the banner does, once it can,
+    /// unless nothing was recorded for it to tell.
+    func tellOutcome(of hold: OutcomeHold, isOnScreen: Bool = true, show: () -> Void) async {
+        if !isActive || isBannerCovered || !isOnScreen {
+            guard (try? await hold.isAnythingUntold()) == false else { return }
+        }
+        show()
+        try? await hold.callerHasTold()
     }
 
     private var isActive: Bool {
@@ -911,12 +935,9 @@ public final class AppEnvironment {
     }
 
     private func applyLocalMetrics(_ snapshot: LocalMetricsSnapshot) {
-        // Recorded only once it can be asked about, or it would never be.
-        if snapshot.unreportedFailures != seenFailureIds, isActive, !isReportingFailures, syncEngine != nil {
-            seenFailureIds = snapshot.unreportedFailures
-            if !seenFailureIds.isEmpty {
-                reportOutboxFailures()
-            }
+        if untoldOutcomes != snapshot.untoldOutcomes {
+            untoldOutcomes = snapshot.untoldOutcomes
+            reportOutboxFailures()
         }
         // This runs after every write, so only what differs is assigned.
         if unreadCount != snapshot.unread {
@@ -1373,6 +1394,8 @@ public final class AppEnvironment {
 
         self.isAuthenticated = true
         refreshLocalMetrics()
+        // They may have been read before there was an engine to ask.
+        reportOutboxFailures()
         startMetricsObservation(for: accountId)
         router.promotePendingMailtoIfPossible(isAuthenticated: true)
         if let pending = pendingNotificationThread {
