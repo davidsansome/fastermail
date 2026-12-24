@@ -7,10 +7,13 @@ import Testing
 @testable import SyncEngine
 
 /// The same history lived with and without `removeLeftovers` at any point of it must end the same. Whatever
-/// the history, each mail that wasn't sent is told of once, and none that was.
+/// the history, each mail that wasn't sent is told of once, and none that was; one that was canceled never goes
+/// out, none does twice, and none stays among the scheduled or sent ones with nothing to send it.
 @Suite("Removing what nothing needs changes nothing else")
 struct LeftoversRandomTests {
-    private enum Fault: CaseIterable { case none, lost, unanswered }
+    /// Of a change: the request is lost, or its answer, or that and the connection. Or all is well until the
+    /// second step of a cancel.
+    private enum Fault: CaseIterable { case none, lost, unanswered, cutOff, secondLost, secondUnanswered }
 
     /// When the app ends: before a canceled send is sent again, or before or after the user hears that a send
     /// was refused.
@@ -21,11 +24,15 @@ struct LeftoversRandomTests {
         case send(draft: Int, ComposeSendMode, isOffline: Bool, closes: Bool, dies: Death?, Fault)
         /// Cancels a scheduled send and sends it again, as `ScheduledSubmissionsView` does.
         case reschedule(Int, uploads: Bool, reports: Bool, dies: Death?, Fault)
+        /// Cancels a scheduled send for good.
+        case cancel(Int, Fault)
+        /// Opens a draft from the list, such as one of a canceled send, and sends it.
+        case sendStored(Int, Fault)
         case undo, flush(Fault), sync, tell, restart, wait(TimeInterval)
         case refuse(Bool), refuseDrafts(Bool)
         case markRead(Int), archive(Int), label(Int)
         /// By another client, or the server itself.
-        case editElsewhere(Int), deleteElsewhere(Int), release(Int), forgetSubmission(Int)
+        case editElsewhere(Int), deleteElsewhere(Int), release(Int), forgetSubmission(Int), cancelElsewhere(Int)
     }
 
     private static func history(_ random: inout SeededGenerator, length: Int) -> [Step] {
@@ -34,7 +41,7 @@ struct LeftoversRandomTests {
             let draft = Int.random(in: 0..<4, using: &random)
             let any = Int.random(in: 0..<100, using: &random)
             let death = Int.random(in: 0..<3, using: &random) == 0 ? Death.allCases.randomElement(using: &random) : nil
-            return switch Int.random(in: 0..<34, using: &random) {
+            return switch Int.random(in: 0..<41, using: &random) {
             case 0...3: .save(draft: draft, text: n)
             case 4: .upload(draft: draft, fault)
             case 5: .discard(draft: draft)
@@ -59,6 +66,9 @@ struct LeftoversRandomTests {
             case 27: .deleteElsewhere(any)
             case 28: .release(any)
             case 29: .forgetSubmission(any)
+            case 30...32: .cancel(any, fault)
+            case 33: .cancelElsewhere(any)
+            case 34...36: .sendStored(any, fault)
             default: .reschedule(any, uploads: any % 2 == 0, reports: any % 3 == 0, dies: death, fault)
             }
         }
@@ -71,10 +81,15 @@ struct LeftoversRandomTests {
             var byState: [String: Snapshot] = [:]
             /// Of the next request to change something; others may be made at any time.
             var fault = Fault.none
+            var isCutOff = false
             /// The submissions the server ever had of each message.
             var accepted: [String: Set<String>] = [:]
             /// By subject, those never seen canceled.
             var standing: [String: Set<String>] = [:]
+            /// The same by message.
+            var standingOfMessage: [String: Set<String>] = [:]
+            /// Messages the user was told are canceled.
+            var canceled: Set<String> = []
             var refusesSends = false
             var refusesDrafts = false
         }
@@ -85,14 +100,43 @@ struct LeftoversRandomTests {
 
         var sentTwice: [String] { state.withLock { $0.accepted.filter { $0.value.count > 1 }.keys.sorted() } }
 
+        func cancel(_ message: String) { state.withLock { _ = $0.canceled.insert(message) } }
+
+        /// Of the messages canceled, those the server still had, or has since been given, to send.
+        func sentThoughCanceled(_ mock: isolated MockJMAPBackend) -> [String] {
+            let standing = Set(mock.submissions.values.filter { $0.undoStatus != .canceled }.compactMap { submission in
+                submission.emailId.flatMap { mock.emails[$0]?.messageId?.first }
+            })
+            return state.withLock { $0.canceled.intersection(standing).sorted() }
+        }
+
         func standing(_ subject: String) -> Set<String> { state.withLock { $0.standing[subject] ?? [] } }
 
-        func set(_ fault: Fault) { state.withLock { $0.fault = fault } }
+        /// Mail in Scheduled or Sent that nothing sends, or has sent.
+        func stranded(_ mock: isolated MockJMAPBackend) -> [String] {
+            let shown = mock.emails.values.filter { email in
+                email.subject?.hasPrefix("draft-") == true
+                    && ["mb-scheduled", "mb-sent"].contains { email.mailboxIds?[$0] == true }
+            }
+            return state.withLock { state in
+                shown.filter { state.standingOfMessage[$0.messageId?.first ?? ""]?.isEmpty != false }.compactMap(\.subject).sorted()
+            }
+        }
 
-        func fail(on fault: Fault, _ calls: [MethodInvocation]) throws {
-            guard calls.contains(where: { $0.name.hasSuffix("/set") }) else { return }
+        func set(_ fault: Fault) { state.withLock { ($0.fault, $0.isCutOff) = (fault, false) } }
+
+        func fail(on faults: [Fault], _ calls: [MethodInvocation]) throws {
+            let isChange = calls.contains { $0.name.hasSuffix("/set") }
+            let isSecondStep = calls.contains { $0.name == "EmailSubmission/set" && $0.arguments["destroy"] != nil }
             let isFailing = state.withLock { state in
-                guard state.fault == fault else { return false }
+                if state.isCutOff { return true }
+                let isMet = switch state.fault {
+                case .none: false
+                case .lost, .unanswered, .cutOff: isChange
+                case .secondLost, .secondUnanswered: isSecondStep
+                }
+                guard isMet, faults.contains(state.fault) else { return false }
+                state.isCutOff = state.fault == .cutOff
                 state.fault = .none
                 return true
             }
@@ -103,7 +147,7 @@ struct LeftoversRandomTests {
             let emails = mock.emails.mapValues { "\(($0.mailboxIds ?? [:]).keys.sorted()) \(($0.keywords ?? [:]).keys.sorted())" }
             let submissions = mock.submissions.mapValues { "\($0.undoStatus?.rawValue ?? "")" }
             let sent = mock.submissions.values.compactMap { submission in
-                submission.emailId.flatMap { mock.emails[$0]?.messageId?.first }.map { ($0, submission.id) }
+                submission.emailId.flatMap { mock.emails[$0]?.messageId?.first }.map { ($0, submission) }
             }
             let ofSubject = mock.submissions.values.compactMap { submission in
                 submission.emailId.flatMap { mock.emails[$0]?.subject }.map { ($0, submission) }
@@ -116,7 +160,14 @@ struct LeftoversRandomTests {
                         $0.standing[subject, default: []].insert(submission.id)
                     }
                 }
-                for (message, id) in sent { $0.accepted[message, default: []].insert(id) }
+                for (message, submission) in sent {
+                    $0.accepted[message, default: []].insert(submission.id)
+                    if submission.undoStatus == .canceled {
+                        $0.standingOfMessage[message]?.remove(submission.id)
+                    } else {
+                        $0.standingOfMessage[message, default: []].insert(submission.id)
+                    }
+                }
                 $0.byState[mock.emailState, default: Snapshot()].emails = emails
                 $0.byState[mock.submissionState, default: Snapshot()].submissions = submissions
             }
@@ -124,7 +175,7 @@ struct LeftoversRandomTests {
 
         func answer(_ call: MethodInvocation, _ mock: isolated MockJMAPBackend) throws -> InvocationResponse? {
             note(mock)
-            try fail(on: .lost, [call])
+            try fail(on: [.lost, .secondLost], [call])
             func forbidden(_ kind: String, _ notDone: String) -> InvocationResponse {
                 let ids = call.arguments[kind]?.objectValue?.keys.map { $0 } ?? []
                 return InvocationResponse(name: call.name, arguments: [
@@ -188,8 +239,8 @@ struct LeftoversRandomTests {
         var told: [String] = []
         /// Drafts saved, and neither discarded nor deleted elsewhere.
         var kept: Set<String> = []
-        /// With the sent copy and the submission both deleted elsewhere before a lost answer is looked into,
-        /// `/changes` need not mention either, and nothing shows that it was sent.
+        /// With the email and the submission both deleted elsewhere before a lost answer is looked into,
+        /// `/changes` need not mention either, and nothing shows that it was sent, or canceled.
         var deletedMessages: Set<String> = []
         var deletedSubjects: Set<String> = []
         var cleaned = 0
@@ -209,7 +260,7 @@ struct LeftoversRandomTests {
             // Before anything changes elsewhere: from a state it doesn't know, the phone would have to resync.
             await log.note(backend)
             await backend.setCustomMethodHandler { call, mock in try await log.answer(call, mock) }
-            await backend.setResponseGate { try log.fail(on: .unanswered, $0.methodCalls) }
+            await backend.setResponseGate { try log.fail(on: [.unanswered, .cutOff, .secondUnanswered], $0.methodCalls) }
         }
 
         static func engine(_ client: JMAPClient, _ database: AppGroupDatabase, _ clock: CountingFixture.Clock) -> SyncEngine {
@@ -291,6 +342,7 @@ struct LeftoversRandomTests {
         }
 
         func apply(_ step: Step) async throws {
+            log.set(.none)
             // Before this can remove what was accepted since the last request.
             await log.note(backend)
             switch step {
@@ -305,7 +357,11 @@ struct LeftoversRandomTests {
                 )
                 record.bodyMarkdown = "text \(text)"
                 _ = try await engine.draftSync.saveLocalDraft(record)
-                if try await stored(record.clientId) != nil { kept.insert(record.subject) }
+                let isBeingSent = try await database.reader.read { [clientId = record.clientId] in
+                    try MutationOutbox.hasUnresolvedSend(accountId: "acc-test", localDraftId: clientId, in: $0)
+                }
+                // One being sent is kept already, unless its sent copy has been deleted.
+                if !isBeingSent, try await stored(record.clientId) != nil { kept.insert(record.subject) }
             case .upload(let draft, let fault):
                 log.set(fault)
                 _ = try? await engine.draftSync.syncDraftNow(clientId: clientId(draft))
@@ -325,21 +381,8 @@ struct LeftoversRandomTests {
                 )
                 await finishFlush()
             case .reschedule(let n, let uploads, let reports, let dies, let fault):
-                // Not while an answer is missing: one canceled before its send has been looked up is sent again.
-                let scheduled = try await database.reader.read {
-                    try Row.fetchAll($0, sql: """
-                        SELECT s.id, s.emailId, e.subject, e.textBody FROM email_submissions s
-                        JOIN emails e ON e.accountId = s.accountId AND e.id = s.emailId
-                        WHERE s.undoStatus = 'pending' AND NOT EXISTS (
-                            SELECT 1 FROM pending_mutations
-                            WHERE mutationType = 'submitEmail' AND state NOT IN ('failed', 'acked')
-                        ) ORDER BY e.subject, s.id
-                    """).map { row -> (id: String, emailId: String, subject: String, text: String) in
-                        (row["id"], row["emailId"], row["subject"], row["textBody"] ?? "")
-                    }
-                }
-                guard !scheduled.isEmpty else { return }
-                let (submissionId, emailId, subject, text) = scheduled[n % scheduled.count]
+                guard let (submissionId, emailId, subject, text) = try await scheduled(n) else { return }
+                let message = await backend.emails[emailId]?.messageId?.first
                 undo = nil
                 let hold = OutcomeHold(on: engine.outbox)
                 log.set(fault)
@@ -349,10 +392,16 @@ struct LeftoversRandomTests {
                     )
                     guard case .canceled = result else { return told.append("not rescheduled \(result)") }
                 } catch {
-                    // The user is told of the error. If the server did cancel it, nothing here knows.
+                    // The user is told of the error, and later if it was canceled all the same.
                     attempts[subject]?.isSettled = true
+                    if let message, await backend.submissions[submissionId]?.undoStatus == .canceled {
+                        log.cancel(message)
+                        await log.note(backend)
+                        attempts[subject] = Attempt(before: log.standing(subject))
+                    }
                     return told.append("not rescheduled")
                 }
+                if let message { log.cancel(message) }
                 if reports { try await apply(.tell) }
                 await log.note(backend)
                 attempts[subject] = Attempt(before: log.standing(subject))
@@ -375,9 +424,67 @@ struct LeftoversRandomTests {
                 let draft = n % 4
                 close(draft)
                 copies[draft] = record.clientId
+                log.set([.lost, .unanswered, .cutOff, .none, .none][n % 5])
                 try await send(
                     record, of: draft, .scheduled(sendAt: clock.read().addingTimeInterval(30 * 60 * 60)),
                     isOffline: false, closes: true, dies: dies, hold: hold
+                )
+                await finishFlush()
+            case .cancel(let n, let fault):
+                guard let (submissionId, emailId, subject, _) = try await scheduled(n) else { return }
+                let message = await backend.emails[emailId]?.messageId?.first
+                undo = nil
+                log.set(fault)
+                attempts[subject]?.isSettled = true
+                do {
+                    let result = try await engine.submissionManager.cancelSubmission(submissionId: submissionId)
+                    if case .canceled = result, let message { log.cancel(message) }
+                    told.append("cancel \(result)")
+                } catch {
+                    told.append("not canceled")
+                    if let message, await backend.submissions[submissionId]?.undoStatus == .canceled { log.cancel(message) }
+                }
+                await finishFlush()
+            case .sendStored(let n, let fault):
+                let open = (0..<4).map(clientId)
+                let records = try await database.reader.read { db in
+                    let local = try LocalDraftRecord.fetchAll(db)
+                    let stored = try Row.fetchAll(db, sql: """
+                        SELECT e.id, e.subject, e.textBody FROM emails e
+                        WHERE e.subject LIKE 'draft-%' AND json_extract(e.mailboxIdsJson, '$."mb-drafts"') = 1
+                            AND NOT EXISTS (SELECT 1 FROM local_drafts d WHERE d.serverEmailId = e.id)
+                            AND NOT EXISTS (
+                                SELECT 1 FROM email_submissions s WHERE s.emailId = e.id AND s.undoStatus != 'canceled'
+                            )
+                    """).map { row in
+                        LocalDraftRecord(
+                            accountId: "acc-test", clientId: "", serverEmailId: row["id"], identityId: "id-1",
+                            subject: row["subject"],
+                            toJson: StorageJSON.encode([EmailAddressValue(email: "alice@example.com")]),
+                            bodyMarkdown: row["textBody"] ?? ""
+                        )
+                    }
+                    // Two sends of the same mail, each told of, would be counted as one.
+                    let sending = try Set(String.fetchAll(db, sql: """
+                        SELECT json_extract(payloadJson, '$.draft.subject') FROM pending_mutations
+                        WHERE mutationType = 'submitEmail' AND state NOT IN ('failed', 'acked')
+                    """))
+                    let copies = Dictionary(grouping: local + stored, by: \.subject).filter { $0.value.count == 1 }
+                    return copies.values.joined().filter { !sending.contains($0.subject) }.sorted { ($0.subject, $0.clientId) < ($1.subject, $1.clientId) }
+                }.filter { !open.contains($0.clientId) }
+                guard !records.isEmpty else { return }
+                var record = records[n % records.count]
+                if record.clientId.isEmpty {
+                    copyCount += 1
+                    record.clientId = "copy-\(copyCount)"
+                }
+                let draft = n % 4
+                close(draft)
+                copies[draft] = record.clientId
+                log.set(fault)
+                try await send(
+                    record, of: draft, .scheduled(sendAt: clock.read().addingTimeInterval(20 * 60 * 60)),
+                    isOffline: false, closes: true, dies: nil, hold: OutcomeHold(on: engine.outbox)
                 )
                 await finishFlush()
             case .undo:
@@ -461,11 +568,46 @@ struct LeftoversRandomTests {
                         envelope: held.envelope, sendAt: held.sendAt, undoStatus: .final
                     ))
                 }
+            case .cancelElsewhere(let n):
+                let pending = await backend.submissions.values.filter { $0.undoStatus == .pending }.map(\.id)
+                guard let id = pick(n, pending), let held = await backend.submissions[id], let emailId = held.emailId,
+                      let email = await backend.emails[emailId]
+                else { return }
+                if let message = email.messageId?.first { log.cancel(message) }
+                if let subject = email.subject { attempts[subject]?.isSettled = true }
+                await backend.changeElsewhere {
+                    if n % 2 == 0 {
+                        $0.removeSubmission(id)
+                    } else {
+                        $0.putSubmission(EmailSubmission(
+                            id: id, identityId: held.identityId, emailId: emailId, threadId: held.threadId,
+                            envelope: held.envelope, sendAt: held.sendAt, undoStatus: .canceled
+                        ))
+                    }
+                    $0.patchElsewhere(emailId, [
+                        "mailboxIds/mb-scheduled": .null, "mailboxIds/mb-sent": .null,
+                        "mailboxIds/mb-drafts": .bool(true), "keywords/$draft": .bool(true),
+                    ])
+                }
             case .forgetSubmission(let n):
                 let final = await backend.submissions.values.filter { $0.undoStatus == .final }.map(\.id)
                 guard let id = pick(n, final) else { return }
                 await backend.changeElsewhere { $0.removeSubmission(id) }
             }
+        }
+
+        /// One of those the Scheduled list shows. Its send may still wait to hear how it went.
+        private func scheduled(_ n: Int) async throws -> (id: String, emailId: String, subject: String, text: String)? {
+            let shown = try await database.reader.read {
+                try Row.fetchAll($0, sql: """
+                    SELECT s.id, s.emailId, e.subject, e.textBody FROM email_submissions s
+                    JOIN emails e ON e.accountId = s.accountId AND e.id = s.emailId
+                    WHERE s.undoStatus = 'pending' ORDER BY e.subject, s.id
+                """).map { row -> (id: String, emailId: String, subject: String, text: String) in
+                    (row["id"], row["emailId"], row["subject"], row["textBody"] ?? "")
+                }
+            }
+            return shown.isEmpty ? nil : shown[n % shown.count]
         }
 
         private func pick(_ n: Int, _ ids: some Collection<String>) -> String? {
@@ -558,9 +700,14 @@ struct LeftoversRandomTests {
         try await life.apply(.sync)
         if seed != nil { try await life.clean() }
         let result = try await life.result()
-        #expect(try await life.lost() == [])
+        let lost = try await life.lost()
+        #expect(lost == [])
         let misinformed = await life.misinformed()
         #expect(misinformed == [])
+        let sentThoughCanceled = await life.log.sentThoughCanceled(life.backend).filter { !life.deletedMessages.contains($0) }
+        #expect(sentThoughCanceled == [])
+        let stranded = await life.log.stranded(life.backend)
+        #expect(stranded == [])
         #expect(life.log.sentTwice.filter { !life.deletedMessages.contains($0) } == [])
         _ = await life.engine.stopForBackground(within: .seconds(5))
         await life.backend.teardown()
@@ -570,7 +717,7 @@ struct LeftoversRandomTests {
     @Test("Random histories end with the same mail, drafts and messages to the user", arguments: 0..<40)
     func sameEnd(seed: Int) async throws {
         var random = SeededGenerator(seed: UInt64(seed))
-        let steps = Self.history(&random, length: 120)
+        let steps = Self.history(&random, length: 150)
         let without = try await Self.live(steps, cleaning: nil)
         let with = try await Self.live(steps, cleaning: UInt64(seed) + 1000)
         #expect(with.result == without.result)

@@ -226,7 +226,10 @@ struct DeltaSyncAndBootstrapTests {
         let client = await backend.makeClient()
         defer { Task { await backend.teardown() } }
 
-        let config = SyncEngineConfiguration(now: { now })
+        // Retries and uploads wait in real time, however long this takes.
+        let config = SyncEngineConfiguration(
+            draftRemoteSyncIdleDelay: 5000, outboxBaseRetryDelay: 5000, outboxMaxRetryDelay: 5000, now: { now }
+        )
         let engine = SyncEngine(accountId: "acc-test", client: client, database: db, configuration: config)
         _ = try await engine.bootstrap()
         await engine.waitForOlderMail()

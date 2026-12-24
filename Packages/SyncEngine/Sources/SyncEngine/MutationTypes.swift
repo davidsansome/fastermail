@@ -11,6 +11,9 @@ public enum MutationType: String, Codable, Sendable, Hashable {
     case mailboxDestroy
     case draftSync
     case submitEmail
+    /// The cancel of a submission, until it is known what came of it. `inFlight` while the caller waits, else
+    /// `needsReconcile`; never `queued`.
+    case cancelSubmission
 
     /// The primary JMAP `SyncDataType` whose `sync_states` token tracks this mutation's `ackedNewState`.
     public var syncDataType: SyncDataType {
@@ -19,7 +22,7 @@ public enum MutationType: String, Codable, Sendable, Hashable {
             return .email
         case .mailboxCreate, .mailboxUpdate, .mailboxDestroy:
             return .mailbox
-        case .submitEmail:
+        case .submitEmail, .cancelSubmission:
             return .emailSubmission
         }
     }
@@ -29,7 +32,7 @@ public enum MutationType: String, Codable, Sendable, Hashable {
         switch self {
         case .emailPatch, .emailDestroy, .mailboxUpdate, .mailboxDestroy:
             return true
-        case .mailboxCreate, .draftSync, .submitEmail:
+        case .mailboxCreate, .draftSync, .submitEmail, .cancelSubmission:
             return false
         }
     }
@@ -86,6 +89,16 @@ public struct EmailDestroyPayload: Codable, Sendable, Equatable {
         self.emailIds = emailIds
         self.fromMailboxIds = fromMailboxIds
     }
+}
+
+struct CancelSubmissionPayload: Codable, Sendable, Equatable {
+    let submissionId: String
+    /// It was to be scheduled again, so the user has to hear that it won't go out.
+    var isToBeSentAgain = false
+    /// Known to be a send held for undo, which leaves its email in Sent. Otherwise mail in Sent has been sent.
+    let isUndoSend: Bool
+    /// The server has been asked, whether or not it has heard.
+    var hasBeenAsked = false
 }
 
 /// Offline-first mailbox creation payload (`Mailbox/set create`).
@@ -205,7 +218,8 @@ public struct SubmitEmailPayload: Codable, Sendable, Equatable {
     public let draftsMailboxId: String
     public let sentMailboxId: String
     public let scheduledMailboxId: String?
-    /// Server-assigned `EmailSubmission.id` recorded once acked/reconciled so Undo can cancel via JMAP.
+    /// Server-assigned `EmailSubmission.id` recorded once acked/reconciled so Undo can cancel via JMAP. Only ever
+    /// one proven to be of this send's email.
     public var serverSubmissionId: String?
     /// Persisted cancel intent for `inFlight`/`needsReconcile` submissions so reconciliation cancels instead of resending.
     public var cancelRequested: Bool?
@@ -221,6 +235,11 @@ public struct SubmitEmailPayload: Codable, Sendable, Equatable {
     var refusedIdentityId: String?
     /// Set when it failed because `identityEmail` can't be sent from.
     var isSenderUnavailable: Bool?
+    /// Set if a submission that may have been this send's was about to be canceled.
+    var mayHaveHadSubmission: Bool?
+
+    /// The server has accepted it, or may have: a lookup decides, and it isn't sent again before that.
+    var mustNotBeSent: Bool { serverSubmissionId != nil || mayHaveHadSubmission == true }
 
     public var isCancelRequested: Bool {
         cancelRequested == true
@@ -288,6 +307,7 @@ extension SubmitEmailPayload {
         payload.isIdentityReplaced = isIdentityReplaced
         payload.refusedIdentityId = refusedIdentityId
         payload.isSenderUnavailable = isSenderUnavailable
+        payload.mayHaveHadSubmission = mayHaveHadSubmission
         return payload
     }
 }

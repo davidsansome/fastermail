@@ -967,7 +967,7 @@ actor MockJMAPBackend {
             }
             if let updateMap = call.arguments["update"]?.objectValue {
                 for (id, patchVal) in updateMap {
-                    if cannotUnsendIds.contains(id) {
+                    if cannotUnsendIds.contains(id) || submissions[id]?.undoStatus == .final {
                         notUpdated[id] = .object(["type": .string("cannotUnsend")])
                     } else if submissions[id] == nil {
                         notUpdated[id] = .object(["type": .string("notFound")])

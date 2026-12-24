@@ -224,10 +224,10 @@ struct ComposeAndSearchAndNSETests {
         let rows = try await db.reader.read { try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM email_submissions") }
         #expect(rows == 0)
         let calls = await backend.recordedRequests.flatMap { $0.methodCalls.map(\.name) }
-        #expect(calls == ["EmailSubmission/set", "EmailSubmission/get"])
+        #expect(calls == ["EmailSubmission/get", "EmailSubmission/set", "EmailSubmission/get"])
     }
 
-    @Test("Two-step cancel sends undoStatus=canceled ALONE first, returns alreadySent on cannotUnsend without touching email")
+    @Test("Two-step cancel sends undoStatus=canceled first, with no change to the email, returns alreadySent on cannotUnsend without touching email")
     func twoStepCancelSuccessAndCannotUnsend() async throws {
         let now = Date(timeIntervalSince1970: 1_750_000_000)
         let backend = MockJMAPBackend()
@@ -263,10 +263,10 @@ struct ComposeAndSearchAndNSETests {
         let cancelA = try await engine.submissionManager.cancelSubmission(submissionId: subIdA)
         #expect(cancelA == .alreadySent)
 
-        // Only 1 JMAP request (Step 1 ALONE) was sent; Email/set was NEVER called!
+        // Only 1 JMAP request (Step 1) was sent; Email/set was NEVER called!
         let reqsA = await backend.recordedRequests
         #expect(reqsA.count == 1)
-        #expect(reqsA[0].methodCalls.map(\.name) == ["EmailSubmission/set"])
+        #expect(reqsA[0].methodCalls.map(\.name) == ["EmailSubmission/get", "EmailSubmission/set"])
         #expect(await backend.emails[emailIdA]?.mailboxIds?["mb-sent"] == true)
 
         // Case B: Step 1 succeeds -> Step 2 destroys submission and moves email back to drafts with $draft: true!
@@ -288,10 +288,10 @@ struct ComposeAndSearchAndNSETests {
         let cancelB = try await engine.submissionManager.cancelSubmission(submissionId: subIdB)
         #expect(cancelB == .canceled(restoredEmailId: emailIdB))
 
-        // Verify TWO separate HTTP requests: Step 1 (update undoStatus ALONE) then Step 2 (destroy + Email/set patch)!
+        // Verify TWO separate HTTP requests: Step 1 (update undoStatus, and see what it was) then Step 2 (destroy + Email/set patch)!
         let reqsB = await backend.recordedRequests
         #expect(reqsB.count == 2)
-        #expect(reqsB[0].methodCalls.map(\.name) == ["EmailSubmission/set"])
+        #expect(reqsB[0].methodCalls.map(\.name) == ["EmailSubmission/get", "EmailSubmission/set"])
         #expect(reqsB[1].methodCalls.map(\.name) == ["EmailSubmission/set", "Email/set"])
 
         let restoredEmail = try #require(await backend.emails[emailIdB])

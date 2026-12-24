@@ -25,6 +25,9 @@ struct MutationFootprint: Sendable {
     var followsAllEmailChanges = false
     /// The client id that gets a server id when this row succeeds.
     var creates: String?
+    /// The submission a send is known to have, and the one a cancel is about, which settles that send.
+    var submission: String?
+    var cancels: String?
 
     init(type: MutationType?, payloadJson: String) {
         func decode<T: Decodable>(_ type: T.Type) -> T? { StorageJSON.decode(type, from: payloadJson) }
@@ -65,10 +68,14 @@ struct MutationFootprint: Sendable {
         case .submitEmail:
             guard let payload = decode(SubmitEmailPayload.self) else { return }
             creates = payload.emailCreationId
+            submission = payload.serverSubmissionId
             changes = [.email(payload.emailCreationId)]
             changes += payload.localDraftId.map { [.draft($0)] } ?? []
             changes += [payload.existingServerEmailId, payload.previousDraftServerEmailId]
                 .compactMap { $0.map(Object.email) }
+        case .cancelSubmission:
+            // Holds up nothing else: it only moves an email that nobody has changed since.
+            cancels = decode(CancelSubmissionPayload.self)?.submissionId
         case nil:
             break
         }
@@ -121,7 +128,8 @@ struct OrderedMutation: Sendable {
     let nextAttemptAt: Double?
     /// Waiting on purpose for `nextAttemptAt` (a send held for undo), not backing off.
     let isHeld: Bool
-    /// An earlier row touches the same object, or has yet to create what this one depends on.
+    /// An earlier row touches the same object, or has yet to create what this one depends on, or a send waits for
+    /// its cancel.
     /// A dependency that nothing will create does not block: the row runs, and fails.
     let isBlocked: Bool
 }
@@ -215,6 +223,7 @@ struct OutboxOrder {
             }
         }
 
+        let canceling = Set(footprints.compactMap(\.cancels))
         var earlier = UnresolvedChanges()
         var toBeCreated = Set<String>()
         return zip(rows, footprints).map { row, decoded in
@@ -231,6 +240,7 @@ struct OutboxOrder {
                 isHeld: state == .queued && row["nextAttemptAt"] != nil && row["lastError"] == nil
                     && row["mutationType"] != MutationType.draftSync.rawValue,
                 isBlocked: awaitsDependency || earlier.blocks(footprint)
+                    || footprint.submission.map(canceling.contains) == true
             )
             earlier.add(footprint)
             if let creates = decoded.creates { toBeCreated.insert(creates) }

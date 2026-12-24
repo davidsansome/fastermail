@@ -1831,6 +1831,8 @@ public actor DeltaSyncCoordinator {
                     }
                 }
 
+                // While those destroyed are still stored.
+                try MutationOutbox.noteSubmissionsOfUnresolvedSends(accountId: accountId, now: now, in: db)
                 for destroyedId in destroyedIds {
                     try db.execute(
                         sql: "DELETE FROM email_submissions WHERE accountId = ? AND id = ?",

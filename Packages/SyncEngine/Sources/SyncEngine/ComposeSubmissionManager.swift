@@ -466,8 +466,17 @@ public actor ComposeSubmissionManager {
         }
 
         // The last chance to stop it here: an undo that got to the row first has deleted it.
-        guard try await outbox.beginSubmitRequest(inFlightRow) else {
-            throw SendUndoneError()
+        switch try await outbox.beginSubmitRequest(inFlightRow) {
+        case .begun: break
+        case .undone: throw SendUndoneError()
+        case .submitted:
+            flushApart()
+            return SendSubmissionResult(
+                state: .queuedOffline(mutationId: inFlightMutationId),
+                messageIdHeader: messageId,
+                undoWindowExpiresAt: undoWindowExpiresAt,
+                effectiveScheduledSendAt: effectiveScheduledSendAt
+            )
         }
 
         // From this point on, `client.execute` may have committed on the server.
@@ -723,14 +732,7 @@ public actor ComposeSubmissionManager {
         return try await cancelSubmission(submissionId: submissionId, isToBeSentAgain: true, hold: hold)
     }
 
-    /// Cancels a pending server-side Undo Send or Scheduled Send submission using the strict durable two-step protocol:
-    /// 0. Resolves `emailId` and mailbox IDs BEFORE Step 1.
-    /// 1. Sends `EmailSubmission/set update { [submissionId]: { undoStatus: "canceled" } }` **ALONE** first.
-    ///    On `cannotUnsend`, immediately returns `.alreadySent` WITHOUT touching the email.
-    ///    If the server no longer has the submission, deletes the local row and returns `.noLongerScheduled`.
-    ///    On retry, treats an already-canceled submission as Step 1 success and proceeds to Step 2.
-    /// 2. Only if Step 1 succeeds: durably enqueues the restore patch (`drafts` + `$draft: true`) via `MutationOutbox`
-    ///    and runs the batched submission destroy + email patch (falling back to durable outbox retry if Step 2 fails).
+    /// Cancels an Undo Send or Scheduled Send that the server holds (`MutationOutbox.requestCancel`).
     public func cancelSubmission(submissionId: String) async throws -> CancelSubmissionResult {
         try await cancelSubmission(submissionId: submissionId, isToBeSentAgain: false, hold: nil)
     }
@@ -738,157 +740,11 @@ public actor ComposeSubmissionManager {
     private func cancelSubmission(
         submissionId: String, isToBeSentAgain: Bool, hold: OutcomeHold?
     ) async throws -> CancelSubmissionResult {
-        // Step 0: Resolve emailId and mailbox IDs BEFORE Step 1 so Step 2 always has restore context!
-        let (emailId, draftsMbId, sentMbId, scheduledMbId, locallyAlreadyCanceled) = try await resolveSubmissionCancelContext(
-            submissionId: submissionId
+        // Before the request, in case its answer is lost.
+        let cancel = try await outbox.noteCancel(
+            of: submissionId, emailId: try await emailId(ofSubmission: submissionId), isToBeSentAgain: isToBeSentAgain
         )
-
-        // Step 1: Send `EmailSubmission/set update { undoStatus: "canceled" }` ALONE first!
-        if !locallyAlreadyCanceled {
-            let step1Response: SetResponse<EmailSubmission>?
-            do {
-                step1Response = try await client.cancelEmailSubmission(id: submissionId, accountId: accountId)
-            } catch let error as JMAPError {
-                if isCannotUnsendError(error) {
-                    return .alreadySent
-                }
-                // Check whether the submission was already canceled on a prior attempt.
-                if let serverStatus = try? await fetchServerSubmissionUndoStatus(submissionId: submissionId) {
-                    if serverStatus == .canceled {
-                        step1Response = nil
-                    } else if serverStatus == .final {
-                        return .alreadySent
-                    } else {
-                        throw error
-                    }
-                } else {
-                    throw error
-                }
-            }
-
-            if let setError = step1Response?.notUpdated?[submissionId] {
-                if setError.type == .cannotUnsend {
-                    return .alreadySent
-                }
-                if setError.type == .notFound {
-                    let lookup = try await client.getEmailSubmissions(accountId: accountId, ids: [submissionId])
-                    if lookup.notFound.contains(submissionId) {
-                        try await deleteLocalSubmission(submissionId: submissionId)
-                        return .noLongerScheduled
-                    }
-                }
-                // On retry, the server may reject updating an already-canceled submission (e.g. invalidProperties/notFound).
-                if let serverStatus = try? await fetchServerSubmissionUndoStatus(submissionId: submissionId) {
-                    if serverStatus == .final {
-                        return .alreadySent
-                    } else if serverStatus != .canceled {
-                        throw JMAPError.setErrors(notCreated: [:], notUpdated: [submissionId: setError], notDestroyed: [:])
-                    }
-                } else {
-                    throw JMAPError.setErrors(notCreated: [:], notUpdated: [submissionId: setError], notDestroyed: [:])
-                }
-            }
-        }
-
-        // Step 1 succeeded! Build the patch that moves the email back to Drafts.
-        var restorePatch = PatchObject()
-        if let sentMbId {
-            restorePatch.setMailbox(sentMbId, included: false)
-        }
-        if let scheduledMbId {
-            restorePatch.setMailbox(scheduledMbId, included: false)
-        }
-        restorePatch.setMailbox(draftsMbId, included: true)
-        restorePatch.setKeyword(EmailKeyword.draft, present: true)
-
-        // Durable before Step 2 can destroy the submission, the only other proof of the cancel.
-        // If it doesn't get as far as being sent again, the user has to hear that it won't go out.
-        let durableRestoreMutation = try await outbox.recordConfirmedCancel(
-            submissionId: submissionId,
-            emailId: emailId,
-            restorePatch: restorePatch,
-            unsent: isToBeSentAgain ? SubmitEmailPayload(
-                emailCreationId: MutationOutbox.makeClientId(prefix: "send"), existingServerEmailId: emailId,
-                identityId: "", identityEmail: "", rcptTo: [], messageIdHeader: "", sendMode: .immediate,
-                draftsMailboxId: draftsMbId, sentMailboxId: sentMbId ?? ""
-            ) : nil,
-            hold: hold
-        )
-
-        // Step 2: Best-effort immediate execution of submission destroy + email restore patch in one batch.
-        // If this fails (network drop), the restore patch is ALREADY durable in `pending_mutations` and will
-        // be retried automatically by `outbox.flush()`!
-        var builder = JMAPRequestBuilder(using: [JMAPCapability.core, JMAPCapability.mail, JMAPCapability.submission])
-        let destroySubReq = EmailSubmissionSetRequest(
-            accountId: accountId,
-            destroy: [submissionId]
-        )
-        let destroySubCallId = try builder.add(method: "EmailSubmission/set", arguments: destroySubReq)
-
-        do {
-            // Not ahead of an earlier queued change to the same email: the outbox sends both in order.
-            var patchEmailCallId: String?
-            if try await !outbox.isBlocked(durableRestoreMutation.id) {
-                let patchEmailReq = SetRequest<EmailCreate>(accountId: accountId, update: [emailId: restorePatch])
-                patchEmailCallId = try builder.add(method: "Email/set", arguments: patchEmailReq)
-            }
-
-            let step2Resp = try await client.execute(builder.build())
-            _ = try? step2Resp.decodeResponse(
-                SetResponse<EmailSubmission>.self,
-                forCallId: destroySubCallId,
-                expectedMethod: "EmailSubmission/set"
-            )
-            var patchedState: String?
-            if let patchEmailCallId {
-                let patchEmailResp: SetResponse<Email> = try step2Resp.decodeResponse(
-                    SetResponse<Email>.self,
-                    forCallId: patchEmailCallId,
-                    expectedMethod: "Email/set"
-                )
-                try patchEmailResp.throwIfAnyErrors()
-                patchedState = patchEmailResp.newState
-            }
-
-            // Step 2 succeeded: mark durable restore mutation acked and remove local submission row.
-            let ackTime = configuration.now().timeIntervalSince1970
-            let newState = patchedState
-            let ackedMutationId = patchEmailCallId == nil ? nil : durableRestoreMutation.id
-            try await database.writer.write { db in
-                try db.execute(
-                    sql: "DELETE FROM email_submissions WHERE accountId = ? AND id = ?",
-                    arguments: [accountId, submissionId]
-                )
-                if let restoreMutId = ackedMutationId {
-                    try db.execute(
-                        sql: """
-                            UPDATE pending_mutations
-                            SET state = ?, ackedNewState = ?, inFlightSince = NULL, lastError = NULL, updatedAt = ?,
-                                ackedOrder = ?, sentAfter = ?
-                            WHERE accountId = ? AND id = ? AND state IN (?, ?, ?)
-                        """,
-                        arguments: [
-                            PendingMutationState.acked.rawValue,
-                            newState,
-                            ackTime,
-                            try MutationOutbox.lastAckedOrder(accountId: accountId, in: db) + 1,
-                            durableRestoreMutation.sentAfter,
-                            accountId,
-                            restoreMutId,
-                            // The outbox may have taken it up meanwhile; a failed one stays failed.
-                            PendingMutationState.queued.rawValue,
-                            PendingMutationState.inFlight.rawValue,
-                            PendingMutationState.needsReconcile.rawValue,
-                        ]
-                    )
-                }
-            }
-        } catch {
-            // Step 1 already canceled the submission and Step 2's restore patch is durably queued in `MutationOutbox`.
-            // Do not fail the cancel — local email is already restored to Drafts and outbox will sync it to server!
-        }
-
-        return .canceled(restoredEmailId: emailId)
+        return try await outbox.requestCancel(cancel, hold: hold) ?? .cancelPending
     }
 
     /// Undoes a send, however far it has got. Never waits for `send` to finish. `draft` is what was
@@ -937,12 +793,10 @@ public actor ComposeSubmissionManager {
             // Its request may still be out, with the hold running down.
             flushApart(after: { [outbox] in await outbox.chaseUndoneSend(mutationId: mutationId) })
             return .cancelPending
-        case .accepted(let serverSubmissionId):
-            // The row now says to cancel it, so the outbox does if this attempt can't.
+        case .accepted(let cancel):
+            // The outbox goes on with it if this attempt can't finish it.
             do {
-                return try await outbox.cancelAcceptedSend(
-                    mutationId: mutationId, submissionId: serverSubmissionId
-                ) ?? .cancelPending
+                return try await outbox.requestCancel(cancel) ?? .cancelPending
             } catch {
                 return .cancelPending
             }
@@ -1051,60 +905,20 @@ public actor ComposeSubmissionManager {
         return result
     }
 
-    private func resolveSubmissionCancelContext(
-        submissionId: String
-    ) async throws -> (emailId: String, draftsId: String, sentId: String?, scheduledId: String?, locallyCanceled: Bool) {
-        let localResult = try await database.reader.read {
-            db -> (String?, Bool, String, String?, String?) in
-            let subRow = try EmailSubmissionRecord.fetchOne(
+    private func emailId(ofSubmission submissionId: String) async throws -> String {
+        let stored = try await database.reader.read { [accountId] db in
+            try String.fetchOne(
                 db,
-                sql: "SELECT * FROM email_submissions WHERE accountId = ? AND id = ?",
+                sql: "SELECT emailId FROM email_submissions WHERE accountId = ? AND id = ?",
                 arguments: [accountId, submissionId]
             )
-            guard let draftsId = try MutationOutbox.mailboxId(
-                accountId: accountId,
-                role: StorageConstants.MailboxRole.drafts,
-                in: db
-            ) else {
-                throw SyncEngineError.mailboxNotFound(StorageConstants.MailboxRole.drafts)
-            }
-            let sentId = try MutationOutbox.mailboxId(
-                accountId: accountId,
-                role: StorageConstants.MailboxRole.sent,
-                in: db
-            )
-            let scheduledId = try MutationOutbox.mailboxId(
-                accountId: accountId,
-                role: StorageConstants.MailboxRole.scheduled,
-                in: db
-            )
-            return (subRow?.emailId, subRow?.parsedUndoStatus == .canceled, draftsId, sentId, scheduledId)
         }
-
-        if let emailId = localResult.0, !emailId.isEmpty {
-            return (emailId, localResult.2, localResult.3, localResult.4, localResult.1)
-        }
-
-        // Fallback: fetch submission from server to obtain its emailId.
-        let getSub = try await client.getEmailSubmissions(accountId: accountId, ids: [submissionId])
-        guard let sub = getSub.list.first, let emailId = sub.emailId, !emailId.isEmpty else {
+        if let stored, !stored.isEmpty { return stored }
+        let fetched = try await client.getEmailSubmissions(accountId: accountId, ids: [submissionId])
+        guard let emailId = fetched.list.first?.emailId, !emailId.isEmpty else {
             throw SyncEngineError.submissionNotFound(submissionId)
         }
-        return (emailId, localResult.2, localResult.3, localResult.4, sub.undoStatus == .canceled)
-    }
-
-    private func deleteLocalSubmission(submissionId: String) async throws {
-        try await database.writer.write { [accountId] db in
-            try db.execute(
-                sql: "DELETE FROM email_submissions WHERE accountId = ? AND id = ?",
-                arguments: [accountId, submissionId]
-            )
-        }
-    }
-
-    private func fetchServerSubmissionUndoStatus(submissionId: String) async throws -> UndoStatus? {
-        let getSub = try await client.getEmailSubmissions(accountId: accountId, ids: [submissionId])
-        return getSub.list.first?.undoStatus
+        return emailId
     }
 
     /// Inserts the row of a send about to be made directly. If the outbox's ordering holds it back, or
@@ -1290,16 +1104,5 @@ public actor ComposeSubmissionManager {
             return true
         }
         return false
-    }
-
-    private func isCannotUnsendError(_ error: JMAPError) -> Bool {
-        switch error {
-        case .methodError(let methodError):
-            return methodError.type == .cannotUnsend
-        case .setErrors(_, let notUpdated, _):
-            return notUpdated.values.contains { $0.type == .cannotUnsend }
-        default:
-            return false
-        }
     }
 }
