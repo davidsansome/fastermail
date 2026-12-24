@@ -198,6 +198,8 @@ struct ThreadFacts: Sendable {
     let isUnread: Bool
     let isPinned: Bool
     let isInJunk: Bool
+    /// Whether any message is in the Inbox, so that there is something to archive.
+    let isInInbox: Bool
     let canReportSpam: Bool
     let inlineCIDParts: [EmailAttachmentValue]
     /// Only the messages that offer a way to unsubscribe.
@@ -212,6 +214,8 @@ struct ThreadFacts: Sendable {
         isUnread = emails.contains(where: \.isUnread)
         isPinned = emails.contains(where: \.isPinned)
         let mailboxesById = Dictionary(mailboxes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let inboxId = mailboxes.first { $0.role?.lowercased() == StorageConstants.MailboxRole.inbox }?.id
+        isInInbox = inboxId.map { id in emails.contains { $0.parsedMailboxIds.contains(id) } } ?? false
         isInJunk = emails.contains { $0.isMarkedSpam(mailboxesById: mailboxesById) }
         canReportSpam = !SpamActionScope.reportable(emails, mailboxes: mailboxes).isEmpty
 

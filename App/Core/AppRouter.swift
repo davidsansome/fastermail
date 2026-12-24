@@ -231,6 +231,8 @@ public final class AppRouter {
     public var isSearchPresented: Bool = false
     public var isSettingsPresented: Bool = false
     public var activeUndoBanner: UndoBannerState?
+    /// The open conversation while it is being archived: see `archiveOpenThread`.
+    @ObservationIgnored var archivingThreadId: String?
 
     public init(selectedDestination: SidebarDestination? = nil) {
         self.selectedDestination = selectedDestination

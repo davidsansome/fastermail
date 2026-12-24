@@ -1285,60 +1285,19 @@ public struct ThreadListView: View {
         exitMultiSelectIfNeeded()
     }
 
-    private func showMovedBanner(_ message: String, systemImage: String, snapshots: [EmailMailboxUndoSnapshot]) {
-        let undoGuard = OneShotUndoGuard()
-        router.showUndoBanner(
-            message: message,
-            systemImage: systemImage,
-            onUndo: {
-                guard undoGuard.tryInvoke() else { return }
-                Task {
-                    await restoreMailboxes(snapshots: snapshots)
-                }
-            }
-        )
-    }
-
     private func executeArchive(threadIds: [String]) async {
-        guard !threadIds.isEmpty,
-              resolvedInfo.canArchive,
+        guard resolvedInfo.canArchive,
               let currentMailboxId = resolvedInfo.mailboxId,
-              let accountId = environment.accountId,
               let engine = environment.syncEngine
         else { return }
 
-        let isInbox = resolvedInfo.isInbox
-        var snapshots: [EmailMailboxUndoSnapshot] = []
-        await router.perform("archive", engine: engine, write: { outbox in
-            snapshots = try await ThreadListDataLoader.snapshotEmails(
-                accountId: accountId,
-                threadIds: threadIds,
-                inMailboxId: currentMailboxId,
-                from: environment.database.reader
-            )
-            let emailIds = snapshots.map(\.emailId)
-            if isInbox {
-                return try await outbox.archive(emailIds: emailIds)
-            }
-            guard let archiveId = try await ThreadListDataLoader.fetchArchiveMailboxId(
-                accountId: accountId,
-                from: environment.database.reader
-            ) else {
-                throw SyncEngineError.mailboxNotFound(StorageConstants.MailboxRole.archive)
-            }
-            return try await outbox.moveToMailbox(
-                emailIds: emailIds,
-                toMailboxId: archiveId,
-                fromMailboxId: currentMailboxId
-            )
-        }) {
-            finishListAction(closing: threadIds)
-            let count = threadIds.count
-            showMovedBanner(
-                count == 1 ? "Archived conversation" : "Archived \(count) conversations",
-                systemImage: "archivebox",
-                snapshots: snapshots
-            )
+        if await router.archive(
+            threadIds: threadIds,
+            from: .mailbox(id: currentMailboxId),
+            engine: engine,
+            closesOpenThread: true
+        ) {
+            finishListAction()
         }
     }
 
@@ -1379,24 +1338,24 @@ public struct ThreadListView: View {
             // Scope move-to-trash to the current mailbox when viewing a concrete mailbox.
             let scopedMailboxId: String? = resolvedInfo.isRealMailbox ? resolvedInfo.mailboxId : nil
             let excludedRoles: Set<String> = scopedMailboxId == nil ? [StorageConstants.MailboxRole.trash] : []
-            var snapshots: [EmailMailboxUndoSnapshot] = []
-            await router.perform("move to Trash", engine: engine, write: { outbox in
-                snapshots = try await ThreadListDataLoader.snapshotEmails(
-                    accountId: accountId,
-                    threadIds: threadIds,
-                    inMailboxId: scopedMailboxId,
-                    excludingRoles: excludedRoles,
-                    from: environment.database.reader
-                )
-                return try await outbox.moveToTrash(emailIds: snapshots.map(\.emailId))
-            }) {
-                finishListAction(closing: threadIds)
-                showMovedBanner(
-                    count == 1 ? "Moved to Trash" : "Moved \(count) conversations to Trash",
-                    systemImage: "trash",
-                    snapshots: snapshots
-                )
-            }
+            await router.performMove(
+                "move to Trash",
+                banner: count == 1 ? "Moved to Trash" : "Moved \(count) conversations to Trash",
+                systemImage: "trash",
+                engine: engine,
+                emailIds: {
+                    try await ThreadListDataLoader.snapshotEmails(
+                        accountId: accountId,
+                        threadIds: threadIds,
+                        inMailboxId: scopedMailboxId,
+                        excludingRoles: excludedRoles,
+                        from: environment.database.reader
+                    ).map(\.emailId)
+                },
+                write: { try await $0.moveToTrash(emailIds: $1) },
+                onRecorded: { finishListAction(closing: threadIds) },
+                onRestored: { actionCount &+= 1 }
+            )
         }
     }
 
@@ -1459,71 +1418,6 @@ public struct ThreadListView: View {
                 onUndo: nil
             )
         }
-    }
-
-    /// Restores emails back to their exact pre-mutation mailbox memberships for Undo Archive / Undo Trash,
-    /// batching identical patches and surfacing any error to the user.
-    private func restoreMailboxes(snapshots: [EmailMailboxUndoSnapshot]) async {
-        guard let accountId = environment.accountId,
-              let engine = environment.syncEngine,
-              !snapshots.isEmpty
-        else { return }
-
-        await router.perform("undo everything", engine: engine, write: { outbox in
-            let emailIds = snapshots.map(\.emailId)
-            let currentByEmailId: [String: Set<String>] = try await environment.database.reader.read { db in
-                let placeholders = Array(repeating: "?", count: emailIds.count).joined(separator: ", ")
-                var args: [any DatabaseValueConvertible] = [accountId]
-                args.append(contentsOf: emailIds)
-                let rows = try Row.fetchAll(
-                    db,
-                    sql: "SELECT id, mailboxIdsJson FROM emails WHERE accountId = ? AND id IN (\(placeholders))",
-                    arguments: StatementArguments(args)
-                )
-                var result: [String: Set<String>] = [:]
-                for row in rows {
-                    let id: String = row["id"]
-                    let mbJson: String = row["mailboxIdsJson"]
-                    result[id] = StorageJSON.parseMailboxIDs(from: mbJson)
-                }
-                return result
-            }
-
-            var groupedPatches: [PatchObject: [String]] = [:]
-            for snap in snapshots where !snap.previousMailboxIds.isEmpty {
-                let currentIds = currentByEmailId[snap.emailId] ?? []
-                var patch = PatchObject()
-                for mb in currentIds where !snap.previousMailboxIds.contains(mb) {
-                    patch.setMailbox(mb, included: false)
-                }
-                for mb in snap.previousMailboxIds where !currentIds.contains(mb) {
-                    patch.setMailbox(mb, included: true)
-                }
-                if !patch.isEmpty {
-                    groupedPatches[patch, default: []].append(snap.emailId)
-                }
-            }
-
-            var records: [PendingMutationRecord?] = []
-            for (patch, ids) in groupedPatches {
-                records.append(try await outbox.enqueueEmailPatch(emailIds: ids, patch: patch))
-            }
-            return records
-        }) {
-            actionCount &+= 1
-        }
-    }
-}
-
-/// Prevents double-invocation of an Undo action (e.g., tapping banner and shaking simultaneously).
-@MainActor
-private final class OneShotUndoGuard {
-    private var invoked = false
-
-    func tryInvoke() -> Bool {
-        guard !invoked else { return false }
-        invoked = true
-        return true
     }
 }
 

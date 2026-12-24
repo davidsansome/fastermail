@@ -326,7 +326,7 @@ struct ShownThreadList: Sendable {
     var threadChanges = 0
 }
 
-/// Snapshot of an email's mailbox memberships before Archive/Delete so Undo can restore cleanly.
+/// An email's mailbox memberships before an action on it.
 struct EmailMailboxUndoSnapshot: Sendable {
     let emailId: String
     let previousMailboxIds: Set<String>
@@ -857,20 +857,6 @@ enum ThreadListDataLoader {
                     isDraft: StorageJSON.parseKeywords(from: row["keywordsJson"])["$draft"] == true
                 )
             }
-        }
-    }
-
-    /// Looks up the account's Archive mailbox ID off the main actor.
-    static func fetchArchiveMailboxId(
-        accountId: String,
-        from reader: any DatabaseReader
-    ) async throws -> String? {
-        try await reader.read { db in
-            try String.fetchOne(
-                db,
-                sql: "SELECT id FROM mailboxes WHERE accountId = ? AND LOWER(role) = ? LIMIT 1",
-                arguments: [accountId, StorageConstants.MailboxRole.archive]
-            )
         }
     }
 

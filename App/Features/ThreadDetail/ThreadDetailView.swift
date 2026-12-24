@@ -1566,7 +1566,8 @@ public struct ThreadDetailView: View {
                     title: "Archive",
                     systemImage: "archivebox",
                     tint: ThemePalette.textPrimary,
-                    id: "threadDetail.action.archive"
+                    id: "threadDetail.action.archive",
+                    isAvailable: emails.isEmpty || facts.isInInbox
                 ) {
                     performArchive()
                 }
@@ -1683,6 +1684,7 @@ public struct ThreadDetailView: View {
         systemImage: String,
         tint: Color,
         id: String,
+        isAvailable: Bool = true,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
@@ -1698,6 +1700,8 @@ public struct ThreadDetailView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(UndimmedButtonStyle())
+        .disabled(!isAvailable)
+        .opacity(isAvailable ? 1 : 0.35)
         .accessibilityLabel(title)
         .accessibilityIdentifier(id)
     }
@@ -2193,17 +2197,7 @@ public struct ThreadDetailView: View {
     }
 
     private func performArchive() {
-        guard let threadId else { return }
-        let snapshot = captureMailboxSnapshot(emails)
-
-        record("archive the conversation", write: { try await $0.archiveThread(threadId: threadId) }) {
-            router.showUndoBanner(
-                message: "Conversation archived",
-                systemImage: "archivebox",
-                onUndo: { undoMove(snapshot) }
-            )
-            clearSelectionIfCompact()
-        }
+        router.archiveOpenThread(engine: environment.syncEngine, closesOpenThread: horizontalSizeClass == .compact)
     }
 
     private func requestDelete() {
@@ -2228,33 +2222,16 @@ public struct ThreadDetailView: View {
 
         case .moveToTrash(let ids):
             guard !ids.isEmpty else { return }
-            let snapshot = captureMailboxSnapshot(emails.filter { ids.contains($0.id) })
-            record("move to Trash", write: { try await $0.moveToTrash(emailIds: ids) }) {
-                router.showUndoBanner(
-                    message: plan.bannerMessage,
-                    systemImage: "trash",
-                    onUndo: { undoMove(snapshot) }
-                )
-                clearSelectionIfCompact()
+            move("move to Trash", ids, banner: plan.bannerMessage, systemImage: "trash") {
+                try await $0.moveToTrash(emailIds: $1)
             }
         }
     }
 
     private func performTogglePin() {
-        guard let threadId else { return }
+        guard let threadId, let engine = environment.syncEngine else { return }
         let pin = !facts.isPinned
-        let action = pin ? "pin the conversation" : "unpin the conversation"
-
-        record(action, write: { [try await $0.setThreadPinned(threadId: threadId, isPinned: pin)] }) {
-            router.showUndoBanner(
-                message: pin ? "Conversation pinned" : "Conversation unpinned",
-                systemImage: pin ? "pin.fill" : "pin.slash",
-                duration: 3.0,
-                onUndo: {
-                    record("undo", write: { [try await $0.setThreadPinned(threadId: threadId, isPinned: !pin)] })
-                }
-            )
-        }
+        Task { await router.setPinned(pin, threadId: threadId, engine: engine) }
     }
 
     private func performSetRead(_ isRead: Bool) {
@@ -2290,18 +2267,11 @@ public struct ThreadDetailView: View {
     }
 
     private func performReportSpam() {
-        let reportable = SpamActionScope.reportable(emails, mailboxes: mailboxes)
-        let ids = reportable.map(\.id)
+        let ids = SpamActionScope.reportable(emails, mailboxes: mailboxes).map(\.id)
         guard !ids.isEmpty else { return }
-        let snapshot = captureMailboxSnapshot(reportable)
 
-        record("report as spam", write: { try await $0.reportSpam(emailIds: ids) }) {
-            router.showUndoBanner(
-                message: "Reported as spam",
-                systemImage: "exclamationmark.octagon",
-                onUndo: { undoMove(snapshot, clearJunk: true) }
-            )
-            clearSelectionIfCompact()
+        move("report as spam", ids, banner: "Reported as spam", systemImage: "exclamationmark.octagon") {
+            try await $0.reportSpam(emailIds: $1)
         }
     }
 
@@ -2310,71 +2280,38 @@ public struct ThreadDetailView: View {
         let moveIds = move.map(\.id)
         let unmarkIds = unmark.map(\.id)
         guard !moveIds.isEmpty || !unmarkIds.isEmpty else { return }
-        let snapshot = captureMailboxSnapshot(move + unmark)
 
-        record("finish marking as not spam", write: { outbox in
+        self.move(
+            "finish marking as not spam",
+            moveIds + unmarkIds,
+            banner: moveIds.isEmpty ? "Marked as not spam" : "Moved to Inbox",
+            systemImage: "checkmark.shield"
+        ) { outbox, _ in
             var patch = PatchObject()
             patch.setKeyword(EmailKeyword.junk, present: false)
             return [
                 try await outbox.markNotSpam(emailIds: moveIds),
                 try await outbox.enqueueEmailPatch(emailIds: unmarkIds, patch: patch),
             ]
-        }) {
-            router.showUndoBanner(
-                message: moveIds.isEmpty ? "Marked as not spam" : "Moved to Inbox",
-                systemImage: "checkmark.shield",
-                onUndo: { undoMove(snapshot, restoreJunk: true) }
-            )
-            clearSelectionIfCompact()
         }
     }
 
-    private struct EmailMailboxSnapshot: Sendable {
-        let emailId: String
-        let previousMailboxIds: Set<String>
-    }
-
-    private func captureMailboxSnapshot(_ records: [EmailRecord]) -> [EmailMailboxSnapshot] {
-        records.map { EmailMailboxSnapshot(emailId: $0.id, previousMailboxIds: $0.parsedMailboxIds) }
-    }
-
-    private func undoMove(_ snapshot: [EmailMailboxSnapshot], clearJunk: Bool = false, restoreJunk: Bool = false) {
-        record("undo everything", write: { outbox in
-            try await restoreMailboxSnapshot(snapshot, using: outbox, clearJunk: clearJunk, restoreJunk: restoreJunk)
-        })
-    }
-
-    private func restoreMailboxSnapshot(
-        _ snapshots: [EmailMailboxSnapshot],
-        using outbox: MutationOutbox,
-        clearJunk: Bool,
-        restoreJunk: Bool
-    ) async throws -> [PendingMutationRecord?] {
-        guard let accountId = environment.accountId else { return [] }
-        var records: [PendingMutationRecord?] = []
-        for item in snapshots {
-            let currentMailboxes = try await environment.database.reader.read { db -> Set<String> in
-                try EmailFlags.fetch(accountId: accountId, ids: [item.emailId], in: db).first?.mailboxIds ?? []
+    private func move(
+        _ action: String,
+        _ emailIds: [String],
+        banner: String,
+        systemImage: String,
+        write: @escaping @MainActor (MutationOutbox, [String]) async throws -> [PendingMutationRecord?]
+    ) {
+        guard let engine = environment.syncEngine else { return }
+        Task {
+            await router.performMove(
+                action, banner: banner, systemImage: systemImage, engine: engine,
+                emailIds: { emailIds }, write: write
+            ) {
+                clearSelectionIfCompact()
             }
-
-            var patch = PatchObject()
-            for mb in currentMailboxes where !item.previousMailboxIds.contains(mb) {
-                patch.setMailbox(mb, included: false)
-            }
-            for mb in item.previousMailboxIds where !currentMailboxes.contains(mb) {
-                patch.setMailbox(mb, included: true)
-            }
-            if clearJunk {
-                patch.setKeyword(EmailKeyword.junk, present: false)
-            }
-            if restoreJunk {
-                patch.setKeyword(EmailKeyword.notJunk, present: false)
-                patch.setKeyword(EmailKeyword.junk, present: true)
-            }
-
-            records.append(try await outbox.enqueueEmailPatch(emailIds: [item.emailId], patch: patch))
         }
-        return records
     }
 }
 

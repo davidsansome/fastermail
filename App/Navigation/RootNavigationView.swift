@@ -1,7 +1,9 @@
 import DesignSystem
+import GRDB
 import Storage
 import SwiftUI
 import SyncEngine
+import UIKit
 
 /// Universal iPhone + iPad navigation shell.
 ///
@@ -19,6 +21,7 @@ public struct RootNavigationView: View {
     @State private var reportedBottomBarHeight: CGFloat = 0
     @State private var isDetailToolbarActive: Bool = false
     @State private var detailPopClearanceBannerID: UUID?
+    @State private var windowAnchor = WindowAnchor()
 
     private static let drawerAnimation: Animation = .spring(response: 0.32, dampingFraction: 0.88)
     /// Fallback height matching `ThreadDetailView.bottomActionToolbar` and `SidebarView.bottomQuickBar`
@@ -75,6 +78,7 @@ public struct RootNavigationView: View {
             }
         }
         .background(ThemePalette.backgroundPrimary)
+        .background(windowAnchor.view)
         .background {
             if !isAnySheetPresented {
                 keyboardShortcutsLayer
@@ -302,125 +306,87 @@ public struct RootNavigationView: View {
 
     private var keyboardShortcutsLayer: some View {
         Group {
-            Button("Compose") {
-                router.presentCompose(.new())
+            shortcut("Compose", key: "c") { router.presentCompose(.new()) }
+            shortcut("Search", key: "/") { router.isSearchPresented = true }
+            shortcut("Archive", key: "e") {
+                router.archiveOpenThread(
+                    engine: environment.syncEngine, closesOpenThread: horizontalSizeClass == .compact
+                )
             }
-            .keyboardShortcut("c", modifiers: [])
-
-            Button("Search") {
-                router.isSearchPresented = true
-            }
-            .keyboardShortcut("/", modifiers: [])
-
-            Button("Archive") {
-                performArchiveShortcut()
-            }
-            .keyboardShortcut("e", modifiers: [])
-
-            Button("Reply") {
-                presentReplyShortcut(mode: .reply)
-            }
-            .keyboardShortcut("r", modifiers: [])
-
-            Button("Reply All") {
-                presentReplyShortcut(mode: .replyAll)
-            }
-            .keyboardShortcut("a", modifiers: [])
-
-            Button("Forward") {
-                presentReplyShortcut(mode: .forward)
-            }
-            .keyboardShortcut("f", modifiers: [])
-
-            Button("Pin") {
-                performPinShortcut()
-            }
-            .keyboardShortcut("s", modifiers: [])
+            shortcut("Reply", key: "r") { presentReplyShortcut { .reply(emailId: $0, threadId: $1) } }
+            shortcut("Reply All", key: "a") { presentReplyShortcut { .replyAll(emailId: $0, threadId: $1) } }
+            shortcut("Forward", key: "f") { presentReplyShortcut { .forward(emailId: $0, threadId: $1) } }
+            shortcut("Pin", key: "s") { performPinShortcut() }
         }
+        // Holding a key down is one press.
+        .buttonRepeatBehavior(.disabled)
         .opacity(0)
         .frame(width: 0, height: 0)
         .accessibilityHidden(true)
     }
 
-    private enum ThreadComposeShortcut {
-        case reply
-        case replyAll
-        case forward
+    private func shortcut(_ title: String, key: KeyEquivalent, action: @escaping () -> Void) -> some View {
+        Button(title) {
+            guard !isCovered else { return }
+            action()
+        }
+        .keyboardShortcut(key, modifiers: [])
     }
 
-    private func latestEmailIdInSelectedThread() -> String? {
+    /// Whether something covers the app. Keys reach the shortcuts even then, except under a menu. Many
+    /// sheets and alerts belong to views further down, so `isAnySheetPresented` doesn't know of them.
+    private var isCovered: Bool {
+        router.isSidebarDrawerOpen || windowAnchor.isWindowCovered
+    }
+
+    /// The message that the reply and forward keys act on: the newest that isn't a draft.
+    static func latestReplyableEmailId(threadId: String, accountId: String, in db: Database) throws -> String? {
+        try Row.fetchAll(
+            db,
+            sql: """
+                SELECT id, keywordsJson FROM emails
+                WHERE accountId = ? AND threadId = ?
+                ORDER BY receivedAt DESC
+            """,
+            arguments: [accountId, threadId]
+        )
+        .first { StorageJSON.parseKeywords(from: $0["keywordsJson"])["$draft"] != true }?["id"]
+    }
+
+    private func presentReplyShortcut(_ context: (_ emailId: String, _ threadId: String) -> ComposeContext) {
         guard let accountId = environment.accountId,
-              let threadId = router.selectedThreadID
-        else { return nil }
-
-        return try? environment.database.reader.read { db in
-            try String.fetchOne(
-                db,
-                sql: """
-                    SELECT id FROM emails
-                    WHERE accountId = ? AND threadId = ?
-                    ORDER BY receivedAt DESC
-                    LIMIT 1
-                """,
-                arguments: [accountId, threadId]
-            )
-        }
-    }
-
-    private func presentReplyShortcut(mode: ThreadComposeShortcut) {
-        guard let threadId = router.selectedThreadID,
-              let emailId = latestEmailIdInSelectedThread()
+              let threadId = router.selectedThreadID,
+              let emailId = try? environment.database.reader.read({
+                  try Self.latestReplyableEmailId(threadId: threadId, accountId: accountId, in: $0)
+              })
         else { return }
-
-        switch mode {
-        case .reply:
-            router.presentCompose(.reply(emailId: emailId, threadId: threadId))
-        case .replyAll:
-            router.presentCompose(.replyAll(emailId: emailId, threadId: threadId))
-        case .forward:
-            router.presentCompose(.forward(emailId: emailId, threadId: threadId))
-        }
-    }
-
-    private func performArchiveShortcut() {
-        guard let threadId = router.selectedThreadID,
-              let engine = environment.syncEngine
-        else { return }
-
-        Task {
-            await router.perform("archive the conversation", engine: engine, write: {
-                try await $0.archiveThread(threadId: threadId)
-            }) {
-                router.showUndoBanner(message: "Archived conversation", systemImage: "archivebox")
-            }
-        }
+        router.presentCompose(context(emailId, threadId))
     }
 
     private func performPinShortcut() {
-        guard let accountId = environment.accountId,
-              let threadId = router.selectedThreadID,
-              let engine = environment.syncEngine
-        else { return }
+        guard let threadId = router.selectedThreadID, let engine = environment.syncEngine else { return }
+        Task { await router.setPinned(nil, threadId: threadId, engine: engine) }
+    }
+}
 
-        Task {
-            var pin = true
-            await router.perform("change the pin", engine: engine, write: { outbox in
-                pin = try await !environment.database.reader.read { db -> Bool in
-                    let keywords = try String.fetchAll(
-                        db,
-                        sql: "SELECT keywordsJson FROM emails WHERE accountId = ? AND threadId = ?",
-                        arguments: [accountId, threadId]
-                    ).map(StorageJSON.parseKeywords)
-                    return keywords.contains { $0["$flagged"] == true || $0["$pinned"] == true }
-                }
-                return [try await outbox.setThreadPinned(threadId: threadId, isPinned: pin)]
-            }) {
-                router.showUndoBanner(
-                    message: pin ? "Conversation pinned" : "Conversation unpinned",
-                    systemImage: "pin"
-                )
-            }
-        }
+/// Knows which window the view it is put in belongs to: on iPad the app can have several.
+@MainActor
+final class WindowAnchor {
+    private let uiView = UIView()
+
+    /// Whether a sheet, alert or popover is up in that window.
+    var isWindowCovered: Bool {
+        uiView.window?.rootViewController?.presentedViewController != nil
+    }
+
+    /// Put this in the background of the view.
+    var view: some View { Representable(uiView: uiView) }
+
+    private struct Representable: UIViewRepresentable {
+        let uiView: UIView
+
+        func makeUIView(context: Context) -> UIView { uiView }
+        func updateUIView(_ uiView: UIView, context: Context) {}
     }
 }
 
