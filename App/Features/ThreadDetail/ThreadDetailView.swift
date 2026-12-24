@@ -56,6 +56,12 @@ public struct ThreadDetailView: View {
     @State private var webViewController = ThreadWebViewController()
     @State private var renderedDocument: RenderedThreadDocument?
     @State private var renderedDocumentKey: ThreadRenderState.BuildKey?
+    /// The document on screen was already out of date when it went up, so its key alone doesn't make it right.
+    /// Later changes don't count, as they are made in the page.
+    @State private var renderedDocumentIsOutdated = false
+    /// The `documentBuildKey` of the view as it now is. A task has the appearance and size of the view it was
+    /// started from, and can't tell from its own that they have changed.
+    @State private var wantedDocumentKey: ThreadRenderState.BuildKey?
     @State private var renderedBodySignatures: [String: BodyContentSignature] = [:]
     @State private var hydratedBodyEmailIds: Set<String> = []
     @State private var inFlightRenderKey: AnyHashable?
@@ -437,6 +443,9 @@ public struct ThreadDetailView: View {
             }
         }
         .task(id: documentBuildKey) {
+            // Cancelling a task that hasn't begun doesn't keep it from running.
+            guard !Task.isCancelled else { return }
+            wantedDocumentKey = documentBuildKey
             // The rule list for a new proxy state has to be in before a page that relies on it.
             if let shown = renderedDocumentKey,
                shown.imageProxy != documentBuildKey.imageProxy || shown.workerBaseURL != documentBuildKey.workerBaseURL {
@@ -681,7 +690,8 @@ public struct ThreadDetailView: View {
         _ document: RenderedThreadDocument?,
         key: ThreadRenderState.BuildKey? = nil,
         signatures: [String: BodyContentSignature] = [:],
-        hydratedIds: Set<String> = []
+        hydratedIds: Set<String> = [],
+        isOutdated: Bool = false
     ) {
         cancelAllInPlaceUpdates()
         lazyHydrationTask?.cancel()
@@ -691,6 +701,7 @@ public struct ThreadDetailView: View {
         }
         renderedDocument = document
         renderedDocumentKey = key
+        renderedDocumentIsOutdated = isOutdated
         renderedBodySignatures = signatures
         hydratedBodyEmailIds = hydratedIds
         webViewController.showDocument(nonce: document?.actionNonce)
@@ -703,14 +714,18 @@ public struct ThreadDetailView: View {
         inFlightRenderToken = nil
     }
 
-    /// - Parameter isOutdated: the document on screen is for the current `buildKey` but not the current state.
-    private func rebuildThreadDocumentOffMainThread(isOutdated: Bool = false) async {
+    private func rebuildThreadDocumentOffMainThread() async {
         guard let prepared = makeDocumentRenderInput() else {
             cancelInFlightRender()
             showDocument(nil)
             return
         }
-        if !isOutdated, renderedDocument != nil, renderedDocumentKey == prepared.buildKey {
+        if renderedDocument != nil, !renderedDocumentIsOutdated, renderedDocumentKey == prepared.buildKey {
+            // Changed and changed back, as the system does with the appearance when the app is left: a render
+            // for what was wanted between must not go up.
+            if let rendering = inFlightRenderKey?.base as? ThreadRenderState.CacheKey, rendering.build != prepared.buildKey {
+                cancelInFlightRender()
+            }
             return
         }
 
@@ -759,16 +774,25 @@ public struct ThreadDetailView: View {
                 return (rendered, delayMs, durMs)
             }.value
 
-            guard !Task.isCancelled, self.threadId == targetThreadId, self.inFlightRenderToken == renderToken else { return }
+            guard !Task.isCancelled, self.inFlightRenderToken == renderToken else { return }
             ThreadDocumentRenderCache.shared.store(doc, for: cacheKey)
             cancelInFlightRender()
+            guard wantedDocumentKey == prepared.buildKey else {
+                // The task for the key now wanted sees to it, unless the mail changed and changed back before
+                // the view was updated: then no task starts.
+                if documentBuildKey == wantedDocumentKey {
+                    await rebuildThreadDocumentOffMainThread()
+                }
+                return
+            }
 
             // Anything may have changed meanwhile. An outdated document only goes up if there is nothing
             // on screen, and either way the current state is rendered next.
             let isCurrent = currentRenderCacheKey() == cacheKey
             if isCurrent || renderedDocument == nil {
                 showDocument(
-                    doc, key: prepared.buildKey, signatures: prepared.signatures, hydratedIds: builtHydratedIds
+                    doc, key: prepared.buildKey, signatures: prepared.signatures, hydratedIds: builtHydratedIds,
+                    isOutdated: !isCurrent
                 )
             }
             ThreadPerfLogger.log(
@@ -785,7 +809,7 @@ public struct ThreadDetailView: View {
                 )
             )
             if !isCurrent {
-                await rebuildThreadDocumentOffMainThread(isOutdated: true)
+                await rebuildThreadDocumentOffMainThread()
             }
         }
         inFlightRenderTask = task

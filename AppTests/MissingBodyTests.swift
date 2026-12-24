@@ -604,6 +604,70 @@ struct MissingBodyTests {
         try await wait { await shown("m", in: window) == "|m: \(Self.whole)" }
     }
 
+    // MARK: - The appearance
+
+    /// Long enough that its render is still under way when the appearance changes back.
+    private func longEmail(isRead: Bool = true) -> EmailRecord {
+        let html = (0..<6000).map { "<p style=\"color:#123456;background:#fefefe\">Paragraph <b>\($0)</b></p>" }.joined()
+        return EmailRecord(
+            accountId: Self.accountId, id: "long", threadId: "t", receivedAt: 1, subject: "Long",
+            keywordsJson: isRead ? #"{"$seen":true}"# : "{}", bodyFetched: true, htmlBody: html
+        )
+    }
+
+    /// "light" or "dark", as the page was rendered.
+    private func scheme(in window: UIWindow) async -> String? {
+        await evaluate("document.querySelector('meta[name=\"color-scheme\"]').content", in: window) as? String
+    }
+
+    @Test("An appearance that comes and goes while its page is rendered leaves the page alone", arguments: [false, true])
+    func appearanceChangesBack(startsDark: Bool) async throws {
+        let app = try App()
+        try app.store(longEmail())
+        try await app.connect()
+        let window = try open(app)
+        defer { window.isHidden = true }
+        let (style, other): (UIUserInterfaceStyle, UIUserInterfaceStyle) = startsDark ? (.dark, .light) : (.light, .dark)
+        window.overrideUserInterfaceStyle = style
+        try await wait { await scheme(in: window)?.hasPrefix(startsDark ? "dark" : "light") == true }
+        try await Task.sleep(for: .milliseconds(500))
+        _ = await evaluate("window.samePage = true", in: window)
+
+        window.overrideUserInterfaceStyle = other
+        try await Task.sleep(for: .milliseconds(60))
+        window.overrideUserInterfaceStyle = style
+        try await Task.sleep(for: .seconds(3))
+        #expect(await evaluate("window.samePage === true", in: window) as? Bool == true)
+
+        // One that stays is followed.
+        window.overrideUserInterfaceStyle = other
+        try await wait { await scheme(in: window)?.hasPrefix(startsDark ? "light" : "dark") == true }
+    }
+
+    @Test("A first page that is out of date is replaced though the appearance comes and goes")
+    func appearanceChangesBackOverOutdatedPage() async throws {
+        let app = try App()
+        try await app.connect()
+        // Arrives while the first page, which is without it, is rendered.
+        app.answer(.whole, delay: 0.2)
+        // Unread, both are open.
+        try app.store(longEmail(isRead: false), EmailRecord(
+            accountId: Self.accountId, id: "m", threadId: "t", receivedAt: 2, subject: "Long",
+            preview: "Only the start", keywordsJson: "{}"
+        ))
+        let window = try open(app)
+        defer { window.isHidden = true }
+        window.overrideUserInterfaceStyle = .light
+        try await wait { await !shown(in: window).isEmpty }
+        #expect(await shown(in: window) != "|m: \(Self.whole)")
+
+        window.overrideUserInterfaceStyle = .dark
+        try await Task.sleep(for: .milliseconds(60))
+        window.overrideUserInterfaceStyle = .light
+        try await wait { await shown(in: window) == "|m: \(Self.whole)" }
+        #expect(await scheme(in: window)?.hasPrefix("light") == true)
+    }
+
     // MARK: - The page
 
     @Test("Updates made before the page is there wait for it, and only those for its document")
