@@ -439,7 +439,7 @@ public actor ComposeSubmissionManager {
             undo: undo
         )
         let inFlightMutationId = inFlightRow.id
-        // An earlier change to this draft is unresolved, so the outbox sends it after that.
+        // An earlier change to this draft is unresolved, so the outbox sends it after that. Or once resumed.
         if waitsItsTurn {
             // Not awaited: Undo needs the mutation ID at once.
             Task { [outbox] in _ = try? await outbox.flush() }
@@ -1004,8 +1004,8 @@ public actor ComposeSubmissionManager {
         return getSub.list.first?.undoStatus
     }
 
-    /// Inserts the row of a send about to be made directly. If the outbox's ordering holds it back, it is
-    /// left queued instead.
+    /// Inserts the row of a send about to be made directly. If the outbox's ordering holds it back, or
+    /// sending is halted, it is left queued instead.
     private func insertInFlightSubmitRow(
         payload: SubmitEmailPayload,
         attemptId: String,
@@ -1013,7 +1013,7 @@ public actor ComposeSubmissionManager {
         undo: UndoableSend?
     ) async throws -> (PendingMutationRecord, Bool) {
         let timestamp = now.timeIntervalSince1970
-        return try await database.writer.write { [accountId] db -> (PendingMutationRecord, Bool) in
+        return try await database.writer.write { [accountId, outbox] db -> (PendingMutationRecord, Bool) in
             let rows = try SyncStateRecord.fetchAll(
                 db,
                 sql: "SELECT * FROM sync_states WHERE accountId = ? AND dataType IN (?, ?)",
@@ -1046,7 +1046,8 @@ public actor ComposeSubmissionManager {
             )
             try record.insert(db)
             var footprints: OutboxOrder.Cache = [:]
-            let isBlocked = try OutboxOrder.unresolved(accountId: accountId, cache: &footprints, in: db)
+            let isBlocked = try outbox.isHaltRequested
+                || OutboxOrder.unresolved(accountId: accountId, cache: &footprints, in: db)
                 .contains { $0.id == record.id && $0.isBlocked }
             if isBlocked {
                 try db.execute(

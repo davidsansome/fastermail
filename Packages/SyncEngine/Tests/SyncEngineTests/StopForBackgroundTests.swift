@@ -1,4 +1,5 @@
 import Foundation
+import GRDB
 import JMAPClient
 import Storage
 import Synchronization
@@ -20,13 +21,16 @@ struct StopForBackgroundTests {
         func open() { isOpen.withLock { $0 = true } }
     }
 
-    private func makeFixture(maxDelayedSend: Int? = nil, retryDelay: TimeInterval = 0.1) async throws -> Fixture {
+    private func makeFixture(
+        maxDelayedSend: Int? = nil, retryDelay: TimeInterval = 0.1, autoSaveDelay: TimeInterval = 1.5, draftSyncDelay: TimeInterval = 10,
+        emailIds: [String] = ["em-1", "em-2"], gate: DatabaseGate? = nil
+    ) async throws -> Fixture {
         let backend = MockJMAPBackend()
         await backend.seedDefaultMailboxes()
         if let maxDelayedSend {
             await backend.setMaxDelayedSend(maxDelayedSend)
         }
-        for id in ["em-1", "em-2"] {
+        for id in emailIds {
             await backend.putEmail(Email(
                 id: id,
                 threadId: "th-\(id)",
@@ -36,12 +40,15 @@ struct StopForBackgroundTests {
                 subject: "Background test"
             ))
         }
-        let database = try AppGroupDatabase.openInMemory()
+        let database = try gate?.database() ?? AppGroupDatabase.openInMemory()
         let engine = SyncEngine(
             accountId: "acc-test",
             client: await backend.makeClient(),
             database: database,
-            configuration: SyncEngineConfiguration(outboxBaseRetryDelay: retryDelay)
+            configuration: SyncEngineConfiguration(
+                draftAutoSaveDebounce: autoSaveDelay, draftRemoteSyncIdleDelay: draftSyncDelay,
+                outboxBaseRetryDelay: retryDelay
+            )
         )
         _ = try await engine.bootstrap()
         await engine.waitForOlderMail()
@@ -199,11 +206,15 @@ struct StopForBackgroundTests {
         _ = try await fixture.engine.outbox.archive(emailIds: ["em-1"])
         _ = try await fixture.engine.outbox.archive(emailIds: ["em-2"])
         let gate = await hold("Email/set", on: fixture.backend)
+        // Under way before the clock starts, so that however slow the machine is, time runs out during it.
+        let flush = Task { try await fixture.engine.flushOutbox() }
+        #expect(try await waitUntil { gate.arrivals.withLock { $0 } == 1 })
 
         #expect(await fixture.engine.stopForBackground(within: .milliseconds(300)) == true)
         gate.open()
+        _ = try await flush.value
 
-        #expect(try await waitUntil { try await states(fixture.database) == [acked, queued] })
+        #expect(try await states(fixture.database) == [acked, queued])
         try await Task.sleep(for: .milliseconds(300))
         #expect(try await states(fixture.database) == [acked, queued])
         #expect(await requests("Email/set", fixture.backend) == 1)
@@ -354,6 +365,356 @@ struct StopForBackgroundTests {
         #expect(try await states(fixture.database) == [queued])
     }
 
+    @Test("With no time left, a flush under way takes nothing more, though the stop still waits for it")
+    func noBudgetDuringFlush() async throws {
+        let fixture = try await makeFixture()
+        defer { Task { await fixture.backend.teardown() } }
+        _ = try await fixture.engine.outbox.archive(emailIds: ["em-1"])
+        _ = try await fixture.engine.outbox.archive(emailIds: ["em-2"])
+        let gate = await hold("Email/set", on: fixture.backend)
+        let flush = Task { try await fixture.engine.flushOutbox() }
+        #expect(try await waitUntil { gate.arrivals.withLock { $0 } == 1 })
+        let resumption = fixture.engine.outbox.resumption
+
+        let stop = Task { await fixture.engine.stopForBackground(within: .zero) }
+        #expect(try await waitUntil { fixture.engine.outbox.resumption > resumption })
+        #expect(fixture.engine.outbox.isHaltRequested)
+        gate.open()
+
+        _ = try await flush.value
+        #expect(await stop.value == true)
+        #expect(try await states(fixture.database) == [acked, queued])
+        #expect(await requests("Email/set", fixture.backend) == 1)
+    }
+
+    @Test("A stop that returns early leaves nothing to be sent or written until sending is resumed")
+    func earlyReturnHalts() async throws {
+        let fixture = try await makeFixture(maxDelayedSend: 0, autoSaveDelay: 0.05)
+        defer { Task { await fixture.backend.teardown() } }
+        let engine = fixture.engine
+        _ = try await engine.submissionManager.send(draft: draft, mode: .undoSend(holdForSeconds: 100))
+        #expect(await engine.stopForBackground(within: .seconds(50)) == true)
+
+        _ = try await engine.outbox.archive(emailIds: ["em-1"])
+        _ = try await engine.flushOutbox()
+        var edited = draft
+        edited.clientId = "draft-2"
+        await engine.draftSync.scheduleAutoSave(edited)
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(try await states(fixture.database) == [queued, queued])
+        #expect(try await engine.draftSync.fetchLocalDraft(clientId: "draft-2") == nil)
+
+        await engine.startListening()
+        #expect(try await waitUntil { try await engine.draftSync.fetchLocalDraft(clientId: "draft-2") != nil })
+        #expect(try await waitUntil { await requests("Email/set", fixture.backend) == 1 })
+        await engine.stopListening()
+    }
+
+    @Test("A direct send begun while sending is halted waits in the outbox")
+    func directSendWhileHalted() async throws {
+        let fixture = try await makeFixture()
+        defer { Task { await fixture.backend.teardown() } }
+        await fixture.engine.stopForBackground(within: .zero)
+
+        _ = try await fixture.engine.submissionManager.send(draft: draft, mode: .immediate)
+        #expect(await fixture.backend.submissions.isEmpty)
+        #expect(try await states(fixture.database) == [queued])
+
+        fixture.engine.resumeSending()
+        _ = try await fixture.engine.flushOutbox()
+        // It may have joined the send's own flush.
+        await fixture.engine.outbox.waitForFlush()
+        #expect(await fixture.backend.submissions.count == 1)
+        #expect(try await states(fixture.database) == [acked])
+    }
+
+    @Test("A stop called off as it begins never halts what called it off")
+    func returnAsStopBegins() async throws {
+        let fixture = try await makeFixture()
+        defer { Task { await fixture.backend.teardown() } }
+        for round in 0..<300 {
+            let stop = Task { await fixture.engine.stopForBackground(within: .zero) }
+            for _ in 0..<(round % 60) * 20 { _ = fixture.engine.outbox.resumption }
+            stop.cancel()
+            fixture.engine.resumeSending()
+            _ = await stop.value
+            #expect(!fixture.engine.outbox.isHaltRequested)
+        }
+    }
+
+    private struct Randomness: RandomNumberGenerator {
+        var state: UInt64
+        mutating func next() -> UInt64 {
+            state &+= 0x9E37_79B9_7F4A_7C15
+            var z = state
+            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+            return z ^ (z >> 31)
+        }
+    }
+
+    /// What must stay as it is while sending is halted: the changes not yet taken, and the stored draft's text.
+    private struct Untouched: Equatable {
+        var queued: [String: Double?]
+        var subject: String?
+
+        /// Read in a write, so that one that was already past its check has been stored.
+        init(_ database: AppGroupDatabase) async throws {
+            self = try await database.writer.write { db in
+                let rows = try Row.fetchAll(db, sql: "SELECT id, nextAttemptAt FROM pending_mutations WHERE state = 'queued'")
+                return Untouched(
+                    queued: Dictionary(uniqueKeysWithValues: rows.map { ($0["id"], $0["nextAttemptAt"]) }),
+                    subject: try String.fetchOne(db, sql: "SELECT subject FROM local_drafts")
+                )
+            }
+        }
+
+        private init(queued: [String: Double?], subject: String?) {
+            self.queued = queued
+            self.subject = subject
+        }
+    }
+
+    @Test("Whatever stops and resumes, a halt holds until resumed, and everything is sent once", arguments: 0..<20)
+    func randomStops(seed: UInt64) async throws {
+        var random = Randomness(state: seed)
+        let ids = (0..<40).map { "em-\($0)" }
+        let fixture = try await makeFixture(retryDelay: 0.01, autoSaveDelay: 0.005, draftSyncDelay: 0.02, emailIds: ids)
+        defer { Task { await fixture.backend.teardown() } }
+        let (engine, database) = (fixture.engine, fixture.database)
+        await fixture.backend.setCustomMethodHandler { call, _ in
+            if call.name == "Email/set" { try await Task.sleep(for: .milliseconds(3)) }
+            return nil
+        }
+
+        var unsent = ids[...]
+        var edits = 0
+        var stops: [Task<Bool, Never>] = []
+        var flushes: [Task<Void, Never>] = []
+        // As first seen in this halt.
+        var untouched: Untouched?
+
+        func check() async throws {
+            guard engine.outbox.isHaltRequested else { return #expect(untouched == nil) }
+            let now = try await Untouched(database)
+            if let untouched {
+                #expect(now.queued.filter { untouched.queued.keys.contains($0.key) } == untouched.queued)
+                #expect(now.subject == untouched.subject)
+            }
+            untouched = now
+        }
+        func callOff() {
+            stops.forEach { $0.cancel() }
+            stops = []
+        }
+        func flush() {
+            flushes.append(Task { _ = try? await engine.flushOutbox() })
+        }
+
+        for _ in 0..<80 {
+            try await check()
+            switch Int.random(in: 0..<10, using: &random) {
+            case 0...2:
+                if let id = unsent.popFirst() { _ = try await engine.outbox.archive(emailIds: [id]) }
+            case 3:
+                flush()
+            case 4:
+                edits += 1
+                var edited = draft
+                edited.subject = "Edit \(edits)"
+                await engine.draftSync.scheduleAutoSave(edited)
+            case 5, 6:
+                let budget = Duration.milliseconds(Int.random(in: 0...20, using: &random))
+                let resumption = engine.outbox.resumption
+                untouched = nil
+                stops.append(Task { await engine.stopForBackground(within: budget) })
+                #expect(try await waitUntil { engine.outbox.resumption > resumption })
+            case 7:
+                // Returned by itself.
+                guard let stop = stops.last else { break }
+                _ = await stop.value
+                #expect(engine.outbox.isHaltRequested)
+            case 8:
+                // Back in the app, or new work in the background.
+                callOff()
+                engine.resumeSending()
+                untouched = nil
+                if Bool.random(using: &random) { await engine.startListening() } else { flush() }
+            default:
+                callOff()
+                _ = engine.abandonForExpiry()
+            }
+            try await Task.sleep(for: .milliseconds(Int.random(in: 0...8, using: &random)))
+        }
+        try await check()
+
+        // Typed as the app goes away and comes back: stored without another edit.
+        for _ in 0..<10 {
+            callOff()
+            edits += 1
+            var edited = draft
+            edited.subject = "Edit \(edits)"
+            await engine.draftSync.scheduleAutoSave(edited)
+            await engine.stopForBackground(within: .zero)
+            try await Task.sleep(for: .milliseconds(Int.random(in: 0...8, using: &random)))
+            await engine.startListening()
+            #expect(try await waitUntil {
+                try await engine.draftSync.fetchLocalDraft(clientId: "draft-1")?.subject == "Edit \(edits)"
+            })
+        }
+        while let id = unsent.popFirst() { _ = try await engine.outbox.archive(emailIds: [id]) }
+        await engine.startListening()
+        #expect(try await waitUntil {
+            _ = try await engine.flushOutbox()
+            return await !engine.outbox.hasUnsentChanges()
+        })
+        for flush in flushes { await flush.value }
+        await engine.stopListening()
+
+        let sent = await fixture.backend.recordedRequests.flatMap(\.methodCalls).filter { $0.name == "Email/set" }
+            .flatMap { call -> [String] in
+                guard case .object(let update)? = call.arguments["update"] else { return [] }
+                return Array(update.keys)
+            }
+        #expect(sent.filter(ids.contains).sorted() == ids.sorted())
+        let drafts = await fixture.backend.emails.values.compactMap(\.subject).filter { $0.hasPrefix("Edit") }
+        #expect(drafts == ["Edit \(edits)"])
+    }
+
+    enum Meanwhile {
+        case nothing, newerEdit, retired
+        /// Its save has begun too, behind the first one.
+        case newerEditRefusedAsWell
+    }
+
+    /// In one step on the actor, which the refused save needs to go on: lets the halt refuse it, then
+    /// returns to the app as `startListening` does.
+    private func returnAsSaveIsRefused(
+        _ drafts: isolated DraftSyncManager, _ gate: DatabaseGate, _ meanwhile: Meanwhile, newer: LocalDraftRecord
+    ) throws {
+        gate.release()
+        // Writes take turns, so the refused one is over after this.
+        try drafts.database.writer.write { _ in }
+        drafts.outbox.resumeFlushing()
+        drafts.rearmTimers()
+        switch meanwhile {
+        case .nothing, .newerEditRefusedAsWell: break
+        case .newerEdit: drafts.scheduleAutoSave(newer)
+        case .retired: drafts.retireDraft(clientId: newer.clientId)
+        }
+    }
+
+    @Test(
+        "Text whose save a halt refused is stored and uploaded, though the return came before it was put back",
+        arguments: [Meanwhile.nothing, .newerEdit, .retired, .newerEditRefusedAsWell], [false, true]
+    )
+    func refusedSaveIsPutBack(meanwhile: Meanwhile, isStopSaving: Bool) async throws {
+        let gate = DatabaseGate("BEGIN", isForWrites: true)
+        let delay = isStopSaving ? 0.5 : 0.05
+        let fixture = try await makeFixture(autoSaveDelay: delay, draftSyncDelay: delay, gate: gate)
+        defer {
+            Task { await fixture.backend.teardown() }
+            try? FileManager.default.removeItem(at: fixture.database.databaseURL!.deletingLastPathComponent())
+        }
+        let drafts = fixture.engine.draftSync
+        var newer = draft
+        newer.subject = "Newer"
+
+        fixture.engine.outbox.haltFlush()
+        gate.hold()
+        await drafts.scheduleAutoSave(draft)
+        // Otherwise the timer saves it.
+        let stopping = isStopSaving ? Task { await drafts.finishPendingSyncs(until: .now + .seconds(60)) } : nil
+        let isHeld = try await waitUntil { gate.count == 1 }
+        if meanwhile == .newerEditRefusedAsWell { await drafts.scheduleAutoSave(newer) }
+        // Every timer there is fires, so that none is left to save the text.
+        try await Task.sleep(for: .seconds(delay + 0.2))
+        try await returnAsSaveIsRefused(drafts, gate, meanwhile, newer: newer)
+        await stopping?.value
+        #expect(isHeld)
+
+        if meanwhile == .retired {
+            try await Task.sleep(for: .milliseconds(800))
+            #expect(try await drafts.fetchLocalDraft(clientId: "draft-1") == nil)
+            return
+        }
+        let subject = meanwhile == .nothing ? draft.subject : "Newer"
+        #expect(try await waitUntil { try await drafts.fetchLocalDraft(clientId: "draft-1")?.subject == subject })
+        // The upload is owed in the outbox, whose retries do this while the app is listening.
+        #expect(try await waitUntil {
+            _ = try await fixture.engine.flushOutbox()
+            return await fixture.backend.emails.values.compactMap(\.subject).contains(subject)
+        })
+    }
+
+    @Test("A save that keeps failing is tried again less and less often, and then stored and uploaded")
+    func failingSave() async throws {
+        let fixture = try await makeFixture(autoSaveDelay: 0, draftSyncDelay: 0)
+        defer { Task { await fixture.backend.teardown() } }
+        let drafts = fixture.engine.draftSync
+        try await fixture.database.writer.write { db in
+            try db.execute(sql: """
+                CREATE TRIGGER refuse BEFORE INSERT ON local_drafts BEGIN SELECT RAISE(ABORT, 'full'); END
+                """)
+        }
+
+        await drafts.scheduleAutoSave(draft)
+        #expect(try await waitUntil { await drafts.failedSaves["draft-1"] != nil })
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(await drafts.failedSaves["draft-1", default: 0] < 5)
+
+        try await fixture.database.writer.write { try $0.execute(sql: "DROP TRIGGER refuse") }
+        #expect(try await waitUntil { try await drafts.fetchLocalDraft(clientId: "draft-1") != nil })
+        #expect(await drafts.failedSaves.isEmpty)
+        #expect(try await waitUntil {
+            _ = try await fixture.engine.flushOutbox()
+            return await fixture.backend.emails.values.contains { $0.subject == draft.subject }
+        })
+    }
+
+    @Test("A draft left alone is uploaded by its idle timer")
+    func idleUpload() async throws {
+        let fixture = try await makeFixture(autoSaveDelay: 0.05, draftSyncDelay: 1)
+        defer { Task { await fixture.backend.teardown() } }
+        await fixture.engine.draftSync.scheduleAutoSave(draft)
+        #expect(try await waitUntil { await fixture.backend.emails.values.contains { $0.subject == draft.subject } })
+    }
+
+    @Test("A change being taken up when time runs out is left for later")
+    func haltDuringDequeue() async throws {
+        // Only taking up a row reads this in a write.
+        let gate = DatabaseGate("SELECT * FROM sync_states WHERE accountId", isForWrites: true)
+        let database = try gate.database()
+        let backend = MockJMAPBackend()
+        defer {
+            Task { await backend.teardown() }
+            try? FileManager.default.removeItem(at: database.databaseURL!.deletingLastPathComponent())
+        }
+        await backend.seedDefaultMailboxes()
+        await backend.putEmail(Email(id: "em-1", threadId: "th-1", mailboxIds: ["mb-inbox": true], receivedAt: Date()))
+        let engine = SyncEngine(accountId: "acc-test", client: await backend.makeClient(), database: database)
+        _ = try await engine.bootstrap()
+        await engine.waitForOlderMail()
+        await engine.stopBackgroundFetches()
+        _ = try await engine.outbox.archive(emailIds: ["em-1"])
+        await backend.clearRecordedRequests()
+
+        gate.hold()
+        let flush = Task { try await engine.flushOutbox() }
+        let isHeld = try await waitUntil { gate.count == 1 }
+        engine.outbox.haltFlush()
+        gate.release()
+        _ = try await flush.value
+
+        #expect(isHeld)
+        #expect(try await states(database) == [queued])
+        #expect(await requests("Email/set", backend) == 0)
+        engine.resumeSending()
+        _ = try await engine.flushOutbox()
+        #expect(try await states(database) == [acked])
+        #expect(await requests("Email/set", backend) == 1)
+    }
+
     @Test("A deadline passing after sending has resumed halts nothing")
     func staleDeadline() async throws {
         let fixture = try await makeFixture()
@@ -361,12 +722,16 @@ struct StopForBackgroundTests {
         _ = try await fixture.engine.outbox.archive(emailIds: ["em-1"])
         _ = try await fixture.engine.outbox.archive(emailIds: ["em-2"])
         let gate = await hold("Email/set", on: fixture.backend)
-        let stop = Task { await fixture.engine.stopForBackground(within: .milliseconds(300)) }
+        let flush = Task { try await fixture.engine.flushOutbox() }
         #expect(try await waitUntil { gate.arrivals.withLock { $0 } == 1 })
+        let resumption = fixture.engine.outbox.resumption
+        let stop = Task { await fixture.engine.stopForBackground(within: .milliseconds(300)) }
+        #expect(try await waitUntil { fixture.engine.outbox.resumption > resumption })
 
         fixture.engine.resumeSending()
         _ = await stop.value
         gate.open()
+        _ = try await flush.value
 
         #expect(try await waitUntil { try await states(fixture.database) == [acked, acked] })
     }

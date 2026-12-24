@@ -816,22 +816,21 @@ public actor SyncEngine {
     /// Stops listening, syncing and downloading for the background, but first lets what the user did reach
     /// the server: sends and draft syncs under way finish, and the outbox sends whatever falls due within
     /// `budget`, a send held for undo included. Returns once none of that touches the database any more,
-    /// or when the budget runs out, from which point no further change is taken up. Cancel the calling
-    /// task on returning to the foreground; `startListening` may be called at any time.
+    /// or when the budget runs out. From that point, or from the return if sooner, no change is taken up and
+    /// nothing is written unasked, until `resumeSending`. On returning to the foreground, cancel the calling
+    /// task and then call that; `startListening`, which includes it, may be called at any time.
     /// - Returns: whether changes are still waiting to be sent.
     @discardableResult
     public func stopForBackground(within budget: Duration) async -> Bool {
-        // Already back in the foreground.
-        guard !Task.isCancelled, !isShutDown else { return false }
-        resumeSending()
-        let resumption = outbox.resumption
+        let started = ContinuousClock.now
+        let deadline = started + budget
+        // Not if already back in the foreground. The outbox keeps to the deadline by itself.
+        guard !isShutDown, let resumption = outbox.resumeFlushing(until: deadline) else { return false }
         // An earlier call's drain is superseded by this one.
         let superseded = Array(backgroundDrains.values)
         superseded.forEach { $0.cancel() }
         // Everything is cancelled before the first suspension, so a later `startListening` stands.
         let syncing = cancelSyncing() + superseded
-        let started = ContinuousClock.now
-        let deadline = started + budget
         let (finished, finish) = AsyncStream.makeStream(of: Void.self)
         let id = UUID()
         let work = Task {
@@ -839,19 +838,20 @@ public actor SyncEngine {
             async let reads: Void = Self.wait(for: syncing)
             await self.drainOutbox(until: deadline)
             await reads
+            // Nothing more can go out in time, but something may have been taken up since.
+            if outbox.haltFlush(ifStill: resumption) {
+                await outbox.waitForFlush()
+                await submissionManager.waitForSends()
+            }
             self.backgroundDrains[id] = nil
             finish.yield()
             finish.finish()
         }
         backgroundDrains[id] = work
-        let timer = Task { [outbox, draftSync] in
+        let timer = Task { [draftSync] in
             guard (try? await Task.sleep(until: deadline)) != nil else { return }
-            // Not if the app, or new work, has resumed sending since.
-            let isHalted = outbox.haltFlush(ifStill: resumption)
             work.cancel()
-            if isHalted {
-                await draftSync.disarmTimers(ifStill: resumption)
-            }
+            await draftSync.cutOffPausedUploads()
             // Even out of time, the cancelled reads are given a moment to let go of the database.
             try? await Task.sleep(until: max(deadline, started + .seconds(1)))
             finish.finish()
@@ -859,16 +859,17 @@ public actor SyncEngine {
         for await _ in finished {}
         timer.cancel()
         // Also when the caller was cancelled. Requests already out run in tasks of their own.
+        outbox.haltFlush(ifStill: resumption)
         work.cancel()
         let hasLeftovers = await draftSync.hasLeftoverAttachments()
         // None may write once the database is closed.
-        await draftSync.pauseUploads(ifStill: resumption)
+        await draftSync.cutOffPausedUploads()
         await draftSync.waitForUploadsToPause(until: .now + .seconds(1))
         return await outbox.hasUnsentChanges() || hasLeftovers
     }
 
-    /// Lifts the stop that running out of time put on sending. Call it on returning to the app and when
-    /// new background work starts.
+    /// Lifts the halt that `stopForBackground` or `abandonForExpiry` put on sending. Call it on returning to
+    /// the app and when new background work starts.
     public nonisolated func resumeSending() {
         outbox.resumeFlushing()
     }
@@ -885,7 +886,7 @@ public actor SyncEngine {
         guard !Task.isCancelled, resumption == outbox.resumption else { return }
         _ = cancelSyncing()
         backgroundDrains.values.forEach { $0.cancel() }
-        await draftSync.disarmTimers(ifStill: resumption)
+        await draftSync.cutOffPausedUploads()
     }
 
     private static func wait(for tasks: [Task<Void, Never>]) async {
@@ -1678,6 +1679,12 @@ public actor SyncEngine {
 
     func waitForOlderMail() async {
         await olderMailTask?.value
+    }
+
+    /// Returns once the backfill that a sync scheduled is over, for tests.
+    func waitForScheduledBackfill() async {
+        await scheduledBodyBackfillTask?.value
+        await bodyBackfillTask?.value
     }
 
     /// The backfill in progress, starting one if there is none. `nil` if it has to wait, or may not start: the

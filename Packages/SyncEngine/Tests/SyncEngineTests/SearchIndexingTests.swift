@@ -288,7 +288,7 @@ struct SearchIndexingTests {
             try db.execute(sql: "UPDATE emails SET bodyFetched = 0, textBody = NULL, plainTextExtracted = NULL, needsFtsIndex = 1")
         }
         await engine.indexAllPendingSearchEntries()
-        try await Task.sleep(for: .milliseconds(400))
+        await engine.waitForScheduledBackfill()
 
         await engine.setPrefetchEnvironmentOverride(
             PrefetchEnvironmentSnapshot(isLowPowerMode: false, isConstrained: false, isExpensive: false)

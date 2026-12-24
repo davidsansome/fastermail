@@ -34,6 +34,8 @@ struct NotificationAnnouncementTests {
             )
             _ = try await engine.bootstrap()
             await engine.waitForOlderMail()
+            // On a slow machine its backfill would start before the engine goes, and download bodies meanwhile.
+            await engine.stopBackgroundFetches()
         }
 
         func close() async {

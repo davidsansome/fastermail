@@ -78,8 +78,8 @@ struct StopWaitsForDatabaseTests {
             )
             _ = try await engine.bootstrap()
             await engine.waitForOlderMail()
-            // Lets the backfill scheduled by it fire, and do nothing.
-            try await Task.sleep(for: .milliseconds(400))
+            // The one scheduled by it does nothing.
+            await engine.waitForScheduledBackfill()
             try await database.writer.write { db in
                 try db.execute(sql: "UPDATE emails SET bodyFetched = 0, bodyFetchedAt = NULL, textBody = NULL, htmlBody = NULL")
             }

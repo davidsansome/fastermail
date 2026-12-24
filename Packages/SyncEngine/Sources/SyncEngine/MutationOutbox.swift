@@ -103,10 +103,11 @@ public actor MutationOutbox {
     private let projector = ThreadSummaryProjector()
     private var isFlushing = false
     private var isFlushRequested = false
-    /// Whether flushes are to take no more rows, and how often that has been lifted. One lock, so that
-    /// a halt decided before a resume can't land after it.
-    private let halt = Mutex((isHalted: false, resumptions: 0))
-    nonisolated var isHaltRequested: Bool { halt.withLock { $0.isHalted } }
+    /// When flushes take no more rows and nothing is written unasked, if ever, and how often that has been
+    /// lifted. A time rather than a flag, so that no timer has to be punctual. One lock, so that a halt
+    /// decided before a resume can't land after it.
+    private let halt = Mutex<(deadline: ContinuousClock.Instant?, resumptions: Int)>((nil, 0))
+    nonisolated var isHaltRequested: Bool { halt.withLock { $0.deadline.map { $0 <= .now } ?? false } }
     private var flushWaiters: [CheckedContinuation<Void, Never>] = []
     /// Set when a flush stops short because trying again at once would be no use.
     private var isHeldUp = false
@@ -1393,7 +1394,8 @@ public actor MutationOutbox {
     @discardableResult
     public func recoverFromCrash() async throws -> Int {
         let now = configuration.now().timeIntervalSince1970
-        return try await database.writer.write { db in
+        return try await database.writer.write { [self] db in
+            guard !isHaltRequested else { return 0 }
             // Read here: an attempt may start while this waits to write.
             let activeIds = Self.liveAttemptIds.withLock { $0 }
             let inFlightRows = try PendingMutationRecord.fetchAll(
@@ -1499,30 +1501,43 @@ public actor MutationOutbox {
     @discardableResult
     nonisolated func haltFlush() -> Int {
         halt.withLock {
-            $0.isHalted = true
+            $0.deadline = min($0.deadline ?? .now, .now)
             return $0.resumptions
         }
     }
 
-    /// `haltFlush`, unless flushing has been resumed since `resumption` was read.
+    /// `haltFlush`, unless flushing has been resumed since `resumption`.
+    @discardableResult
     nonisolated func haltFlush(ifStill resumption: Int) -> Bool {
         halt.withLock {
             guard $0.resumptions == resumption else { return false }
-            $0.isHalted = true
+            $0.deadline = min($0.deadline ?? .now, .now)
             return true
         }
     }
 
     /// The one end of a halt, and of the pause of uploads that goes with it.
     nonisolated func resumeFlushing() {
-        halt.withLock {
-            $0.isHalted = false
-            $0.resumptions += 1
-        }
+        halt.withLock { $0 = (nil, $0.resumptions + 1) }
         resumeHandler.withLock { $0 }?()
     }
 
-    /// Has `handler` called after every `resumeFlushing`.
+    /// Resumes flushing until `deadline`, which halts it by itself.
+    /// - Returns: the `resumption` this is, or `nil` if the calling task was cancelled. That is decided in
+    ///   the same step, so whoever cancels the task and then resumes is never halted by it.
+    nonisolated func resumeFlushing(until deadline: ContinuousClock.Instant) -> Int? {
+        let resumption = halt.withLock { halt -> Int? in
+            guard !Task.isCancelled else { return nil }
+            halt = (deadline, halt.resumptions + 1)
+            return halt.resumptions
+        }
+        if resumption != nil {
+            resumeHandler.withLock { $0 }?()
+        }
+        return resumption
+    }
+
+    /// Has `handler` called whenever flushing is resumed.
     nonisolated func onResume(_ handler: @escaping @Sendable () -> Void) {
         resumeHandler.withLock { $0 = handler }
     }
@@ -2844,6 +2859,8 @@ public actor MutationOutbox {
                     preSnapshot = nil
                 }
 
+                // Here, as time may have run out while this waited to write.
+                guard !isHaltRequested else { return (nil, footprints) }
                 chosen.state = PendingMutationState.inFlight.rawValue
                 chosen.inFlightSince = now
                 chosen.attemptId = attemptId
@@ -4341,9 +4358,9 @@ public actor MutationOutbox {
     private func requeueDirectly(_ row: PendingMutationRecord) async throws {
         let now = configuration.now().timeIntervalSince1970
         // Keep existing `nextAttemptAt` backoff rather than clearing it to NULL.
-        try await Self.runUninterruptible { [database] in
-            try await database.writer.write { db in
-                guard var row = try Self.current(row, in: db) else { return }
+        try await Self.runUninterruptible { [self, database] in
+            try await database.writer.write { [self] db in
+                guard !isHaltRequested, var row = try Self.current(row, in: db) else { return }
                 if row.mutationType == MutationType.draftSync.rawValue, let localDraftId = row.targetId {
                     Self.resetForRequeue(&row, localDraftId: localDraftId, now: now)
                 } else {

@@ -29,14 +29,14 @@ public actor DraftSyncManager {
     private var autoSaveTasks: [String: Task<Void, Never>] = [:]
     private var remoteSyncTasks: [String: Task<Void, Never>] = [:]
     private var pendingDraftSnapshots: [String: LocalDraftRecord] = [:]
+    /// By draft, how many saves in a row have failed, other than for a halt.
+    private(set) var failedSaves: [String: Int] = [:]
     /// By `EmailAttachmentValue.localFile`, as are the next two.
     private var attachmentUploads: [String: Task<EmailAttachmentValue, any Error>] = [:]
     /// Not tried again unless the user asks.
     private var refusedAttachments: Set<String> = []
     /// The requests of `attachmentUploads` that are out.
     private var uploadRequests: [String: Task<BlobUploadResponse, any Error>] = [:]
-    /// The `resumption` of the outbox during which nothing is uploaded, as the database is about to close.
-    private var uploadsPausedAt: Int?
     /// How many of `attachmentUploads` are waiting for the pause to end.
     private var pausedUploads = 0
     /// Of `waitForUploads`.
@@ -91,6 +91,7 @@ public actor DraftSyncManager {
         remoteSyncTasks[clientId]?.cancel()
         remoteSyncTasks.removeValue(forKey: clientId)
         pendingDraftSnapshots.removeValue(forKey: clientId)
+        failedSaves[clientId] = nil
     }
 
     /// Removes the retirement tombstone (used when a pre-send server rejection leaves the draft editable).
@@ -116,6 +117,7 @@ public actor DraftSyncManager {
     private func saveLocalDraftInternal(
         _ draft: LocalDraftRecord,
         fromDebounce: Bool,
+        isUnasked: Bool = false,
         owesUpload: Bool = true,
         replacing replacedClientId: String? = nil
     ) async throws -> LocalDraftRecord {
@@ -139,6 +141,7 @@ public actor DraftSyncManager {
 
         do {
             let saved = try await database.writer.write { [accountId, outbox] db -> LocalDraftRecord in
+                if isUnasked { try Self.checkNotHalted(outbox) }
                 guard var record = try outbox.storeDraft(snapshot, replacing: replacedClientId, in: db) else {
                     return try LocalDraftRecord.fetchOne(accountId: accountId, clientId: clientId, in: db) ?? snapshot
                 }
@@ -160,14 +163,32 @@ public actor DraftSyncManager {
                 return record
             }
             lastAutoSaveError = nil
+            failedSaves[clientId] = nil
             return saved
         } catch {
-            // Still the latest there is, unless another was scheduled meanwhile.
-            if let superseded, pendingDraftSnapshots[clientId] == nil, !outbox.isRetired(clientId) {
-                scheduleAutoSave(superseded)
-            }
+            if let superseded { putBack(superseded, after: error) }
             throw error
         }
+    }
+
+    /// Keeps a snapshot that was taken out to be stored and wasn't, unless a newer one has come or the draft
+    /// is retired. It gets a timer, as `rearmTimers` may have been and gone while it was out; except while
+    /// sending is halted, when that is still to come.
+    private func putBack(_ snapshot: LocalDraftRecord, after error: any Error) {
+        let clientId = snapshot.clientId
+        guard !isBehindPending(snapshot), !outbox.isRetired(clientId), !outbox.isOvertaken(snapshot) else { return }
+        guard !outbox.isHaltRequested else {
+            pendingDraftSnapshots[clientId] = snapshot
+            return
+        }
+        var delay = configuration.draftAutoSaveDebounce
+        if !(error is CancellationError) {
+            // Less and less often, as it may keep failing: a full disk, say.
+            let failures = failedSaves[clientId, default: 0] + 1
+            failedSaves[clientId] = failures
+            delay = max(delay, min(60, pow(2, Double(min(failures, 16) - 1))))
+        }
+        scheduleAutoSave(snapshot, after: delay)
     }
 
     private func isBehindPending(_ draft: LocalDraftRecord) -> Bool {
@@ -204,13 +225,19 @@ public actor DraftSyncManager {
     /// Schedules a debounced local auto-save (`configuration.draftAutoSaveDebounce`, default 1.5s)
     /// and resets the lazy remote sync idle timer (`configuration.draftRemoteSyncIdleDelay`, default 10s).
     public func scheduleAutoSave(_ draft: LocalDraftRecord) {
+        var draft = draft
+        // Two may be on their way to the database at once, and `putBack` has to tell which is newer.
+        draft.revision = draft.revision ?? LocalDraftRecord.nextRevision()
+        scheduleAutoSave(draft, after: configuration.draftAutoSaveDebounce)
+    }
+
+    private func scheduleAutoSave(_ draft: LocalDraftRecord, after autoSaveDelay: TimeInterval) {
         let clientId = draft.clientId
         guard !outbox.isRetired(clientId), !outbox.isOvertaken(draft), !isBehindPending(draft) else { return }
 
         pendingDraftSnapshots[clientId] = draft
 
         autoSaveTasks[clientId]?.cancel()
-        let autoSaveDelay = configuration.draftAutoSaveDebounce
         autoSaveTasks[clientId] = Task { [weak self] in
             if autoSaveDelay > 0 {
                 try? await Task.sleep(nanoseconds: UInt64(autoSaveDelay * 1_000_000_000))
@@ -219,25 +246,40 @@ public actor DraftSyncManager {
             await self.commitDebouncedAutoSave(clientId: clientId)
         }
 
-        scheduleRemoteSync(clientId: clientId)
+        // Later by as much as the save is put off, since it saves as well.
+        let postponement = max(0, autoSaveDelay - configuration.draftAutoSaveDebounce)
+        scheduleRemoteSync(clientId: clientId, after: configuration.draftRemoteSyncIdleDelay + postponement)
     }
 
     /// Schedules a lazy remote sync after `configuration.draftRemoteSyncIdleDelay` (default 10s).
     public func scheduleRemoteSync(clientId: String) {
+        scheduleRemoteSync(clientId: clientId, after: configuration.draftRemoteSyncIdleDelay)
+    }
+
+    private func scheduleRemoteSync(clientId: String, after remoteDelay: TimeInterval) {
         guard !outbox.isRetired(clientId) else { return }
         remoteSyncTasks[clientId]?.cancel()
-        let remoteDelay = configuration.draftRemoteSyncIdleDelay
         remoteSyncTasks[clientId] = Task { [weak self] in
             if remoteDelay > 0 {
                 try? await Task.sleep(nanoseconds: UInt64(remoteDelay * 1_000_000_000))
             }
             guard !Task.isCancelled, let self else { return }
-            _ = try? await self.syncDraftNow(clientId: clientId)
+            _ = try? await self.syncDraftNow(clientId: clientId, isUnasked: true)
         }
+    }
+
+    /// For what a timer or a stop writes, in that write: nothing may be once sending is halted. What the
+    /// user asks for is always stored.
+    private static func checkNotHalted(_ outbox: MutationOutbox) throws {
+        if outbox.isHaltRequested { throw CancellationError() }
     }
 
     /// Flushes any pending debounced local auto-save immediately without waiting for the timer.
     public func flushLocalAutoSave(clientId: String) async throws {
+        try await flushLocalAutoSave(clientId: clientId, isUnasked: false)
+    }
+
+    private func flushLocalAutoSave(clientId: String, isUnasked: Bool) async throws {
         guard !outbox.isRetired(clientId) else {
             pendingDraftSnapshots.removeValue(forKey: clientId)
             return
@@ -246,13 +288,10 @@ public actor DraftSyncManager {
         autoSaveTasks.removeValue(forKey: clientId)
         if let pending = pendingDraftSnapshots.removeValue(forKey: clientId) {
             do {
-                _ = try await saveLocalDraftInternal(pending, fromDebounce: true)
+                _ = try await saveLocalDraftInternal(pending, fromDebounce: true, isUnasked: isUnasked)
             } catch {
-                // Preserve snapshot if no newer edit arrived so text is never silently lost.
-                if pendingDraftSnapshots[clientId] == nil && !outbox.isRetired(clientId) {
-                    pendingDraftSnapshots[clientId] = pending
-                }
-                lastAutoSaveError = error.localizedDescription
+                putBack(pending, after: error)
+                if !(error is CancellationError) { lastAutoSaveError = error.localizedDescription }
                 throw error
             }
         }
@@ -266,13 +305,10 @@ public actor DraftSyncManager {
         }
         guard let snapshot = pendingDraftSnapshots.removeValue(forKey: clientId) else { return }
         do {
-            _ = try await saveLocalDraftInternal(snapshot, fromDebounce: true)
+            _ = try await saveLocalDraftInternal(snapshot, fromDebounce: true, isUnasked: true)
         } catch {
-            // Do not silently drop local save failures: retain snapshot and record error.
-            if pendingDraftSnapshots[clientId] == nil && !outbox.isRetired(clientId) {
-                pendingDraftSnapshots[clientId] = snapshot
-            }
-            lastAutoSaveError = error.localizedDescription
+            putBack(snapshot, after: error)
+            if !(error is CancellationError) { lastAutoSaveError = error.localizedDescription }
         }
     }
 
@@ -282,10 +318,11 @@ public actor DraftSyncManager {
         var isOutOfTime: Bool { Task.isCancelled || ContinuousClock.now >= deadline }
         for clientId in Array(pendingDraftSnapshots.keys) {
             guard !isOutOfTime else { return }
-            try? await flushLocalAutoSave(clientId: clientId)
+            try? await flushLocalAutoSave(clientId: clientId, isUnasked: true)
         }
         guard !isOutOfTime else { return }
-        try? await database.writer.write { [accountId] db in
+        try? await database.writer.write { [accountId, outbox] db in
+            try Self.checkNotHalted(outbox)
             let owed = try String.fetchAll(
                 db,
                 sql: "SELECT targetId FROM pending_mutations WHERE accountId = ? AND mutationType = ? AND state IN (?, ?)",
@@ -302,20 +339,9 @@ public actor DraftSyncManager {
         }
     }
 
-    /// Stops the timers, so that none writes once the database is closed. What they were waiting to
-    /// write stays, for `rearmTimers` or `finishPendingSyncs`. Uploads are paused too.
-    func disarmTimers(ifStill resumption: Int) {
-        guard outbox.resumption == resumption else { return }
-        for task in autoSaveTasks.values { task.cancel() }
-        for task in remoteSyncTasks.values { task.cancel() }
-        pauseUploads(ifStill: resumption)
-    }
-
+    /// For the snapshots whose timer fired while sending was halted. Their uploads follow from saving them.
     func rearmTimers() {
-        let unsaved = autoSaveTasks.filter(\.value.isCancelled).compactMap { pendingDraftSnapshots[$0.key] }
-        let unsynced = Array(remoteSyncTasks.filter(\.value.isCancelled).keys)
-        unsaved.forEach(scheduleAutoSave)
-        unsynced.forEach(scheduleRemoteSync)
+        pendingDraftSnapshots.filter { autoSaveTasks[$0.key] == nil }.values.forEach(scheduleAutoSave)
     }
 
     // MARK: - Remote Draft Sync
@@ -328,14 +354,26 @@ public actor DraftSyncManager {
         clientId: String,
         threading: ComposeThreadingContext? = nil
     ) async throws -> String? {
+        try await syncDraftNow(clientId: clientId, threading: threading, isUnasked: false)
+    }
+
+    private func syncDraftNow(
+        clientId: String,
+        threading: ComposeThreadingContext? = nil,
+        isUnasked: Bool
+    ) async throws -> String? {
         guard !outbox.isRetired(clientId) else { return nil }
         // Flush any buffered local auto-save first.
-        try await flushLocalAutoSave(clientId: clientId)
-        remoteSyncTasks[clientId]?.cancel()
-        remoteSyncTasks.removeValue(forKey: clientId)
+        try await flushLocalAutoSave(clientId: clientId, isUnasked: isUnasked)
+        // The idle timer must not cancel itself: the database refuses writes of a cancelled task.
+        if !isUnasked {
+            remoteSyncTasks[clientId]?.cancel()
+            remoteSyncTasks.removeValue(forKey: clientId)
+        }
 
         // The row to judge by afterwards: older ones are only history.
-        let owed = try await database.writer.write { [accountId] db -> String? in
+        let owed = try await database.writer.write { [accountId, outbox] db -> String? in
+            if isUnasked { try Self.checkNotHalted(outbox) }
             guard try Int.fetchOne(
                 db,
                 sql: "SELECT 1 FROM local_drafts WHERE accountId = ? AND clientId = ?",
@@ -346,7 +384,7 @@ public actor DraftSyncManager {
             try MutationOutbox.hastenDraftUpload(accountId: accountId, localDraftId: clientId, threading: threading, in: db)
             return try MutationOutbox.unresolvedDraftUploads(accountId: accountId, localDraftId: clientId, in: db).last?.id
         }
-        // A task of its own: the caller may be the idle timer, cancelled just above, and a cancelled
+        // A task of its own: the caller may be the idle timer, which a new edit cancels, and a cancelled
         // flush takes no rows.
         try await Task { [outbox] in
             _ = try await outbox.flush()
@@ -479,7 +517,7 @@ public actor DraftSyncManager {
                     request.cancel()
                 }
             } catch where request.isCancelled && !Task.isCancelled {
-                // Cut off by a pause: once more after it.
+                // Cut off by a halt: once more after it.
             }
         }
     }
@@ -524,14 +562,12 @@ public actor DraftSyncManager {
         waiters.forEach { $0.resume() }
     }
 
-    private var areUploadsPaused: Bool {
-        outbox.isHaltRequested || uploadsPausedAt == outbox.resumption
-    }
+    /// None starts while sending is halted. They go on by themselves once it is resumed.
+    private var areUploadsPaused: Bool { outbox.isHaltRequested }
 
-    /// Cuts off uploads, and starts none until sending is resumed, which is when they go on by themselves.
-    func pauseUploads(ifStill resumption: Int) {
-        guard outbox.resumption == resumption else { return }
-        uploadsPausedAt = resumption
+    /// Cuts off those under way when sending was halted, unless it has been resumed.
+    func cutOffPausedUploads() {
+        guard areUploadsPaused else { return }
         uploadRequests.values.forEach { $0.cancel() }
     }
 

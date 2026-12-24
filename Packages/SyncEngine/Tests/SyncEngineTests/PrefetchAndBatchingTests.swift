@@ -167,8 +167,8 @@ struct PrefetchAndBatchingTests {
                 WHERE accountId = 'acc-test'
             """)
         }
-        // Let the backfill scheduled by bootstrap fire (and do nothing) before the test changes the environment.
-        try await Task.sleep(for: .milliseconds(400))
+        // The backfill scheduled by bootstrap does nothing, if it is over before the test changes the environment.
+        await engine.waitForScheduledBackfill()
         await backend.clearRecordedRequests()
         return engine
     }
@@ -376,11 +376,13 @@ struct PrefetchAndBatchingTests {
         }
         await engine.setPrefetchEnvironmentOverride(Self.wifi)
         let limit = Duration.seconds(1)
-        let limited = Task { await engine.backfillBodies(maxDuration: limit) }
-        for _ in 0..<500 where !isRequested.withLock({ $0 }) {
+        // The limit is checked before each request, so on a very slow machine one try may make none.
+        let limited = Task {
+            while !isRequested.withLock({ $0 }), !Task.isCancelled { await engine.backfillBodies(maxDuration: limit) }
+        }
+        for _ in 0..<3_000 where !isRequested.withLock({ $0 }) {
             try await Task.sleep(for: .milliseconds(10))
         }
-        // The limit is checked before each request, so on a very slow machine there may be none.
         try #require(isRequested.withLock { $0 })
         _ = try await engine.syncNow()
         // By now the sync has asked for its backfill, and the task's time is up.
@@ -426,7 +428,7 @@ struct PrefetchAndBatchingTests {
         let count = Mutex(0)
 
         func waitForFirst() async throws {
-            for _ in 0..<500 where count.withLock({ $0 }) == 0 {
+            for _ in 0..<3_000 where count.withLock({ $0 }) == 0 {
                 try await Task.sleep(for: .milliseconds(10))
             }
             try #require(count.withLock { $0 } == 1)
@@ -468,7 +470,12 @@ struct PrefetchAndBatchingTests {
         defer { Task { await backend.teardown() } }
         let (engine, requests, release) = try await makeHeldBackfill(backend, db)
 
-        let first = Task { await engine.backfillBodies(maxDuration: .seconds(1)) }
+        // Again if the limit passed before anything was requested, as it may on a very slow machine.
+        let first = Task {
+            while requests.count.withLock({ $0 }) == 0, !Task.isCancelled {
+                await engine.backfillBodies(maxDuration: .seconds(1))
+            }
+        }
         try await requests.waitForFirst()
         let second = Task { await engine.backfillBodies(maxDuration: .seconds(1)) }
         for _ in 0..<500 where await engine.callerCounts.backfill < 2 {
