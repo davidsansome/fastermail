@@ -136,7 +136,7 @@ extension ThreadRenderState.BuildKey {
 @Observable
 final class ThreadRenderSettingsCache {
     /// All observable, so the view that asks is still redrawn when one changes.
-    private struct Inputs: Equatable {
+    struct Inputs: Equatable {
         let accountId: String?
         let accountEmail: String?
         let isDarkMode: Bool
@@ -147,12 +147,24 @@ final class ThreadRenderSettingsCache {
         let workerBaseURL: String
         /// The app's copy of the Keychain's key, set whenever one is stored.
         let deviceProxyKey: String
-        let retries: Int
+
+        @MainActor
+        init(environment: AppEnvironment, isDarkMode: Bool, isCompactWidth: Bool) {
+            accountId = environment.accountId
+            accountEmail = environment.accountEmail
+            self.isDarkMode = isDarkMode
+            self.isCompactWidth = isCompactWidth
+            trackerBlockingEnabled = environment.settings.trackerBlockingEnabled
+            loadRemoteImagesAutomatically = environment.settings.loadRemoteImagesAutomatically
+            imageProxyEnabled = environment.settings.imageProxyEnabled
+            workerBaseURL = environment.settings.workerBaseURLString
+            deviceProxyKey = environment.settings.deviceProxyKey
+        }
     }
 
     /// Observed, so that asking for a retry redraws the view.
     private var retries = 0
-    @ObservationIgnored private var cached: (inputs: Inputs, settings: ThreadRenderSettings)?
+    @ObservationIgnored private var cached: (inputs: Inputs, retries: Int, settings: ThreadRenderSettings)?
 
     /// For returning to the app: a Keychain that couldn't be read may be readable now.
     func retryIfProxyUnavailable() {
@@ -166,25 +178,15 @@ final class ThreadRenderSettingsCache {
         isDarkMode: Bool,
         isCompactWidth: Bool
     ) -> ThreadRenderSettings {
-        let inputs = Inputs(
-            accountId: environment.accountId,
-            accountEmail: environment.accountEmail,
-            isDarkMode: isDarkMode,
-            isCompactWidth: isCompactWidth,
-            trackerBlockingEnabled: environment.settings.trackerBlockingEnabled,
-            loadRemoteImagesAutomatically: environment.settings.loadRemoteImagesAutomatically,
-            imageProxyEnabled: environment.settings.imageProxyEnabled,
-            workerBaseURL: environment.settings.workerBaseURLString,
-            deviceProxyKey: environment.settings.deviceProxyKey,
-            retries: retries
-        )
-        if let cached, cached.inputs == inputs {
+        let inputs = Inputs(environment: environment, isDarkMode: isDarkMode, isCompactWidth: isCompactWidth)
+        let retries = retries
+        if let cached, cached.inputs == inputs, cached.retries == retries {
             return cached.settings
         }
         let settings = ThreadRenderSettings(
             environment: environment, isDarkMode: isDarkMode, isCompactWidth: isCompactWidth
         )
-        cached = (inputs, settings)
+        cached = (inputs, retries, settings)
         return settings
     }
 }

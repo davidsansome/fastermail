@@ -92,6 +92,16 @@ A tap must show the conversation on the next frame or two, so the main thread ne
 - **A failed read is retried** three times, then the ordinary empty state shows; returning to the app tries again.
 - **The header stays until the page is painted** (two animation frames), which is some frames after WebKit reports it loaded.
 
+### Preparing What Is in View
+
+`VisibleThreadPreloader` is told of the threads in view (and the next four) whenever the rows of the list change, which says nothing about which changed. It is also told when a setting that threads are rendered with changes (`ThreadRenderSettingsCache.Inputs`), and when the app becomes active:
+
+- **It works in rounds.** One starts when the rows have been still for 200 ms, so a burst of changes or a fling makes for one round after it. A thread that has been in view for a second without being prepared doesn't wait for that. A round that can't read the database is tried again three times, then on the next change or on becoming active. Rounds never overlap and rows changing doesn't restart one; it skips threads that have left the view.
+- **A round reads the stamps of all threads in view in one query** (`ThreadStamp.fetchAll`), without bodies. Only threads whose stamp isn't that of the held content are read in full. For the others the render key is worked out from the held content and its digests, and only those without a document for it are rendered. That is the key opening looks up, so a change of settings, appearance or downloaded attachments needs no rule of its own here. The settings come from a `ThreadRenderSettingsCache`, so a round reads no Keychain; an unavailable proxy is looked at again on becoming active or when a setting changes.
+- **Opening relies on none of this.** It compares the stamp and looks up the key itself, so a round that hasn't happened yet costs time, never correctness.
+- **What didn't fit in the caches isn't made again** while the thread stays in view unchanged; otherwise each round would push out what the last one made. A memory warning forgets this, and the next round prepares everything again.
+- **Bodies** are asked for as rows appear (at most every 150 ms) without waiting for a round, except for threads known to have them all. Each round corrects that from the stamps, so a reply without its body is asked for then. When a download ends a round follows, which asks for nothing again.
+
 ### Missing Bodies
 
 A message without its body must never pass for the whole message (`MessageBodyFetches.swift`):

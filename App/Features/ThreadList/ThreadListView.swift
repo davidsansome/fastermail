@@ -233,6 +233,17 @@ public struct ThreadListView: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 activationCount &+= 1
+                refreshPreloader()
+            }
+        }
+        // Not in the background, where the system changes the appearance for its snapshots of the app.
+        .onChange(of: ThreadRenderSettingsCache.Inputs(
+            environment: environment,
+            isDarkMode: colorScheme == .dark,
+            isCompactWidth: horizontalSizeClass == .compact
+        )) {
+            if scenePhase == .active {
+                refreshPreloader()
             }
         }
         .background {
@@ -252,6 +263,12 @@ public struct ThreadListView: View {
             visibleThreadPreloader.cancel()
         }
         .accessibilityIdentifier("threadList.root")
+    }
+
+    private func refreshPreloader() {
+        visibleThreadPreloader.refresh(
+            isDarkMode: colorScheme == .dark, isCompactWidth: horizontalSizeClass == .compact
+        )
     }
 
     /// Shows the "syncing" banner for a sync that takes a while, or at once on an empty list.

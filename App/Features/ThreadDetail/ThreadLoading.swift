@@ -52,7 +52,10 @@ struct ThreadStamp: Equatable, Sendable {
 
     /// A column of `emails` or `mailboxes` belongs here unless it is behind the version or never shown;
     /// a test goes through the schema.
-    private static let emailsSQL = """
+    private static let emailsSQL = emailsSQL(where: "e.threadId = ?")
+
+    private static func emailsSQL(where threads: String) -> String {
+        """
         SELECT e.rowid, e.accountId, e.id, e.threadId, e.blobId, e.messageIdHeader, e.receivedAt, e.sentAt,
                e.subject, e.fromJson, e.toJson, e.ccJson, e.bccJson, e.replyToJson, e.preview, e.size,
                e.hasAttachment, e.keywordsJson, e.mailboxIdsJson, e.listUnsubscribeJson,
@@ -62,8 +65,9 @@ struct ThreadStamp: Equatable, Sendable {
                ifnull(v.version, 0) AS bodyVersion
         FROM emails AS e LEFT JOIN email_body_versions AS v
             ON v.accountId = e.accountId AND v.emailRowid = e.rowid
-        WHERE e.accountId = ? AND e.threadId = ? ORDER BY e.receivedAt ASC, e.rowid ASC
+        WHERE e.accountId = ? AND \(threads) ORDER BY e.receivedAt ASC, e.rowid ASC
         """
+    }
 
     private static let mailboxesSQL = """
         SELECT accountId, id, name, parentId, role, sortOrder, 0 AS totalEmails, 0 AS unreadEmails,
@@ -81,10 +85,29 @@ struct ThreadStamp: Equatable, Sendable {
     }
 
     init(accountId: String, threadId: String, in db: Database) throws {
-        let rows = try Row.fetchAll(db, sql: Self.emailsSQL, arguments: [accountId, threadId])
+        try self.init(
+            rows: Row.fetchAll(db, sql: Self.emailsSQL, arguments: [accountId, threadId]),
+            mailboxes: MailboxRecord.fetchAll(db, sql: Self.mailboxesSQL, arguments: [accountId])
+        )
+    }
+
+    private init(rows: [Row], mailboxes: [MailboxRecord]) throws {
         emails = try rows.map { try EmailRecord(row: $0) }
         bodyVersions = rows.map { $0["bodyVersion"] }
-        mailboxes = try MailboxRecord.fetchAll(db, sql: Self.mailboxesSQL, arguments: [accountId])
+        self.mailboxes = mailboxes
+    }
+
+    /// The stamps of many threads from one read, without those that hold no email.
+    static func fetchAll(accountId: String, threadIds: [String], in db: Database) throws -> [String: ThreadStamp] {
+        let ids = String(decoding: try JSONEncoder().encode(threadIds), as: UTF8.self)
+        let rows = try Row.fetchAll(
+            db,
+            sql: emailsSQL(where: "e.threadId IN (SELECT value FROM json_each(?))"),
+            arguments: [accountId, ids]
+        )
+        let mailboxes = try MailboxRecord.fetchAll(db, sql: mailboxesSQL, arguments: [accountId])
+        return try Dictionary(grouping: rows) { $0["threadId"] as String }
+            .mapValues { try ThreadStamp(rows: $0, mailboxes: mailboxes) }
     }
 }
 
@@ -101,14 +124,18 @@ final class PreparedThreadCache {
 
     private let byteLimit: Int
     private(set) var byteCount = 0
+    /// How many times everything was dropped, as on a memory warning.
+    private(set) var clearings = 0
     private var retiredAccountIds: Set<String> = []
     private var order: [Key] = []
     private var storage: [Key: LoadedThread] = [:]
+    private let notificationCenter: NotificationCenter
     nonisolated(unsafe) private var memoryWarningObserver: NSObjectProtocol?
 
-    init(byteLimit: Int) {
+    init(byteLimit: Int, notificationCenter: NotificationCenter = .default) {
         self.byteLimit = byteLimit
-        memoryWarningObserver = NotificationCenter.default.addObserver(
+        self.notificationCenter = notificationCenter
+        memoryWarningObserver = notificationCenter.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
             object: nil,
             queue: .main
@@ -119,7 +146,7 @@ final class PreparedThreadCache {
 
     deinit {
         if let memoryWarningObserver {
-            NotificationCenter.default.removeObserver(memoryWarningObserver)
+            notificationCenter.removeObserver(memoryWarningObserver)
         }
     }
 
@@ -139,11 +166,18 @@ final class PreparedThreadCache {
     /// The held thread, if the database still matches it. Reads no bodies, so it is safe on the main thread.
     func current(accountId: String, threadId: String, reader: any DatabaseReader) -> LoadedThread? {
         let key = Key(accountId: accountId, threadId: threadId)
-        guard let thread = storage[key] else { return nil }
+        guard storage[key] != nil else { return nil }
         let stored = try? reader.read { db in
             try ThreadStamp(accountId: accountId, threadId: threadId, in: db)
         }
-        guard stored == thread.stamp else {
+        return held(accountId: accountId, threadId: threadId, stamp: stored)
+    }
+
+    /// The held thread, if `stamp`, just read from the database, is still its own.
+    func held(accountId: String, threadId: String, stamp: ThreadStamp?) -> LoadedThread? {
+        let key = Key(accountId: accountId, threadId: threadId)
+        guard let thread = storage[key] else { return nil }
+        guard stamp == thread.stamp else {
             remove(key)
             return nil
         }
@@ -165,6 +199,7 @@ final class PreparedThreadCache {
     }
 
     func removeAll() {
+        clearings += 1
         order.removeAll()
         storage.removeAll()
         byteCount = 0
@@ -318,11 +353,11 @@ final class ThreadLoader {
 
     /// The content and its stamp from one read, hashed off the main thread.
     @concurrent
-    private nonisolated static func read(
+    nonisolated static func read(
         accountId: String,
         threadId: String,
         reader: any DatabaseReader,
-        fetch: @escaping Fetch
+        fetch: @escaping Fetch = { try ThreadContent.fetch(accountId: $1, threadId: $2, in: $0) }
     ) async throws -> LoadedThread {
         let (content, stamp) = try await reader.read { db in
             (try fetch(db, accountId, threadId), try ThreadStamp(accountId: accountId, threadId: threadId, in: db))

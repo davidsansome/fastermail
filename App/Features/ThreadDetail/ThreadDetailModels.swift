@@ -171,10 +171,11 @@ final class ThreadDocumentRenderCache {
     private var order: [AnyHashable] = []
     private var storage: [AnyHashable: RenderedThreadDocument] = [:]
 
-    init(capacity: Int, byteLimit: Int = .max) {
+    init(capacity: Int, byteLimit: Int = .max, notificationCenter: NotificationCenter = .default) {
         self.capacity = max(1, capacity)
         self.byteLimit = byteLimit
-        memoryWarningObserver = NotificationCenter.default.addObserver(
+        self.notificationCenter = notificationCenter
+        memoryWarningObserver = notificationCenter.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
             object: nil,
             queue: .main
@@ -183,11 +184,12 @@ final class ThreadDocumentRenderCache {
         }
     }
 
+    private let notificationCenter: NotificationCenter
     nonisolated(unsafe) private var memoryWarningObserver: NSObjectProtocol?
 
     deinit {
         if let memoryWarningObserver {
-            NotificationCenter.default.removeObserver(memoryWarningObserver)
+            notificationCenter.removeObserver(memoryWarningObserver)
         }
     }
 
