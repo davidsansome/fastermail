@@ -31,21 +31,6 @@ public struct ImageProxyRewriter: Sendable, Equatable {
         self.deviceKeyData = deviceKey
     }
 
-    /// Creates a rewriter from a `CryptoKit.SymmetricKey`.
-    public init(proxyBaseURL: URL, deviceId: String, deviceKey: SymmetricKey) {
-        let data = deviceKey.withUnsafeBytes { Data($0) }
-        self.init(proxyBaseURL: proxyBaseURL, deviceId: deviceId, deviceKey: data)
-    }
-
-    /// Creates a rewriter from a base64url-encoded (padded or unpadded) `deviceKey` string
-    /// as returned by `POST /push/register`.
-    public init?(proxyBaseURL: URL, deviceId: String, base64URLDeviceKey: String) {
-        guard let data = Base64URL.decode(base64URLDeviceKey), !data.isEmpty else {
-            return nil
-        }
-        self.init(proxyBaseURL: proxyBaseURL, deviceId: deviceId, deviceKey: data)
-    }
-
     // MARK: - Bucket & Signing
 
     /// Computes the end of the *next* weekly UTC bucket (`(floor(now / 604800) + 2) * 604800`).

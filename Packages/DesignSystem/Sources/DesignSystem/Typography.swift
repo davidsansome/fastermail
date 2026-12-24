@@ -181,22 +181,6 @@ public enum Typography: Sendable {
             preferredFont(for: .caption1, weight: .semibold)
         }
 
-        public static var messageSubject: UIFont {
-            preferredFont(for: .title3, weight: .semibold)
-        }
-
-        public static var messageHeaderTitle: UIFont {
-            preferredFont(for: .subheadline, weight: .semibold)
-        }
-
-        public static var messageHeaderLabel: UIFont {
-            preferredFont(for: .caption1, weight: .medium)
-        }
-
-        public static var messageHeaderValue: UIFont {
-            preferredFont(for: .caption1, weight: .regular)
-        }
-
         public static var labelPill: UIFont {
             preferredFont(for: .caption2, weight: .semibold)
         }

@@ -103,41 +103,6 @@ public struct MarkdownToEmailHTML: Sendable, Equatable {
         return out
     }
 
-    /// Formats a quoted HTML fragment inside `<blockquote type="cite" id="qt">`, stripping any
-    /// nested `id="qt"` attributes from inner quoted elements so DOM IDs remain unique.
-    public func renderQuotedHTMLFragment(_ quotedHTML: String, attribution: String? = nil) -> String {
-        let cleanedInner = Self.stripNestedQuoteIDs(from: quotedHTML)
-        var out = ""
-        if let attribution, !attribution.isEmpty {
-            let escapedAttr = HTMLTokenizer.escapeHTMLText(attribution)
-            out += "<div>\(escapedAttr)</div>\n"
-        }
-        out += "<blockquote type=\"cite\" id=\"qt\">\(cleanedInner)</blockquote>"
-        return out
-    }
-
-    /// Removes `id="qt"` (case-insensitive) from elements inside quoted HTML so nested quotes
-    /// do not collide with the outer `<blockquote type="cite" id="qt">` wrapper.
-    public static func stripNestedQuoteIDs(from html: String) -> String {
-        guard html.range(of: "qt", options: .caseInsensitive) != nil else {
-            return html
-        }
-        let tokens = HTMLTokenizer.tokenize(html)
-        var updated: [HTMLToken] = []
-        updated.reserveCapacity(tokens.count)
-        for token in tokens {
-            if case .startTag(let name, let attrs, let selfClosing) = token {
-                let filtered = attrs.filter { attr in
-                    !(attr.name == "id" && attr.value?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "qt")
-                }
-                updated.append(.startTag(name: name, attributes: filtered, selfClosing: selfClosing))
-            } else {
-                updated.append(token)
-            }
-        }
-        return HTMLTokenizer.serialize(updated)
-    }
-
     // MARK: - Block Parser
 
     private struct BlockRenderResult {

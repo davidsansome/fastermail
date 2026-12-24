@@ -262,11 +262,6 @@ public actor DraftSyncManager {
         scheduleRemoteSync(clientId: clientId, after: configuration.draftRemoteSyncIdleDelay + postponement)
     }
 
-    /// Schedules a lazy remote sync after `configuration.draftRemoteSyncIdleDelay` (default 10s).
-    public func scheduleRemoteSync(clientId: String) {
-        scheduleRemoteSync(clientId: clientId, after: configuration.draftRemoteSyncIdleDelay)
-    }
-
     private func scheduleRemoteSync(clientId: String, after remoteDelay: TimeInterval) {
         guard !outbox.isRetired(clientId) else { return }
         remoteSyncTasks[clientId]?.cancel()
@@ -715,7 +710,6 @@ public actor DraftSyncManager {
         mailboxId: String,
         includeBccHeader: Bool,
         includeDraftKeyword: Bool,
-        messageId: String,
         threading: ComposeThreadingContext
     ) -> EmailCreate {
         let fromAddresses: [EmailAddress]? = identity.map {

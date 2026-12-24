@@ -43,8 +43,7 @@ struct QuotedTextCollapserTests {
             <div><table><tr><td>Jordan Lee</td></tr><tr><td>Operations Manager</td></tr><tr><td>Liability limited by a scheme approved under professional standards.</td></tr></table></div>
             </body></html>
             """,
-            senderEmail: "jordan@example.com",
-            subject: "Project schedule"
+            senderEmail: "jordan@example.com"
         )
 
         let replyHTML = """
@@ -214,8 +213,7 @@ struct QuotedTextCollapserTests {
         let prior = PriorThreadMessage(
             id: "m1",
             textBody: "Could you double check the inventory spreadsheet for warehouse B before we submit the order?",
-            senderEmail: "alice@example.com",
-            subject: "Inventory check"
+            senderEmail: "alice@example.com"
         )
 
         let customReplyHTML = """
@@ -289,8 +287,7 @@ struct QuotedTextCollapserTests {
         let prior = PriorThreadMessage(
             id: "m1",
             textBody: "Could you double check the inventory spreadsheet for warehouse B before we submit the order?",
-            senderEmail: "alice@example.com",
-            subject: "Inventory check"
+            senderEmail: "alice@example.com"
         )
 
         let html = """
@@ -318,8 +315,7 @@ struct QuotedTextCollapserTests {
         let prior = PriorThreadMessage(
             id: "m1",
             textBody: "Can you forward the vendor quote when it arrives?",
-            senderEmail: "alice@example.com",
-            subject: "Vendor quote"
+            senderEmail: "alice@example.com"
         )
 
         let externalForwardHTML = """
@@ -383,8 +379,7 @@ struct QuotedTextCollapserTests {
         let prior = PriorThreadMessage(
             id: "m1",
             htmlBody: "<div>Dear Committee Members,</div><div>First update about building maintenance.</div><div>Regards,</div><div>Alex</div>",
-            senderEmail: "alex@example.com",
-            subject: "Building update"
+            senderEmail: "alex@example.com"
         )
         let followUp = "<div>Dear Committee Members,</div><div>Second completely separate update with no quoted history.</div><div>Regards,</div><div>Alex</div>"
         let res = QuotedTextCollapser.collapseHTML(
@@ -419,8 +414,7 @@ struct QuotedTextCollapserTests {
         let prior = PriorThreadMessage(
             id: "m1",
             textBody: "Please confirm the warehouse B inventory numbers before Friday morning so we can finalize the purchase order.",
-            senderEmail: "alice@example.com",
-            subject: "Inventory"
+            senderEmail: "alice@example.com"
         )
 
         let topPost = """
@@ -561,8 +555,7 @@ struct QuotedTextCollapserTests {
             <div>Taylor</div>
             <div>Not interested? <a href="https://example.com/u">Unsubscribe</a></div>
             """,
-            senderEmail: "taylor@example.com",
-            subject: "Partnership"
+            senderEmail: "taylor@example.com"
         )
 
         let followUp = """
@@ -615,8 +608,7 @@ struct QuotedTextCollapserTests {
             <p>Triage notifications on the go with Example Mobile.</p>
             </body></html>
             """,
-            senderEmail: "notifications@example.com",
-            subject: "Re: [acme/app] Update header layout (#42)"
+            senderEmail: "notifications@example.com"
         )
 
         let inlineReplyHTML = """
@@ -700,14 +692,12 @@ struct QuotedTextCollapserTests {
         let prior1 = PriorThreadMessage(
             id: "m1",
             htmlBody: "<p>Please review the database indexing checklist before Friday.</p>",
-            senderEmail: "alice@example.com",
-            subject: "DB checklist"
+            senderEmail: "alice@example.com"
         )
         let prior2 = PriorThreadMessage(
             id: "m2",
             htmlBody: "<p>We should also benchmark the cold-start query latency on older hardware.</p>",
-            senderEmail: "carol@example.com",
-            subject: "Re: DB checklist"
+            senderEmail: "carol@example.com"
         )
 
         let html = """
@@ -741,8 +731,7 @@ struct QuotedTextCollapserTests {
         let prior = PriorThreadMessage(
             id: "m1",
             htmlBody: "<p>Can you confirm the staging deployment window for Thursday afternoon?</p>",
-            senderEmail: "alice@example.com",
-            subject: "Deployment window"
+            senderEmail: "alice@example.com"
         )
 
         // 1. Top-posted reply + <hr> + Outlook-style From:/Sent:/To:/Subject: header block
@@ -805,8 +794,7 @@ struct QuotedTextCollapserTests {
             Reply to this email directly or unsubscribe.
             You are receiving this email because you are subscribed to this thread.
             """,
-            senderEmail: "notifications@example.com",
-            subject: "Re: [acme/app] Update header layout (#42)"
+            senderEmail: "notifications@example.com"
         )
 
         let reply = """
@@ -862,8 +850,7 @@ struct QuotedTextCollapserTests {
             <p>Please remember to upload the quarterly expense spreadsheet before Friday at 5 PM.</p>
             </body></html>
             """,
-            senderEmail: "alice@example.com",
-            subject: "Expenses"
+            senderEmail: "alice@example.com"
         )
 
         // Short reply matching a prior short line followed by a real trailing quote -> keeps "Ok", collapses only the long quote.
@@ -905,8 +892,7 @@ struct QuotedTextCollapserTests {
         let prior = PriorThreadMessage(
             id: "m1",
             htmlBody: "<p>Please confirm the updated production release checklist before Tuesday afternoon.</p>",
-            senderEmail: "alice@example.com",
-            subject: "Release checklist"
+            senderEmail: "alice@example.com"
         )
 
         let htmlWithInvisibleEntities = """

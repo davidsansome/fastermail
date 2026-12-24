@@ -10,7 +10,6 @@ struct LabelFolderPickerSheet: View {
     @Environment(AppRouter.self) private var router
     @Environment(\.dismiss) private var dismiss
 
-    let threadId: String
     let emails: [EmailRecord]
     let mailboxes: [MailboxRecord]
     var mode: MailboxMode? = nil

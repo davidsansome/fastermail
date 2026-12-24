@@ -15,6 +15,7 @@
 		6CCCD237FC6F9B5901D89122 /* JMAPClient in Frameworks */ = {isa = PBXBuildFile; productRef = 519B461AC6E6C4B4AE01626D /* JMAPClient */; };
 		8E3929A540F43AEC59D7453A /* MIMEParser in Frameworks */ = {isa = PBXBuildFile; productRef = D6E32108C8309AB03F2E2058 /* MIMEParser */; };
 		96EFA20E316A24D9AFA2A0CB /* Storage in Frameworks */ = {isa = PBXBuildFile; productRef = C4B084829B06A8792CBFE586 /* Storage */; };
+		9E6D6E8F3C7378B4B6F94975 /* NotificationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 16EBFAC0239E81E18DE53AC3 /* NotificationService.swift */; };
 		A68BF100F9020F8FBA79EB66 /* NotificationService.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 05E32D3B5D573999DF5C1156 /* NotificationService.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		B276563A4B6E553AC8BBB150 /* HTMLRendering in Frameworks */ = {isa = PBXBuildFile; productRef = 11157C6D7EEC50DBF511B633 /* HTMLRendering */; };
 /* End PBXBuildFile section */
@@ -52,6 +53,7 @@
 
 /* Begin PBXFileReference section */
 		05E32D3B5D573999DF5C1156 /* NotificationService.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = NotificationService.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		16EBFAC0239E81E18DE53AC3 /* NotificationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationService.swift; sourceTree = "<group>"; };
 		1A57B7B21A469E048936486B /* DesignSystem */ = {isa = PBXFileReference; lastKnownFileType = folder; name = DesignSystem; path = Packages/DesignSystem; sourceTree = SOURCE_ROOT; };
 		2337C17CB40197F6D41C3B20 /* Storage */ = {isa = PBXFileReference; lastKnownFileType = folder; name = Storage; path = Packages/Storage; sourceTree = SOURCE_ROOT; };
 		35ADC863F11904A187B86366 /* JMAPClient */ = {isa = PBXFileReference; lastKnownFileType = folder; name = JMAPClient; path = Packages/JMAPClient; sourceTree = SOURCE_ROOT; };
@@ -156,6 +158,7 @@
 		812394ABF7BF5260F50DE037 /* Extensions */ = {
 			isa = PBXGroup;
 			children = (
+				C73B5CBD7CCC142FC1E30186 /* NotificationService */,
 				FF49638755DF8043CED87244 /* NotificationService */,
 			);
 			path = Extensions;
@@ -180,6 +183,14 @@
 				CA6B2D17131B090F4BEE66BE /* Packages */,
 				9B5BF5BAFC07A0A9F29937E2 /* Products */,
 			);
+			sourceTree = "<group>";
+		};
+		C73B5CBD7CCC142FC1E30186 /* NotificationService */ = {
+			isa = PBXGroup;
+			children = (
+				16EBFAC0239E81E18DE53AC3 /* NotificationService.swift */,
+			);
+			path = NotificationService;
 			sourceTree = "<group>";
 		};
 		CA6B2D17131B090F4BEE66BE /* Packages */ = {
@@ -378,6 +389,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				9E6D6E8F3C7378B4B6F94975 /* NotificationService.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

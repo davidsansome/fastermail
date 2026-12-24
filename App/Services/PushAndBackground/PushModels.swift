@@ -358,13 +358,3 @@ public struct JMAPPushVerificationPayload: Codable, Equatable, Sendable {
         case verificationCode
     }
 }
-
-public struct JMAPPushStateChangePayload: Codable, Equatable, Sendable {
-    public let type: String
-    public let changed: [String: [String: String]]
-
-    enum CodingKeys: String, CodingKey {
-        case type = "@type"
-        case changed
-    }
-}

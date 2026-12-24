@@ -88,14 +88,6 @@ public struct HTMLRenderingPipeline: Sendable {
         self.darkModeStyler = darkModeStyler
     }
 
-    /// Returns a matching ``ContentRuleListBuilder`` aligned with this pipeline's proxy configuration.
-    public func contentRuleListBuilder(loadRemoteImages: Bool = true) -> ContentRuleListBuilder {
-        ContentRuleListBuilder(
-            proxyBaseURL: imageProxyRewriter?.proxyBaseURL,
-            allowProxiedImages: loadRemoteImages && imageProxyRewriter != nil
-        )
-    }
-
     /// Runs the complete rendering pipeline on raw untrusted HTML email content.
     public func render(_ rawHTML: String, options: HTMLRenderOptions = HTMLRenderOptions()) -> RenderedEmailHTML {
         let allowRemoteProxy = options.loadRemoteImages && imageProxyRewriter != nil
@@ -160,22 +152,6 @@ public struct HTMLRenderingPipeline: Sendable {
             darkModeStrategy: darkResult.strategy,
             contentSecurityPolicy: sanitizer.contentSecurityPolicy
         )
-    }
-
-    /// Convenience helper for wrapping a plain-text-only email into safe, dark-mode-aware HTML
-    /// if the caller chooses to display it in a WebView.
-    public func renderPlainText(_ plainText: String, options: HTMLRenderOptions = HTMLRenderOptions()) -> RenderedEmailHTML {
-        let escaped = HTMLTokenizer.escapeHTMLText(plainText)
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-        let html = """
-        <!DOCTYPE html>
-        <html>
-        <head><meta charset="utf-8"></head>
-        <body style="margin:0;padding:12px;font-family:-apple-system,BlinkMacSystemFont,sans-serif;font-size:15px;line-height:1.5;white-space:pre-wrap;word-wrap:break-word;">\(escaped)</body>
-        </html>
-        """
-        return render(html, options: options)
     }
 
     /// Extracts `<style>` blocks and `<body>` inner content from a sanitized email document so it

@@ -32,76 +32,12 @@ public actor InMemoryCIDBlobProvider: CIDBlobProvider {
         }
     }
 
-    public func register(contentID: String, data: Data, mimeType: String) {
-        let normalized = CIDURLUtility.normalizeContentID(contentID)
-        let blob = CIDBlob(data: data, mimeType: mimeType)
-        exactStore[normalized] = blob
-        lowercasedStore[normalized.lowercased()] = blob
-    }
-
-    public func remove(contentID: String) {
-        let normalized = CIDURLUtility.normalizeContentID(contentID)
-        exactStore.removeValue(forKey: normalized)
-        lowercasedStore.removeValue(forKey: normalized.lowercased())
-    }
-
-    public func clear() {
-        exactStore.removeAll()
-        lowercasedStore.removeAll()
-    }
-
     public func blob(forContentID contentID: String) async throws -> CIDBlob? {
         let normalized = CIDURLUtility.normalizeContentID(contentID)
         if let hit = exactStore[normalized] {
             return hit
         }
         return lowercasedStore[normalized.lowercased()]
-    }
-}
-
-/// Disk-backed ``CIDBlobProvider`` mapping Content-IDs to local file URLs (e.g. from `AttachmentDiskCache`).
-public struct DiskCIDBlobProvider: CIDBlobProvider, Sendable {
-    public struct Entry: Sendable, Equatable {
-        public let fileURL: URL
-        public let mimeType: String
-
-        public init(fileURL: URL, mimeType: String) {
-            self.fileURL = fileURL
-            self.mimeType = mimeType
-        }
-    }
-
-    private let exactEntries: [String: Entry]
-    private let lowercasedEntries: [String: Entry]
-    private let maxBytes: Int
-
-    public init(entries: [String: Entry], maxBytes: Int = 25 * 1024 * 1024) {
-        var exact: [String: Entry] = [:]
-        var lower: [String: Entry] = [:]
-        for (cid, entry) in entries {
-            let normalized = CIDURLUtility.normalizeContentID(cid)
-            exact[normalized] = entry
-            lower[normalized.lowercased()] = entry
-        }
-        self.exactEntries = exact
-        self.lowercasedEntries = lower
-        self.maxBytes = maxBytes
-    }
-
-    public func blob(forContentID contentID: String) async throws -> CIDBlob? {
-        let normalized = CIDURLUtility.normalizeContentID(contentID)
-        guard let entry = exactEntries[normalized] ?? lowercasedEntries[normalized.lowercased()] else {
-            return nil
-        }
-        let attrs = try FileManager.default.attributesOfItem(atPath: entry.fileURL.path)
-        if let fileSize = attrs[.size] as? NSNumber, fileSize.intValue > maxBytes {
-            throw CIDSchemeError.blobTooLarge(size: fileSize.intValue, limit: maxBytes)
-        }
-        let data = try Data(contentsOf: entry.fileURL, options: [.mappedIfSafe])
-        if data.count > maxBytes {
-            throw CIDSchemeError.blobTooLarge(size: data.count, limit: maxBytes)
-        }
-        return CIDBlob(data: data, mimeType: entry.mimeType)
     }
 }
 

@@ -147,40 +147,6 @@ public struct JMAPBlobTransfer: Sendable {
 
     // MARK: - Upload
 
-    /// Uploads in-memory binary data to the JMAP `uploadUrl`.
-    public func upload(
-        accountId: String,
-        data: Data,
-        contentType: String = "application/octet-stream"
-    ) async throws -> BlobUploadResponse {
-        if maxSizeUpload > 0, Int64(data.count) > maxSizeUpload {
-            throw JMAPError.methodError(
-                JMAPMethodError(
-                    type: .requestTooLarge,
-                    description: "Blob size \(data.count) bytes exceeds maxSizeUpload \(maxSizeUpload)"
-                )
-            )
-        }
-
-        let url = try uploadURL(accountId: accountId)
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue(contentType, forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        request.setValue(try await authProvider.authorizationHeaderValue(), forHTTPHeaderField: "Authorization")
-
-        let (responseData, response): (Data, URLResponse)
-        do {
-            (responseData, response) = try await urlSession.upload(for: request, from: data)
-        } catch {
-            throw JMAPError.transportError(error.localizedDescription)
-        }
-
-        try validateResponse(response, data: responseData)
-        return try decodeUploadResponse(responseData)
-    }
-
     /// Streams a file directly from disk to the JMAP `uploadUrl` without buffering the whole file in memory.
     public func upload(
         accountId: String,
@@ -220,56 +186,6 @@ public struct JMAPBlobTransfer: Sendable {
 
     // MARK: - Download
 
-    /// Downloads a blob into memory, with optional HTTP `Range` byte slice (e.g., `0...1023`).
-    public func downloadData(
-        accountId: String,
-        blobId: String,
-        type: String = "application/octet-stream",
-        name: String = "download",
-        byteRange: ClosedRange<Int64>? = nil
-    ) async throws -> (Data, HTTPURLResponse) {
-        let request = try await makeDownloadRequest(
-            accountId: accountId,
-            blobId: blobId,
-            type: type,
-            name: name,
-            byteRange: byteRange
-        )
-        let (data, response): (Data, URLResponse)
-        do {
-            (data, response) = try await urlSession.data(for: request)
-        } catch {
-            throw JMAPError.transportError(error.localizedDescription)
-        }
-        let http = try validateResponse(response, data: data)
-        return (data, http)
-    }
-
-    /// Streams a blob progressively as `URLSession.AsyncBytes`.
-    public func downloadStream(
-        accountId: String,
-        blobId: String,
-        type: String = "application/octet-stream",
-        name: String = "download",
-        byteRange: ClosedRange<Int64>? = nil
-    ) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
-        let request = try await makeDownloadRequest(
-            accountId: accountId,
-            blobId: blobId,
-            type: type,
-            name: name,
-            byteRange: byteRange
-        )
-        let (bytes, response): (URLSession.AsyncBytes, URLResponse)
-        do {
-            (bytes, response) = try await urlSession.bytes(for: request)
-        } catch {
-            throw JMAPError.transportError(error.localizedDescription)
-        }
-        let http = try validateResponse(response, data: Data())
-        return (bytes, http)
-    }
-
     /// Streams a blob directly to a temporary local file URL on disk (caller moves/removes the file).
     public func downloadToFile(
         accountId: String,
@@ -281,8 +197,7 @@ public struct JMAPBlobTransfer: Sendable {
             accountId: accountId,
             blobId: blobId,
             type: type,
-            name: name,
-            byteRange: nil
+            name: name
         )
         let (localURL, response): (URL, URLResponse)
         do {
@@ -305,17 +220,13 @@ public struct JMAPBlobTransfer: Sendable {
         accountId: String,
         blobId: String,
         type: String,
-        name: String,
-        byteRange: ClosedRange<Int64>?
+        name: String
     ) async throws -> URLRequest {
         let url = try downloadURL(accountId: accountId, blobId: blobId, type: type, name: name)
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue(try await authProvider.authorizationHeaderValue(), forHTTPHeaderField: "Authorization")
-        if let byteRange {
-            request.setValue("bytes=\(byteRange.lowerBound)-\(byteRange.upperBound)", forHTTPHeaderField: "Range")
-        }
         return request
     }
 

@@ -145,18 +145,4 @@ public final class DarwinNotifier: Sendable {
     ) -> DarwinNotificationToken {
         DarwinRegistry.shared.observe(name: name, handler: handler)
     }
-
-    /// Returns an `AsyncStream` that yields each time the named Darwin notification fires.
-    public func notifications(
-        name: String = StorageConstants.dbDidChangeNotificationName
-    ) -> AsyncStream<Void> {
-        AsyncStream { continuation in
-            let token = self.observe(name: name) {
-                continuation.yield(())
-            }
-            continuation.onTermination = { _ in
-                token.cancel()
-            }
-        }
-    }
 }

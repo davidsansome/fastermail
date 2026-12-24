@@ -181,7 +181,7 @@ actor MockJMAPBackend {
             return try await self.handleHTTP(req)
         }
         return JMAPClient(
-            configuration: JMAPClientConfiguration(baseURL: baseURL),
+            configuration: JMAPClientConfiguration(sessionURL: baseURL.appendingPathComponent(".well-known/jmap")),
             authProvider: BearerTokenAuthProvider(token: "test-token"),
             urlSession: MockURLProtocol.makeSession()
         )

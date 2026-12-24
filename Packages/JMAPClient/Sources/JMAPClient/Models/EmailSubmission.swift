@@ -345,7 +345,6 @@ public struct EmailSubmissionSetRequest: Sendable, Encodable {
     public let update: [String: PatchObject]?
     public let destroy: [String]?
     public let onSuccessUpdateEmail: [String: PatchObject]?
-    public let onSuccessDestroyEmail: [String]?
 
     public init(
         accountId: String,
@@ -353,8 +352,7 @@ public struct EmailSubmissionSetRequest: Sendable, Encodable {
         create: [String: EmailSubmissionCreate]? = nil,
         update: [String: PatchObject]? = nil,
         destroy: [String]? = nil,
-        onSuccessUpdateEmail: [String: PatchObject]? = nil,
-        onSuccessDestroyEmail: [String]? = nil
+        onSuccessUpdateEmail: [String: PatchObject]? = nil
     ) {
         self.accountId = accountId
         self.ifInState = ifInState
@@ -362,7 +360,6 @@ public struct EmailSubmissionSetRequest: Sendable, Encodable {
         self.update = update
         self.destroy = destroy
         self.onSuccessUpdateEmail = onSuccessUpdateEmail
-        self.onSuccessDestroyEmail = onSuccessDestroyEmail
     }
 }
 
@@ -439,8 +436,7 @@ public extension JMAPClient {
         create: [String: EmailSubmissionCreate]? = nil,
         update: [String: PatchObject]? = nil,
         destroy: [String]? = nil,
-        onSuccessUpdateEmail: [String: PatchObject]? = nil,
-        onSuccessDestroyEmail: [String]? = nil
+        onSuccessUpdateEmail: [String: PatchObject]? = nil
     ) async throws -> SetResponse<EmailSubmission> {
         if let create {
             for (creationId, submission) in create {
@@ -459,11 +455,10 @@ public extension JMAPClient {
             create: create,
             update: update,
             destroy: destroy,
-            onSuccessUpdateEmail: onSuccessUpdateEmail,
-            onSuccessDestroyEmail: onSuccessDestroyEmail
+            onSuccessUpdateEmail: onSuccessUpdateEmail
         )
         var capabilities = [JMAPCapability.core, JMAPCapability.submission]
-        if onSuccessUpdateEmail != nil || onSuccessDestroyEmail != nil {
+        if onSuccessUpdateEmail != nil {
             capabilities.append(JMAPCapability.mail)
         }
         return try await executeSingle(

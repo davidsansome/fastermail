@@ -147,11 +147,6 @@ extension EmailRecord {
         }
         return parsedMailboxIds.contains { mailboxesById[$0]?.isJunk == true }
     }
-
-    /// Whether this email is currently in Trash.
-    func isInTrash(mailboxesById: [String: MailboxRecord]) -> Bool {
-        parsedMailboxIds.contains { mailboxesById[$0]?.isTrash == true }
-    }
 }
 
 // MARK: - Rendered Thread Document Cache

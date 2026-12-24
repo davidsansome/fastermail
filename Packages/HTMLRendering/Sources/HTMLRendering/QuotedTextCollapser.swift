@@ -8,48 +8,17 @@ public struct PriorThreadMessage: Sendable, Equatable {
     public let textBody: String?
     public let htmlBody: String?
     public let senderEmail: String?
-    public let subject: String?
 
     public init(
         id: String,
         textBody: String? = nil,
         htmlBody: String? = nil,
-        senderEmail: String? = nil,
-        subject: String? = nil
+        senderEmail: String? = nil
     ) {
         self.id = id
         self.textBody = textBody
         self.htmlBody = htmlBody
         self.senderEmail = senderEmail
-        self.subject = subject
-    }
-}
-
-/// Input to ``QuotedTextCollapser``.
-public struct QuoteCollapseInput: Sendable, Equatable {
-    public let htmlBody: String?
-    public let textBody: String?
-    public let subject: String?
-    public let senderEmail: String?
-    /// True when the email has reply metadata (`In-Reply-To`, `References`, or is not the first message in a thread).
-    public let hasReplyHeader: Bool
-    /// Earlier messages in the same thread (chronological order, oldest to newest).
-    public let priorMessages: [PriorThreadMessage]
-
-    public init(
-        htmlBody: String? = nil,
-        textBody: String? = nil,
-        subject: String? = nil,
-        senderEmail: String? = nil,
-        hasReplyHeader: Bool = false,
-        priorMessages: [PriorThreadMessage] = []
-    ) {
-        self.htmlBody = htmlBody
-        self.textBody = textBody
-        self.subject = subject
-        self.senderEmail = senderEmail
-        self.hasReplyHeader = hasReplyHeader
-        self.priorMessages = priorMessages
     }
 }
 
@@ -68,10 +37,8 @@ public enum QuoteDetectionStrategy: String, Sendable, Equatable {
 public struct QuotedTextCollapseResult: Sendable, Equatable {
     public let hasQuotedText: Bool
     public let collapsedHTML: String?
-    public let expandedHTML: String?
     public let quotedHTML: String?
     public let collapsedPlainText: String?
-    public let expandedPlainText: String?
     public let quotedPlainText: String?
     public let strategy: QuoteDetectionStrategy
     /// Short diagnostic snippet around the detected cut point (for testing/auditing).
@@ -80,20 +47,16 @@ public struct QuotedTextCollapseResult: Sendable, Equatable {
     public init(
         hasQuotedText: Bool,
         collapsedHTML: String?,
-        expandedHTML: String?,
         quotedHTML: String? = nil,
         collapsedPlainText: String?,
-        expandedPlainText: String?,
         quotedPlainText: String? = nil,
         strategy: QuoteDetectionStrategy,
         matchedSnippet: String? = nil
     ) {
         self.hasQuotedText = hasQuotedText
         self.collapsedHTML = collapsedHTML
-        self.expandedHTML = expandedHTML
         self.quotedHTML = quotedHTML
         self.collapsedPlainText = collapsedPlainText
-        self.expandedPlainText = expandedPlainText
         self.quotedPlainText = quotedPlainText
         self.strategy = strategy
         self.matchedSnippet = matchedSnippet
@@ -118,35 +81,6 @@ public enum QuotedTextCollapser {
 
     // MARK: Public Entry Points
 
-    public static func collapse(_ input: QuoteCollapseInput) -> QuotedTextCollapseResult {
-        if let html = input.htmlBody, !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return collapseHTML(
-                html,
-                subject: input.subject,
-                senderEmail: input.senderEmail,
-                hasReplyHeader: input.hasReplyHeader,
-                priorMessages: input.priorMessages
-            )
-        }
-        if let text = input.textBody, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return collapsePlainText(
-                text,
-                subject: input.subject,
-                senderEmail: input.senderEmail,
-                hasReplyHeader: input.hasReplyHeader,
-                priorMessages: input.priorMessages
-            )
-        }
-        return QuotedTextCollapseResult(
-            hasQuotedText: false,
-            collapsedHTML: input.htmlBody,
-            expandedHTML: input.htmlBody,
-            collapsedPlainText: input.textBody,
-            expandedPlainText: input.textBody,
-            strategy: .none
-        )
-    }
-
     public static func collapseHTML(
         _ rawHTML: String,
         subject: String? = nil,
@@ -158,9 +92,7 @@ public enum QuotedTextCollapser {
             return QuotedTextCollapseResult(
                 hasQuotedText: false,
                 collapsedHTML: rawHTML,
-                expandedHTML: rawHTML,
                 collapsedPlainText: nil,
-                expandedPlainText: nil,
                 strategy: .none
             )
         }
@@ -178,9 +110,7 @@ public enum QuotedTextCollapser {
             return QuotedTextCollapseResult(
                 hasQuotedText: false,
                 collapsedHTML: rawHTML,
-                expandedHTML: rawHTML,
                 collapsedPlainText: nil,
-                expandedPlainText: nil,
                 strategy: .none
             )
         }
@@ -198,9 +128,7 @@ public enum QuotedTextCollapser {
             return QuotedTextCollapseResult(
                 hasQuotedText: false,
                 collapsedHTML: rawHTML,
-                expandedHTML: rawHTML,
                 collapsedPlainText: nil,
-                expandedPlainText: nil,
                 strategy: .none
             )
         }
@@ -213,10 +141,8 @@ public enum QuotedTextCollapser {
         return QuotedTextCollapseResult(
             hasQuotedText: true,
             collapsedHTML: collapsed,
-            expandedHTML: rawHTML,
             quotedHTML: quotedOnly.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : quotedOnly,
             collapsedPlainText: nil,
-            expandedPlainText: nil,
             strategy: cut.strategy,
             matchedSnippet: cut.snippet
         )
@@ -237,9 +163,7 @@ public enum QuotedTextCollapser {
             return QuotedTextCollapseResult(
                 hasQuotedText: false,
                 collapsedHTML: nil,
-                expandedHTML: nil,
                 collapsedPlainText: normalized,
-                expandedPlainText: normalized,
                 strategy: .none
             )
         }
@@ -267,9 +191,7 @@ public enum QuotedTextCollapser {
                 return QuotedTextCollapseResult(
                     hasQuotedText: true,
                     collapsedHTML: nil,
-                    expandedHTML: nil,
                     collapsedPlainText: visiblePart,
-                    expandedPlainText: normalized,
                     quotedPlainText: quotedPart.isEmpty ? nil : quotedPart,
                     strategy: decision.strategy,
                     matchedSnippet: decision.snippet
@@ -280,9 +202,7 @@ public enum QuotedTextCollapser {
         return QuotedTextCollapseResult(
             hasQuotedText: false,
             collapsedHTML: nil,
-            expandedHTML: nil,
             collapsedPlainText: normalized,
-            expandedPlainText: normalized,
             strategy: .none
         )
     }
@@ -336,8 +256,6 @@ private struct PriorAnchor {
 }
 
 private struct CollapseContext {
-    let subject: String
-    let senderEmail: String?
     let subjectIsReply: Bool
     let subjectIsForward: Bool
     let hasReplyHeader: Bool
@@ -346,14 +264,11 @@ private struct CollapseContext {
     let isLikelyReply: Bool
     let priorAnchors: [PriorAnchor]
     let priorAnchorSet: Set<String>
-    let priorSenderEmails: Set<String>
     let budget = WorkBudget()
 
     init(subject: String?, senderEmail: String?, hasReplyHeader: Bool, priorMessages: [PriorThreadMessage]) {
         let subj = (subject ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        self.subject = subj
         let normalizedSender = senderEmail.flatMap(Self.extractCanonicalEmail)
-        self.senderEmail = normalizedSender
         let prefix = Self.detectSubjectPrefix(subj)
         self.subjectIsReply = (prefix == .reply)
         self.subjectIsForward = (prefix == .forward)
@@ -364,14 +279,10 @@ private struct CollapseContext {
 
         var anchors: [PriorAnchor] = []
         var anchorSet: Set<String> = []
-        var emails: Set<String> = []
 
         for (msgIdx, msg) in priorMessages.enumerated() {
             if anchors.count >= 600 { break }
             let priorEmail = msg.senderEmail.flatMap(Self.extractCanonicalEmail)
-            if let priorEmail, !priorEmail.isEmpty {
-                emails.insert(priorEmail)
-            }
             let sameSender = (normalizedSender != nil && priorEmail != nil && normalizedSender == priorEmail)
 
             let rawLines = Self.extractLines(from: msg)
@@ -431,7 +342,6 @@ private struct CollapseContext {
 
         self.priorAnchors = anchors
         self.priorAnchorSet = anchorSet
-        self.priorSenderEmails = emails
     }
 
     private static func extractCanonicalEmail(_ raw: String) -> String? {

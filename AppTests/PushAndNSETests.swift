@@ -146,6 +146,10 @@ struct PushAndNSETests {
     func tamperedCiphertextAndForgedPushDowngrade() throws {
         let keyPair = RFC8291Crypto.generateKeyPair()
         let wrongKeyPair = RFC8291Crypto.generateKeyPair()
+        let nseKeyPair = try NSERFC8291KeyPair(privateKeyData: keyPair.privateKeyData, authSecret: keyPair.authSecret)
+        let wrongNSEKeyPair = try NSERFC8291KeyPair(
+            privateKeyData: wrongKeyPair.privateKeyData, authSecret: wrongKeyPair.authSecret
+        )
 
         let plaintext = Data(#"{"@type":"StateChange","changed":{"acc-1":{"EmailDelivery":"e99"}}}"#.utf8)
         var encrypted = try RFC8291Crypto.encrypt(
@@ -164,8 +168,12 @@ struct PushAndNSETests {
             ]
         ]
         #expect(
-            NSEPushContentFormatter.verifyAlertPayload(userInfo: validUserInfo, keyPair: keyPair)
+            NSEPayloadProcessor.verifyAlertPayload(userInfo: validUserInfo, keyPair: nseKeyPair)
                 == .verifiedStateChange(accountIds: ["acc-1"])
+        )
+        #expect(
+            NSEPayloadProcessor.verifyAlertPayload(userInfo: validUserInfo, keyPair: wrongNSEKeyPair)
+                == .forgeryOrInvalid
         )
 
         // Wrong recipient key fails authentication.
@@ -187,7 +195,7 @@ struct PushAndNSETests {
                 "ciphertext": encrypted.base64EncodedString(),
             ]
         ]
-        let forgedResult = NSEPushContentFormatter.verifyAlertPayload(userInfo: forgedUserInfo, keyPair: keyPair)
+        let forgedResult = NSEPayloadProcessor.verifyAlertPayload(userInfo: forgedUserInfo, keyPair: nseKeyPair)
         if case .forgeryOrInvalid = forgedResult {
             let content = UNMutableNotificationContent()
             content.title = "Loud Alert"
@@ -195,7 +203,7 @@ struct PushAndNSETests {
             content.sound = .default
             content.categoryIdentifier = "EMAIL_NOTIFICATION"
 
-            let downgraded = NSEPushContentFormatter.downgrade(content, neutralBody: "You may have new mail")
+            let downgraded = NSEPayloadProcessor.downgrade(content, neutralBody: "You may have new mail")
             #expect(downgraded.interruptionLevel == .passive)
             #expect(downgraded.relevanceScore == 0)
             #expect(downgraded.sound == nil)
@@ -211,7 +219,7 @@ struct PushAndNSETests {
             "fm": ["v": 1, "kind": "alert", "truncated": true]
         ]
         #expect(
-            NSEPushContentFormatter.verifyAlertPayload(userInfo: truncatedUserInfo, keyPair: keyPair)
+            NSEPayloadProcessor.verifyAlertPayload(userInfo: truncatedUserInfo, keyPair: nseKeyPair)
                 == .unauthenticatedTruncated
         )
 
@@ -222,9 +230,9 @@ struct PushAndNSETests {
             recipientPublicKeyData: keyPair.publicKeyData,
             authSecret: keyPair.authSecret
         )
-        let emptyChangedResult = NSEPushContentFormatter.verifyAlertPayload(
+        let emptyChangedResult = NSEPayloadProcessor.verifyAlertPayload(
             userInfo: ["fm": ["ciphertext": emptyChangedEnc.base64EncodedString()]],
-            keyPair: keyPair
+            keyPair: nseKeyPair
         )
         if case .forgeryOrInvalid = emptyChangedResult {
             // expected
@@ -262,7 +270,7 @@ struct PushAndNSETests {
             "evilKey": "should-be-stripped",
         ]
 
-        let rich = NSEPushContentFormatter.populateEmailNotification(
+        let rich = NSEPayloadProcessor.populateEmailNotification(
             original,
             email: email,
             accountId: "acc-1",
@@ -284,7 +292,7 @@ struct PushAndNSETests {
         #expect(rich.interruptionLevel == .active)
 
         // Downgrade also strips untrusted attacker userInfo keys without mutating original.
-        let downgraded = NSEPushContentFormatter.handleNoNewInboxEmail(
+        let downgraded = NSEPayloadProcessor.handleNoNewInboxEmail(
             bestAttempt: original,
             hasFilteringEntitlement: false
         )
@@ -298,7 +306,7 @@ struct PushAndNSETests {
         #expect(downgraded.userInfo["evilKey"] == nil)
 
         // With Apple filtering entitlement -> empty content suppresses delivery
-        let suppressed = NSEPushContentFormatter.handleNoNewInboxEmail(
+        let suppressed = NSEPayloadProcessor.handleNoNewInboxEmail(
             bestAttempt: UNMutableNotificationContent(),
             hasFilteringEntitlement: true
         )
@@ -307,7 +315,18 @@ struct PushAndNSETests {
     }
 
     @Test("APNs environment and filtering entitlement parsing from provisioning profile XML")
-    func provisioningProfileEntitlementParsing() {
+    func provisioningProfileEntitlementParsing() throws {
+        // The extension reads the profile from its bundle.
+        let bundles = FileManager.default.temporaryDirectory.appendingPathComponent("nse-profile-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: bundles) }
+        func detectsFiltering(profile: Data?, name: String) throws -> Bool {
+            let folder = bundles.appendingPathComponent("\(name).bundle")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try profile?.write(to: folder.appendingPathComponent("embedded.mobileprovision"))
+            return NSEPayloadProcessor.detectFilteringEntitlement(bundle: try #require(Bundle(url: folder)))
+        }
+        #expect(try detectsFiltering(profile: nil, name: "none") == false)
+
         let devProfile = """
         CMS-HEADER<?xml version="1.0" encoding="UTF-8"?>
         <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -318,7 +337,7 @@ struct PushAndNSETests {
         """
         let devData = Data(devProfile.utf8)
         #expect(APNsEnvironment.parse(fromProvisioningProfileData: devData) == .sandbox)
-        #expect(NSEPushContentFormatter.parseFilteringEntitlement(fromProvisioningProfileData: devData) == true)
+        #expect(try detectsFiltering(profile: devData, name: "dev") == true)
 
         let prodProfile = """
         <?xml version="1.0" encoding="UTF-8"?>
@@ -328,7 +347,7 @@ struct PushAndNSETests {
         """
         let prodData = Data(prodProfile.utf8)
         #expect(APNsEnvironment.parse(fromProvisioningProfileData: prodData) == .production)
-        #expect(NSEPushContentFormatter.parseFilteringEntitlement(fromProvisioningProfileData: prodData) == false)
+        #expect(try detectsFiltering(profile: prodData, name: "prod") == false)
     }
 
     // MARK: 2. Two-Step Zero-Knowledge Push Registration, Verification, Renewal & Rotation
@@ -1154,7 +1173,7 @@ struct PushAndNSETests {
 
         // 2. DB-free fallback fetches recent unseen Inbox mail cleanly WITHOUT touching SQLite
         let emailReceivedAt = try #require(ISO8601DateFormatter().date(from: "2026-03-15T12:00:00Z"))
-        let fallback = try await NSEPushContentFormatter.fetchLatestInboxWithoutDatabase(
+        let fallback = try await NSEPayloadProcessor.fetchLatestInboxWithoutDatabase(
             accountId: "acc-mm",
             client: client,
             now: emailReceivedAt.addingTimeInterval(60)
@@ -1164,14 +1183,14 @@ struct PushAndNSETests {
         #expect(fallback.inboxUnreadCount == 3)
 
         // Stale Inbox mail (> 5 min old) MUST be filtered out so old mail is never loudly announced
-        let staleFallback = try await NSEPushContentFormatter.fetchLatestInboxWithoutDatabase(
+        let staleFallback = try await NSEPayloadProcessor.fetchLatestInboxWithoutDatabase(
             accountId: "acc-mm",
             client: client,
             now: emailReceivedAt.addingTimeInterval(600)
         )
         #expect(staleFallback.emails.isEmpty)
 
-        let notif = NSEPushContentFormatter.populateEmailNotification(
+        let notif = NSEPayloadProcessor.populateEmailNotification(
             UNMutableNotificationContent(),
             email: latest,
             accountId: "acc-mm",
@@ -1872,7 +1891,7 @@ struct PushAndNSETests {
         #expect(registerCount == 1)
     }
 
-    @Test("AppearanceMode persists in AppSettings and maps to ColorScheme and UIUserInterfaceStyle")
+    @Test("AppearanceMode persists in AppSettings and maps to UIUserInterfaceStyle")
     @MainActor
     func appearanceModePersistenceAndMapping() throws {
         let suiteName = "appearance-mode-\(UUID().uuidString)"
@@ -1881,9 +1900,6 @@ struct PushAndNSETests {
 
         let settings = AppSettings(defaults: defaults)
         #expect(settings.appearanceMode == .system)
-        #expect(settings.appearanceMode.preferredColorScheme == nil)
-        #expect(AppearanceMode.light.preferredColorScheme == .light)
-        #expect(AppearanceMode.dark.preferredColorScheme == .dark)
         #if canImport(UIKit)
         #expect(AppearanceMode.light.uiUserInterfaceStyle == .light)
         #expect(AppearanceMode.dark.uiUserInterfaceStyle == .dark)

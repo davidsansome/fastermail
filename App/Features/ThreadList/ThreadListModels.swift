@@ -8,13 +8,6 @@ import SyncEngine
 enum ThreadListSection: Int, Hashable, Sendable {
     case pinned = 0
     case messages = 1
-
-    var title: String {
-        switch self {
-        case .pinned: "Pinned"
-        case .messages: "Messages"
-        }
-    }
 }
 
 /// Distinguishes the bottom thread-list loading pill between loading/syncing mail
@@ -139,9 +132,9 @@ struct ThreadRowModel: Hashable, Sendable, Identifiable {
 }
 
 /// Deterministic monogram & color helpers for message list sender avatars,
-/// aligned with `MessageCardView`'s `ThemePalette.labelColor(for:)` palette.
+/// aligned with `ThemePalette.labelColor(for:)` palette.
 enum ThreadSenderAvatar {
-    /// Returns the stable color key for a sender (matching `MessageCardView`'s `senderDisplayName`).
+    /// Returns the stable color key for a sender (matching the conversation's `senderDisplayName`).
     static func colorKey(for address: EmailAddressValue?) -> String {
         guard let address else { return "Unknown Sender" }
         let trimmed = address.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -231,10 +224,6 @@ struct ResolvedDestinationInfo: Equatable, Sendable {
         self.isRealMailbox = isRealMailbox
         self.totalThreads = totalThreads
         self.coverageNote = coverageNote
-    }
-
-    var isInbox: Bool {
-        mailboxRole?.lowercased() == StorageConstants.MailboxRole.inbox
     }
 
     var isArchive: Bool {

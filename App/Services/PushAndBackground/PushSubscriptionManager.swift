@@ -163,11 +163,6 @@ public actor PushSubscriptionManager {
         WorkerProxyKey.load(from: keychain)?.deviceKey
     }
 
-    /// Returns the persisted `deviceId` confirmed by the Push Worker.
-    public func storedWorkerDeviceId() -> String? {
-        try? keychain.string(forKey: PushKeychainKey.workerDeviceId)
-    }
-
     // MARK: - Fastmail Credentials for the Worker
 
     /// The signed-in account's credentials, or nil if it is not on Fastmail's own server, which is

@@ -4,7 +4,6 @@ import Storage
 
 /// Errors thrown by `SyncEngine` and its subcomponents.
 public enum SyncEngineError: Error, Sendable, Equatable {
-    case notBootstrapped
     case mailboxNotFound(String)
     case emailNotFound(String)
     case draftNotFound(String)
@@ -13,7 +12,6 @@ public enum SyncEngineError: Error, Sendable, Equatable {
     /// The draft doesn't say who it is from.
     case noSenderChosen
     case submissionNotFound(String)
-    case submissionAlreadySent
     case delayedSendNotSupported
     case missingRecipients
     /// Something attached to the message has not reached the server.
@@ -21,7 +19,6 @@ public enum SyncEngineError: Error, Sendable, Equatable {
     /// The file of an attachment that was never uploaded is gone.
     case attachedFileMissing
     case emptyMailboxForbidden(String)
-    case offline
     case invalidOperation(String)
     case jmapError(JMAPError)
 }

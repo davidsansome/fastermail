@@ -759,7 +759,7 @@ struct MissingBodyTests {
                 quotedBodyShadowHTML: nil, hasQuotedText: false, showQuotedText: false, isForceLightCard: false
             )
             coordinator.parent = page(next)
-            coordinator.syncIfNeeded(in: container)
+            coordinator.syncIfNeeded()
         }
         var isNextShown = false
         let observation = webView.observe(\.isLoading, options: [.new]) { _, change in

@@ -75,7 +75,6 @@ struct ThreadMessageRenderItem: Sendable, Equatable {
 struct ThreadDocumentRenderInput: Sendable, Equatable {
     let subject: String
     let labels: [ThreadHTMLBadge]
-    var unsubscribeBannerTitle: String? = nil
     let isDarkMode: Bool
     let isCompactWidth: Bool
     let trackerBlockingEnabled: Bool
@@ -237,8 +236,7 @@ enum ThreadHTMLDocumentBuilder {
                     id: item.emailId,
                     textBody: item.textBody,
                     htmlBody: item.htmlBody,
-                    senderEmail: item.senderEmail,
-                    subject: item.subject
+                    senderEmail: item.senderEmail
                 )
             )
         }
@@ -360,7 +358,6 @@ enum ThreadHTMLDocumentBuilder {
             priorMessages: priorMessages,
             isDarkMode: isDarkMode,
             forceLightMode: item.forceLightMode,
-            showQuotedText: false,
             trackerBlockingEnabled: trackerBlockingEnabled,
             loadRemoteImages: item.loadRemoteImages,
             imageProxyRewriter: imageProxy.rewriter

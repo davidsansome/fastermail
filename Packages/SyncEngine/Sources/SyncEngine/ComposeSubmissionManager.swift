@@ -276,7 +276,6 @@ public actor ComposeSubmissionManager {
                 mailboxId: draftsMbId,
                 includeBccHeader: false,
                 includeDraftKeyword: true,
-                messageId: messageId,
                 threading: resolvedThreading
             )
 
@@ -395,7 +394,7 @@ public actor ComposeSubmissionManager {
             )
         }
 
-        // Online path: execute single batched JMAP request (`Email/set` create [+ destroy old draft] + `EmailSubmission/set`).
+        // Online path: execute single batched JMAP request (`Email/set` create + `EmailSubmission/set`).
         let subCreationId = "sub-\(UUID().uuidString.prefix(8).lowercased())"
         let onSuccessPatch: PatchObject
         if isScheduled {

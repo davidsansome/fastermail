@@ -33,7 +33,7 @@ fastermail/
 │   ├── Core/                           # AppEnvironment, AppRouter, AppSettings, CurrentDates, LaunchConfiguration
 │   ├── Navigation/                     # RootNavigationView, InitialSyncLoadingView
 │   ├── Features/                       # Onboarding, Sidebar, ThreadList, ThreadDetail, Compose, Search, Settings, Attachments
-│   ├── Services/PushAndBackground/     # AppAttest, PushSubscriptionManager, RFC8291Crypto, NSEPushPayloadVerifier, BGTasks
+│   ├── Services/PushAndBackground/     # AppAttest, PushSubscriptionManager, RFC8291Crypto, BGTasks
 │   ├── Extensions/NotificationService/ # NotificationService.swift (NSE target — see syncedFolder note!)
 │   └── Resources/                      # Info.plist, Info-Debug.plist, Entitlements, Assets.xcassets
 ├── AppTests/                           # FastermailTests target (AppShellCoreTests, PushAndNSETests)

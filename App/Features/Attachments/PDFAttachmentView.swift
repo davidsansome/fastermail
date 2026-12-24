@@ -264,7 +264,6 @@ public struct PDFAttachmentView: View {
     public let filename: String
 
     @State private var controller: PDFViewerController?
-    @State private var isLoadingDocument: Bool = true
     @State private var loadFailed: Bool = false
     @State private var passwordInput: String = ""
     @State private var unlockError: String?
@@ -385,7 +384,6 @@ public struct PDFAttachmentView: View {
     private func loadPDFOffMainActor() async {
         controller?.tearDown()
         controller = nil
-        isLoadingDocument = true
         loadFailed = false
         passwordInput = ""
         unlockError = nil
@@ -400,7 +398,6 @@ public struct PDFAttachmentView: View {
         }.value
 
         guard !Task.isCancelled else { return }
-        isLoadingDocument = false
 
         guard let loadedDocument = loadedBox?.document else {
             loadFailed = true

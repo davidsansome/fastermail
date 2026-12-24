@@ -222,11 +222,6 @@ public struct JMAPResponse: Sendable, Equatable, Codable {
         methodResponses.first { $0.callId == callId }
     }
 
-    /// Returns all `InvocationResponse` entries matching `callId`.
-    public func responses(forCallId callId: String) -> [InvocationResponse] {
-        methodResponses.filter { $0.callId == callId }
-    }
-
     /// Decodes the response for `callId` into `T`, throwing typed errors if missing or `"error"`.
     public func decodeResponse<T: Decodable>(
         _ type: T.Type = T.self,
@@ -245,31 +240,12 @@ public struct JMAPRequestBuilder: Sendable {
     private var capabilitySet: Set<String>
     private var calls: [MethodInvocation]
     private var nextCallNumber: Int
-    private var createdIds: [String: String]?
 
     public init(using capabilities: [String] = [JMAPCapability.core]) {
         self.capabilitySet = Set(capabilities)
         self.capabilitySet.insert(JMAPCapability.core)
         self.calls = []
         self.nextCallNumber = 0
-        self.createdIds = nil
-    }
-
-    /// Explicitly adds a capability URN to the request's `using` list.
-    public mutating func use(_ capability: String) {
-        capabilitySet.insert(capability)
-    }
-
-    /// Explicitly adds multiple capability URNs to the request's `using` list.
-    public mutating func use(_ capabilities: [String]) {
-        for cap in capabilities {
-            capabilitySet.insert(cap)
-        }
-    }
-
-    /// Sets pre-existing client-to-server `createdIds` map on the request.
-    public mutating func setCreatedIds(_ map: [String: String]) {
-        self.createdIds = map
     }
 
     /// Adds a strongly-typed encodable method call with optional `#resultReference` back-references.
@@ -314,12 +290,10 @@ public struct JMAPRequestBuilder: Sendable {
     public func build() -> JMAPRequest {
         JMAPRequest(
             using: capabilitySet.sorted(),
-            methodCalls: calls,
-            createdIds: createdIds
+            methodCalls: calls
         )
     }
 
-    public var count: Int { calls.count }
     public var isEmpty: Bool { calls.isEmpty }
 
     private mutating func inferCapability(for method: String) {

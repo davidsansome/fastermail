@@ -22,14 +22,6 @@ public enum AppearanceMode: String, CaseIterable, Codable, Identifiable, Hashabl
         }
     }
 
-    public var preferredColorScheme: ColorScheme? {
-        switch self {
-        case .light: .light
-        case .dark: .dark
-        case .system: nil
-        }
-    }
-
     #if canImport(UIKit)
     public var uiUserInterfaceStyle: UIUserInterfaceStyle {
         switch self {
@@ -51,17 +43,6 @@ public enum SwipeAction: String, CaseIterable, Codable, Identifiable, Hashable, 
     case none
 
     public var id: String { rawValue }
-
-    public var title: String {
-        switch self {
-        case .archive: "Archive"
-        case .delete: "Delete"
-        case .toggleRead: "Mark Read / Unread"
-        case .togglePin: "Pin / Unpin"
-        case .move: "Move"
-        case .none: "None"
-        }
-    }
 
     public var systemImage: String {
         switch self {

@@ -4,7 +4,6 @@ import SwiftUI
 
 /// Recipient header block containing To and collapsible Cc/Bcc token chip fields.
 struct RecipientSectionView: View {
-    @Environment(AppEnvironment.self) private var environment
     @Bindable var viewModel: ComposeViewModel
     var focusedField: FocusState<ComposeFocusField?>.Binding
 

@@ -27,15 +27,6 @@ public enum AttachmentFileKind: String, Sendable, CaseIterable, Hashable {
         self = .generic
     }
 
-    /// Infers the attachment kind from a bare file extension (with or without leading dot).
-    public init(fileExtension: String) {
-        let normalized = AttachmentChipView.sanitizedFilename(fileExtension)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        self = Self.fromExtension(normalized)
-    }
-
     /// SF Symbol name representing this file kind.
     public var systemImage: String {
         switch self {

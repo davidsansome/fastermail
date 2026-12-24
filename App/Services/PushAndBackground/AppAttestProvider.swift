@@ -75,32 +75,6 @@ public enum WorkerClientDataHasher: Sendable {
     }
 }
 
-/// Dev-mode Worker authentication using `X-Dev-Attest-Bypass` (matching `checkDevAttestBypass`
-/// when `DEV_MODE === "true"` on the Worker).
-public struct DevBypassWorkerAuthProvider: PushWorkerAuthProviding {
-    public let bypassSecret: String
-    public let keyId: String?
-
-    public init(bypassSecret: String, keyId: String? = nil) {
-        self.bypassSecret = bypassSecret
-        self.keyId = keyId
-    }
-
-    public func authHeaders(
-        for method: String,
-        pathAndQuery: String,
-        rawBody: Data?,
-        workerBaseURL: URL,
-        urlSession: URLSession
-    ) async throws -> WorkerAuthHeaders {
-        var headers = ["X-Dev-Attest-Bypass": bypassSecret]
-        if let keyId, !keyId.isEmpty {
-            headers["X-App-Attest-Key-Id"] = keyId
-        }
-        return WorkerAuthHeaders(headers: headers, attestedDeviceId: nil)
-    }
-}
-
 /// Production Apple App Attest authentication provider (`DCAppAttestService`) with optional
 /// dev-bypass fallback for Simulator / local development builds.
 public actor AppAttestWorkerAuthProvider: PushWorkerAuthProviding {

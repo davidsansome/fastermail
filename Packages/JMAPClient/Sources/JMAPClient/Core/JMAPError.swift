@@ -106,10 +106,6 @@ public struct JMAPProblemDetails: Sendable, Equatable, Codable {
         self.limit = limit
     }
 
-    public var isRequestTooLarge: Bool {
-        type == "urn:ietf:params:jmap:error:limit" && limit == "maxSizeRequest"
-    }
-
     public var isUnknownCapability: Bool {
         type == "urn:ietf:params:jmap:error:unknownCapability"
     }

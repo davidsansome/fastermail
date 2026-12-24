@@ -737,25 +737,7 @@ public struct EmailRecord: Codable, Equatable, Sendable, FetchableRecord, Persis
     }
 }
 
-// MARK: - 5. EmailMailboxRecord
-
-public struct EmailMailboxRecord: Codable, Equatable, Sendable, FetchableRecord, PersistableRecord {
-    public static let databaseTableName = "email_mailboxes"
-
-    public var accountId: String
-    public var emailId: String
-    public var mailboxId: String
-    public var receivedAt: Double
-
-    public init(accountId: String, emailId: String, mailboxId: String, receivedAt: Double) {
-        self.accountId = accountId
-        self.emailId = emailId
-        self.mailboxId = mailboxId
-        self.receivedAt = receivedAt
-    }
-}
-
-// MARK: - 6. ThreadMailboxSummaryRecord
+// MARK: - 5. ThreadMailboxSummaryRecord
 
 public struct ThreadMailboxSummaryRecord: Codable, Equatable, Sendable, FetchableRecord, PersistableRecord {
     public static let databaseTableName = "thread_mailbox_summaries"
@@ -824,7 +806,7 @@ public struct ThreadMailboxSummaryRecord: Codable, Equatable, Sendable, Fetchabl
     }
 }
 
-// MARK: - 7. IdentityRecord
+// MARK: - 6. IdentityRecord
 
 public struct IdentityRecord: Codable, Equatable, Sendable, FetchableRecord, PersistableRecord {
     public static let databaseTableName = "identities"
@@ -862,7 +844,7 @@ public struct IdentityRecord: Codable, Equatable, Sendable, FetchableRecord, Per
     }
 }
 
-// MARK: - 8. ContactCacheRecord
+// MARK: - 7. ContactCacheRecord
 
 public struct ContactCacheRecord: Codable, Equatable, Sendable, FetchableRecord, PersistableRecord {
     public static let databaseTableName = "contacts_cache"
@@ -900,7 +882,7 @@ public struct ContactCacheRecord: Codable, Equatable, Sendable, FetchableRecord,
     }
 }
 
-// MARK: - 9. EmailSubmissionRecord
+// MARK: - 8. EmailSubmissionRecord
 
 public struct EmailSubmissionRecord: Codable, Equatable, Sendable, FetchableRecord, PersistableRecord {
     public static let databaseTableName = "email_submissions"
@@ -981,7 +963,7 @@ public struct EmailSubmissionRecord: Codable, Equatable, Sendable, FetchableReco
     }
 }
 
-// MARK: - 10. LocalDraftRecord
+// MARK: - 9. LocalDraftRecord
 
 public struct LocalDraftRecord: Codable, Equatable, Sendable, FetchableRecord, PersistableRecord {
     public static let databaseTableName = "local_drafts"
@@ -1063,7 +1045,7 @@ public struct LocalDraftRecord: Codable, Equatable, Sendable, FetchableRecord, P
     }
 }
 
-// MARK: - 11. IDMappingRecord
+// MARK: - 10. IDMappingRecord
 
 public struct IDMappingRecord: Codable, Equatable, Sendable, FetchableRecord, PersistableRecord {
     public static let databaseTableName = "id_mappings"
@@ -1089,7 +1071,7 @@ public struct IDMappingRecord: Codable, Equatable, Sendable, FetchableRecord, Pe
     }
 }
 
-// MARK: - 12. SavedSearchRecord
+// MARK: - 11. SavedSearchRecord
 
 public struct SavedSearchRecord: Codable, Equatable, Sendable, FetchableRecord, PersistableRecord {
     public static let databaseTableName = "saved_searches"
@@ -1124,7 +1106,7 @@ public struct SavedSearchRecord: Codable, Equatable, Sendable, FetchableRecord, 
     }
 }
 
-// MARK: - 13. PendingMutationRecord
+// MARK: - 12. PendingMutationRecord
 
 public struct PendingMutationRecord: Codable, Equatable, Sendable, FetchableRecord, PersistableRecord {
     public static let databaseTableName = "pending_mutations"

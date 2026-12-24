@@ -40,19 +40,6 @@ public struct MIMEHeaders: Hashable, Sendable, Codable {
     public subscript(_ name: String) -> String? {
         firstValue(for: name)
     }
-
-    /// Returns true if any header matches `name` case-insensitively.
-    public func contains(_ name: String) -> Bool {
-        firstValue(for: name) != nil
-    }
-
-    public var isEmpty: Bool {
-        all.isEmpty
-    }
-
-    public var count: Int {
-        all.count
-    }
 }
 
 /// A parsed RFC 5322 email address (`Display Name <user@example.com>`).

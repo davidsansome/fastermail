@@ -22,16 +22,6 @@ extension KeychainStoring {
         guard let data = try data(forKey: key) else { return nil }
         return String(data: data, encoding: .utf8)
     }
-
-    public func setCodable<T: Encodable>(_ value: T, forKey key: String) throws {
-        let data = try JSONEncoder().encode(value)
-        try setData(data, forKey: key)
-    }
-
-    public func codable<T: Decodable>(_ type: T.Type, forKey key: String) throws -> T? {
-        guard let data = try data(forKey: key) else { return nil }
-        return try JSONDecoder().decode(type, from: data)
-    }
 }
 
 /// Shared App Group Keychain wrapper using `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`

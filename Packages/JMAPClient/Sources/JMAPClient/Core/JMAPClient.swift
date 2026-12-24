@@ -18,19 +18,6 @@ public struct BearerTokenAuthProvider: JMAPAuthProvider {
     }
 }
 
-/// Closure-backed authentication provider (for OAuth token refresh or Keychain-backed tokens).
-public struct ClosureAuthProvider: JMAPAuthProvider {
-    private let provider: @Sendable () async throws -> String
-
-    public init(_ provider: @escaping @Sendable () async throws -> String) {
-        self.provider = provider
-    }
-
-    public func authorizationHeaderValue() async throws -> String {
-        try await provider()
-    }
-}
-
 /// Configuration for `JMAPClient`.
 public struct JMAPClientConfiguration: Sendable, Equatable {
     /// Fastmail's canonical JMAP session endpoint (avoids the 302 redirect from `/.well-known/jmap`
@@ -50,16 +37,6 @@ public struct JMAPClientConfiguration: Sendable, Equatable {
         self.userAgent = userAgent
         self.requestTimeout = requestTimeout
     }
-
-    /// Creates a configuration targeting `<baseURL>/.well-known/jmap`.
-    public init(
-        baseURL: URL,
-        userAgent: String = "Fastermail-JMAPClient/1.0",
-        requestTimeout: TimeInterval = 30
-    ) {
-        let wellKnown = baseURL.appendingPathComponent(".well-known").appendingPathComponent("jmap")
-        self.init(sessionURL: wellKnown, userAgent: userAgent, requestTimeout: requestTimeout)
-    }
 }
 
 /// Pure Swift 6 actor implementing the JMAP HTTP client (RFC 8620, 8621, 9610).
@@ -78,7 +55,7 @@ public actor JMAPClient {
     private var inFlightBackgroundRefresh: Task<Void, Never>?
     /// How many callers are waiting for each discovery request.
     private var discoveryWaiters: [Task<JMAPSession, Error>: Int] = [:]
-    private var onSessionRefreshed: (@Sendable (JMAPSession) -> Void)?
+    private let onSessionRefreshed: (@Sendable (JMAPSession) -> Void)?
 
     public init(
         configuration: JMAPClientConfiguration = JMAPClientConfiguration(),
@@ -124,26 +101,6 @@ public actor JMAPClient {
     /// and has not yet been confirmed by a live `/jmap/session` fetch.
     public func isUsingSeededSession() -> Bool {
         isSessionSeeded && cachedSession != nil
-    }
-
-    /// Registers a callback invoked whenever a fresh `JMAPSession` is fetched from `/jmap/session`
-    /// (including launch, drift-triggered, and 401/404 recovery refreshes).
-    public func setSessionRefreshHandler(_ handler: (@Sendable (JMAPSession) -> Void)?) {
-        onSessionRefreshed = handler
-    }
-
-    /// Seeds a persisted cold-launch `JMAPSession` so initial API and blob requests execute
-    /// immediately without waiting on `GET /jmap/session`.
-    ///
-    /// Seeded sessions automatically recover via `/jmap/session` refresh on 401/404/410 errors
-    /// and refresh lazily in the background when `sessionState` drifts.
-    public func seedSession(_ session: JMAPSession) {
-        cachedSession = session
-        isSessionSeeded = true
-        inFlightDiscovery?.cancel()
-        inFlightDiscovery = nil
-        inFlightForcedRefresh?.cancel()
-        inFlightForcedRefresh = nil
     }
 
     /// Injects a pre-loaded `JMAPSession` (useful for restoring persisted session state or testing).
@@ -381,16 +338,6 @@ public actor JMAPClient {
             createdIds: mergedCreatedIds.isEmpty ? nil : mergedCreatedIds,
             sessionState: latestSessionState
         )
-    }
-
-    /// Builds and executes a batched JMAP request using `JMAPRequestBuilder`.
-    public func executeBatch(
-        using capabilities: [String] = [JMAPCapability.core],
-        _ build: (inout JMAPRequestBuilder) throws -> Void
-    ) async throws -> JMAPResponse {
-        var builder = JMAPRequestBuilder(using: capabilities)
-        try build(&builder)
-        return try await execute(builder.build())
     }
 
     /// Executes a single typed JMAP method invocation and decodes its typed response.

@@ -135,24 +135,24 @@ struct SessionAndRequestTests {
 
         let client = await TestFixtures.makeClient(transport: transport, session: TestFixtures.makeSession())
 
-        let response = try await client.executeBatch { builder in
-            let qId = try builder.add(
-                method: "Email/query",
-                arguments: EmailQueryRequest(accountId: "acc-1", limit: 10),
-                callId: "qCall"
-            )
-            builder.addRaw(
-                method: "Email/get",
-                arguments: [
-                    "accountId": "acc-1",
-                    "properties": ["id", "subject"],
-                ],
-                callId: "gCall",
-                references: [
-                    "ids": ResultReference(resultOf: qId, name: "Email/query", path: "/ids"),
-                ]
-            )
-        }
+        var builder = JMAPRequestBuilder()
+        let qId = try builder.add(
+            method: "Email/query",
+            arguments: EmailQueryRequest(accountId: "acc-1", limit: 10),
+            callId: "qCall"
+        )
+        builder.addRaw(
+            method: "Email/get",
+            arguments: [
+                "accountId": "acc-1",
+                "properties": ["id", "subject"],
+            ],
+            callId: "gCall",
+            references: [
+                "ids": ResultReference(resultOf: qId, name: "Email/query", path: "/ids"),
+            ]
+        )
+        let response = try await client.execute(builder.build())
 
         let queryResult: QueryResponse = try response.decodeResponse(forCallId: "qCall")
         let getResult: GetResponse<Email> = try response.decodeResponse(forCallId: "gCall")
@@ -497,9 +497,9 @@ struct SessionAndRequestTests {
         let client = JMAPClient(
             sessionURL: URL(string: "https://api.example.test/jmap/session")!,
             bearerToken: "tok-recover",
-            urlSession: transport.urlSession
+            urlSession: transport.urlSession,
+            initialSession: staleSeed
         )
-        await client.seedSession(staleSeed)
 
         let result = try await client.getEmails(ids: ["e9"])
         #expect(result.list.map(\.subject) == ["Recovered"])

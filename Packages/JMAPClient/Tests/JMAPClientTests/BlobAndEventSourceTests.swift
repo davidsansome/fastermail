@@ -40,7 +40,7 @@ struct BlobAndEventSourceTests {
         }
     }
 
-    @Test("Uploads blobs from Data and streaming fileURL, and downloads via Data and AsyncBytes stream")
+    @Test("Uploads blobs from a file and downloads them to a file")
     func blobUploadAndDownloadStreaming() async throws {
         let uploadJSON = """
         {"accountId": "acc-1", "blobId": "b-900", "type": "application/pdf", "size": 11}
@@ -49,62 +49,36 @@ struct BlobAndEventSourceTests {
 
         let transport = MockTransport(responses: [
             .response(MockHTTPResponse(string: uploadJSON)),
-            .response(MockHTTPResponse(string: uploadJSON)),
             .response(MockHTTPResponse(
                 statusCode: 200,
                 headers: ["Content-Type": "application/pdf"],
                 chunks: [Data("hello ".utf8), Data("world".utf8)]
-            )),
-            .response(MockHTTPResponse(
-                statusCode: 206,
-                headers: ["Content-Type": "application/pdf", "Content-Range": "bytes 0-4/11"],
-                body: Data("hello".utf8)
             )),
         ])
 
         let client = await TestFixtures.makeClient(transport: transport, session: TestFixtures.makeSession())
         let transfer = try await client.blobTransfer()
 
-        // 1. In-memory upload
-        let res1 = try await transfer.upload(accountId: "acc-1", data: payload, contentType: "application/pdf")
-        #expect(res1.blobId == "b-900")
-        #expect(transport.requests[0].body == payload)
-        #expect(transport.requests[0].header("Content-Type") == "application/pdf")
-
-        // 2. Streaming file upload
+        // 1. Streaming file upload
         let tmpFile = FileManager.default.temporaryDirectory.appendingPathComponent("jmap-upload-\(UUID().uuidString).pdf")
         try payload.write(to: tmpFile)
         defer { try? FileManager.default.removeItem(at: tmpFile) }
 
-        let res2 = try await transfer.upload(accountId: "acc-1", fileURL: tmpFile, contentType: "application/pdf")
-        #expect(res2.blobId == "b-900")
-        #expect(transport.requests[1].body == payload)
+        let uploaded = try await transfer.upload(accountId: "acc-1", fileURL: tmpFile, contentType: "application/pdf")
+        #expect(uploaded.blobId == "b-900")
+        #expect(transport.requests[0].body == payload)
+        #expect(transport.requests[0].header("Content-Type") == "application/pdf")
 
-        // 3. Streaming download via AsyncBytes
-        let (bytes, httpStream) = try await transfer.downloadStream(
+        // 2. Streaming download
+        let (downloaded, http) = try await transfer.downloadToFile(
             accountId: "acc-1",
             blobId: "b-900",
             type: "application/pdf",
             name: "doc.pdf"
         )
-        #expect(httpStream.statusCode == 200)
-        var collected = Data()
-        for try await byte in bytes {
-            collected.append(byte)
-        }
-        #expect(collected == payload)
-
-        // 4. Range download
-        let (slice, httpRange) = try await transfer.downloadData(
-            accountId: "acc-1",
-            blobId: "b-900",
-            type: "application/pdf",
-            name: "doc.pdf",
-            byteRange: 0...4
-        )
-        #expect(httpRange.statusCode == 206)
-        #expect(slice == Data("hello".utf8))
-        #expect(transport.requests[3].header("Range") == "bytes=0-4")
+        defer { try? FileManager.default.removeItem(at: downloaded) }
+        #expect(http.statusCode == 200)
+        #expect(try Data(contentsOf: downloaded) == payload)
     }
 
     @Test("SSEParser handles comments, multi-line data, CRLF, Last-Event-ID, standalone retry, empty event, and size cap")

@@ -13,7 +13,7 @@ import WebKit
 /// - Dedicated `CIDSchemeHandler` for offline `fastermail-cid://` inline images
 /// - Automatic reload on WebContent process termination
 /// - Optional non-scrolling auto-sizing mode (`dynamicHeight != nil`) for embedding inside a parent
-///   `ScrollView` (matching `MessageBodyWebView`'s bounded measurement & `100vh` loop protection)
+///   `ScrollView` (bounded measurement & `100vh` loop protection)
 internal struct SandboxedHTMLWebView: UIViewRepresentable {
     let html: String
     let webViewPool: WebViewPool

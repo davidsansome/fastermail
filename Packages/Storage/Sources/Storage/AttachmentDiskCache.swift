@@ -318,7 +318,7 @@ public final class AttachmentDiskCache: Sendable {
 
     /// Removes a specific cached blob. Strictly skips removal while the blob is pinned.
     @discardableResult
-    public func remove(blobId: String, force: Bool = false) -> Bool {
+    public func remove(blobId: String) -> Bool {
         let removed: Bool = state.withLock { state in
             if (state.pinCounts[blobId] ?? 0) > 0 {
                 return false

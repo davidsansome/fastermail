@@ -4,7 +4,6 @@ import UIKit
 /// High-performance, pure-UIKit `UICollectionViewListCell` built for 120Hz scrolling.
 /// Uses exclusively `ThemePalette.UIKit` and `Typography.UIKit` tokens.
 final class ThreadListCell: UICollectionViewListCell {
-    static let reuseIdentifier = "ThreadListCell"
     static let avatarSize: CGFloat = 36
     static let unreadDotDiameter: CGFloat = 8
     static let textLeadingInset: CGFloat = 66
@@ -637,8 +636,6 @@ final class ThreadListCell: UICollectionViewListCell {
 
 /// Sticky section header used for the Pinned and Messages sections in the thread list.
 final class ThreadSectionHeaderView: UICollectionReusableView {
-    static let reuseIdentifier = "ThreadSectionHeaderView"
-
     private let iconImageView: UIImageView = {
         let config = UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
         let iv = UIImageView(image: UIImage(systemName: "pin.fill", withConfiguration: config))

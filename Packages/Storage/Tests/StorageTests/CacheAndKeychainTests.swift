@@ -207,9 +207,8 @@ struct CacheAndKeychainTests {
         // Pin oldest blob b1.
         cache.pin(blobId: "b1")
 
-        // remove(blobId:) must strictly refuse while pinned (even with force: true).
+        // remove(blobId:) must strictly refuse while pinned.
         #expect(cache.remove(blobId: "b1") == false)
-        #expect(cache.remove(blobId: "b1", force: true) == false)
         #expect(cache.contains(blobId: "b1"))
 
         // Negative maxBytes throws.
@@ -262,13 +261,8 @@ struct CacheAndKeychainTests {
         #endif
     }
 
-    @Test("InMemoryKeychain supports data, string, Codable, overwrite, delete, and deleteAll")
+    @Test("InMemoryKeychain supports data, string, overwrite, delete, and deleteAll")
     func inMemoryKeychainOperations() throws {
-        struct TokenPayload: Codable, Equatable {
-            let token: String
-            let accountId: String
-        }
-
         let keychain: any KeychainStoring = InMemoryKeychain()
 
         #expect(try keychain.string(forKey: "k1") == nil)
@@ -278,16 +272,15 @@ struct CacheAndKeychainTests {
         try keychain.setString("rotated-token", forKey: "k1")
         #expect(try keychain.string(forKey: "k1") == "rotated-token")
 
-        let payload = TokenPayload(token: "abc", accountId: "acc-1")
-        try keychain.setCodable(payload, forKey: "k2")
-        #expect(try keychain.codable(TokenPayload.self, forKey: "k2") == payload)
+        try keychain.setString("other-token", forKey: "k2")
+        #expect(try keychain.string(forKey: "k2") == "other-token")
 
         try keychain.delete(forKey: "k1")
         #expect(try keychain.string(forKey: "k1") == nil)
-        #expect(try keychain.codable(TokenPayload.self, forKey: "k2") == payload)
+        #expect(try keychain.string(forKey: "k2") == "other-token")
 
         try keychain.deleteAll()
-        #expect(try keychain.codable(TokenPayload.self, forKey: "k2") == nil)
+        #expect(try keychain.string(forKey: "k2") == nil)
     }
 
     @Test("O(1) contains(blobId:) stays accurate across store, remove, eviction, and external file disappearance")

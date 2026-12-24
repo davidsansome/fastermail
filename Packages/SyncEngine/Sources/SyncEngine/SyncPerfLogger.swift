@@ -10,7 +10,6 @@ import os
 enum SyncPerfLogger {
     #if DEBUG
     static let logger = Logger(subsystem: "com.davidsansome.fastermail", category: "ThreadPerf")
-    static let signposter = OSSignposter(logger: logger)
     #endif
 
     @inline(__always)

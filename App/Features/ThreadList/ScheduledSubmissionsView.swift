@@ -708,13 +708,11 @@ private struct RescheduleSubmissionSheet: View {
     @Environment(AppEnvironment.self) private var environment
     @Environment(\.dismiss) private var dismiss
 
-    let item: ScheduledSubmissionItem
     let onConfirm: (Date) -> Void
 
     @State private var selectedDate: Date
 
     init(item: ScheduledSubmissionItem, onConfirm: @escaping (Date) -> Void) {
-        self.item = item
         self.onConfirm = onConfirm
         let defaultFuture = max(
             Date().addingTimeInterval(3600),

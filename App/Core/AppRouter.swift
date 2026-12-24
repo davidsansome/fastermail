@@ -20,14 +20,6 @@ public enum SmartView: String, CaseIterable, Identifiable, Hashable, Sendable {
         }
     }
 
-    public var title: String {
-        switch self {
-        case .unread: "Unread"
-        case .pinned: "Pinned"
-        case .attachments: "Attachments"
-        }
-    }
-
     public var systemImage: String {
         switch self {
         case .unread: "envelope.badge"
@@ -43,15 +35,6 @@ public enum SidebarDestination: Hashable, Sendable {
     case smartView(SmartView)
     case savedSearch(id: String)
     case scheduled
-
-    public var displayFallbackTitle: String {
-        switch self {
-        case .mailbox: "Mailbox"
-        case .smartView(let smart): smart.title
-        case .savedSearch: "Saved Search"
-        case .scheduled: "Scheduled"
-        }
-    }
 }
 
 /// Reason a compose sheet was opened.
@@ -170,12 +153,6 @@ public struct AttachmentPresentation: Identifiable, Sendable {
         self.localURL = localURL
         self.parsedEmail = parsedEmail
     }
-
-    public var isEmbeddedEmail: Bool {
-        parsedEmail != nil
-            || mimeType.lowercased() == "message/rfc822"
-            || filename.lowercased().hasSuffix(".eml")
-    }
 }
 
 /// Global floating toast state rendered via `UndoToastView` across the entire app shell.
@@ -244,10 +221,6 @@ public final class AppRouter {
 
     public func closeSidebarDrawer() {
         isSidebarDrawerOpen = false
-    }
-
-    public func toggleSidebarDrawer() {
-        isSidebarDrawerOpen.toggle()
     }
 
     public func selectDestination(_ destination: SidebarDestination?, closeDrawer: Bool = true) {

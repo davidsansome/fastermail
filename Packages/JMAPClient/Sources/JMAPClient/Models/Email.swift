@@ -715,25 +715,6 @@ public extension PatchObject {
         }
         patches["mailboxIds"] = .object(map)
     }
-
-    static func emailSeen(_ seen: Bool) -> PatchObject {
-        var patch = PatchObject()
-        patch.setKeyword(EmailKeyword.seen, present: seen)
-        return patch
-    }
-
-    static func emailFlagged(_ flagged: Bool) -> PatchObject {
-        var patch = PatchObject()
-        patch.setKeyword(EmailKeyword.flagged, present: flagged)
-        return patch
-    }
-
-    static func moveEmail(from sourceMailboxId: String, to destinationMailboxId: String) -> PatchObject {
-        var patch = PatchObject()
-        patch.setMailbox(sourceMailboxId, included: false)
-        patch.setMailbox(destinationMailboxId, included: true)
-        return patch
-    }
 }
 
 // MARK: - JMAPClient Email Methods

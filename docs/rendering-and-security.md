@@ -6,7 +6,7 @@ Untrusted HTML email is one of the highest-risk surfaces in any mail client. Fas
 
 ## HTML Rendering & Security Pipeline (`Packages/HTMLRendering`)
 
-Executed inside `EmailBodyDocumentBuilder.render(_:)` (`App/Features/ThreadDetail/EmailHTMLHelpers.swift`) on a background `Task.detached(priority: .userInitiated)`:
+Executed inside `EmailBodyDocumentBuilder.renderForShadowDOM(_:)` (`App/Features/ThreadDetail/EmailHTMLHelpers.swift`) on a background `Task.detached(priority: .userInitiated)`:
 
 ```text
 Raw Email HTML / Plain Text

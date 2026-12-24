@@ -82,11 +82,6 @@ public struct RGBAColor: Sendable, Hashable, Equatable {
         return String(format: "#%02X%02X%02X%02X", r, g, b, a)
     }
 
-    /// Returns a copy with a different alpha channel.
-    public func withAlpha(_ alpha: Double) -> RGBAColor {
-        RGBAColor(red: red, green: green, blue: blue, alpha: alpha)
-    }
-
     /// WCAG 2.1 relative luminance in `[0, 1]`.
     public var relativeLuminance: Double {
         let r = Self.linearize(red)
@@ -274,23 +269,7 @@ public struct ColorToken: Sendable, Hashable, Equatable {
         }
     }
 
-    /// Returns a non-adaptive SwiftUI `Color` fixed to a specific light or dark scheme (useful for previews).
-    public func color(for scheme: ThemeColorScheme, highContrast: Bool = false) -> Color {
-        resolved(for: scheme, highContrast: highContrast).swiftUIColor
-    }
-
     #if canImport(UIKit)
-    /// Resolves `UIColor` for an explicit `UIUserInterfaceStyle` and optional contrast preference.
-    public func uiColor(
-        for style: UIUserInterfaceStyle,
-        contrast: UIAccessibilityContrast = .normal
-    ) -> UIColor {
-        resolved(
-            for: style == .dark ? .dark : .light,
-            highContrast: contrast == .high
-        ).uiColor
-    }
-
     /// Resolves `UIColor` against an existing `UITraitCollection`.
     public func uiColor(for traitCollection: UITraitCollection) -> UIColor {
         uiColor.resolvedColor(with: traitCollection)
@@ -519,33 +498,20 @@ public enum ThemePalette: Sendable {
     public static let offlineBannerBackground: Color = Tokens.offlineBannerBackground.color
     public static let offlineBannerText: Color = Tokens.offlineBannerText.color
 
-    public static let attachmentPDF: Color = Tokens.attachmentPDF.color
-    public static let attachmentWord: Color = Tokens.attachmentWord.color
-    public static let attachmentExcel: Color = Tokens.attachmentExcel.color
-    public static let attachmentEML: Color = Tokens.attachmentEML.color
-    public static let attachmentImage: Color = Tokens.attachmentImage.color
-    public static let attachmentGeneric: Color = Tokens.attachmentGeneric.color
-
     // MARK: - Cached UIKit Dynamic UIColor Providers (for 120Hz UIKit Thread List)
 
     #if canImport(UIKit)
     public enum UIKit: Sendable {
         public static let backgroundPrimary: UIColor = Tokens.backgroundPrimary.uiColor
         public static let backgroundSecondary: UIColor = Tokens.backgroundSecondary.uiColor
-        public static let backgroundElevated: UIColor = Tokens.backgroundElevated.uiColor
-        public static let sidebarBackground: UIColor = Tokens.sidebarBackground.uiColor
         public static let selectedRowBackground: UIColor = Tokens.selectedRowBackground.uiColor
         public static let separator: UIColor = Tokens.separator.uiColor
-        public static let borderSubtle: UIColor = Tokens.borderSubtle.uiColor
-        public static let shadow: UIColor = Tokens.shadow.uiColor
-        public static let clear: UIColor = Tokens.clear.uiColor
 
         public static let textPrimary: UIColor = Tokens.textPrimary.uiColor
         public static let textSecondary: UIColor = Tokens.textSecondary.uiColor
         public static let textTertiary: UIColor = Tokens.textTertiary.uiColor
 
         public static let accent: UIColor = Tokens.accent.uiColor
-        public static let accentSubtle: UIColor = Tokens.accentSubtle.uiColor
         public static let onAccent: UIColor = Tokens.onAccent.uiColor
         public static let unreadIndicator: UIColor = Tokens.unreadIndicator.uiColor
         public static let pinHighlight: UIColor = Tokens.pinHighlight.uiColor
@@ -559,26 +525,6 @@ public enum ThemePalette: Sendable {
         public static let swipePin: UIColor = Tokens.swipePin.uiColor
         public static let swipeMove: UIColor = Tokens.swipeMove.uiColor
         public static let onSwipeAction: UIColor = Tokens.onSwipeAction.uiColor
-
-        public static let destructive: UIColor = Tokens.destructive.uiColor
-        public static let success: UIColor = Tokens.success.uiColor
-        public static let warning: UIColor = Tokens.warning.uiColor
-
-        public static let toastBackground: UIColor = Tokens.toastBackground.uiColor
-        public static let toastText: UIColor = Tokens.toastText.uiColor
-        public static let toastAccent: UIColor = Tokens.toastAccent.uiColor
-        public static let toastTrack: UIColor = Tokens.toastTrack.uiColor
-        public static let trackerPillBackground: UIColor = Tokens.trackerPillBackground.uiColor
-        public static let trackerPillText: UIColor = Tokens.trackerPillText.uiColor
-        public static let offlineBannerBackground: UIColor = Tokens.offlineBannerBackground.uiColor
-        public static let offlineBannerText: UIColor = Tokens.offlineBannerText.uiColor
-
-        public static let attachmentPDF: UIColor = Tokens.attachmentPDF.uiColor
-        public static let attachmentWord: UIColor = Tokens.attachmentWord.uiColor
-        public static let attachmentExcel: UIColor = Tokens.attachmentExcel.uiColor
-        public static let attachmentEML: UIColor = Tokens.attachmentEML.uiColor
-        public static let attachmentImage: UIColor = Tokens.attachmentImage.uiColor
-        public static let attachmentGeneric: UIColor = Tokens.attachmentGeneric.uiColor
     }
     #endif
 

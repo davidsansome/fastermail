@@ -117,10 +117,6 @@ final class ThreadWebViewController {
     func presentFallbackActionSheet(for emailId: String, title: String?, actions: [UIAlertAction]) {
         coordinator?.presentFallbackActionSheet(for: emailId, title: title, actions: actions)
     }
-
-    func refreshMenuAnchors() {
-        coordinator?.scheduleMenuButtonSync(delayMs: 50)
-    }
 }
 
 /// Single-WebView thread container backed by `AppEnvironment.webViewPool`.
@@ -172,7 +168,7 @@ struct ThreadWebView: UIViewRepresentable {
     func updateUIView(_ uiView: ContainerView, context: Context) {
         context.coordinator.parent = self
         controller.coordinator = context.coordinator
-        context.coordinator.syncIfNeeded(in: uiView)
+        context.coordinator.syncIfNeeded()
     }
 
     static func dismantleUIView(_ uiView: ContainerView, coordinator: Coordinator) {
@@ -259,8 +255,8 @@ struct ThreadWebView: UIViewRepresentable {
 
             container.onBoundsWidthChanged = { [weak self] in
                 Task { @MainActor [weak self] in
-                    guard let self, let container = self.container else { return }
-                    self.syncIfNeeded(in: container)
+                    guard let self, self.container != nil else { return }
+                    self.syncIfNeeded()
                     self.scheduleMenuButtonSync(delayMs: 80)
                 }
             }
@@ -318,14 +314,14 @@ struct ThreadWebView: UIViewRepresentable {
             ) { [weak self] _ in
                 MainActor.assumeIsolated { self?.updateDatesIfNeeded() }
             }
-            syncIfNeeded(in: container)
+            syncIfNeeded()
         }
 
         @objc private func handleUserPan() {
             parent.controller.hasUserScrolled = true
         }
 
-        func syncIfNeeded(in container: ContainerView) {
+        func syncIfNeeded() {
             guard let pooled else { return }
             wireCallbacks(on: pooled)
 

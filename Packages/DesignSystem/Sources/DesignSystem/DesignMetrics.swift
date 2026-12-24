@@ -18,7 +18,6 @@ public enum DesignMetrics: Sendable {
     public static let radiusSM: CGFloat = 6
     public static let radiusMD: CGFloat = 10
     public static let radiusLG: CGFloat = 14
-    public static let radiusPill: CGFloat = 999
 
     // MARK: - Component Dimensions
 

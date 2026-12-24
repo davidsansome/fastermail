@@ -8,19 +8,15 @@ public struct TrackerStripResult: Sendable, Equatable {
     public let blockedTrackerCount: Int
     /// Deduplicated hostnames of blocked tracker URLs (ordered by first appearance) for UI pills.
     public let blockedDomains: [String]
-    /// Full URLs of stripped tracking images (useful for auditing and testing).
-    public let blockedURLs: [String]
 
     public init(
         html: String,
         blockedTrackerCount: Int,
-        blockedDomains: [String],
-        blockedURLs: [String] = []
+        blockedDomains: [String]
     ) {
         self.html = html
         self.blockedTrackerCount = blockedTrackerCount
         self.blockedDomains = blockedDomains
-        self.blockedURLs = blockedURLs
     }
 }
 
@@ -172,11 +168,9 @@ public struct TrackerStripper: Sendable, Equatable {
         var blockedCount = 0
         var blockedDomains: [String] = []
         var seenDomains: Set<String> = []
-        var blockedURLs: [String] = []
 
-        func recordBlocked(url: URL?, rawURL: String) {
+        func recordBlocked(url: URL?) {
             blockedCount += 1
-            blockedURLs.append(rawURL)
             if let host = url?.host?.lowercased(), !host.isEmpty {
                 if seenDomains.insert(host).inserted {
                     blockedDomains.append(host)
@@ -222,7 +216,7 @@ public struct TrackerStripper: Sendable, Equatable {
                         useElementHeuristics: useElementHeuristics
                     )
                     if check.blocked {
-                        recordBlocked(url: check.reportedURL, rawURL: candidate.url)
+                        recordBlocked(url: check.reportedURL)
                         blockedAny = true
                         continue
                     }
@@ -251,7 +245,7 @@ public struct TrackerStripper: Sendable, Equatable {
                    let remoteURL = parseRemoteHTTPURL(rawSrc) {
                     let check = inspectRemoteURL(remoteURL, attributes: attributes, useElementHeuristics: true)
                     if check.blocked {
-                        recordBlocked(url: check.reportedURL, rawURL: rawSrc)
+                        recordBlocked(url: check.reportedURL)
                         continue
                     }
                 }
@@ -260,7 +254,7 @@ public struct TrackerStripper: Sendable, Equatable {
                    let remoteURL = parseRemoteHTTPURL(rawSrc) {
                     let check = inspectRemoteURL(remoteURL, attributes: attributes, useElementHeuristics: false)
                     if check.blocked {
-                        recordBlocked(url: check.reportedURL, rawURL: rawSrc)
+                        recordBlocked(url: check.reportedURL)
                         continue
                     }
                 }
@@ -279,7 +273,7 @@ public struct TrackerStripper: Sendable, Equatable {
                     if let raw = attr.value, let remoteURL = parseRemoteHTTPURL(raw) {
                         let check = inspectRemoteURL(remoteURL, attributes: attributes, useElementHeuristics: true)
                         if check.blocked {
-                            recordBlocked(url: check.reportedURL, rawURL: raw)
+                            recordBlocked(url: check.reportedURL)
                             if attributeValue("type", in: attributes)?.lowercased() == "image" {
                                 dropElement = true
                             }
@@ -309,7 +303,7 @@ public struct TrackerStripper: Sendable, Equatable {
                     if let raw = attr.value, let remoteURL = parseRemoteHTTPURL(raw) {
                         let check = inspectRemoteURL(remoteURL, attributes: attributes, useElementHeuristics: false)
                         if check.blocked {
-                            recordBlocked(url: check.reportedURL, rawURL: raw)
+                            recordBlocked(url: check.reportedURL)
                             continue
                         }
                     }
@@ -328,8 +322,7 @@ public struct TrackerStripper: Sendable, Equatable {
         return TrackerStripResult(
             html: HTMLTokenizer.serialize(output),
             blockedTrackerCount: blockedCount,
-            blockedDomains: blockedDomains,
-            blockedURLs: blockedURLs
+            blockedDomains: blockedDomains
         )
     }
 

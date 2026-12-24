@@ -445,16 +445,6 @@ public struct FTS5Indexer: Sendable {
         }
     }
 
-    /// Removes indexed entries for the given `emails.rowid` values from `emails_fts`.
-    public func deleteFromIndex(rowids: [Int64], in db: Database) throws {
-        for rowid in rowids {
-            try db.execute(
-                sql: "DELETE FROM emails_fts WHERE rowid = ?",
-                arguments: [rowid]
-            )
-        }
-    }
-
     /// Runs SQLite's built-in FTS5 integrity check:
     /// `INSERT INTO emails_fts(emails_fts) VALUES('integrity-check')`.
     public func verifyIntegrity(in db: Database) throws {

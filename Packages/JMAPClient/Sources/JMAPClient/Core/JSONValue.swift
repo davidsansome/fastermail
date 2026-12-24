@@ -15,31 +15,10 @@ public enum JSONValue: Sendable, Hashable {
         return nil
     }
 
-    public var boolValue: Bool? {
-        if case .bool(let value) = self { return value }
-        return nil
-    }
-
     public var intValue: Int? {
         switch self {
         case .int(let value): return Int(exactly: value)
         case .double(let value): return Int(exactly: value)
-        default: return nil
-        }
-    }
-
-    public var int64Value: Int64? {
-        switch self {
-        case .int(let value): return value
-        case .double(let value): return Int64(exactly: value)
-        default: return nil
-        }
-    }
-
-    public var doubleValue: Double? {
-        switch self {
-        case .double(let value): return value
-        case .int(let value): return Double(value)
         default: return nil
         }
     }
@@ -243,16 +222,6 @@ public enum JSONPointer: Sendable {
     public static func patchPath(_ tokens: String...) -> String {
         tokens.map(escape).joined(separator: "/")
     }
-
-    /// Builds a JMAP `PatchObject` path from an array of tokens.
-    public static func patchPath(_ tokens: [String]) -> String {
-        tokens.map(escape).joined(separator: "/")
-    }
-
-    /// Builds an RFC 6901 JSON Pointer (leading `/`, used in `ResultReference.path`).
-    public static func pointer(_ tokens: String...) -> String {
-        "/" + tokens.map(escape).joined(separator: "/")
-    }
 }
 
 /// A JMAP `PatchObject` mapping RFC 8620 §5.3 slash-delimited JSON Pointer paths to new values (or `.null` to delete).
@@ -269,21 +238,6 @@ public struct PatchObject: Sendable, Hashable, Codable, ExpressibleByDictionaryL
 
     public var isEmpty: Bool {
         patches.isEmpty
-    }
-
-    /// Sets a top-level property or raw patch path.
-    public mutating func set(_ path: String, to value: JSONValue) {
-        patches[path] = value
-    }
-
-    /// Sets a nested path with automatic RFC 6901 escaping of each token.
-    public mutating func set(path tokens: String..., to value: JSONValue) {
-        patches[JSONPointer.patchPath(tokens)] = value
-    }
-
-    /// Deletes a property or nested key by assigning `null`.
-    public mutating func remove(path tokens: String...) {
-        patches[JSONPointer.patchPath(tokens)] = .null
     }
 
     public subscript(path: String) -> JSONValue? {

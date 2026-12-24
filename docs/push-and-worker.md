@@ -80,9 +80,8 @@ The key and the `deviceId` it was issued for are one Keychain item (`WorkerProxy
 ## iOS Notification Service Extension & Push Lifecycle
 
 ### Files
-- `App/Extensions/NotificationService/NotificationService.swift` — NSE entry point
+- `App/Extensions/NotificationService/NotificationService.swift` — NSE entry point, with its own RFC 8291 decryption, push verification (guards against truncated/forged notifications) and notification formatting. Also compiled into `FastermailTests`, which cannot import the extension
 - `App/Services/PushAndBackground/RFC8291Crypto.swift` — Pure-Swift CryptoKit RFC 8291 (`aes128gcm`) decryption
-- `App/Services/PushAndBackground/NSEPushPayloadVerifier.swift` — Validates push payload integrity & guards against truncated/forged notifications
 - `App/Services/PushAndBackground/PushSubscriptionManager.swift` — Manages two-step Worker registration, JMAP `PushSubscription/set` (separate alert + sync subscriptions), cold-launch APNs token rotation, 401 auth retry, rollback on partial failure, and **sign-out cleanup BEFORE wiping Keychain**
 - `App/Services/PushAndBackground/NotificationActionHandler.swift` — Enqueues notification quick actions (Archive, Mark Read, Delete) directly into `MutationOutbox`
 - `Packages/SyncEngine/Sources/SyncEngine/NSESyncHelper.swift` — Short-deadline JMAP delta fetch inside the NSE

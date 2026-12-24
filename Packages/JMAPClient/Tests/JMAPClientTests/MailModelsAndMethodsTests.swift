@@ -302,8 +302,7 @@ struct MailModelsAndMethodsTests {
             ],
             onSuccessUpdateEmail: [
                 "#sub-holdfor": sentPatch,
-            ],
-            onSuccessDestroyEmail: ["#sub-holduntil"]
+            ]
         )
 
         #expect(setResult.created?["sub-holdfor"]?.undoStatus == .pending)
@@ -321,7 +320,6 @@ struct MailModelsAndMethodsTests {
         #expect(createdHoldUntil?["envelope"]?["mailFrom"]?["parameters"]?["HOLDUNTIL"] == .string("2026-12-20T09:00:00Z"))
         #expect(createdHoldUntil?["envelope"]?["rcptTo"]?[0]?["email"] == .string("bob@example.com"))
         #expect(args?["onSuccessUpdateEmail"]?["#sub-holdfor"]?["keywords/$draft"] == .null)
-        #expect(args?["onSuccessDestroyEmail"] == ["#sub-holduntil"])
 
         // Cancel pending submission -> undoStatus: "canceled"
         _ = try await client.cancelEmailSubmission(id: "ES-1")

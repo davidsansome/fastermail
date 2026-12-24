@@ -20,35 +20,6 @@ public struct LabelPillView: View {
         self.accessibilityID = accessibilityIdentifier ?? "labelPill.\(title)"
     }
 
-    /// Creates a label pill choosing its color safely from `ThemePalette.labelColor(at:)`.
-    public init(
-        title: String,
-        colorIndex: Int,
-        systemImage: String? = nil,
-        accessibilityIdentifier: String? = nil
-    ) {
-        self.init(
-            title: title,
-            color: ThemePalette.labelColor(at: colorIndex),
-            systemImage: systemImage,
-            accessibilityIdentifier: accessibilityIdentifier
-        )
-    }
-
-    /// Creates a label pill choosing its color deterministically from the label title.
-    public init(
-        title: String,
-        systemImage: String? = nil,
-        accessibilityIdentifier: String? = nil
-    ) {
-        self.init(
-            title: title,
-            color: ThemePalette.labelColor(for: title),
-            systemImage: systemImage,
-            accessibilityIdentifier: accessibilityIdentifier
-        )
-    }
-
     public var body: some View {
         HStack(spacing: DesignMetrics.spacingXS) {
             if let systemImage {

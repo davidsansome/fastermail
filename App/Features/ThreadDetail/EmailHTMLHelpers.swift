@@ -9,18 +9,15 @@ import HTMLRendering
 struct QuotedTextExtraction: Sendable, Equatable {
     let hasQuotedText: Bool
     let collapsedBody: String
-    let expandedBody: String
     let quotedBody: String?
 
     init(
         hasQuotedText: Bool,
         collapsedBody: String,
-        expandedBody: String,
         quotedBody: String? = nil
     ) {
         self.hasQuotedText = hasQuotedText
         self.collapsedBody = collapsedBody
-        self.expandedBody = expandedBody
         self.quotedBody = quotedBody
     }
 }
@@ -43,7 +40,6 @@ enum QuotedTextProcessor {
         return QuotedTextExtraction(
             hasQuotedText: result.hasQuotedText,
             collapsedBody: result.collapsedHTML ?? rawHTML,
-            expandedBody: result.expandedHTML ?? rawHTML,
             quotedBody: result.quotedHTML
         )
     }
@@ -65,7 +61,6 @@ enum QuotedTextProcessor {
         return QuotedTextExtraction(
             hasQuotedText: result.hasQuotedText,
             collapsedBody: result.collapsedPlainText ?? rawText,
-            expandedBody: result.expandedPlainText ?? rawText,
             quotedBody: result.quotedPlainText
         )
     }
@@ -285,12 +280,6 @@ enum LinkPhishingInspector {
 
 // MARK: - Off-Main-Thread Email Body Rendering Builder
 
-struct RenderedMessagePayload: Sendable, Equatable {
-    let rendered: RenderedEmailHTML
-    let hasQuotedText: Bool
-    let anchorTexts: [String: [String]]
-}
-
 struct EmailRenderInput: Sendable, Equatable {
     let htmlBody: String?
     let textBody: String?
@@ -301,7 +290,6 @@ struct EmailRenderInput: Sendable, Equatable {
     let priorMessages: [PriorThreadMessage]
     let isDarkMode: Bool
     let forceLightMode: Bool
-    let showQuotedText: Bool
     let trackerBlockingEnabled: Bool
     let loadRemoteImages: Bool
     let imageProxyRewriter: ImageProxyRewriter?
@@ -316,7 +304,6 @@ struct EmailRenderInput: Sendable, Equatable {
         priorMessages: [PriorThreadMessage] = [],
         isDarkMode: Bool,
         forceLightMode: Bool,
-        showQuotedText: Bool,
         trackerBlockingEnabled: Bool,
         loadRemoteImages: Bool,
         imageProxyRewriter: ImageProxyRewriter?
@@ -330,7 +317,6 @@ struct EmailRenderInput: Sendable, Equatable {
         self.priorMessages = priorMessages
         self.isDarkMode = isDarkMode
         self.forceLightMode = forceLightMode
-        self.showQuotedText = showQuotedText
         self.trackerBlockingEnabled = trackerBlockingEnabled
         self.loadRemoteImages = loadRemoteImages
         self.imageProxyRewriter = imageProxyRewriter
@@ -348,129 +334,6 @@ enum EmailBodyDocumentBuilder {
             secondaryTextColor: ThemePalette.Tokens.textSecondary.dark.hexString,
             linkColor: ThemePalette.Tokens.accent.dark.hexString,
             borderColor: "rgba(255, 255, 255, 0.10)"
-        )
-    }
-
-    /// Runs Fastermail's full rendering pipeline off the main thread.
-    static func render(_ input: EmailRenderInput) -> RenderedMessagePayload {
-        let baseLightText = ThemePalette.Tokens.textPrimary.light.hexString
-        let baseLightSecondary = ThemePalette.Tokens.textSecondary.light.hexString
-        let baseLightLink = ThemePalette.Tokens.accent.light.hexString
-        let baseLightBorder = ThemePalette.Tokens.borderSubtle.light.hexString
-
-        let baseCSS = """
-        <style id="fastermail-base-layout">
-          html, body {
-            margin: 0;
-            padding: 0;
-            height: auto !important;
-            min-height: 0 !important;
-            font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
-            font-size: 15px;
-            line-height: 1.5;
-            color: \(baseLightText);
-            background-color: transparent;
-            -webkit-text-size-adjust: 100%;
-            overflow-wrap: break-word;
-            word-wrap: break-word;
-          }
-          body {
-            display: flow-root;
-          }
-          body > :first-child {
-            margin-top: 0;
-          }
-          body > :last-child {
-            margin-bottom: 0;
-          }
-          img {
-            max-width: 100%;
-            height: auto;
-          }
-          table {
-            max-width: 100%;
-          }
-          a {
-            color: \(baseLightLink);
-          }
-          blockquote {
-            margin: 10px 0 10px 4px;
-            padding: 2px 0 2px 12px;
-            border-left: 3px solid \(baseLightBorder);
-            color: \(baseLightSecondary);
-          }
-          pre, code {
-            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-            font-size: 13px;
-            white-space: pre-wrap;
-            word-break: break-word;
-          }
-        </style>
-        """
-
-        let rawHTML: String
-        let hasQuotedText: Bool
-
-        if let htmlBody = input.htmlBody, !htmlBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let extraction = QuotedTextProcessor.processHTML(
-                htmlBody,
-                subject: input.subject,
-                senderEmail: input.senderEmail,
-                hasReplyHeader: input.hasReplyHeader,
-                priorMessages: input.priorMessages
-            )
-            hasQuotedText = extraction.hasQuotedText
-            let selectedHTML = input.showQuotedText ? extraction.expandedBody : extraction.collapsedBody
-            rawHTML = injectBaseCSS(baseCSS, into: selectedHTML)
-        } else {
-            let textSource: String
-            if let textBody = input.textBody, !textBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                textSource = textBody
-            } else if !input.preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                textSource = input.preview
-            } else {
-                textSource = "(No message content)"
-            }
-            let extraction = QuotedTextProcessor.processPlainText(
-                textSource,
-                subject: input.subject,
-                senderEmail: input.senderEmail,
-                hasReplyHeader: input.hasReplyHeader,
-                priorMessages: input.priorMessages
-            )
-            hasQuotedText = extraction.hasQuotedText
-            let selectedText = input.showQuotedText ? extraction.expandedBody : extraction.collapsedBody
-            rawHTML = plainTextToHTML(selectedText, baseCSS: baseCSS)
-        }
-
-        let options = HTMLRenderOptions(
-            isDarkMode: input.isDarkMode,
-            forceLightMode: input.forceLightMode,
-            loadRemoteImages: input.loadRemoteImages,
-            injectViewportMeta: true
-        )
-
-        let rendered: RenderedEmailHTML
-        if input.trackerBlockingEnabled {
-            let pipeline = HTMLRenderingPipeline(
-                imageProxyRewriter: input.imageProxyRewriter,
-                trackerStripper: TrackerStripper(),
-                darkModeStyler: themeDarkModeStyler
-            )
-            rendered = pipeline.render(rawHTML, options: options)
-        } else {
-            rendered = renderWithoutTrackerStripping(
-                rawHTML,
-                rewriter: input.imageProxyRewriter,
-                options: options
-            )
-        }
-
-        let anchorTexts = LinkPhishingInspector.extractAnchorTexts(from: rendered.html)
-        return RenderedMessagePayload(
-            rendered: rendered,
-            hasQuotedText: hasQuotedText,
-            anchorTexts: anchorTexts
         )
     }
 
@@ -693,19 +556,9 @@ enum EmailBodyDocumentBuilder {
             forceLightMode: options.forceLightMode
         )
         let checked = HTMLSanitizer.enforcingPolicy(in: darkResult.html, holdingImages: !options.loadRemoteImages)
-        let finalHTML: String
-        if options.injectViewportMeta,
-           checked.html.range(of: #"name\s*=\s*["']viewport["']"#, options: [.regularExpression, .caseInsensitive]) == nil,
-           let headClose = checked.html.range(of: "</head>", options: [.caseInsensitive]) {
-            var copy = checked.html
-            copy.insert(contentsOf: "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">", at: headClose.lowerBound)
-            finalHTML = copy
-        } else {
-            finalHTML = checked.html
-        }
         let hasRemote = held || checked.held || options.loadRemoteImages && afterProxy.range(of: #"(?i)src\s*=\s*["']https?://"#, options: .regularExpression) != nil
         return RenderedEmailHTML(
-            html: finalHTML,
+            html: checked.html,
             blockedTrackerCount: 0,
             blockedDomains: [],
             hasRemoteImages: hasRemote,

@@ -113,6 +113,8 @@ targets:
     sources:
       - path: AppTests
         type: syncedFolder
+      # The extension can't be imported, so its code is compiled into the tests.
+      - path: App/Extensions/NotificationService/NotificationService.swift
     dependencies:
       - target: Fastermail
     settings:

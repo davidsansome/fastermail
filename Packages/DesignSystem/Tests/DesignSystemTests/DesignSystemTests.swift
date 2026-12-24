@@ -61,7 +61,6 @@ struct ThemePaletteTests {
                     #expect(!rgba.hexString.isEmpty)
 
                     _ = entry.token.color
-                    _ = entry.token.color(for: scheme, highContrast: highContrast)
                 }
             }
 
@@ -219,7 +218,7 @@ struct ThemePaletteTests {
         #expect(black.meetsWCAGAA(against: white))
         #expect(!white.meetsWCAGAA(against: white))
 
-        let halfBlack = black.withAlpha(0.5)
+        let halfBlack = RGBAColor(hex: 0x000000, alpha: 0.5)
         let composited = halfBlack.composited(over: white)
         #expect(abs(composited.red - 0.5) < 0.001)
         #expect(abs(composited.alpha - 1.0) < 0.001)
@@ -346,9 +345,6 @@ struct DesignSystemComponentTests {
         #expect(AttachmentFileKind(filename: "archive.tar.gz") == .generic)
         #expect(AttachmentFileKind(filename: "README") == .generic)
 
-        #expect(AttachmentFileKind(fileExtension: ".pdf") == .pdf)
-        #expect(AttachmentFileKind(fileExtension: "XLSX") == .excel)
-
         // MIME fallback applies ONLY when filename has no extension (never overrides .exe/.html)
         #expect(AttachmentFileKind(filename: "attachment", mimeType: "application/pdf") == .pdf)
         #expect(AttachmentFileKind(filename: "attachment", mimeType: "message/rfc822") == .eml)
@@ -444,7 +440,7 @@ struct DesignSystemComponentTests {
         _ = Typography.labelPill
         _ = Typography.badge
 
-        let labelPill = LabelPillView(title: "Receipts", colorIndex: 3)
+        let labelPill = LabelPillView(title: "Receipts", color: ThemePalette.labelColor(at: 3))
         #expect(labelPill.accessibilityID == "labelPill.Receipts")
 
         let unreadDot = UnreadDotView(isUnread: true)

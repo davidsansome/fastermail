@@ -192,12 +192,6 @@ final class ComposeViewModel {
         return ComposeHelpers.effectiveFromEmail(for: identity, wildcardLocalPart: wildcardLocalPart)
     }
 
-    var effectiveFromDisplayName: String {
-        guard let identity = selectedIdentity else { return "" }
-        let trimmed = identity.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? effectiveFromEmail : trimmed
-    }
-
     var hasUploadingAttachments: Bool {
         attachments.contains { $0.state.isUploading }
     }
@@ -656,7 +650,7 @@ final class ComposeViewModel {
         case .localDraft(let draft, let serverCopy, let threading):
             applyLocalDraft(draft, serverCopy: serverCopy, threading: threading, environment: environment)
         case .serverDraft(let draft, let threading):
-            applyServerDraft(draft, threading: threading, environment: environment)
+            applyServerDraft(draft, threading: threading)
         }
 
         if case .editDraft = context.mode {
@@ -1009,8 +1003,7 @@ final class ComposeViewModel {
 
     private func applyServerDraft(
         _ draftEmail: EmailRecord,
-        threading: RestoredThreading,
-        environment: AppEnvironment
+        threading: RestoredThreading
     ) {
         serverEmailId = draftEmail.id
         threadId = draftEmail.threadId

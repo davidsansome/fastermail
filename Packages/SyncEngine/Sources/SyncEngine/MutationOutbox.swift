@@ -196,13 +196,6 @@ public actor MutationOutbox {
         return try await enqueueEmailPatch(emailIds: emailIds, patch: patch)
     }
 
-    /// Pins or unpins all emails in a thread.
-    @discardableResult
-    public func setThreadPinned(threadId: String, isPinned: Bool) async throws -> PendingMutationRecord? {
-        let emailIds = try fetchThreadEmailIds(threadId: threadId)
-        return try await setPinned(emailIds: emailIds, isPinned: isPinned)
-    }
-
     /// Archives emails: removes `inbox` mailbox via patch path, and adds `archive` role mailbox
     /// whenever removing `inbox` would leave an email with zero mailboxes (JMAP at-least-one-mailbox rule).
     @discardableResult
@@ -4078,7 +4071,6 @@ public actor MutationOutbox {
             mailboxId: draftsMailboxId,
             includeBccHeader: true,
             includeDraftKeyword: true,
-            messageId: messageId,
             threading: threading
         )
 

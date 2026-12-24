@@ -31,9 +31,6 @@ public final class PooledWebView: Identifiable {
     /// Pending HTML queued while waiting for a compiled `WKContentRuleList` to be installed.
     public private(set) var pendingHTML: String?
 
-    /// Non-nil if fail-closed rule-list compilation failed and prevented rendering.
-    public private(set) var ruleListError: Error?
-
     /// Invoked if the WebContent process crashes or is jetsammed by the OS so the caller can reload.
     public var onContentProcessDidTerminate: (@MainActor (PooledWebView) -> Void)?
 
@@ -76,32 +73,13 @@ public final class PooledWebView: Identifiable {
     public func loadSanitizedHTML(_ html: String) {
         if hasContentRuleList {
             pendingHTML = nil
-            ruleListError = nil
             webView.loadHTMLString(html, baseURL: nil)
             return
         }
 
         // Fail closed: hold HTML until a compiled WKContentRuleList is installed.
         pendingHTML = html
-        ruleListError = nil
         pool?.ensureDefaultDenyRuleListCompiled()
-    }
-
-    /// Async variant of ``loadSanitizedHTML(_:)`` that awaits rule-list compilation before loading
-    /// and throws if rule-list compilation fails (never rendering without a rule list).
-    public func loadSanitizedHTMLWhenReady(_ html: String) async throws {
-        if !hasContentRuleList {
-            guard let pool else {
-                throw ContentRuleListError.compilationReturnedNil
-            }
-            _ = try await pool.awaitContentRuleList()
-        }
-        guard hasContentRuleList else {
-            throw ContentRuleListError.compilationReturnedNil
-        }
-        pendingHTML = nil
-        ruleListError = nil
-        webView.loadHTMLString(html, baseURL: nil)
     }
 
     /// Resets the WebView back to a clean blank state for safe pooling and reuse across messages.
@@ -113,7 +91,6 @@ public final class PooledWebView: Identifiable {
         onActionLinkActivated = nil
         onContentRuleListError = nil
         pendingHTML = nil
-        ruleListError = nil
         webView.loadHTMLString("", baseURL: nil)
 
         #if canImport(UIKit)
@@ -149,7 +126,6 @@ public final class PooledWebView: Identifiable {
         if let ruleList {
             controller.add(ruleListOverride ?? ruleList)
             hasContentRuleList = true
-            ruleListError = nil
             if let queued = pendingHTML {
                 pendingHTML = nil
                 webView.loadHTMLString(queued, baseURL: nil)
@@ -163,7 +139,6 @@ public final class PooledWebView: Identifiable {
 
     internal func notifyRuleListCompilationFailed(_ error: Error) {
         guard !hasContentRuleList else { return }
-        ruleListError = error
         webView.stopLoading()
         onContentRuleListError?(error)
     }
@@ -180,9 +155,6 @@ public final class WebViewPool {
 
     /// Optional pool-wide callback fired if default-deny `WKContentRuleList` compilation fails.
     public var onContentRuleListError: (@MainActor (Error) -> Void)?
-
-    /// Non-nil when the most recent default-deny rule-list compilation attempt failed.
-    public private(set) var lastRuleListError: Error?
 
     /// Whether the pool currently holds a compiled `WKContentRuleList`.
     public var hasContentRuleList: Bool { contentRuleList != nil }
@@ -232,7 +204,6 @@ public final class WebViewPool {
     public func updateContentRuleList(_ ruleList: WKContentRuleList?) {
         self.contentRuleList = ruleList
         if ruleList != nil {
-            self.lastRuleListError = nil
             self.defaultRuleCompileTask?.cancel()
             self.defaultRuleCompileTask = nil
         }
@@ -300,7 +271,6 @@ public final class WebViewPool {
                 return installed
             }
             self.defaultRuleCompileTask = nil
-            self.lastRuleListError = error
             self.onContentRuleListError?(error)
             for pooled in checkedOut.values where !pooled.hasContentRuleList {
                 pooled.notifyRuleListCompilationFailed(error)
@@ -345,16 +315,6 @@ public final class WebViewPool {
         instance.onContentProcessDidTerminate = onProcessTerminated
         checkedOut[instance.id] = instance
         return instance
-    }
-
-    /// Async checkout that awaits rule-list compilation before returning a ready `PooledWebView`.
-    /// Throws if rule-list compilation fails (fail-closed).
-    public func acquireReady(
-        cidProvider: (any CIDBlobProvider)? = nil,
-        onProcessTerminated: (@MainActor (PooledWebView) -> Void)? = nil
-    ) async throws -> PooledWebView {
-        _ = try await awaitContentRuleList()
-        return acquire(cidProvider: cidProvider, onProcessTerminated: onProcessTerminated)
     }
 
     /// Cleans and returns a checked-out `PooledWebView` to the idle pool (or discards it if the pool is full).

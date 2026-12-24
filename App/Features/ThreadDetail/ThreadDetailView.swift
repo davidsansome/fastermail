@@ -245,9 +245,8 @@ public struct ThreadDetailView: View {
             }
         }
         .sheet(item: $activePickerSheet) { sheetMode in
-            if let threadId {
+            if threadId != nil {
                 LabelFolderPickerSheet(
-                    threadId: threadId,
                     emails: emails,
                     mailboxes: mailboxes,
                     mode: sheetMode.mailboxMode
@@ -1898,8 +1897,7 @@ public struct ThreadDetailView: View {
                     id: email.id,
                     textBody: email.textBody ?? (email.preview.isEmpty ? nil : email.preview),
                     htmlBody: email.htmlBody,
-                    senderEmail: email.primarySender.email.isEmpty ? nil : email.primarySender.email,
-                    subject: email.subject
+                    senderEmail: email.primarySender.email.isEmpty ? nil : email.primarySender.email
                 )
             )
         }

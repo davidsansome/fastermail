@@ -500,16 +500,6 @@ struct ImageProxyRewriterTests {
         #expect(rewriter.verifySignature(expectedSig, encodedURL: expectedU, expires: expectedExp))
         #expect(!rewriter.verifySignature(expectedSig, encodedURL: expectedU, expires: expectedExp + 1))
         #expect(!rewriter.verifySignature(expectedSig, encodedURL: expectedU + "A", expires: expectedExp))
-
-        // Base64URL deviceKey initializer produces identical signature
-        let rewriterFromB64 = try #require(
-            ImageProxyRewriter(
-                proxyBaseURL: proxyBase,
-                deviceId: "dev-42",
-                base64URLDeviceKey: Base64URL.encode(keyData)
-            )
-        )
-        #expect(rewriterFromB64.proxiedURL(for: targetURL, now: fixedNow) == proxied)
     }
 
     @Test("Next-week bucket exp stays identical all week and retains >= 7d / <= 14d across rollover")
@@ -660,37 +650,17 @@ struct CIDSchemeHandlerTests {
         #expect(rewritten.contains("fastermail-cid://tile%40example.com"))
     }
 
-    @Test("InMemoryCIDBlobProvider and DiskCIDBlobProvider serve blobs and sanitize dangerous MIME types")
-    func blobProvidersAndMIMETypeSanitization() async throws {
+    @Test("InMemoryCIDBlobProvider serves blobs and CIDSchemeHandler sanitizes dangerous MIME types")
+    func blobProviderAndMIMETypeSanitization() async throws {
         let pngData = Data([0x89, 0x50, 0x4E, 0x47])
-        let memProvider = InMemoryCIDBlobProvider()
-        await memProvider.register(contentID: "<Banner@Example.com>", data: pngData, mimeType: "image/png")
+        let memProvider = InMemoryCIDBlobProvider(
+            ["<Banner@Example.com>": CIDBlob(data: pngData, mimeType: "image/png")]
+        )
 
         let exact = try await memProvider.blob(forContentID: "Banner@Example.com")
         #expect(exact == CIDBlob(data: pngData, mimeType: "image/png"))
         let caseInsensitive = try await memProvider.blob(forContentID: "banner@example.com")
         #expect(caseInsensitive == CIDBlob(data: pngData, mimeType: "image/png"))
-
-        // Disk provider test
-        let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent("fastermail-cid-\(UUID().uuidString).png")
-        try pngData.write(to: tmpURL)
-        defer { try? FileManager.default.removeItem(at: tmpURL) }
-
-        let diskProvider = DiskCIDBlobProvider(
-            entries: ["disk-img": .init(fileURL: tmpURL, mimeType: "image/png")],
-            maxBytes: 1024
-        )
-        let loaded = try await diskProvider.blob(forContentID: "disk-img")
-        #expect(loaded == CIDBlob(data: pngData, mimeType: "image/png"))
-
-        // Enforces byte cap
-        let tinyCapProvider = DiskCIDBlobProvider(
-            entries: ["disk-img": .init(fileURL: tmpURL, mimeType: "image/png")],
-            maxBytes: 2
-        )
-        await #expect(throws: CIDSchemeError.blobTooLarge(size: 4, limit: 2)) {
-            _ = try await tinyCapProvider.blob(forContentID: "disk-img")
-        }
 
         #if canImport(WebKit)
         #expect(CIDSchemeHandler.sanitizedMIMEType("image/png") == "image/png")
@@ -1098,7 +1068,7 @@ struct WebViewPoolTests {
         #expect(pooled.pendingHTML == "<html><body>Untrusted</body></html>")
 
         await #expect(throws: StubCompileError.self) {
-            try await pooled.loadSanitizedHTMLWhenReady("<html><body>Untrusted2</body></html>")
+            try await failingPool.awaitContentRuleList()
         }
         #expect(pooled.hasContentRuleList == false)
         #expect(observedError == true)
@@ -1191,13 +1161,6 @@ struct MarkdownToEmailHTMLTests {
         #expect(html.contains("Nested quote"))
         #expect(html.contains("On Dec 14, 2026, Alice wrote:"))
         #expect(html.contains("Original message<br>Line 2"))
-
-        // Verify nested `id="qt"` is stripped from quoted HTML while outer wrapper keeps `id="qt"`.
-        let nestedQuoted = compiler.renderQuotedHTMLFragment(
-            "<div>Prior reply</div><blockquote type=\"cite\" id=\"qt\"><p>Earlier message</p></blockquote>",
-            attribution: "On Dec 15, Bob wrote:"
-        )
-        #expect(nestedQuoted.contains("<blockquote type=\"cite\" id=\"qt\"><div>Prior reply</div><blockquote type=\"cite\"><p>Earlier message</p></blockquote></blockquote>"))
 
         // Clean plainText fallback
         #expect(body.plainText.contains("Weekly Update"))

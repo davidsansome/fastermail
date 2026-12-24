@@ -392,7 +392,7 @@ public final class NotificationService: UNNotificationServiceExtension, @uncheck
 
 // MARK: - Pure-CryptoKit RFC 8291 Decryption (Mirrored from App/Services/PushAndBackground/RFC8291Crypto.swift)
 
-private struct NSERFC8291KeyPair: Equatable, Sendable {
+struct NSERFC8291KeyPair: Equatable, Sendable {
     let privateKeyData: Data
     let publicKeyData: Data
     let authSecret: Data
@@ -412,7 +412,7 @@ private struct NSERFC8291KeyPair: Equatable, Sendable {
     }
 }
 
-private enum NSERFC8291Error: Error, Sendable {
+enum NSERFC8291Error: Error, Sendable {
     case invalidPrivateKey
     case invalidPublicKey
     case invalidAuthSecret
@@ -426,7 +426,7 @@ private enum NSERFC8291Error: Error, Sendable {
     case trailingRecordsAfterFinal
 }
 
-private enum NSERFC8291Crypto: Sendable {
+enum NSERFC8291Crypto: Sendable {
     private static let privateKeyKeychainKey = "push.rfc8291.privateKey"
     private static let authSecretKeychainKey = "push.rfc8291.authSecret"
 
@@ -637,14 +637,14 @@ private enum NSERFC8291Crypto: Sendable {
 
 // MARK: - Payload Verification, DB-Free Fallback & Notification Formatting
 
-private enum NSEVerificationOutcome: Equatable, Sendable {
+enum NSEVerificationOutcome: Equatable, Sendable {
     case verifiedStateChange(accountIds: Set<String>)
     case unauthenticatedTruncated
     case pushVerification
     case forgeryOrInvalid
 }
 
-private enum NSEPayloadProcessor: Sendable {
+enum NSEPayloadProcessor: Sendable {
     static let emailCategoryIdentifier = "EMAIL_NOTIFICATION"
 
     static func verifyAlertPayload(

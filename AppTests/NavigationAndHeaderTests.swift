@@ -28,7 +28,7 @@ struct NavigationAndHeaderTests {
         #expect(router.selectedDestination == .mailbox(id: "mb-archive"))
         #expect(router.selectedThreadID == nil)
 
-        router.toggleSidebarDrawer()
+        router.openSidebarDrawer()
         #expect(router.isSidebarDrawerOpen == true)
         router.closeSidebarDrawer()
         #expect(router.isSidebarDrawerOpen == false)
@@ -53,7 +53,6 @@ struct NavigationAndHeaderTests {
 
         let inboxInfo = ThreadListDataLoader.resolveDestinationSync(.mailbox(id: "mb-inbox"), accountId: "acc-nav", from: db.reader)
         #expect(inboxInfo.title == "Inbox")
-        #expect(inboxInfo.isInbox == true)
 
         let allMailInfo = ThreadListDataLoader.resolveDestinationSync(.mailbox(id: "mb-archive"), accountId: "acc-nav", from: db.reader)
         #expect(allMailInfo.title == "All Mail")
