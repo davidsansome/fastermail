@@ -102,16 +102,49 @@ public actor SyncEngine {
         static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
     }
 
-    private struct InFlightBodyFetch: Sendable {
-        let token: UUID
+    /// One request for the bodies of up to 20 emails.
+    private struct BodyFetch: Sendable {
+        let ids: [String]
         let isUncapped: Bool
-        let priority: BodyFetchPriority
+        /// The highest of those who asked for it.
+        var priority: BodyFetchPriority
+        /// How many are waiting for it, the backfill not counted. Without any it goes on, as the next rows on
+        /// show may join it, but not past a stop.
+        var urgentCallers: Int
         let task: Task<Set<String>, Error>
+
+        /// Whether a request can join this one. An uncapped one can't be left with a body cut short.
+        func canServe(isUncapped: Bool) -> Bool {
+            self.isUncapped || !isUncapped
+        }
     }
 
     private struct InFlightAttachmentDownload: Sendable {
         let token: UUID
         let task: Task<URL, Error>
+    }
+
+    /// A sync under way, shared by everyone who asks for one until it decides that it is done. Cancelled
+    /// once all of them have gone. Used only on the engine's actor.
+    private final class SharedRun<Value: Sendable> {
+        let id = UUID()
+        /// Set in the step that makes this.
+        var task: Task<Value, any Error>!
+        /// Those waiting for it.
+        var callers: Set<UUID> = []
+        /// Of `callers`, those who asked after its last pass began.
+        var unanswered: Set<UUID> = []
+    }
+
+    /// A run of `backfillBodies`, which goes on while anyone wants it. Used only on the engine's actor.
+    private final class BodyBackfill {
+        let id = UUID()
+        /// Those waiting for it, until `deadline`.
+        var callers: [UUID: (deadline: ContinuousClock.Instant?, end: AsyncStream<Never>.Continuation)] = [:]
+        /// Whether a sync asked for it. Nobody waits for that, and it has no deadline.
+        var isScheduled = false
+        /// Asked for since it last started looking, perhaps for mail it has already passed.
+        var isRequestedAgain = false
     }
 
     /// Between `startListening` and `stopListening`.
@@ -129,17 +162,31 @@ public actor SyncEngine {
     private var eventStreamToken: UUID?
     /// `nil` until the first attempt to connect has succeeded or failed.
     private(set) var isEventStreamConnected: Bool?
-    private var initialSync: Task<SyncBootstrapResult, Error>?
-    private(set) var activeSyncTask: Task<DeltaSyncResult, Error>?
-    private var activeBootstrapToken: UUID?
-    private var activeSyncToken: UUID?
-    private var pendingSyncRequested = false
+    /// This and `activeSync` are cleared by the sync itself, in the step on the actor that ends it. So a
+    /// sync found here still takes requests, and nothing can join one that no longer looks for them.
+    private var initialSync: SharedRun<SyncBootstrapResult>?
+    private var activeSync: SharedRun<DeltaSyncResult>?
+    /// How many of both have ended.
+    private var endedSyncs = 0
+    var isSyncing: Bool { activeSync != nil }
+    /// How many are waiting for each, for tests.
+    var callerCounts: (firstSync: Int, sync: Int, backfill: Int) {
+        (initialSync?.callers.count ?? 0, activeSync?.callers.count ?? 0, activeBodyBackfill?.callers.count ?? 0)
+    }
     private var statusContinuations: [UUID: AsyncStream<SyncStatus>.Continuation] = [:]
-    private var inFlightBodyFetches: [String: InFlightBodyFetch] = [:]
+    /// Every one running, cancelled or not, by token, until it has finished with the database.
+    private var bodyFetches: [UUID: BodyFetch] = [:]
+    /// The one to join for an email. Never a cancelled one.
+    private var joinableBodyFetches: [String: UUID] = [:]
     private var inFlightAttachmentDownloads: [String: InFlightAttachmentDownload] = [:]
-    private var activeBodyBackfill: (token: UUID, task: Task<Void, Never>)?
+    private var activeBodyBackfill: BodyBackfill?
+    /// The last one started. Kept once stopped, so that every stop, and the next one, can await it.
+    private var bodyBackfillTask: Task<Void, Never>?
     private var scheduledBodyBackfillTask: Task<Void, Never>?
-    private var olderMailTask: (token: UUID, task: Task<Void, Never>)?
+    /// A stopped one is kept, so that every stop, and the next one, can await it.
+    private var olderMailTask: Task<Void, Never>?
+    /// The one now fetching, `nil` when there is none. A stopped one is ignored.
+    private var olderMailToken: UUID?
     private var isOlderMailFetchRequested = false
     /// Waits for the outbox to have something to retry, and flushes it. A stopped one is kept, so that
     /// every stop can await it.
@@ -152,8 +199,6 @@ public actor SyncEngine {
     private var ownFlushes: [UUID: Task<Void, Never>] = [:]
     /// The work of every `stopForBackground` still running, abandoned ones included.
     private var backgroundDrains: [UUID: Task<Void, Never>] = [:]
-    /// Callers of `activeSyncTask` still waiting for it.
-    private var syncCallers: Set<UUID> = []
     private var isNetworkAvailable = true
     /// Indexes mail for search as it arrives. A stopped one is kept, so that every stop can await it.
     private var searchIndexingLoop: Task<Void, Never>?
@@ -238,8 +283,8 @@ public actor SyncEngine {
         sseTask?.cancel()
         outboxLoop?.cancel()
         scheduledBodyBackfillTask?.cancel()
-        activeBodyBackfill?.task.cancel()
-        olderMailTask?.task.cancel()
+        bodyBackfillTask?.cancel()
+        olderMailTask?.cancel()
         searchIndexingLoop?.cancel()
         for continuation in statusContinuations.values {
             continuation.finish()
@@ -272,15 +317,15 @@ public actor SyncEngine {
         }
     }
 
-    private func updateBootstrapProgress(completed: Int, total: Int, token: UUID) {
-        guard activeBootstrapToken == token else { return }
+    private func updateBootstrapProgress(completed: Int, total: Int, id: UUID) {
+        guard initialSync?.id == id else { return }
         // A quiet retry shows as one only once it gets somewhere.
         if case .bootstrapping = status {} else if completed == 0 { return }
         updateStatus(.bootstrapping(completed: completed, total: total))
     }
 
-    private func updateSyncProgress(_ progress: SyncProgress?, token: UUID) {
-        guard activeSyncToken == token, case .syncing = status else { return }
+    private func updateSyncProgress(_ progress: SyncProgress?, id: UUID) {
+        guard activeSync?.id == id, case .syncing = status else { return }
         updateStatus(.syncing(progress))
     }
 
@@ -303,91 +348,119 @@ public actor SyncEngine {
         onProgress: (@Sendable (Int, Int) async -> Void)? = nil
     ) async throws -> SyncBootstrapResult? {
         guard !isShutDown else { throw CancellationError() }
+        try Task.checkCancellation()
         isStopped = false
         startOutboxRetries()
         startSearchIndexing()
         _ = try await outbox.recoverFromCrash()
 
-        let hasSyncedBefore = try await database.reader.read { db -> Bool in
-            let token = try String.fetchOne(
-                db,
-                sql: "SELECT stateToken FROM sync_states WHERE accountId = ? AND dataType = ?",
-                arguments: [accountId, SyncDataType.email.rawValue]
-            )
-            return token != nil && !token!.isEmpty
-        }
-        // Stopped while reading: don't start anything that the stop would not wait for.
-        try Task.checkCancellation()
+        while true {
+            try checkStillWanted()
+            let caller = UUID()
+            if let running = initialSync, !running.task.isCancelled {
+                running.callers.insert(caller)
+                let result = try await value(of: running, for: caller)
+                // It may have read past what this caller wants to see. The live loop knows whether it has.
+                if !quietly {
+                    try checkStillWanted()
+                    _ = try await syncNow()
+                }
+                return result
+            }
 
-        if hasSyncedBefore {
-            _ = try await syncNow(quietly: quietly)
-            return nil
-        }
-        // Callers share one initial sync. A cancelled one is only waited for.
-        let previous = initialSync
-        if let previous, !previous.isCancelled {
-            return try await previous.value
-        }
-        // A delta sync already under way (a background task's, say) goes first: the two never overlap.
-        let syncing = activeSyncTask
-        let task = Task {
-            _ = await previous?.result
-            if let syncing {
-                await Self.wait(unlessCancelledFor: syncing)
+            let endedBefore = endedSyncs
+            let hasSyncedBefore = try await database.reader.read { db -> Bool in
+                let token = try String.fetchOne(
+                    db,
+                    sql: "SELECT stateToken FROM sync_states WHERE accountId = ? AND dataType = ?",
+                    arguments: [accountId, SyncDataType.email.rawValue]
+                )
+                return token != nil && !token!.isEmpty
             }
-            try Task.checkCancellation()
-            return try await self.runInitialSync(quietly: quietly, onProgress: onProgress)
-        }
-        initialSync = task
-        defer {
-            if initialSync == task {
-                initialSync = nil
+            try checkStillWanted()
+            if hasSyncedBefore {
+                _ = try await syncNow(quietly: quietly)
+                return nil
             }
-        }
-        return try await withTaskCancellationHandler {
-            try await task.value
-        } onCancel: {
-            task.cancel()
+            // A sync already under way (a background task's, say) goes first, as the two never overlap, and
+            // may leave nothing for a first sync to do. A cancelled first sync is only waited for.
+            if let sync = activeSync?.task {
+                await Self.wait(unlessCancelledFor: sync)
+                continue
+            }
+            if let cancelled = initialSync, cancelled.task.isCancelled {
+                await Self.wait(unlessCancelledFor: cancelled.task)
+                continue
+            }
+            // So may one that came and went during the read.
+            guard initialSync == nil, endedSyncs == endedBefore else { continue }
+
+            let run = SharedRun<SyncBootstrapResult>()
+            let id = run.id
+            run.task = Task { try await self.runInitialSync(id: id, quietly: quietly, onProgress: onProgress) }
+            run.callers = [caller]
+            initialSync = run
+            return try await value(of: run, for: caller)
         }
     }
 
+    /// For a caller that has been waiting: throws if it was cancelled meanwhile, or the engine stopped.
+    private func checkStillWanted() throws {
+        try Task.checkCancellation()
+        guard !isStopped, !isShutDown else { throw CancellationError() }
+    }
+
+    /// Waits for `run`, which `caller` has joined. A cancelled caller returns at once, and the last one to go
+    /// takes the run with it.
+    private func value<Value: Sendable>(of run: SharedRun<Value>, for caller: UUID) async throws -> Value {
+        await Self.wait(unlessCancelledFor: run.task)
+        run.callers.remove(caller)
+        run.unanswered.remove(caller)
+        guard !Task.isCancelled else {
+            if run.callers.isEmpty {
+                run.task.cancel()
+            }
+            throw CancellationError()
+        }
+        return try await run.task.value
+    }
+
     private func runInitialSync(
+        id: UUID,
         quietly: Bool,
         onProgress: (@Sendable (Int, Int) async -> Void)?
     ) async throws -> SyncBootstrapResult {
-        let bootstrapToken = UUID()
-        activeBootstrapToken = bootstrapToken
         defer {
-            activeBootstrapToken = nil
+            initialSync = nil
+            endedSyncs += 1
         }
+        try Task.checkCancellation()
         isSyncOwed = false
         if !(quietly && isShowingFailure) {
             updateStatus(.bootstrapping(completed: 0, total: 0))
         }
         do {
             let result = try await deltaSync.performInitialSync { [weak self] completed, total in
-                await self?.updateBootstrapProgress(completed: completed, total: total, token: bootstrapToken)
+                await self?.updateBootstrapProgress(completed: completed, total: total, id: id)
                 await onProgress?(completed, total)
             }
             await flushApart()
             try Task.checkCancellation()
-            activeBootstrapToken = nil
             updateStatus(restingStatus)
             syncDidSucceed(quietly: quietly)
             scheduleBodyBackfill()
             scheduleOlderMailFetch()
             return result
         } catch {
-            activeBootstrapToken = nil
             syncDidFail(error)
             throw Task.isCancelled || Self.isDatabaseClosed(error) ? CancellationError() : error
         }
     }
 
     /// Runs a serialized flush + incremental delta sync cycle.
-    /// Shares an in-flight sync `Task` so concurrent callers (including `BGTask` handlers) await
-    /// actual completion rather than receiving a premature empty result, and schedules one extra pass
-    /// if another sync was requested while running. Outbox flush errors never block delta sync.
+    /// Returns after a complete pass that began after the call, or throws. Concurrent callers share one
+    /// sync, which makes one more pass for all that asked during the last. Outbox flush errors never block
+    /// delta sync.
     @discardableResult
     public func syncNow(
         onProgress: (@Sendable (SyncProgress?) async -> Void)? = nil
@@ -400,35 +473,29 @@ public actor SyncEngine {
         onProgress: (@Sendable (SyncProgress?) async -> Void)? = nil
     ) async throws -> DeltaSyncResult {
         guard !isShutDown else { throw CancellationError() }
+        // Before anything is started for it.
+        try Task.checkCancellation()
         isStopped = false
         startOutboxRetries()
         startSearchIndexing()
-        // A cancelled sync is only waited for.
-        let previous = activeSyncTask
-        if let previous, !previous.isCancelled {
-            pendingSyncRequested = true
-            return try await awaitSync(previous)
-        }
-
-        // A delta sync waits for a first sync under way, which is still storing what it would read and
-        // write. Each of the two waits only for one started before it, so neither can wait for itself.
-        let bootstrapping = initialSync
-        let task = Task<DeltaSyncResult, Error> {
-            _ = await previous?.result
-            if let bootstrapping {
-                await Self.wait(unlessCancelledFor: bootstrapping)
-                try Task.checkCancellation()
+        let caller = UUID()
+        let run: SharedRun<DeltaSyncResult>
+        if let running = activeSync, !running.task.isCancelled {
+            run = running
+            run.unanswered.insert(caller)
+        } else {
+            run = SharedRun()
+            let previous = activeSync?.task
+            let bootstrapping = initialSync?.task
+            run.task = Task {
+                try await self.runSync(
+                    run, after: previous, and: bootstrapping, quietly: quietly, onProgress: onProgress
+                )
             }
-            return try await self.runSerializedSyncLoop(quietly: quietly, onProgress: onProgress)
+            activeSync = run
         }
-        activeSyncTask = task
-        syncCallers = []
-        defer {
-            if activeSyncTask == task {
-                activeSyncTask = nil
-            }
-        }
-        return try await awaitSync(task)
+        run.callers.insert(caller)
+        return try await value(of: run, for: caller)
     }
 
     /// Returns when `task` ends, or when the caller is cancelled, which leaves `task` running: it is
@@ -443,51 +510,55 @@ public actor SyncEngine {
         for await _ in ended {}
     }
 
-    /// Waits for a sync that others may share: it is cancelled once every caller has been.
-    private func awaitSync(_ task: Task<DeltaSyncResult, Error>) async throws -> DeltaSyncResult {
-        let caller = UUID()
-        syncCallers.insert(caller)
-        defer { syncCallers.remove(caller) }
-        return try await withTaskCancellationHandler {
-            try await task.value
-        } onCancel: {
-            Task { await self.syncCallerCancelled(caller, of: task) }
-        }
+    /// Whether anyone still waiting has asked for a sync since the last pass began. The pass that follows
+    /// covers them. Throws if they can't have one.
+    private func takeSyncRequest(of run: SharedRun<DeltaSyncResult>) throws -> Bool {
+        guard !run.unanswered.isEmpty else { return false }
+        run.unanswered = []
+        try Task.checkCancellation()
+        return true
     }
 
-    private func syncCallerCancelled(_ caller: UUID, of task: Task<DeltaSyncResult, Error>) {
-        guard activeSyncTask == task, syncCallers.remove(caller) != nil, syncCallers.isEmpty else { return }
-        task.cancel()
-    }
-
-    private func runSerializedSyncLoop(
+    private func runSync(
+        _ run: SharedRun<DeltaSyncResult>,
+        after previous: Task<DeltaSyncResult, Error>?,
+        and bootstrapping: Task<SyncBootstrapResult, Error>?,
         quietly: Bool,
-        onProgress: (@Sendable (SyncProgress?) async -> Void)? = nil
+        onProgress: (@Sendable (SyncProgress?) async -> Void)?
     ) async throws -> DeltaSyncResult {
+        // Nothing may be awaited between the last `takeSyncRequest` and this.
+        defer {
+            if activeSync === run {
+                activeSync = nil
+            }
+            endedSyncs += 1
+        }
+        let id = run.id
+        // A cancelled sync is only waited for.
+        _ = await previous?.result
+        // A delta sync waits for a first sync under way, which is still storing what it would read and
+        // write. Each of the two waits only for one started before it, so neither can wait for itself.
+        if let bootstrapping {
+            await Self.wait(unlessCancelledFor: bootstrapping)
+        }
+        try Task.checkCancellation()
         if !(quietly && isShowingFailure) {
             updateStatus(.syncing(nil))
         }
         var combinedResult = DeltaSyncResult()
         var hasRun = false
-        defer {
-            activeSyncToken = nil
-        }
         do {
+            // The first pass covers whoever joined while this was waiting.
+            _ = try takeSyncRequest(of: run)
             repeat {
-                pendingSyncRequested = false
-                let passToken = UUID()
-                activeSyncToken = passToken
                 // Never let an outbox flush error block incremental delta sync.
                 await flushApart()
                 try Task.checkCancellation()
                 // Whatever asked for a sync before this is covered by it.
                 isSyncOwed = false
                 let passResult = try await deltaSync.performDeltaSync { [weak self] progress in
-                    await self?.updateSyncProgress(progress, token: passToken)
+                    await self?.updateSyncProgress(progress, id: id)
                     await onProgress?(progress)
-                }
-                if activeSyncToken == passToken {
-                    activeSyncToken = nil
                 }
                 if hasRun {
                     combinedResult = DeltaSyncResult(
@@ -511,9 +582,8 @@ public actor SyncEngine {
                 if passResult.scheduledSubmissionsFinalized > 0 {
                     await flushApart()
                 }
-            } while pendingSyncRequested && !Task.isCancelled
+            } while try takeSyncRequest(of: run)
 
-            activeSyncToken = nil
             updateStatus(restingStatus)
             syncDidSucceed(quietly: quietly)
             // Even when nothing changed, an earlier backfill may have been interrupted.
@@ -522,7 +592,6 @@ public actor SyncEngine {
             scheduleOlderMailFetch()
             return combinedResult
         } catch {
-            activeSyncToken = nil
             syncDidFail(error)
             // However the request reports it, a stopped sync was cancelled, not refused.
             throw Task.isCancelled || Self.isDatabaseClosed(error) ? CancellationError() : error
@@ -730,7 +799,7 @@ public actor SyncEngine {
         outbox.haltFlush()
         await client.shutDown()
         // Downloads on demand are not among what `stopListening` waits for.
-        let bodies = inFlightBodyFetches.values.map(\.task)
+        let bodies = bodyFetches.values.map(\.task)
         let attachments = inFlightAttachmentDownloads.values.map(\.task)
         bodies.forEach { $0.cancel() }
         attachments.forEach { $0.cancel() }
@@ -757,9 +826,10 @@ public actor SyncEngine {
         resumeSending()
         let resumption = outbox.resumption
         // An earlier call's drain is superseded by this one.
-        backgroundDrains.values.forEach { $0.cancel() }
+        let superseded = Array(backgroundDrains.values)
+        superseded.forEach { $0.cancel() }
         // Everything is cancelled before the first suspension, so a later `startListening` stands.
-        let syncing = cancelSyncing()
+        let syncing = cancelSyncing() + superseded
         let started = ContinuousClock.now
         let deadline = started + budget
         let (finished, finish) = AsyncStream.makeStream(of: Void.self)
@@ -857,8 +927,8 @@ public actor SyncEngine {
     /// Cancels listening, syncing and downloads at once, and returns the tasks to wait for.
     private func cancelSyncing() -> [Task<Void, Never>] {
         isListening = false
-        let initial = initialSync
-        let sync = activeSyncTask
+        let initial = initialSync?.task
+        let sync = activeSync?.task
         var tasks = [liveSyncLoop, sseTask].compactMap { $0 }
         liveSyncLoop?.cancel()
         initial?.cancel()
@@ -885,17 +955,15 @@ public actor SyncEngine {
 
     private func cancelBackgroundFetches() -> [Task<Void, Never>] {
         isStopped = true
-        let tasks = [
-            olderMailTask?.task, scheduledBodyBackfillTask, activeBodyBackfill?.task, outboxLoop, searchIndexingLoop,
-        ]
         outboxLoop?.cancel()
         isOutboxLoopActive = false
         hasScheduledOutboxRetry = false
-        olderMailTask?.task.cancel()
-        olderMailTask = nil
+        olderMailTask?.cancel()
+        olderMailToken = nil
         stopBodyBackfill()
         stopSearchIndexing()
-        return tasks.compactMap { $0 }
+        return [olderMailTask, bodyBackfillTask, outboxLoop, searchIndexingLoop].compactMap { $0 }
+            + bodyFetches.values.map(\.task).filter(\.isCancelled).map { fetch in Task { _ = await fetch.result } }
     }
 
     /// Syncs at once, and replaces the event stream so that nothing waits out an old backoff.
@@ -915,8 +983,6 @@ public actor SyncEngine {
             let failuresBefore = syncFailures
             do {
                 _ = try await bootstrap(quietly: true)
-                // Lets a sync that was joined as it ended clear itself away.
-                await Task.yield()
             } catch is CancellationError {
                 // Someone else's cancellation; the sync is still owed.
                 await Task.yield()
@@ -967,6 +1033,8 @@ public actor SyncEngine {
         guard !Task.isCancelled else {
             isSyncOwed = true
             if case .failed = status {} else { updateStatus(restingStatus) }
+            // The live loop may have looked while this sync seemed to cover what was owed.
+            liveSyncWake?.finish()
             return
         }
         // Nor is running into the database closing for the background.
@@ -1232,12 +1300,21 @@ public actor SyncEngine {
             return ([], nil)
         }
 
+        let maxInGet = await client.currentSession()?.maxObjectsInGet ?? 20
+        let chunkSize = min(20, max(1, maxInGet))
+        let isUncappedRequest = (maxBodyValueBytes == nil)
+
+        // From here until every request is made, nothing may be awaited: a caller cancelled, or an engine
+        // shut down, during the reads above must not pause, cancel, join or start anything.
+        guard !isShutDown, !Task.isCancelled else { throw CancellationError() }
+        var joined: [UUID] = []
         if priority > .backfill {
-            cancelLowerPriorityBodyFetches(than: priority, wanted: Set(uncachedIds))
+            cancelLowerPriorityBodyFetches(than: priority, isUncapped: isUncappedRequest, wanted: uncachedIds)
             higherPriorityBodyFetchCount += 1
         }
         defer {
             if priority > .backfill {
+                leaveBodyFetches(joined)
                 higherPriorityBodyFetchCount -= 1
                 if higherPriorityBodyFetchCount == 0, isBodyBackfillPaused {
                     scheduleBodyBackfill()
@@ -1245,24 +1322,21 @@ public actor SyncEngine {
             }
         }
 
-        // Read `maxObjectsInGet` BEFORE inspecting/mutating `inFlightBodyFetches` so there is
-        // zero actor suspension point between check and insert.
-        let maxInGet = await client.currentSession()?.maxObjectsInGet ?? 20
-        let chunkSize = min(20, max(1, maxInGet))
-        let isUncappedRequest = (maxBodyValueBytes == nil)
-
         // Separate IDs already being fetched from brand-new IDs to batch into chunks.
         // Note: an uncapped foreground request joins an existing in-flight task only if that
         // task is also uncapped, so foreground opens never get stuck behind a truncated prefetch.
         var tasksToAwait: [Task<Set<String>, Error>] = []
-        var seenTokens = Set<UUID>()
         var idsToFetchNow: [String] = []
 
         for id in uncachedIds {
-            if let existing = inFlightBodyFetches[id],
-               existing.isUncapped || !isUncappedRequest
+            if let token = joinableBodyFetches[id], let existing = bodyFetches[token],
+               existing.canServe(isUncapped: isUncappedRequest)
             {
-                if seenTokens.insert(existing.token).inserted {
+                if !joined.contains(token) {
+                    joined.append(token)
+                    // Whoever has it cancelled for being less urgent mustn't take it from this caller.
+                    bodyFetches[token]?.priority = max(existing.priority, priority)
+                    bodyFetches[token]?.urgentCallers += priority > .backfill ? 1 : 0
                     tasksToAwait.append(existing.task)
                 }
             } else {
@@ -1284,8 +1358,6 @@ public actor SyncEngine {
             "[ThreadPerf] SyncEngine.fetchEmailBodies.start requested=\(immutableIds.count) uncached=\(uncachedIds.count) joinedInFlight=\(joinedCount) toFetch=\(idsToFetchNow.count) chunks=\(plannedChunks) capped=\(!isUncappedRequest) cacheCheckMs=\(SyncPerfLogger.formatMs(cacheCheckMs))"
         )
 
-        // Shut down while the cache was read: nothing may start now.
-        guard !isShutDown else { throw CancellationError() }
         if !idsToFetchNow.isEmpty {
             for (chunkOffset, (chunk, bodyOnly)) in chunks.enumerated() {
                 let currentChunkIndex = chunkOffset + 1
@@ -1398,25 +1470,27 @@ public actor SyncEngine {
                         SyncPerfLogger.log(
                             "[ThreadPerf] SyncEngine.fetchEmailBodies.chunk idx=\(currentChunkIndex)/\(plannedChunks) reqIds=\(chunk.count) complete=\(completeCount) truncated=\(truncatedCount) notFound=\(notFound.count) htmlBytes=\(totalHtmlBytes) textBytes=\(totalTextBytes) jmapRttMs=\(SyncPerfLogger.formatMs(jmapRttMs)) mapMs=\(SyncPerfLogger.formatMs(mapMs)) dbWriteMs=\(SyncPerfLogger.formatMs(dbWriteMs)) upsertMs=\(SyncPerfLogger.formatMs(upsertMs)) chunkTotalMs=\(SyncPerfLogger.formatMs(chunkTotalMs))"
                         )
-                        await self?.clearInFlightBodyFetches(ids: chunk, token: fetchToken)
+                        await self?.bodyFetchEnded(fetchToken)
                         return notFound
                     } catch {
                         SyncPerfLogger.log(
                             "[ThreadPerf] SyncEngine.fetchEmailBodies.chunkError idx=\(currentChunkIndex)/\(plannedChunks) reqIds=\(chunk.count) ms=\(SyncPerfLogger.formatMs(SyncPerfLogger.elapsedMs(since: tChunk)))"
                         )
-                        await self?.clearInFlightBodyFetches(ids: chunk, token: fetchToken)
+                        await self?.bodyFetchEnded(fetchToken)
                         throw error
                     }
                 }
 
-                let entry = InFlightBodyFetch(
-                    token: fetchToken,
+                bodyFetches[fetchToken] = BodyFetch(
+                    ids: chunk,
                     isUncapped: isUncappedRequest,
                     priority: priority,
+                    urgentCallers: priority > .backfill ? 1 : 0,
                     task: chunkTask
                 )
+                joined.append(fetchToken)
                 for id in chunk {
-                    inFlightBodyFetches[id] = entry
+                    joinableBodyFetches[id] = fetchToken
                 }
                 tasksToAwait.append(chunkTask)
             }
@@ -1425,6 +1499,10 @@ public actor SyncEngine {
         var firstError: Error?
         var combinedNotFound = Set<String>()
         for task in tasksToAwait {
+            await Self.wait(unlessCancelledFor: task)
+            // A cancelled caller leaves at once. Only the backfill, which every stop waits for, waits for its
+            // cancelled requests; not for one that goes on for someone else.
+            if Task.isCancelled, !(priority == .backfill && task.isCancelled) { throw CancellationError() }
             do {
                 let notFound = try await task.value
                 combinedNotFound.formUnion(notFound)
@@ -1441,34 +1519,52 @@ public actor SyncEngine {
         return (combinedNotFound, firstError)
     }
 
-    private func clearInFlightBodyFetches(ids: [String], token: UUID) {
-        for id in ids {
-            if inFlightBodyFetches[id]?.token == token {
-                inFlightBodyFetches.removeValue(forKey: id)
-            }
+    /// For a caller other than the backfill, whether or not they have ended.
+    private func leaveBodyFetches(_ tokens: [UUID]) {
+        for token in tokens {
+            bodyFetches[token]?.urgentCallers -= 1
+        }
+        if isStopped {
+            cancelAbandonedBodyFetches()
         }
     }
 
-    /// Cancels prefetch requests that would compete with a more urgent fetch for `wanted` emails.
+    /// For a stop: cancels the backfill's requests, and those whose callers have gone.
+    private func cancelAbandonedBodyFetches() {
+        cancelBodyFetches { $1.urgentCallers == 0 }
+    }
+
+    private func bodyFetchEnded(_ token: UUID) {
+        stopJoining(token)
+        bodyFetches[token] = nil
+    }
+
+    private func stopJoining(_ token: UUID) {
+        for id in bodyFetches[token]?.ids ?? [] where joinableBodyFetches[id] == token {
+            joinableBodyFetches[id] = nil
+        }
+    }
+
+    /// Cancels prefetch requests that would compete with a more urgent fetch for `wanted` emails, except
+    /// those it is going to join.
     ///
-    /// Backfill always pauses. A new viewport fetch also supersedes earlier viewport requests, since their
-    /// rows have scrolled away. Requests already carrying a wanted email are left to finish.
-    private func cancelLowerPriorityBodyFetches(than priority: BodyFetchPriority, wanted: Set<String>) {
+    /// Backfill always pauses, and fetches the rest of a cancelled request when it resumes. A new viewport
+    /// fetch also supersedes earlier viewport requests, since their rows have scrolled away.
+    private func cancelLowerPriorityBodyFetches(than priority: BodyFetchPriority, isUncapped: Bool, wanted: [String]) {
         pauseBodyBackfill()
 
-        let neededTokens = Set(wanted.compactMap { inFlightBodyFetches[$0]?.token })
-        let superseded = inFlightBodyFetches.filter { _, fetch in
-            !neededTokens.contains(fetch.token)
+        let wantedTokens = Set(wanted.compactMap { joinableBodyFetches[$0] })
+        cancelBodyFetches { token, fetch in
+            !(wantedTokens.contains(token) && fetch.canServe(isUncapped: isUncapped))
                 && (fetch.priority == .backfill || (fetch.priority == .viewport && priority == .viewport))
         }
-        cancelBodyFetches(superseded)
     }
 
-    /// Cancels `fetches` and forgets them at once, so later requests don't join a cancelled download.
-    private func cancelBodyFetches(_ fetches: [String: InFlightBodyFetch]) {
-        for (id, fetch) in fetches {
+    /// Later requests don't join a cancelled download.
+    private func cancelBodyFetches(where isUnwanted: (UUID, BodyFetch) -> Bool) {
+        for (token, fetch) in bodyFetches where isUnwanted(token, fetch) {
             fetch.task.cancel()
-            inFlightBodyFetches.removeValue(forKey: id)
+            stopJoining(token)
         }
     }
 
@@ -1514,14 +1610,22 @@ public actor SyncEngine {
     /// first, skipping Trash and Spam. Cellular is limited to recent Inbox mail, and Low Power / Low Data Mode
     /// stops it. Progress is saved after each batch of 20, so an interrupted run continues where it left off.
     ///
-    /// Concurrent callers share one run. Returns early if a more urgent fetch pauses it; it then resumes by itself.
+    /// Concurrent callers share one run, which looks again for those who joined it, and is cancelled once all
+    /// of them have been. Returns early if a more urgent fetch pauses it; it then resumes by itself, unless
+    /// everyone who wanted it had a limit. Does nothing on a stopped engine: a sync has to resume it first.
     /// - Parameter maxDuration: Stops starting new batches after this long.
     public func backfillBodies(maxDuration: Duration? = nil) async {
-        guard let task = joinBodyBackfill(maxDuration: maxDuration) else { return }
-        await withTaskCancellationHandler {
-            await task.value
-        } onCancel: {
-            Task { await self.stopBodyBackfill() }
+        let deadline = maxDuration.map { ContinuousClock.now + $0 }
+        guard let backfill = requestBodyBackfill(isLimited: deadline != nil) else { return }
+        let caller = UUID()
+        let (ended, end) = AsyncStream.makeStream(of: Never.self)
+        backfill.callers[caller] = (deadline, end)
+        // Ends with the run, at the first batch after the deadline, or when the caller is cancelled.
+        for await _ in ended {}
+        backfill.callers[caller] = nil
+        if backfill.callers.isEmpty, !backfill.isScheduled, activeBodyBackfill === backfill {
+            endBodyBackfill()
+            cancelBodyFetches { $1.priority == .backfill }
         }
     }
 
@@ -1530,9 +1634,12 @@ public actor SyncEngine {
     private func scheduleOlderMailFetch() {
         guard !isStopped else { return }
         isOlderMailFetchRequested = true
-        guard olderMailTask == nil else { return }
+        guard olderMailToken == nil else { return }
         let token = UUID()
-        let task = Task(priority: .utility) { [weak self, deltaSync] in
+        olderMailToken = token
+        let previous = olderMailTask
+        olderMailTask = Task(priority: .utility) { [weak self, deltaSync] in
+            await previous?.value
             while await self?.takeOlderMailRequest(token: token) == true {
                 // A failure is retried after the next sync.
                 // Most urgent first: mail on show that a resync didn't fetch, older mail the phone should
@@ -1546,15 +1653,14 @@ public actor SyncEngine {
                 try? await deltaSync.completePendingThreads(maySweep: maySpare)
             }
         }
-        olderMailTask = (token, task)
     }
 
     /// Whether to do a pass; a sync that finished during the last one asks for another.
     private func takeOlderMailRequest(token: UUID) -> Bool {
         // A cancelled task must not take the request, or the place, of its successor.
-        guard !Task.isCancelled, olderMailTask?.token == token else { return false }
+        guard !Task.isCancelled, olderMailToken == token else { return false }
         guard isOlderMailFetchRequested else {
-            olderMailTask = nil
+            olderMailToken = nil
             return false
         }
         isOlderMailFetchRequested = false
@@ -1571,28 +1677,34 @@ public actor SyncEngine {
     }
 
     func waitForOlderMail() async {
-        await olderMailTask?.task.value
+        await olderMailTask?.value
     }
 
-    /// The backfill in progress, starting one if there is none. `nil` if it has to wait.
-    private func joinBodyBackfill(maxDuration: Duration? = nil) -> Task<Void, Never>? {
-        guard !isShutDown else { return nil }
+    /// The backfill in progress, starting one if there is none. `nil` if it has to wait, or may not start: the
+    /// engine may have been stopped, or the caller cancelled, on the way here.
+    private func requestBodyBackfill(isLimited: Bool) -> BodyBackfill? {
+        guard !isStopped, !isShutDown, !Task.isCancelled else { return nil }
         guard higherPriorityBodyFetchCount == 0 else {
-            isBodyBackfillPaused = true
+            if !isLimited {
+                isBodyBackfillPaused = true
+            }
             return nil
         }
         isBodyBackfillPaused = false
-        if let existing = activeBodyBackfill {
-            return existing.task
+        if let running = activeBodyBackfill {
+            running.isRequestedAgain = true
+            return running
         }
-        let token = UUID()
-        let deadline = maxDuration.map { ContinuousClock.now + $0 }
-        let task = Task(priority: .utility) { [weak self] in
-            await self?.runBodyBackfill(token: token, deadline: deadline)
+        let backfill = BodyBackfill()
+        let id = backfill.id
+        let previous = bodyBackfillTask
+        bodyBackfillTask = Task(priority: .utility) { [weak self] in
+            await previous?.value
+            await self?.runBodyBackfill(id: id)
             return
         }
-        activeBodyBackfill = (token: token, task: task)
-        return task
+        activeBodyBackfill = backfill
+        return backfill
     }
 
     private func scheduleBodyBackfill() {
@@ -1600,27 +1712,37 @@ public actor SyncEngine {
         scheduledBodyBackfillTask?.cancel()
         scheduledBodyBackfillTask = Task(priority: .utility) { [weak self] in
             try? await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled else { return }
-            // Not `backfillBodies`, whose caller cancelling it stops the backfill: scheduling again cancels
-            // this task, which must leave the backfill it waits for to go on.
-            await self?.joinBodyBackfill()?.value
+            await self?.startScheduledBodyBackfill()
         }
     }
 
+    private func startScheduledBodyBackfill() {
+        requestBodyBackfill(isLimited: false)?.isScheduled = true
+    }
+
     private func pauseBodyBackfill() {
-        guard activeBodyBackfill != nil else { return }
-        activeBodyBackfill?.task.cancel()
-        activeBodyBackfill = nil
-        isBodyBackfillPaused = true
+        guard let backfill = activeBodyBackfill else { return }
+        // Nobody with a limit wants it beyond that.
+        if backfill.isScheduled || backfill.callers.values.contains(where: { $0.deadline == nil }) {
+            isBodyBackfillPaused = true
+        }
+        endBodyBackfill()
     }
 
     private func stopBodyBackfill() {
         scheduledBodyBackfillTask?.cancel()
         scheduledBodyBackfillTask = nil
-        activeBodyBackfill?.task.cancel()
-        activeBodyBackfill = nil
+        endBodyBackfill()
         isBodyBackfillPaused = false
-        cancelBodyFetches(inFlightBodyFetches.filter { $0.value.priority == .backfill })
+        cancelAbandonedBodyFetches()
+    }
+
+    /// Lets everyone waiting for the backfill go, and makes room for another.
+    private func endBodyBackfill() {
+        guard let backfill = activeBodyBackfill else { return }
+        activeBodyBackfill = nil
+        bodyBackfillTask?.cancel()
+        backfill.callers.values.forEach { $0.end.finish() }
     }
 
     /// What may be backfilled right now, or `nil` for nothing.
@@ -1639,22 +1761,27 @@ public actor SyncEngine {
 
     private static let cellularBackfillWindowSeconds: TimeInterval = 14 * 24 * 60 * 60
 
-    private func runBodyBackfill(token: UUID, deadline: ContinuousClock.Instant?) async {
+    private func runBodyBackfill(id: UUID) async {
+        guard let backfill = activeBodyBackfill, backfill.id == id else { return }
         defer {
-            if activeBodyBackfill?.token == token {
-                activeBodyBackfill = nil
+            if activeBodyBackfill === backfill {
+                endBodyBackfill()
             }
         }
-        // Emails that didn't end up cached this run (deleted on the server, or failed). A later run retries them.
+        // Emails that didn't end up cached this time (deleted on the server, or failed). Retried when next asked for.
         var skippedIds = Set<String>()
         var consecutiveFailures = 0
 
-        while !Task.isCancelled, consecutiveFailures < 2 {
-            if let deadline, ContinuousClock.now >= deadline { return }
+        while !Task.isCancelled {
+            for (caller, wait) in backfill.callers where wait.deadline.map({ $0 <= .now }) ?? false {
+                wait.end.finish()
+                backfill.callers[caller] = nil
+            }
+            guard backfill.isScheduled || !backfill.callers.isEmpty else { return }
             // Checked before every batch, so leaving Wi-Fi or entering Low Power Mode takes effect at once.
             guard let scope = currentBackfillScope() else { return }
             let excludedIds = skippedIds
-            let batch = (try? await database.reader.read { db in
+            let batch = consecutiveFailures >= 2 ? [] : (try? await database.reader.read { db in
                 try BodyCacheQueries.nextBackfillBatch(
                     accountId: accountId,
                     scope: scope,
@@ -1663,7 +1790,15 @@ public actor SyncEngine {
                     in: db
                 )
             }) ?? []
-            guard !batch.isEmpty, !Task.isCancelled else { return }
+            guard !Task.isCancelled else { return }
+            if batch.isEmpty {
+                // Nothing may be awaited between this and the end.
+                guard backfill.isRequestedAgain else { return }
+                backfill.isRequestedAgain = false
+                skippedIds = []
+                consecutiveFailures = 0
+                continue
+            }
 
             do {
                 _ = try await fetchEmailBodiesInternal(
@@ -1675,6 +1810,7 @@ public actor SyncEngine {
             } catch {
                 consecutiveFailures += 1
             }
+            guard !Task.isCancelled else { return }
             let stillUncached = try? await database.reader.read { db in
                 try BodyCacheQueries.uncachedIds(accountId: accountId, among: batch, in: db)
             }

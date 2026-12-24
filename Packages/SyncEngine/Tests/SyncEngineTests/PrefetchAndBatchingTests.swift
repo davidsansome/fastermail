@@ -352,6 +352,166 @@ struct PrefetchAndBatchingTests {
         await engine.shutDown()
     }
 
+    @Test("A sync that joins a background task's backfill gets all of it, whatever becomes of the task", arguments: [false, true])
+    func syncJoinsLimitedBackfill(isCancelled: Bool) async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let backend = MockJMAPBackend()
+        await backend.seedDefaultMailboxes()
+        for idx in 0..<25 {
+            await backend.putEmail(makeEmail(id: "em-\(idx)", threadId: "t-\(idx)", receivedAt: now))
+        }
+        let db = try AppGroupDatabase.openInMemory()
+        defer { try? db.close() }
+        defer { Task { await backend.teardown() } }
+        let engine = try await makeEngineWithoutBodies(backend: backend, database: db, now: now)
+
+        let isRequested = Mutex(false)
+        let (released, release) = AsyncStream.makeStream(of: Void.self)
+        await backend.setCustomMethodHandler { call, _ in
+            if call.name == "Email/get", call.arguments["fetchHTMLBodyValues"] != nil {
+                isRequested.withLock { $0 = true }
+                for await _ in released {}
+            }
+            return nil
+        }
+        await engine.setPrefetchEnvironmentOverride(Self.wifi)
+        let limit = Duration.seconds(1)
+        let limited = Task { await engine.backfillBodies(maxDuration: limit) }
+        for _ in 0..<500 where !isRequested.withLock({ $0 }) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        // The limit is checked before each request, so on a very slow machine there may be none.
+        try #require(isRequested.withLock { $0 })
+        _ = try await engine.syncNow()
+        // By now the sync has asked for its backfill, and the task's time is up.
+        try await Task.sleep(for: limit + .milliseconds(200))
+        if isCancelled {
+            limited.cancel()
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        release.finish()
+        await limited.value
+
+        for _ in 0..<100 where try await cachedIds(db).count < 25 {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(try await cachedIds(db).count == 25)
+        await engine.shutDown()
+    }
+
+    /// An engine with 45 emails without bodies, whose downloads wait until `release` is finished.
+    private func makeHeldBackfill(
+        _ backend: MockJMAPBackend, _ db: AppGroupDatabase
+    ) async throws -> (engine: SyncEngine, requests: BodyRequests, release: AsyncStream<Void>.Continuation) {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        await backend.seedDefaultMailboxes()
+        for idx in 0..<45 {
+            await backend.putEmail(makeEmail(id: "em-\(idx)", threadId: "t-\(idx)", receivedAt: now))
+        }
+        let engine = try await makeEngineWithoutBodies(backend: backend, database: db, now: now)
+        let requests = BodyRequests()
+        let (released, release) = AsyncStream.makeStream(of: Void.self)
+        await backend.setCustomMethodHandler { call, _ in
+            if call.name == "Email/get", call.arguments["fetchHTMLBodyValues"] != nil {
+                requests.count.withLock { $0 += 1 }
+                for await _ in released {}
+            }
+            return nil
+        }
+        await engine.setPrefetchEnvironmentOverride(Self.wifi)
+        return (engine, requests, release)
+    }
+
+    private final class BodyRequests: Sendable {
+        let count = Mutex(0)
+
+        func waitForFirst() async throws {
+            for _ in 0..<500 where count.withLock({ $0 }) == 0 {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            try #require(count.withLock { $0 } == 1)
+        }
+    }
+
+    @Test("Backfill callers return when cancelled, and the last one ends the download")
+    func backfillCallersCancelled() async throws {
+        let backend = MockJMAPBackend()
+        let db = try AppGroupDatabase.openInMemory()
+        defer { try? db.close() }
+        defer { Task { await backend.teardown() } }
+        let (engine, requests, release) = try await makeHeldBackfill(backend, db)
+
+        let first = Task { await engine.backfillBodies() }
+        try await requests.waitForFirst()
+        let second = Task { await engine.backfillBodies(maxDuration: .seconds(60)) }
+        for _ in 0..<500 where await engine.callerCounts.backfill < 2 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        // Neither can wait for the download, which is held.
+        first.cancel()
+        await first.value
+        second.cancel()
+        await second.value
+        release.finish()
+
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(requests.count.withLock { $0 } == 1)
+        #expect(try await cachedIds(db).isEmpty)
+        await engine.shutDown()
+    }
+
+    @Test("A backfill whose callers all had a limit ends with the last limit")
+    func backfillLimits() async throws {
+        let backend = MockJMAPBackend()
+        let db = try AppGroupDatabase.openInMemory()
+        defer { try? db.close() }
+        defer { Task { await backend.teardown() } }
+        let (engine, requests, release) = try await makeHeldBackfill(backend, db)
+
+        let first = Task { await engine.backfillBodies(maxDuration: .seconds(1)) }
+        try await requests.waitForFirst()
+        let second = Task { await engine.backfillBodies(maxDuration: .seconds(1)) }
+        for _ in 0..<500 where await engine.callerCounts.backfill < 2 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        // Past the limit of both, whenever the second got to ask.
+        try await Task.sleep(for: .milliseconds(1_100))
+        release.finish()
+        await first.value
+        await second.value
+
+        try await Task.sleep(for: .milliseconds(300))
+        // The batch under way is kept.
+        #expect(requests.count.withLock { $0 } == 1)
+        #expect(try await cachedIds(db).count == 20)
+        await engine.shutDown()
+    }
+
+    /// Stops in the step on the actor after one that lasts until the scheduled backfill waits for its turn.
+    private static func stopAsBackfillStarts(_ engine: isolated SyncEngine) async {
+        usleep(500_000)
+        await engine.stopBackgroundFetches()
+    }
+
+    @Test("A stop doesn't wait for a backfill that was about to start, which doesn't")
+    func stopAsBackfillStarts() async throws {
+        let backend = MockJMAPBackend()
+        let db = try AppGroupDatabase.openInMemory()
+        defer { try? db.close() }
+        defer { Task { await backend.teardown() } }
+        let (engine, requests, release) = try await makeHeldBackfill(backend, db)
+        _ = try await engine.syncNow()
+
+        let stop = Task { await Self.stopAsBackfillStarts(engine) }
+        try await Task.sleep(for: .milliseconds(1_000))
+        #expect(requests.count.withLock { $0 } == 0)
+        release.finish()
+        await stop.value
+        await engine.backfillBodies()
+        #expect(requests.count.withLock { $0 } == 0)
+        await engine.shutDown()
+    }
+
     @Test("Caching a body ahead of time keeps local metadata changes")
     func prefetchKeepsLocalMetadata() async throws {
         let now = Date(timeIntervalSince1970: 1_750_000_000)

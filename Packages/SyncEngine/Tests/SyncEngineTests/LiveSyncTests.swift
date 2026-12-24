@@ -208,7 +208,7 @@ struct LiveSyncTests {
     }
 
     private func hasNoSyncRunning(_ engine: SyncEngine) async -> Bool {
-        await engine.activeSyncTask == nil
+        await !engine.isSyncing
     }
 
     private final class StatusBox: Sendable {
@@ -408,6 +408,30 @@ struct LiveSyncTests {
         fixture.server.failEvents(200)
         _ = try await fixture.engine.syncNow()
         #expect(try await waitUntil { await isListeningAndSynced(fixture) })
+        await finish(fixture)
+    }
+
+    @Test("A sync that covered an owed one and is then cancelled leaves it owed, and it is made")
+    func cancelledSyncLeavesItOwed() async throws {
+        let fixture = try await makeFixture(retry: .init(initialDelay: 0.3, maxDelay: 0.3, jitterFraction: 0))
+        fixture.server.failEvents(nil)
+        fixture.server.failJMAP(503)
+        await fixture.engine.startListening()
+        #expect(try await waitUntil { await isFailed(fixture.engine) })
+        await deliver("em-new", to: fixture.backend)
+        let gate = await hold("Email/changes", on: fixture.backend)
+        fixture.server.failJMAP(nil)
+
+        // Under way when the retry falls due, which it makes needless.
+        let refresh = Task { try await fixture.engine.syncNow() }
+        #expect(try await waitUntil { gate.arrivals.withLock { $0 } == 1 })
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(gate.arrivals.withLock { $0 } == 1)
+        refresh.cancel()
+        _ = await refresh.result
+        gate.isOpen.withLock { $0 = true }
+
+        #expect(try await waitUntil { try await isStored("em-new", in: fixture.database) })
         await finish(fixture)
     }
 

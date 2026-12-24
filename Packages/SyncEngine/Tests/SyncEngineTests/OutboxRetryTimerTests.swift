@@ -10,7 +10,9 @@ import Testing
 struct OutboxRetryTimerTests {
     private static let baseDelay: TimeInterval = 0.1
 
-    private func makeEngine(maxDelayedSend: Int? = nil) async throws -> (MockJMAPBackend, AppGroupDatabase, SyncEngine) {
+    private func makeEngine(
+        maxDelayedSend: Int? = nil, baseDelay: TimeInterval = Self.baseDelay
+    ) async throws -> (MockJMAPBackend, AppGroupDatabase, SyncEngine) {
         let backend = MockJMAPBackend()
         await backend.seedDefaultMailboxes()
         if let maxDelayedSend {
@@ -32,7 +34,7 @@ struct OutboxRetryTimerTests {
             accountId: "acc-test",
             client: client,
             database: db,
-            configuration: SyncEngineConfiguration(defaultUndoSendDelaySeconds: 3, outboxBaseRetryDelay: Self.baseDelay)
+            configuration: SyncEngineConfiguration(defaultUndoSendDelaySeconds: 3, outboxBaseRetryDelay: baseDelay)
         )
         _ = try await engine.bootstrap()
         await engine.waitForOlderMail()
@@ -148,7 +150,9 @@ struct OutboxRetryTimerTests {
 
     @Test("A blocked row waits for its blocker instead of being due")
     func blockedRowWaitsForBlocker() async throws {
-        let (backend, _, engine) = try await makeEngine()
+        // Longer than the test can take, on a busy machine too.
+        let baseDelay: TimeInterval = 600
+        let (backend, _, engine) = try await makeEngine(baseDelay: baseDelay)
         defer { Task { await backend.teardown() } }
         await engine.stopBackgroundFetches()
         _ = cutOff(backend)
@@ -160,7 +164,7 @@ struct OutboxRetryTimerTests {
 
         let delay = try #require(try await engine.outbox.delayUntilNextAttempt())
         #expect(delay > 0)
-        #expect(delay <= Self.baseDelay)
+        #expect(delay <= baseDelay)
     }
 
     @Test("A send held for undo is not delayed by other rows' troubles")

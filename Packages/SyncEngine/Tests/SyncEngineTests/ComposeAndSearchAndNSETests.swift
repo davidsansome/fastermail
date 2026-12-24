@@ -466,6 +466,8 @@ struct ComposeAndSearchAndNSETests {
         let engine = SyncEngine(accountId: "acc-test", client: client, database: mainDB, configuration: config)
         _ = try await engine.bootstrap()
         await engine.waitForOlderMail()
+        // Its requests would be counted with the extension's.
+        await engine.stopBackgroundFetches()
 
         // Capture sync_states before NSE runs.
         let beforeSyncState = try await mainDB.reader.read { db in
