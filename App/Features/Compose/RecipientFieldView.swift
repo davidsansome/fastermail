@@ -87,7 +87,7 @@ private struct RecipientFieldRow: View {
             get: { viewModel.inputText(for: kind) },
             set: { newValue in
                 viewModel.activeRecipientField = kind
-                viewModel.setInputText(newValue, for: kind, environment: environment)
+                viewModel.setInputText(newValue, for: kind)
             }
         )
     }
@@ -126,6 +126,9 @@ private struct RecipientFieldRow: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.vertical, 4)
                     .frame(minWidth: 84, minHeight: rowAnchorHeight, alignment: .leading)
+                    .onChange(of: viewModel.inputText(for: kind)) {
+                        viewModel.takeCompletedInput(for: kind, environment: environment)
+                    }
                     .onSubmit {
                         viewModel.commitInput(for: kind, environment: environment)
                     }

@@ -463,7 +463,7 @@ struct ComposeAttachmentTests {
         case "attachment": viewModel.attachFiles(urls: [app.original], environment: app.environment)
         default:
             let field = try #require(ComposeRecipientFieldKind.allCases.first { "\($0)" == change })
-            viewModel.setInputText("changed@example.test", for: field, environment: app.environment)
+            viewModel.setInputText("changed@example.test", for: field)
         }
         #expect(viewModel.isDirty)
         await viewModel.close(.leave, environment: app.environment)

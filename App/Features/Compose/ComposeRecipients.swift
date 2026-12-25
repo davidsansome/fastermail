@@ -50,7 +50,11 @@ extension ComposeViewModel {
         }
     }
 
-    func setInputText(_ value: String, for field: ComposeRecipientFieldKind, environment: AppEnvironment) {
+    /// Turns what has been typed into chips once it is complete. Call it when the text has changed, not while it
+    /// is being set: a field given text and emptied in one go, as by pasting an address with a comma, would see
+    /// no change, and go on showing it.
+    func takeCompletedInput(for field: ComposeRecipientFieldKind, environment: AppEnvironment) {
+        let value = inputText(for: field)
         // Quote-aware delimiter check: do not split `"Doe, John" <j@x.com>` on commas inside quotes/angles.
         if ComposeHelpers.hasUnquotedTrailingDelimiter(value) {
             let candidate = String(value.dropLast())
@@ -70,10 +74,11 @@ extension ComposeViewModel {
                let parsed = ComposeHelpers.parseAddressInput(trimmed) {
                 setRawInputText("", for: field)
                 addRecipient(parsed, to: field, environment: environment)
-                return
             }
         }
+    }
 
+    func setInputText(_ value: String, for field: ComposeRecipientFieldKind) {
         setRawInputText(value, for: field)
         validationError = nil
     }
