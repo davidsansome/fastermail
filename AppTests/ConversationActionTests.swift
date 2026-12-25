@@ -79,8 +79,12 @@ struct ConversationActionTests {
         let mutations = try mutationCount()
         let undo = try #require(router.activeUndoBanner?.onUndo)
         undo()
-        for _ in 0..<200 where try mutationCount() == mutations {
-            try await Task.sleep(for: .milliseconds(10))
+        try await waitUntil { try mutationCount() > mutations }
+        // It makes a change for each group of messages, one after another.
+        var recorded = 0
+        while try mutationCount() != recorded {
+            recorded = try mutationCount()
+            try await Task.sleep(for: .milliseconds(100))
         }
     }
 
