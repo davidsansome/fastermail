@@ -190,6 +190,7 @@ extension MutationOutbox {
         _ patches: [(patch: PatchObject, emailIds: [String])], dependsOnClientId: String?, now: Date, in db: Database
     ) throws -> [PendingMutationRecord] {
         var affectedThreads = Set<String>()
+        let patches = try patches.flatMap { try Self.keepingOutOfDrafts($0.patch, $0.emailIds, accountId: accountId, in: db) }
         let records = try patches.filter { !$0.emailIds.isEmpty }.map { patch, emailIds in
             let (record, threads) = try Self.applyAndInsertEmailPatch(
                 accountId: accountId, emailIds: emailIds, patch: patch, dependsOnClientId: dependsOnClientId,

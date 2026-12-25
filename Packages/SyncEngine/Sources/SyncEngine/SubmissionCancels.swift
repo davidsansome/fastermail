@@ -94,12 +94,17 @@ extension MutationOutbox {
                     updatedAt: now.timeIntervalSince1970
                 ).save(db)
             }
-            let patch: PatchObject
+            var patch: PatchObject
             var moved: (newState: String?, sentAfter: Int64)?
             switch restore {
             case .seen: return (true, nil, restored, removesOldCopy)
             case .move(let move): patch = move
             case .moved(let move, let newState, let sentAfter): (patch, moved) = (move, (newState, sentAfter))
+            }
+            // It stays where the user has put it meanwhile.
+            if try Self.isBeingTakenAway(emailId, accountId: accountId, in: db),
+               let drafts = try Self.mailboxId(accountId: accountId, role: Self.draftsRole, in: db) {
+                patch = PatchObject(patch.patches.filter { $0.key != JSONPointer.patchPath("mailboxIds", drafts) })
             }
             var (record, affectedThreads) = try Self.applyAndInsertEmailPatch(
                 accountId: accountId,
@@ -354,7 +359,7 @@ extension MutationOutbox {
             guard recorded.isCurrent else { return nil }
             if let restore = recorded.restore {
                 // Failing that, the outbox sends it.
-                try? await moveAndDestroy(restore, patch: patch, emailId: emailId, submissionId: submissionId)
+                try? await moveAndDestroy(restore, emailId: emailId, submissionId: submissionId)
             }
             return .canceled(restoredEmailId: emailId)
         }
@@ -482,7 +487,7 @@ extension MutationOutbox {
 
     /// Moves the email to Drafts and destroys the canceled submission.
     private func moveAndDestroy(
-        _ restore: PendingMutationRecord, patch: PatchObject, emailId: String, submissionId: String
+        _ restore: PendingMutationRecord, emailId: String, submissionId: String
     ) async throws {
         var builder = JMAPRequestBuilder(using: [JMAPCapability.core, JMAPCapability.mail, JMAPCapability.submission])
         _ = try builder.add(
@@ -491,10 +496,11 @@ extension MutationOutbox {
         )
         // Not ahead of an earlier queued change to the same email: the outbox sends both in order.
         var moveId: String?
-        if try await !isBlocked(restore.id) {
+        if let patch = StorageJSON.decode(EmailPatchPayload.self, from: restore.payloadJson)?.patches,
+           try await !isBlocked(restore.id) {
             moveId = try builder.add(
                 method: "Email/set",
-                arguments: SetRequest<EmailCreate>(accountId: accountId, update: [emailId: patch])
+                arguments: SetRequest<EmailCreate>(accountId: accountId, update: [emailId: PatchObject(patch)])
             )
         }
         let response = try await client.execute(builder.build())
@@ -581,6 +587,68 @@ extension MutationOutbox {
         patch.setMailbox(drafts, included: true)
         patch.setKeyword(EmailKeyword.draft, present: true)
         return patch
+    }
+
+    /// The mailboxes a send waits in, out of which a cancel takes it.
+    private static func sendingMailboxIds(accountId: String, in db: Database) throws -> Set<String> {
+        try discardMailboxIds(
+            accountId: accountId, roles: [StorageConstants.MailboxRole.scheduled, StorageConstants.MailboxRole.sent], in: db
+        )
+    }
+
+    private static func takes(_ patch: [String: JSONValue], outOf mailboxIds: Set<String>) -> Bool {
+        mailboxIds.contains { patch[JSONPointer.patchPath("mailboxIds", $0)] == .null }
+    }
+
+    /// For a change by the user. A cancel still to be finished may have moved its email to Drafts already, unknown
+    /// to the phone, or do so before this is sent. An email the user takes away then has to leave Drafts too.
+    static func keepingOutOfDrafts(
+        _ patch: PatchObject, _ emailIds: [String], accountId: String, in db: Database
+    ) throws -> [(patch: PatchObject, emailIds: [String])] {
+        guard try takes(patch.patches, outOf: sendingMailboxIds(accountId: accountId, in: db)),
+              let drafts = try mailboxId(accountId: accountId, role: draftsRole, in: db),
+              patch.patches[JSONPointer.patchPath("mailboxIds", drafts)] == nil
+        else { return [(patch, emailIds)] }
+        let resolved = try resolveMappedIds(accountId: accountId, entityType: .email, ids: emailIds, in: db)
+        let canceled = try String.fetchSet(
+            db,
+            sql: """
+                SELECT json_extract(payloadJson, '$.unsentEmailId') FROM pending_mutations
+                WHERE state IN (?, ?) AND \(cancelsOfEmails)
+            """,
+            arguments: [
+                PendingMutationState.inFlight.rawValue, PendingMutationState.needsReconcile.rawValue, accountId,
+                StorageJSON.encode(resolved),
+            ]
+        )
+        guard !canceled.isEmpty else { return [(patch, emailIds)] }
+        var away = patch
+        away.setMailbox(drafts, included: false)
+        let isCanceled = resolved.map(canceled.contains)
+        return [
+            (away, zip(emailIds, isCanceled).filter(\.1).map(\.0)),
+            (patch, zip(emailIds, isCanceled).filter { !$0.1 }.map(\.0)),
+        ]
+    }
+
+    /// Whether a change by the user that is still to be sent takes the email out of where its send left it.
+    private static func isBeingTakenAway(_ emailId: String, accountId: String, in db: Database) throws -> Bool {
+        let mailboxIds = try sendingMailboxIds(accountId: accountId, in: db)
+        return try String.fetchAll(
+            db,
+            sql: "SELECT payloadJson FROM pending_mutations WHERE accountId = ? AND mutationType = ? AND state IN (?, ?, ?)",
+            arguments: [
+                accountId, MutationType.emailPatch.rawValue, PendingMutationState.queued.rawValue,
+                PendingMutationState.inFlight.rawValue, PendingMutationState.needsReconcile.rawValue,
+            ]
+        ).contains { json in
+            guard let payload = StorageJSON.decode(EmailPatchPayload.self, from: json),
+                  takes(payload.patches, outOf: mailboxIds)
+            else { return false }
+            return try resolveMappedIds(
+                accountId: accountId, entityType: .email, ids: payload.emailIds, in: db
+            ).contains(emailId)
+        }
     }
 
     /// Records a send canceled to go out again, should it get no further.

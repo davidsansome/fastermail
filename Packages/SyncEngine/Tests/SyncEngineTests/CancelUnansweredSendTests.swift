@@ -154,6 +154,26 @@ struct CancelUnansweredSendTests {
         func cancelElsewhere(destroys: Bool) async {
             await backend.cancelElsewhere(destroys: destroys)
         }
+
+        static func remove(
+            _ emailId: String?, from mailboxId: String = "mb-scheduled", by removal: Removal, with engine: SyncEngine
+        ) async throws {
+            let ids = [try #require(emailId)]
+            switch removal {
+            case .trash: _ = try await engine.outbox.moveToTrash(emailIds: ids)
+            case .spam: _ = try await engine.outbox.reportSpam(emailIds: ids)
+            case .move:
+                _ = try await engine.outbox.moveToMailbox(
+                    emailIds: ids, toMailboxId: removal.mailboxId, fromMailboxId: mailboxId
+                )
+            }
+        }
+
+        func expectOnly(_ emailId: String?, in removal: Removal) async throws {
+            let id = try #require(emailId)
+            #expect(await backend.emails[id]?.mailboxIds == [removal.mailboxId: true])
+            #expect(try await stored(id) == [removal.mailboxId])
+        }
     }
 
     enum Way: CaseIterable { case cancel, reschedule, undo }
@@ -737,6 +757,61 @@ struct CancelUnansweredSendTests {
         try await f.settle()
         #expect(await f.backend.emails[emailId]?.mailboxIds == ["mb-trash": true])
         #expect(try await f.engine.unreportedFailures().isEmpty)
+    }
+
+    enum Removal: CaseIterable {
+        case trash, spam, move
+
+        var mailboxId: String {
+            switch self {
+            case .trash: "mb-trash"
+            case .spam: "mb-junk"
+            case .move: "mb-work"
+            }
+        }
+    }
+
+    @Test("Moved away before a cut-off cancel is finished, it is only where the user put it",
+          arguments: Loss.allCases, Removal.allCases)
+    func removedAfterCutCancel(loss: Loss, removal: Removal) async throws {
+        let f = try await Fixture()
+        defer { Task { [backend = f.backend] in await backend.teardown() } }
+        _ = try await f.engine.submissionManager.send(draft: f.draft(), mode: f.later)
+        try await f.sync()
+        let submission = try #require(await f.standing().first)
+        await f.lose(loss)
+        _ = try? await f.engine.submissionManager.cancelSubmission(submissionId: submission.id)
+        // If it was finished after all, the phone shows it in Drafts.
+        let place = try #require(try await f.stored(submission.emailId ?? "")?.first)
+        try await Fixture.remove(submission.emailId, from: place, by: removal, with: f.engine)
+        await f.backend.setCustomMethodHandler(nil)
+        await f.reconnect()
+        try await f.settle()
+        try await f.expectOnly(submission.emailId, in: removal)
+        // The server never heard of it, and the user was told so.
+        #expect(await f.standing().count == (loss == .request ? 1 : 0))
+    }
+
+    @Test("Moved away while the server is asked to cancel, it is only where the user put it", arguments: Removal.allCases)
+    func removedDuringCancel(removal: Removal) async throws {
+        let f = try await Fixture()
+        defer { Task { [backend = f.backend] in await backend.teardown() } }
+        _ = try await f.engine.submissionManager.send(draft: f.draft(), mode: f.later)
+        try await f.sync()
+        let submission = try #require(await f.standing().first)
+        let engine = f.engine
+        let isFirst = Mutex(true)
+        await f.backend.setResponseGate { request in
+            guard request.methodCalls.contains(where: {
+                $0.name == "EmailSubmission/set" && $0.arguments["update"] != nil
+            }), isFirst.withLock({ defer { $0 = false }; return $0 }) else { return }
+            try await Fixture.remove(submission.emailId, by: removal, with: engine)
+        }
+        _ = try await f.engine.submissionManager.cancelSubmission(submissionId: submission.id)
+        #expect(try await f.stored(submission.emailId ?? "") == [removal.mailboxId], "Nor shown elsewhere meanwhile")
+        await f.backend.setResponseGate(nil)
+        try await f.settle()
+        try await f.expectOnly(submission.emailId, in: removal)
     }
 
     enum Meantime: CaseIterable { case replaced, replacedAndSent, discarded }
