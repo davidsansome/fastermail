@@ -133,8 +133,18 @@ public struct ImageProxyRewriter: Sendable, Equatable {
         return buildProxyEndpointURL(pathSuffix: "/unsub", u: u, exp: exp, sig: sig)
     }
 
+    /// Builds a signed URL for the icon of the website at `domain` (`GET /icon`).
+    public func siteIconURL(forDomain domain: String, now: Date = Date()) -> URL? {
+        let u = Base64URL.encode(Data(domain.utf8))
+        let exp = Self.nextWeekBucketEnd(for: now)
+        let key = SymmetricKey(data: deviceKeyData)
+        let mac = HMAC<SHA256>.authenticationCode(for: Data("v1|icon|\(u)|\(exp)".utf8), using: key)
+        return buildProxyEndpointURL(pathSuffix: "/icon", u: u, exp: exp, sig: Base64URL.encode(Data(mac)))
+    }
+
     /// Rewrites all remaining safe `http://`/`https://` `<img src>`, `<input src>`, `<source src>`,
-    /// `srcset` (`<img>`/`<source>`), `background`, and `poster` attributes in the HTML to signed proxy URLs.
+    /// `srcset` (`<img>`/`<source>`), `background`, and `poster` attributes, and CSS `url()` values, in the
+    /// HTML to signed proxy URLs.
     ///
     /// Tracker URLs and malformed/tracker inbound `/img` URLs are stripped instead of proxied or passed through.
     public func rewriteHTML(
@@ -149,6 +159,11 @@ public struct ImageProxyRewriter: Sendable, Equatable {
         for token in tokens {
             guard let element = token.element else {
                 rewritten.append(token)
+                continue
+            }
+            if case .rawTextElement(let name, let attributes, let content) = token, name == "style" {
+                let css = rewriteCSS(content, now: now, trackerStripper: trackerStripper)
+                rewritten.append(.rawTextElement(name: name, attributes: attributes, content: css))
                 continue
             }
             let newAttrs = rewriteAttributes(
@@ -210,6 +225,10 @@ public struct ImageProxyRewriter: Sendable, Equatable {
                     continue
                 }
 
+            case "style":
+                let css = attr.value.map { rewriteCSS($0, now: now, trackerStripper: trackerStripper) }
+                result.append(HTMLAttribute(name: attr.name, value: css))
+
             case "srcset":
                 if let raw = attr.value {
                     let candidates = HTMLSanitizer.parseSrcset(raw)
@@ -246,6 +265,19 @@ public struct ImageProxyRewriter: Sendable, Equatable {
         }
 
         return result
+    }
+
+    /// Rewrites remote `url(...)` values, such as background images. Any other way to name an address, such as
+    /// a string in `image-set()`, is left as it is, so the page's policy blocks it.
+    private func rewriteCSS(_ css: String, now: Date, trackerStripper: TrackerStripper?) -> String {
+        guard css.containsBytes("//") || css.utf8.contains(UInt8(ascii: "\\")) else { return css }
+        return CSSTokenizer.replacingURLs(in: css) { address in
+            switch rewriteSingleURLString(address, now: now, trackerStripper: trackerStripper) {
+            case .rewritten(let proxied): "url(\"\(proxied)\")"
+            case .strip: "none"
+            case .keepOriginal: nil
+            }
+        }
     }
 
     private func rewriteSingleURLString(

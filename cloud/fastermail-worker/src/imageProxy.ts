@@ -19,18 +19,11 @@ import {
   type Env,
 } from "./types.js";
 
-export const ALLOWED_RASTER_MIME_TYPES = new Set<string>([
-  "image/png",
-  "image/jpeg",
-  "image/gif",
-  "image/webp",
-  "image/avif",
-]);
-
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const BASE64URL_PARAM_REGEX = /^[A-Za-z0-9_-]+$/;
-const DEFAULT_IMG_RATE_LIMIT_PER_MIN = 120;
-const RATE_WINDOW_MS = 60_000;
+// Counts only cache misses. One newsletter can hold 100 images, so this allows opening several a minute.
+export const DEFAULT_IMG_RATE_LIMIT_PER_MIN = 1000;
+export const RATE_WINDOW_MS = 60_000;
 
 export class PayloadTooLargeError extends Error {
   constructor(maxBytes: number) {
@@ -39,86 +32,25 @@ export class PayloadTooLargeError extends Error {
   }
 }
 
+const AVIF_BRANDS = new Set(["avif", "avis", "mif1", "miaf"]);
+
 /**
- * Normalizes a Content-Type header (stripping parameters, lowercasing) and
- * validates it against the strict raster allowlist.
- * Explicitly rejects `image/svg+xml` and all non-raster types.
+ * Identifies an allowed raster image format from its leading bytes, or returns null.
+ *
+ * The upstream `Content-Type` is deliberately ignored: many image hosts mislabel images (`image/jpg`,
+ * `application/octet-stream`, or `image/png` for a JPEG). Serving the sniffed type stays safe because
+ * HTML and SVG never match, and we send `nosniff`.
  */
-export function parseAllowedRasterContentType(
-  rawHeader: string | null,
-): string | null {
-  if (!rawHeader) return null;
-  const mediaType = rawHeader.split(";")[0]?.trim().toLowerCase() ?? "";
-  if (ALLOWED_RASTER_MIME_TYPES.has(mediaType)) {
-    return mediaType;
-  }
+export function sniffRasterMimeType(bytes: Uint8Array): string | null {
+  const ascii = (start: number, end: number): string =>
+    String.fromCharCode(...bytes.subarray(start, end));
+
+  if (ascii(0, 8) === "\x89PNG\r\n\x1a\n") return "image/png";
+  if (ascii(0, 3) === "\xff\xd8\xff") return "image/jpeg";
+  if (/^GIF8[79]a$/.test(ascii(0, 6))) return "image/gif";
+  if (ascii(0, 4) === "RIFF" && ascii(8, 12) === "WEBP") return "image/webp";
+  if (ascii(4, 8) === "ftyp" && AVIF_BRANDS.has(ascii(8, 12))) return "image/avif";
   return null;
-}
-
-/**
- * Verifies leading magic bytes match one of the 5 allowed raster image formats
- * (PNG, JPEG, GIF, WebP, AVIF) so an attacker cannot spoof `Content-Type: image/png`
- * while serving HTML or SVG bytes.
- */
-export function matchesRasterMagicBytes(
-  headerBytes: Uint8Array,
-  declaredMime: string,
-): boolean {
-  if (headerBytes.length < 3) return false;
-
-  switch (declaredMime) {
-    case "image/png":
-      return (
-        headerBytes.length >= 8 &&
-        headerBytes[0] === 0x89 &&
-        headerBytes[1] === 0x50 &&
-        headerBytes[2] === 0x4e &&
-        headerBytes[3] === 0x47 &&
-        headerBytes[4] === 0x0d &&
-        headerBytes[5] === 0x0a &&
-        headerBytes[6] === 0x1a &&
-        headerBytes[7] === 0x0a
-      );
-    case "image/jpeg":
-      return (
-        headerBytes[0] === 0xff &&
-        headerBytes[1] === 0xd8 &&
-        headerBytes[2] === 0xff
-      );
-    case "image/gif":
-      return (
-        headerBytes.length >= 6 &&
-        headerBytes[0] === 0x47 && // G
-        headerBytes[1] === 0x49 && // I
-        headerBytes[2] === 0x46 && // F
-        headerBytes[3] === 0x38 && // 8
-        (headerBytes[4] === 0x37 || headerBytes[4] === 0x39) && // 7 or 9
-        headerBytes[5] === 0x61 // a
-      );
-    case "image/webp":
-      return (
-        headerBytes.length >= 12 &&
-        headerBytes[0] === 0x52 && // R
-        headerBytes[1] === 0x49 && // I
-        headerBytes[2] === 0x46 && // F
-        headerBytes[3] === 0x46 && // F
-        headerBytes[8] === 0x57 && // W
-        headerBytes[9] === 0x45 && // E
-        headerBytes[10] === 0x42 && // B
-        headerBytes[11] === 0x50 // P
-      );
-    case "image/avif":
-      // ISO BMFF box: bytes 4..7 == "ftyp", followed by avif/avis/mif1/miaf brand
-      return (
-        headerBytes.length >= 12 &&
-        headerBytes[4] === 0x66 && // f
-        headerBytes[5] === 0x74 && // t
-        headerBytes[6] === 0x79 && // y
-        headerBytes[7] === 0x70 // p
-      );
-    default:
-      return false;
-  }
 }
 
 /**
@@ -221,13 +153,159 @@ export interface ImageProxyDeps {
 
 export const defaultImageRateLimiter = new SlidingWindowRateLimiter();
 
-function getDefaultEdgeCache(override?: Cache | null): Cache | undefined {
+export function getDefaultEdgeCache(override?: Cache | null): Cache | undefined {
   if (override === null) return undefined;
   if (override !== undefined) return override;
   if (typeof caches !== "undefined" && "default" in caches) {
     return (caches as unknown as { default: Cache }).default;
   }
   return undefined;
+}
+
+export type SignedProxyRequest =
+  | { ok: true; did: string; target: string }
+  | { ok: false; response: Response };
+
+/** Checks a proxy request's signature and expiry, and returns the device and the decoded `u` it asks for. */
+export async function verifySignedProxyRequest(
+  request: Request,
+  env: Env,
+  messagePrefix: "v1" | "v1|icon",
+  nowMs: number,
+): Promise<SignedProxyRequest> {
+  const refuse = (body: unknown, status: number): SignedProxyRequest => ({
+    ok: false,
+    response: jsonResponse(body, status),
+  });
+  const nowSeconds = Math.floor(nowMs / 1000);
+  const url = new URL(request.url);
+
+  const did = url.searchParams.get("did")?.trim() ?? "";
+  const u = url.searchParams.get("u")?.trim() ?? "";
+  const expRaw = url.searchParams.get("exp")?.trim() ?? "";
+  const sig = url.searchParams.get("sig")?.trim() ?? "";
+
+  if (!did || !u || !expRaw || !sig) {
+    return refuse({ error: "Missing required query parameters: did, u, exp, sig" }, 400);
+  }
+
+  // Strictly validate base64url charset BEFORE HMAC to prevent any delimiter (`|`) injection
+  // across signing domains (`v1|u|exp` vs `v1|unsub|u|exp`).
+  if (!BASE64URL_PARAM_REGEX.test(u)) {
+    return refuse({ error: "Invalid base64url target URL" }, 400);
+  }
+
+  if (isDeviceDenied(did, env)) {
+    return refuse({ error: "Device is revoked" }, 403);
+  }
+
+  if (!/^\d+$/.test(expRaw)) {
+    return refuse({ error: "Invalid exp parameter" }, 400);
+  }
+  const exp = Number.parseInt(expRaw, 10);
+  if (!Number.isSafeInteger(exp)) {
+    return refuse({ error: "Invalid exp parameter" }, 400);
+  }
+  if (exp < nowSeconds) {
+    return refuse({ error: "Signature expired" }, 403);
+  }
+  if (exp > nowSeconds + MAX_EXP_AHEAD_SECONDS) {
+    return refuse({ error: "Expiry exceeds maximum 14-day window" }, 400);
+  }
+
+  let deviceKey: Uint8Array;
+  try {
+    deviceKey = await deriveDeviceKey(env.FASTERMAIL_MASTER_SECRET, did);
+  } catch {
+    return refuse({ error: "Worker proxy secret not configured" }, 500);
+  }
+
+  const signingMessage = `${messagePrefix}|${u}|${expRaw}`;
+  const sigValid = await verifyProxySignature(deviceKey, signingMessage, sig);
+  if (!sigValid) {
+    return refuse({ error: "Invalid HMAC signature" }, 403);
+  }
+
+  try {
+    return { ok: true, did, target: utf8Decode(base64UrlDecode(u)) };
+  } catch {
+    return refuse({ error: "Invalid base64url target URL" }, 400);
+  }
+}
+
+export type FetchedUpstream =
+  | { ok: true; upstream: Response; url: URL }
+  | { ok: false; response: Response };
+
+/** Fetches an already validated URL, validating every redirect the same way. */
+export async function fetchFollowingRedirects(
+  startUrl: URL,
+  options: {
+    accept: string;
+    fetchFn: typeof fetch;
+    workerHostnames: ReadonlySet<string>;
+    signal?: AbortSignal;
+  },
+): Promise<FetchedUpstream> {
+  const refuse = (body: unknown, status: number): FetchedUpstream => ({
+    ok: false,
+    response: jsonResponse(body, status),
+  });
+  // Workers only allow `fetch` to be called on its own, not as a property.
+  const { fetchFn } = options;
+  let currentUrl = startUrl;
+
+
+  for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
+    let res: Response;
+    try {
+      res = await fetchFn(currentUrl.toString(), {
+        method: "GET",
+        redirect: "manual",
+        signal: options.signal,
+        headers: {
+          accept: options.accept,
+          "user-agent": "Mozilla/5.0 (compatible; FastermailImageProxy/1.0)",
+        },
+      });
+    } catch {
+      return refuse({ error: "Failed to fetch upstream image" }, 502);
+    }
+
+    if (REDIRECT_STATUSES.has(res.status)) {
+      if (res.body) {
+        await res.body.cancel().catch(() => {});
+      }
+
+      if (hop === MAX_REDIRECT_HOPS) {
+        return refuse({ error: "Too many upstream redirects (max 3 hops)" }, 502);
+      }
+
+      const location = res.headers.get("location");
+      if (!location) {
+        return refuse({ error: "Upstream redirect missing Location header" }, 502);
+      }
+
+      let resolvedNext: string;
+      try {
+        resolvedNext = new URL(location, currentUrl).toString();
+      } catch {
+        return refuse({ error: "Malformed upstream redirect URL" }, 400);
+      }
+
+      const hopValidation = validateProxyTargetUrl(resolvedNext, options.workerHostnames);
+      if (!hopValidation.ok) {
+        return refuse({ error: `Blocked redirect target: ${hopValidation.error}` }, 400);
+      }
+
+      currentUrl = hopValidation.url;
+      continue;
+    }
+
+    return { ok: true, upstream: res, url: currentUrl };
+  }
+
+  return refuse({ error: "Upstream fetch failed" }, 502);
 }
 
 export async function handleImageProxy(
@@ -241,76 +319,9 @@ export async function handleImageProxy(
   }
 
   const nowMs = deps?.nowMs ? deps.nowMs() : Date.now();
-  const nowSeconds = Math.floor(nowMs / 1000);
-  const url = new URL(request.url);
-
-  const did = url.searchParams.get("did")?.trim() ?? "";
-  const u = url.searchParams.get("u")?.trim() ?? "";
-  const expRaw = url.searchParams.get("exp")?.trim() ?? "";
-  const sig = url.searchParams.get("sig")?.trim() ?? "";
-
-  if (!did || !u || !expRaw || !sig) {
-    return jsonResponse(
-      { error: "Missing required query parameters: did, u, exp, sig" },
-      400,
-    );
-  }
-
-  // Strictly validate base64url charset BEFORE HMAC to prevent any delimiter (`|`) injection
-  // across signing domains (`v1|u|exp` vs `v1|unsub|u|exp`).
-  if (!BASE64URL_PARAM_REGEX.test(u)) {
-    return jsonResponse({ error: "Invalid base64url target URL" }, 400);
-  }
-
-  if (isDeviceDenied(did, env)) {
-    return jsonResponse({ error: "Device is revoked" }, 403);
-  }
-
-  if (!/^\d+$/.test(expRaw)) {
-    return jsonResponse({ error: "Invalid exp parameter" }, 400);
-  }
-  const exp = Number.parseInt(expRaw, 10);
-  if (!Number.isSafeInteger(exp)) {
-    return jsonResponse({ error: "Invalid exp parameter" }, 400);
-  }
-  if (exp < nowSeconds) {
-    return jsonResponse({ error: "Signature expired" }, 403);
-  }
-  if (exp > nowSeconds + MAX_EXP_AHEAD_SECONDS) {
-    return jsonResponse({ error: "Expiry exceeds maximum 14-day window" }, 400);
-  }
-
-  let deviceKey: Uint8Array;
-  try {
-    deviceKey = await deriveDeviceKey(env.FASTERMAIL_MASTER_SECRET, did);
-  } catch {
-    return jsonResponse({ error: "Worker proxy secret not configured" }, 500);
-  }
-
-  const signingMessage = `v1|${u}|${expRaw}`;
-  const sigValid = await verifyProxySignature(deviceKey, signingMessage, sig);
-  if (!sigValid) {
-    return jsonResponse({ error: "Invalid HMAC signature" }, 403);
-  }
-
-  const rateLimiter = deps?.rateLimiter ?? defaultImageRateLimiter;
-  const limitPerMin = parsePositiveInt(
-    env.IMG_RATE_LIMIT_PER_MIN,
-    DEFAULT_IMG_RATE_LIMIT_PER_MIN,
-  );
-  const rate = rateLimiter.check(`img:${did}`, limitPerMin, RATE_WINDOW_MS, nowMs);
-  if (!rate.allowed) {
-    return jsonResponse({ error: "Rate limit exceeded" }, 429, {
-      "retry-after": String(rate.retryAfterSeconds),
-    });
-  }
-
-  let decodedTargetUrl: string;
-  try {
-    decodedTargetUrl = utf8Decode(base64UrlDecode(u));
-  } catch {
-    return jsonResponse({ error: "Invalid base64url target URL" }, 400);
-  }
+  const signed = await verifySignedProxyRequest(request, env, "v1", nowMs);
+  if (!signed.ok) return signed.response;
+  const { did, target: decodedTargetUrl } = signed;
 
   const workerHostnames = getWorkerHostnames(request, env);
   const initialValidation = validateProxyTargetUrl(decodedTargetUrl, workerHostnames);
@@ -337,86 +348,35 @@ export async function handleImageProxy(
     }
   }
 
-  const fetchFn = deps?.fetchFn ?? fetch;
-  let currentUrl = initialValidation.url;
-  let upstream: Response | null = null;
-
-  for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
-    let res: Response;
-    try {
-      res = await fetchFn(currentUrl.toString(), {
-        method: "GET",
-        redirect: "manual",
-        headers: {
-          accept: "image/avif,image/webp,image/png,image/jpeg,image/gif;q=0.9",
-          "user-agent": "FastermailImageProxy/1.0",
-        },
-      });
-    } catch {
-      return jsonResponse({ error: "Failed to fetch upstream image" }, 502);
-    }
-
-    if (REDIRECT_STATUSES.has(res.status)) {
-      if (res.body) {
-        await res.body.cancel().catch(() => {});
-      }
-
-      if (hop === MAX_REDIRECT_HOPS) {
-        return jsonResponse({ error: "Too many upstream redirects (max 3 hops)" }, 502);
-      }
-
-      const location = res.headers.get("location");
-      if (!location) {
-        return jsonResponse({ error: "Upstream redirect missing Location header" }, 502);
-      }
-
-      let resolvedNext: string;
-      try {
-        resolvedNext = new URL(location, currentUrl).toString();
-      } catch {
-        return jsonResponse({ error: "Malformed upstream redirect URL" }, 400);
-      }
-
-      const hopValidation = validateProxyTargetUrl(resolvedNext, workerHostnames);
-      if (!hopValidation.ok) {
-        return jsonResponse(
-          { error: `Blocked redirect target: ${hopValidation.error}` },
-          400,
-        );
-      }
-
-      currentUrl = hopValidation.url;
-      continue;
-    }
-
-    upstream = res;
-    break;
+  const rateLimiter = deps?.rateLimiter ?? defaultImageRateLimiter;
+  const limitPerMin = parsePositiveInt(
+    env.IMG_RATE_LIMIT_PER_MIN,
+    DEFAULT_IMG_RATE_LIMIT_PER_MIN,
+  );
+  const rate = rateLimiter.check(`img:${did}`, limitPerMin, RATE_WINDOW_MS, nowMs);
+  if (!rate.allowed) {
+    return jsonResponse({ error: "Rate limit exceeded" }, 429, {
+      "retry-after": String(rate.retryAfterSeconds),
+    });
   }
 
-  if (!upstream) {
-    return jsonResponse({ error: "Upstream fetch failed" }, 502);
-  }
+  const fetched = await fetchFollowingRedirects(initialValidation.url, {
+    accept: "image/avif,image/webp,image/png,image/jpeg,image/gif;q=0.9",
+    fetchFn: deps?.fetchFn ?? fetch,
+    workerHostnames,
+  });
+  if (!fetched.ok) return fetched.response;
+  const upstream = fetched.upstream;
 
   if (upstream.status !== 200) {
     if (upstream.body) {
       await upstream.body.cancel().catch(() => {});
     }
-    return jsonResponse({ error: `Upstream returned HTTP ${upstream.status}` }, 502);
-  }
-
-  const validatedMime = parseAllowedRasterContentType(
-    upstream.headers.get("content-type"),
-  );
-  if (!validatedMime) {
-    if (upstream.body) {
-      await upstream.body.cancel().catch(() => {});
-    }
+    // Pass "no such image" through, so the app can tell it apart from a temporary failure.
+    const isMissing = upstream.status === 404 || upstream.status === 410;
     return jsonResponse(
-      {
-        error:
-          "Unsupported media type: only raster images (png, jpeg, gif, webp, avif) are allowed",
-      },
-      415,
+      { error: `Upstream returned HTTP ${upstream.status}` },
+      isMissing ? 404 : 502,
     );
   }
 
@@ -432,26 +392,11 @@ export async function handleImageProxy(
     }
   }
 
-  const responseHeaders = new Headers({
-    "content-type": validatedMime,
-    "x-content-type-options": "nosniff",
-    "content-security-policy": "default-src 'none'; sandbox",
-    "content-disposition": 'inline; filename="img"',
-    "cache-control": "public, max-age=604800",
-  });
-
-  if (request.method === "HEAD") {
-    if (upstream.body) {
-      await upstream.body.cancel().catch(() => {});
-    }
-    return new Response(null, { status: 200, headers: responseHeaders });
-  }
-
   if (!upstream.body) {
     return jsonResponse({ error: "Upstream returned empty image body" }, 502);
   }
 
-  // Peek leading magic bytes before returning 200 to reject spoofed Content-Type payloads (e.g. SVG/HTML)
+  // Peek leading magic bytes to identify the format and reject anything that is not a raster image
   const peeked = await peekAndReconstructStream(upstream.body, 12, maxBytes);
   if (!peeked.ok) {
     return jsonResponse(
@@ -464,12 +409,29 @@ export async function handleImageProxy(
     );
   }
 
-  if (!matchesRasterMagicBytes(peeked.headerBytes, validatedMime)) {
+  const mimeType = sniffRasterMimeType(peeked.headerBytes);
+  if (!mimeType) {
     await peeked.stream.cancel().catch(() => {});
     return jsonResponse(
-      { error: "Upstream body magic bytes do not match allowed raster format" },
+      {
+        error:
+          "Unsupported media type: only raster images (png, jpeg, gif, webp, avif) are allowed",
+      },
       415,
     );
+  }
+
+  const responseHeaders = new Headers({
+    "content-type": mimeType,
+    "x-content-type-options": "nosniff",
+    "content-security-policy": "default-src 'none'; sandbox",
+    "content-disposition": 'inline; filename="img"',
+    "cache-control": "public, max-age=604800",
+  });
+
+  if (request.method === "HEAD") {
+    await peeked.stream.cancel().catch(() => {});
+    return new Response(null, { status: 200, headers: responseHeaders });
   }
 
   // Enforce hard 10 MB streaming cap via counting TransformStream (never trusting Content-Length)

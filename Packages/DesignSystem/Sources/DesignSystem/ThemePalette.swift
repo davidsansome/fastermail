@@ -397,6 +397,8 @@ public enum ThemePalette: Sendable {
         )
         public static let accentSubtle = ColorToken(lightHex: 0xE2F2F5, darkHex: 0x15313A)
         public static let onAccent = ColorToken(lightHex: 0xFFFFFF, darkHex: 0x081A1F)
+        /// Behind sender pictures in both modes, as logos with transparent areas expect white.
+        public static let senderPictureBackground = ColorToken(lightHex: 0xFFFFFF, darkHex: 0xFFFFFF)
         public static let unreadIndicator = ColorToken(
             lightHex: 0x0F6B7E, darkHex: 0x38B2C8,
             highContrastLightHex: 0x0A5161, highContrastDarkHex: 0x5CD0E6
@@ -415,8 +417,6 @@ public enum ThemePalette: Sendable {
         // Swipe Actions (all calibrated >= 4.5:1 with `onSwipeAction` white labels in both Light & Dark)
         public static let swipeArchive = ColorToken(lightHex: 0x1C7854, darkHex: 0x1B7552)
         public static let swipeDelete = ColorToken(lightHex: 0xC23535, darkHex: 0xC43737)
-        public static let swipeRead = ColorToken(lightHex: 0x0F6B7E, darkHex: 0x157286)
-        public static let swipePin = ColorToken(lightHex: 0xA25800, darkHex: 0x9C5500)
         public static let swipeMove = ColorToken(lightHex: 0x5848A6, darkHex: 0x6453B5)
         public static let onSwipeAction = ColorToken(lightHex: 0xFFFFFF, darkHex: 0xFFFFFF)
 
@@ -480,8 +480,6 @@ public enum ThemePalette: Sendable {
 
     public static let swipeArchive: Color = Tokens.swipeArchive.color
     public static let swipeDelete: Color = Tokens.swipeDelete.color
-    public static let swipeRead: Color = Tokens.swipeRead.color
-    public static let swipePin: Color = Tokens.swipePin.color
     public static let swipeMove: Color = Tokens.swipeMove.color
     public static let onSwipeAction: Color = Tokens.onSwipeAction.color
 
@@ -513,6 +511,7 @@ public enum ThemePalette: Sendable {
 
         public static let accent: UIColor = Tokens.accent.uiColor
         public static let onAccent: UIColor = Tokens.onAccent.uiColor
+        public static let senderPictureBackground: UIColor = Tokens.senderPictureBackground.uiColor
         public static let unreadIndicator: UIColor = Tokens.unreadIndicator.uiColor
         public static let pinHighlight: UIColor = Tokens.pinHighlight.uiColor
         public static let pinBackground: UIColor = Tokens.pinBackground.uiColor
@@ -521,8 +520,6 @@ public enum ThemePalette: Sendable {
 
         public static let swipeArchive: UIColor = Tokens.swipeArchive.uiColor
         public static let swipeDelete: UIColor = Tokens.swipeDelete.uiColor
-        public static let swipeRead: UIColor = Tokens.swipeRead.uiColor
-        public static let swipePin: UIColor = Tokens.swipePin.uiColor
         public static let swipeMove: UIColor = Tokens.swipeMove.uiColor
         public static let onSwipeAction: UIColor = Tokens.onSwipeAction.uiColor
     }
@@ -677,8 +674,6 @@ public enum ThemePalette: Sendable {
         // Swipe Actions
         NamedColorToken(id: "swipeArchive", name: "Swipe Archive", category: .swipeActions, token: Tokens.swipeArchive),
         NamedColorToken(id: "swipeDelete", name: "Swipe Delete", category: .swipeActions, token: Tokens.swipeDelete),
-        NamedColorToken(id: "swipeRead", name: "Swipe Read", category: .swipeActions, token: Tokens.swipeRead),
-        NamedColorToken(id: "swipePin", name: "Swipe Pin", category: .swipeActions, token: Tokens.swipePin),
         NamedColorToken(id: "swipeMove", name: "Swipe Move", category: .swipeActions, token: Tokens.swipeMove),
         NamedColorToken(id: "onSwipeAction", name: "On Swipe Action", category: .swipeActions, token: Tokens.onSwipeAction),
 

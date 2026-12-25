@@ -186,6 +186,23 @@ public struct JMAPBlobTransfer: Sendable {
 
     // MARK: - Download
 
+    /// Downloads a small blob into memory.
+    public func downloadData(
+        accountId: String,
+        blobId: String,
+        type: String = "application/octet-stream",
+        name: String = "download"
+    ) async throws -> (Data, HTTPURLResponse) {
+        let request = try await makeDownloadRequest(accountId: accountId, blobId: blobId, type: type, name: name)
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await urlSession.data(for: request)
+        } catch {
+            throw JMAPError.transportError(error.localizedDescription)
+        }
+        return (data, try validateResponse(response, data: data))
+    }
+
     /// Streams a blob directly to a temporary local file URL on disk (caller moves/removes the file).
     public func downloadToFile(
         accountId: String,

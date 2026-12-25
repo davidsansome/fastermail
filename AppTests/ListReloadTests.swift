@@ -200,24 +200,22 @@ struct ListReloadTests {
 
     @Test("An update with nothing new for the list applies no snapshot")
     func unchangedInput() {
-        let controller = ThreadListCollectionViewController()
+        let controller = ThreadListCollectionViewController(avatarStore: AvatarStore())
         func apply(_ rows: [ThreadRowModel], isLoadingOlderRemote: Bool = false, selected: Set<String> = []) -> Int {
             controller.applyState(
                 pinned: [], regular: rows, dates: DateDisplay(), activeThreadId: nil, isMultiSelectMode: !selected.isEmpty,
                 selectedThreadIds: selected, isLoadingOlderRemote: isLoadingOlderRemote, hasMoreLocalPages: false,
                 canLoadOlder: false, destinationKey: "inbox",
-                swipeConfig: ThreadListSwipeConfig(
-                    leading: .none, trailingPrimary: .none, trailingSecondary: .none, isTrashOrJunk: false, canArchive: false
-                ),
+                canArchive: false,
                 callbacks: ThreadListCollectionCallbacks(
-                    onSelectThread: { _ in }, onToggleMultiSelect: { _ in }, onSwipeAction: { _, _ in false },
+                    onSelectThread: { _ in }, onToggleMultiSelect: { _ in }, onArchive: { _, _ in },
                     onPullToRefresh: { $0() }, onReachBottom: {}, onVisibleThreadsChanged: { _ in }
                 )
             )
             return controller.snapshotApplyCount
         }
         let row = ThreadRowModel(
-            threadId: "t1", latestEmailId: "t1", senderText: "Sender", avatarInitials: "S",
+            threadId: "t1", latestEmailId: "t1", sender: nil, senderText: "Sender", avatarInitials: "S",
             avatarColorToken: ThemePalette.labelColor(at: 0), subject: "Subject", preview: "",
             latestReceivedAt: 0, messageCount: 1, unreadCount: 0, isUnread: false, isPinned: false,
             hasAttachment: false, labels: [], allMailboxIds: []
@@ -230,16 +228,57 @@ struct ListReloadTests {
         #expect(apply([]) == 4)
     }
 
+    @Test("A row swiped away is hidden at once, and comes back if archiving it fails")
+    func archivedRow() async throws {
+        let controller = ThreadListCollectionViewController(avatarStore: AvatarStore())
+        var finish: ((Bool) -> Void)?
+        func row(_ id: String) -> ThreadRowModel {
+            ThreadRowModel(
+                threadId: id, latestEmailId: id, sender: nil, senderText: "Sender", avatarInitials: "S",
+                avatarColorToken: ThemePalette.labelColor(at: 0), subject: "Subject", preview: "",
+                latestReceivedAt: 0, messageCount: 1, unreadCount: 0, isUnread: false, isPinned: false,
+                hasAttachment: false, labels: [], allMailboxIds: []
+            )
+        }
+        func apply(_ ids: [String]) {
+            controller.applyState(
+                pinned: [], regular: ids.map(row), dates: DateDisplay(), activeThreadId: nil, isMultiSelectMode: false,
+                selectedThreadIds: [], isLoadingOlderRemote: false, hasMoreLocalPages: false,
+                canLoadOlder: false, destinationKey: "inbox", canArchive: true,
+                callbacks: ThreadListCollectionCallbacks(
+                    onSelectThread: { _ in }, onToggleMultiSelect: { _ in }, onArchive: { _, done in finish = done },
+                    onPullToRefresh: { $0() }, onReachBottom: {}, onVisibleThreadsChanged: { _ in }
+                )
+            )
+        }
+        apply(["t1", "t2"])
+        controller.archive("t1")
+        #expect(controller.shownThreadIds == ["t2"])
+        // SwiftUI passes on the same rows until the list has been read again.
+        apply(["t1", "t2"])
+        #expect(controller.shownThreadIds == ["t2"])
+        finish?(false)
+        #expect(controller.shownThreadIds == ["t1", "t2"])
+
+        // Once the data has dropped it, Undo brings it back.
+        controller.archive("t1")
+        finish?(true)
+        apply(["t2"])
+        #expect(controller.shownThreadIds == ["t2"])
+        apply(["t1", "t2"])
+        #expect(controller.shownThreadIds == ["t1", "t2"])
+    }
+
     @Test("The footer says what the list on screen says, and goes and comes with its section")
     func footer() async throws {
-        let controller = ThreadListCollectionViewController()
+        let controller = ThreadListCollectionViewController(avatarStore: AvatarStore())
         let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
         window.rootViewController = controller
         window.isHidden = false
         defer { window.isHidden = true }
         let row = ThreadRowModel(
-            threadId: "t1", latestEmailId: "t1", senderText: "Sender", avatarInitials: "S",
+            threadId: "t1", latestEmailId: "t1", sender: nil, senderText: "Sender", avatarInitials: "S",
             avatarColorToken: ThemePalette.labelColor(at: 0), subject: "Subject", preview: "",
             latestReceivedAt: 0, messageCount: 1, unreadCount: 0, isUnread: false, isPinned: false,
             hasAttachment: false, labels: [], allMailboxIds: []
@@ -249,12 +288,10 @@ struct ListReloadTests {
                 pinned: pinned, regular: regular, dates: DateDisplay(), activeThreadId: nil, isMultiSelectMode: false,
                 selectedThreadIds: [], isLoadingOlderRemote: false, hasMoreLocalPages: false,
                 canLoadOlder: false, destinationKey: key,
-                swipeConfig: ThreadListSwipeConfig(
-                    leading: .none, trailingPrimary: .none, trailingSecondary: .none, isTrashOrJunk: false, canArchive: false
-                ),
+                canArchive: false,
                 footer: footer,
                 callbacks: ThreadListCollectionCallbacks(
-                    onSelectThread: { _ in }, onToggleMultiSelect: { _ in }, onSwipeAction: { _, _ in false },
+                    onSelectThread: { _ in }, onToggleMultiSelect: { _ in }, onArchive: { _, _ in },
                     onPullToRefresh: { $0() }, onReachBottom: {}, onVisibleThreadsChanged: { _ in }
                 )
             )
@@ -678,7 +715,7 @@ private final class Statements: Sendable {
 private extension ThreadRowModel {
     func withPreview(_ preview: String) -> ThreadRowModel {
         ThreadRowModel(
-            threadId: threadId, latestEmailId: latestEmailId, senderText: senderText, avatarInitials: avatarInitials,
+            threadId: threadId, latestEmailId: latestEmailId, sender: nil, senderText: senderText, avatarInitials: avatarInitials,
             avatarColorToken: avatarColorToken, subject: subject, preview: preview,
             latestReceivedAt: latestReceivedAt, messageCount: messageCount, unreadCount: unreadCount,
             isUnread: isUnread, isPinned: isPinned, hasAttachment: hasAttachment, labels: labels,
@@ -688,7 +725,7 @@ private extension ThreadRowModel {
 
     func withThreadId(_ threadId: String) -> ThreadRowModel {
         ThreadRowModel(
-            threadId: threadId, latestEmailId: latestEmailId, senderText: senderText, avatarInitials: avatarInitials,
+            threadId: threadId, latestEmailId: latestEmailId, sender: nil, senderText: senderText, avatarInitials: avatarInitials,
             avatarColorToken: avatarColorToken, subject: subject, preview: preview,
             latestReceivedAt: latestReceivedAt, messageCount: messageCount, unreadCount: unreadCount,
             isUnread: isUnread, isPinned: isPinned, hasAttachment: hasAttachment, labels: labels,

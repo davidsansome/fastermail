@@ -116,6 +116,7 @@ struct ThreadRowModel: Hashable, Sendable, Identifiable {
     var id: String { threadId }
     let threadId: String
     let latestEmailId: String
+    let sender: EmailAddressValue?
     let senderText: String
     let avatarInitials: String
     let avatarColorToken: LabelColorToken
@@ -129,6 +130,10 @@ struct ThreadRowModel: Hashable, Sendable, Identifiable {
     let hasAttachment: Bool
     let labels: [ThreadLabelBadge]
     let allMailboxIds: [String]
+
+    var avatarRequest: AvatarRequest? {
+        sender.map { AvatarRequest(emailId: latestEmailId, sender: $0) }
+    }
 }
 
 /// Deterministic monogram & color helpers for message list sender avatars,
@@ -183,15 +188,6 @@ enum ThreadSenderAvatar {
         }
         return "?"
     }
-}
-
-/// Swipe configuration snapshot passed from `AppSettings` into the UIKit collection controller.
-struct ThreadListSwipeConfig: Equatable, Sendable {
-    let leading: SwipeAction
-    let trailingPrimary: SwipeAction
-    let trailingSecondary: SwipeAction
-    let isTrashOrJunk: Bool
-    let canArchive: Bool
 }
 
 /// Resolved metadata for the currently selected `SidebarDestination`.
@@ -693,6 +689,7 @@ enum ThreadListDataLoader {
                     ThreadRowModel(
                         threadId: email.threadId,
                         latestEmailId: email.id,
+                        sender: primarySender,
                         senderText: senderText,
                         avatarInitials: ThreadSenderAvatar.initials(for: primarySender),
                         avatarColorToken: ThreadSenderAvatar.colorToken(for: primarySender),
@@ -821,6 +818,7 @@ enum ThreadListDataLoader {
         return ThreadRowModel(
             threadId: summary.threadId,
             latestEmailId: summary.latestEmailId,
+            sender: primaryParticipant,
             senderText: senderText,
             avatarInitials: ThreadSenderAvatar.initials(for: primaryParticipant),
             avatarColorToken: ThreadSenderAvatar.colorToken(for: primaryParticipant),

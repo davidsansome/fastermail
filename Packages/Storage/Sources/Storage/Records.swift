@@ -854,7 +854,7 @@ public struct ContactCacheRecord: Codable, Equatable, Sendable, FetchableRecord,
     public var displayName: String
     public var email: String
     public var normalizedEmail: String
-    public var avatarUrl: String?
+    public var photoBlobId: String?
     public var frequency: Int
     public var lastUsedAt: Double?
     public var updatedAt: Double
@@ -865,7 +865,7 @@ public struct ContactCacheRecord: Codable, Equatable, Sendable, FetchableRecord,
         displayName: String = "",
         email: String,
         normalizedEmail: String? = nil,
-        avatarUrl: String? = nil,
+        photoBlobId: String? = nil,
         frequency: Int = 0,
         lastUsedAt: Double? = nil,
         updatedAt: Double = Date().timeIntervalSince1970
@@ -875,7 +875,7 @@ public struct ContactCacheRecord: Codable, Equatable, Sendable, FetchableRecord,
         self.displayName = displayName
         self.email = email
         self.normalizedEmail = normalizedEmail ?? email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        self.avatarUrl = avatarUrl
+        self.photoBlobId = photoBlobId
         self.frequency = frequency
         self.lastUsedAt = lastUsedAt
         self.updatedAt = updatedAt

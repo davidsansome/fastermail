@@ -14,6 +14,7 @@ import { parseFastmailCredentials } from "./inboxCheck.js";
 import { jsonResponse, readBoundedBytes } from "./http.js";
 import { handleImageProxy, type ImageProxyDeps } from "./imageProxy.js";
 import { PushChannelDO } from "./pushChannelDO.js";
+import { handleSiteIcon } from "./siteIcon.js";
 import {
   isDeviceDenied,
   parsePositiveInt,
@@ -843,6 +844,10 @@ export async function handleRequest(
 
   if (pathname === "/img") {
     return handleImageProxy(request, env, ctx, deps?.imageProxy);
+  }
+
+  if (pathname === "/icon") {
+    return handleSiteIcon(request, env, ctx, deps?.imageProxy);
   }
 
   if (pathname === "/unsub") {

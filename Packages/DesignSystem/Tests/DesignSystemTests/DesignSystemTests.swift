@@ -33,8 +33,6 @@ struct ThemePaletteTests {
             "badgeText",
             "swipeArchive",
             "swipeDelete",
-            "swipeRead",
-            "swipePin",
             "swipeMove",
             "destructive",
             "success",
@@ -147,8 +145,6 @@ struct ThemePaletteTests {
             ("warning on backgroundPrimary", ThemePalette.Tokens.warning, ThemePalette.Tokens.backgroundPrimary, 4.5),
             ("onSwipeAction on swipeArchive", ThemePalette.Tokens.onSwipeAction, ThemePalette.Tokens.swipeArchive, 4.5),
             ("onSwipeAction on swipeDelete", ThemePalette.Tokens.onSwipeAction, ThemePalette.Tokens.swipeDelete, 4.5),
-            ("onSwipeAction on swipeRead", ThemePalette.Tokens.onSwipeAction, ThemePalette.Tokens.swipeRead, 4.5),
-            ("onSwipeAction on swipePin", ThemePalette.Tokens.onSwipeAction, ThemePalette.Tokens.swipePin, 4.5),
             ("onSwipeAction on swipeMove", ThemePalette.Tokens.onSwipeAction, ThemePalette.Tokens.swipeMove, 4.5),
         ]
 

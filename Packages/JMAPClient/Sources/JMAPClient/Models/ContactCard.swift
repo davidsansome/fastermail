@@ -92,6 +92,19 @@ public struct ContactOrganizationUnit: Sendable, Equatable, Codable {
     }
 }
 
+/// RFC 9553 / RFC 9610 JSContact `Media`, such as a contact's photo.
+public struct ContactMedia: Sendable, Equatable, Codable {
+    public let kind: String?
+    public let blobId: String?
+    public let mediaType: String?
+
+    public init(kind: String? = nil, blobId: String? = nil, mediaType: String? = nil) {
+        self.kind = kind
+        self.blobId = blobId
+        self.mediaType = mediaType
+    }
+}
+
 /// RFC 9610 `ContactCard` object.
 public struct ContactCard: Sendable, Equatable, Identifiable, Codable {
     public let id: String
@@ -103,6 +116,7 @@ public struct ContactCard: Sendable, Equatable, Identifiable, Codable {
     public let phones: [String: ContactPhone]?
     public let organizations: [String: ContactOrganization]?
     public let notes: [String: JSONValue]?
+    public let media: [String: ContactMedia]?
 
     public init(
         id: String,
@@ -113,7 +127,8 @@ public struct ContactCard: Sendable, Equatable, Identifiable, Codable {
         emails: [String: ContactEmail]? = nil,
         phones: [String: ContactPhone]? = nil,
         organizations: [String: ContactOrganization]? = nil,
-        notes: [String: JSONValue]? = nil
+        notes: [String: JSONValue]? = nil,
+        media: [String: ContactMedia]? = nil
     ) {
         self.id = id
         self.addressBookIds = addressBookIds
@@ -124,6 +139,12 @@ public struct ContactCard: Sendable, Equatable, Identifiable, Codable {
         self.phones = phones
         self.organizations = organizations
         self.notes = notes
+        self.media = media
+    }
+
+    /// Blob of the contact's photo, if one was uploaded.
+    public var photoBlobId: String? {
+        media?.sorted { $0.key < $1.key }.first { $0.value.kind == "photo" }?.value.blobId
     }
 
     /// Best human-readable display name for autocomplete/contact rendering.

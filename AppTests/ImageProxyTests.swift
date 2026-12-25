@@ -97,6 +97,23 @@ struct ImageProxyTests {
         return ThreadHTMLDocumentBuilder.render(state.renderInput())
     }
 
+    @Test("Sender pictures are asked for without the proxy only when it is off")
+    func senderPictures() throws {
+        let fixture = try Fixture()
+        let environment = fixture.environment
+        let url = AvatarStore.gravatarURL(email: "someone@example.test")
+        #expect(ThreadProxyFactory.imageProxy(environment: environment) == .unavailable)
+        #expect(environment.avatarStore.proxiedURL(url) == nil)
+        #expect(environment.avatarStore.siteIconURL("example.test") == nil)
+
+        try WorkerProxyKey(deviceId: "att_device", deviceKey: deviceKeyString).store(in: fixture.keychain)
+        #expect(environment.avatarStore.proxiedURL(url)?.host == fixture.host)
+        #expect(environment.avatarStore.siteIconURL("example.test")?.host == fixture.host)
+
+        environment.settings.imageProxyEnabled = false
+        #expect(environment.avatarStore.proxiedURL(url) == url)
+    }
+
     @Test("Off, ready and unavailable each give their own rewriter and rule list")
     func threeStates() throws {
         let fixture = try Fixture()

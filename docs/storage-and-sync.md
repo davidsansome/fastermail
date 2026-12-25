@@ -25,7 +25,7 @@ Fastermail's core performance invariant is that **the UI reads exclusively from 
 | 6 | `thread_mailbox_summaries` | **Pre-projected UI read model** keyed by `(accountId, mailboxId, threadId)` (including virtual `smart:unread`, `smart:pinned`, `smart:attachments` mailboxes!). Indexed on `(accountId, mailboxId, isPinned DESC, latestReceivedAt DESC, threadId DESC)` for O(1) keyset pagination and 120 Hz list rendering |
 | 7 | `emails_fts` | Contentless FTS5 virtual table (`content=''`, `contentless_delete=1`, `unicode61 remove_diacritics 2`) keyed by `emails.rowid`, with an `AFTER DELETE ON emails` trigger so deleted emails are always purged from the index. Filled by the loop under *Search indexing*; since v9 the partial index on `needsFtsIndex = 1` is ordered by `receivedAt` |
 | 8 | `identities` | JMAP `Identity` records (including wildcard `*@domain` identities, `replyTo`, `bcc`, text/HTML signatures) |
-| 9 | `contacts_cache` | Locally harvested + JMAP Contacts (`ContactCard`) recipient cache ranked by `(frequency DESC, lastUsedAt DESC)` for instant offline compose autocomplete |
+| 9 | `contacts_cache` | Locally harvested + JMAP Contacts (`ContactCard`) recipient cache ranked by `(frequency DESC, lastUsedAt DESC)` for instant offline compose autocomplete, and `photoBlobId` (v5) for sender pictures |
 | 10 | `email_submissions` | Tracks `EmailSubmission` records (`sendAt`, `undoStatus`: `pending` / `final` / `canceled`, `deliveryStatusJson`) powering the Scheduled view and Undo Send |
 | 11 | `local_drafts` | Offline-first drafts keyed by `clientId` with optional `serverEmailId`, `fromEmail` (v2), `bodyMarkdown`, `bodyHtml`, attachments (JSON; one not uploaded yet has an empty `blobId` and names its file in `localFile`), `scheduledSendAt`, and `replyToJson` (v10; set only for a draft with its own Reply-To) |
 | 12 | `id_mappings` | Maps offline `clientId`s to server-assigned IDs (`Email`, `Mailbox`, `EmailSubmission`) so chained offline mutations resolve cleanly; those of emails and submissions go once unused (see *What is removed*) |
@@ -231,7 +231,7 @@ Sign-out leaves nothing of the account on the device; general preferences stay.
 - **Attached files:** `eraseAccounts(keeping: nil)` moves `DraftAttachments` aside in one step and deletes it, undoes a copy that was under way, and refuses new files until the next sign-in; removing one other account removes only its files.
   - **Why not delete the file:** the NSE may have it open in another process, and unlinking an open SQLite database risks corruption.
   - **Late writers:** until the next sign-in (`allowAccountRows`), temporary triggers on the app's writer connection ignore inserts into those tables, so compose auto-save, a view or an old engine can't write rows back. The NSE is another process: it shows a neutral notification when the Keychain no longer has its account (signed out or switched), and stores nothing if the inbox mailbox is gone by the time it writes.
-- **Elsewhere:** the attachment cache, the temporary directory, search history and saved-search icons, the mailbox mode, `URLCache`, delivered and pending notifications and the badge.
+- **Elsewhere:** the attachment cache, sender pictures, the temporary directory, search history and saved-search icons, the mailbox mode, `URLCache`, delivered and pending notifications and the badge.
 - Only Sign Out in Settings does this; a rejected token (401) deletes nothing.
 
 ### Launch and leftover data

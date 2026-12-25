@@ -147,6 +147,15 @@ public struct TrackerStripper: Sendable, Equatable {
         #"^email\.mg\."#,
     ]
 
+    /// Whether `host` is an email platform's image host, such as `cdn.mcauto-images-production.sendgrid.net`,
+    /// `files.constantcontact.com` or `i1.cmail20.com`.
+    private static func isContentHost(_ host: String) -> Bool {
+        host.range(
+            of: #"^(?:cdn|img|image|images|files|media|assets|static|storage|i)[0-9]*\."#,
+            options: .regularExpression
+        ) != nil
+    }
+
     /// Host+path patterns for multi-purpose domains where only specific paths are trackers.
     private static let trackerHostPathRules: [(hostSuffix: String, pathPrefix: String)] = [
         ("facebook.com", "/tr"),
@@ -368,17 +377,20 @@ public struct TrackerStripper: Sendable, Equatable {
             }
         }
 
-        // 2. Built-in tracker domain suffixes
-        for suffix in Self.knownTrackerDomainSuffixes {
-            if host == suffix || host.hasByteSuffix("." + suffix) {
-                return true
+        // Email platforms also host newsletters' real pictures. Those hosts still go through the path rules below.
+        if !Self.isContentHost(host) {
+            // 2. Built-in tracker domain suffixes
+            for suffix in Self.knownTrackerDomainSuffixes {
+                if host == suffix || host.hasByteSuffix("." + suffix) {
+                    return true
+                }
             }
-        }
 
-        // 3. Numbered/patterned tracker subdomains
-        for pattern in Self.trackerHostPatterns {
-            if host.range(of: pattern, options: .regularExpression) != nil {
-                return true
+            // 3. Numbered/patterned tracker subdomains
+            for pattern in Self.trackerHostPatterns {
+                if host.range(of: pattern, options: .regularExpression) != nil {
+                    return true
+                }
             }
         }
 
@@ -422,8 +434,13 @@ public struct TrackerStripper: Sendable, Equatable {
         let exactOrExtensionBases: Set<String> = ["open", "pixel", "track", "beacon", "spy", "1x1"]
         let imageExtensions: Set<String> = ["gif", "png", "jpg", "jpeg", "webp", "bmp", "ico", "php", "jsp", "aspx", "ashx", "cgi"]
 
+        // A folder may innocently be called "open" or "pixel" (`/pixel/pixel-9.jpg`), so ignore folder names
+        // when the URL names a photo file.
+        let photoExtensions = [".jpg", ".jpeg", ".png", ".webp"]
+        let namesPhotoFile = photoExtensions.contains { segments.last?.hasByteSuffix($0) == true }
+
         for segment in segments {
-            if exactOrExtensionBases.contains(segment) {
+            if exactOrExtensionBases.contains(segment) && !namesPhotoFile {
                 return true
             }
             if let dotIdx = segment.lastIndex(of: ".") {

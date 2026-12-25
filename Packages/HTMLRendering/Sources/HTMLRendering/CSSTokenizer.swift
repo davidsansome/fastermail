@@ -51,6 +51,38 @@ enum CSSTokenizer {
         return String(decoding: out, as: UTF8.self)
     }
 
+    /// `css` with each `url()` that holds one address and nothing else replaced by what `replacement`
+    /// returns for that address, or left as it is for nil.
+    static func replacingURLs(in css: String, with replacement: (String) -> String?) -> String {
+        let tokens = tokenize(css)
+        let bytes = Array(css.utf8)
+        var out: [UInt8] = []
+        var copied = 0
+        var i = 0
+        while i < tokens.count {
+            var address: String?
+            var next = i + 1
+            if tokens[i].kind == .url {
+                address = tokens[i].value
+            } else if tokens[i].kind == .function && tokens[i].name == "url" {
+                next = tokens.end(ofBlockAt: i)
+                let arguments = tokens[(i + 1)..<next].filter { $0.kind != .whitespace }
+                if arguments.count == 2 && arguments[0].kind == .string && arguments[1].kind == .delim(")") {
+                    address = arguments[0].value
+                }
+            }
+            if let replaced = address.flatMap(replacement) {
+                out.append(contentsOf: bytes[copied..<tokens[i].range.lowerBound])
+                out.append(contentsOf: replaced.utf8)
+                copied = tokens[next - 1].range.upperBound
+            }
+            i = next
+        }
+        guard copied > 0 else { return css }
+        out.append(contentsOf: bytes[copied...])
+        return String(decoding: out, as: UTF8.self)
+    }
+
     private struct Reader {
         let bytes: [UInt8]
         var i = 0

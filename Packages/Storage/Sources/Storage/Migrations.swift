@@ -388,6 +388,13 @@ public enum Migrations: Sendable {
             try db.execute(sql: "PRAGMA user_version = 4")
         }
 
+        // Forgetting the contacts' sync state makes the next sync download them again, with their photos.
+        migrator.registerMigration("v5_contact_photos") { db in
+            try db.execute(sql: "ALTER TABLE contacts_cache RENAME COLUMN avatarUrl TO photoBlobId")
+            try db.execute(sql: "DELETE FROM sync_states WHERE dataType = 'ContactCard'")
+            try db.execute(sql: "PRAGMA user_version = 5")
+        }
+
         // Which threads are known to have all their emails stored (`pending = 0`), and which are waiting
         // to be completed: 1 after a change on the server, 2 as part of a sweep of the stored mail.
         migrator.registerMigration("v5_thread_completeness") { db in

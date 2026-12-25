@@ -1,9 +1,12 @@
 import DesignSystem
 import HTMLRendering
+import ImageIO
+import os
 import Storage
 import SwiftUI
 import SyncEngine
 import UIKit
+import UniformTypeIdentifiers
 import WebKit
 
 /// Command bridge allowing `ThreadDetailView` to run synchronous `.defaultClient` DOM updates
@@ -112,6 +115,10 @@ final class ThreadWebViewController {
             ThreadHTMLDocumentBuilder.scrollToMessageJS(emailId: emailId, animated: animated),
             menuSyncDelayMs: nil
         )
+    }
+
+    func showAvatar(emailId: String, pngData: Data) {
+        send(ThreadHTMLDocumentBuilder.showAvatarJS(emailId: emailId, pngData: pngData), menuSyncDelayMs: nil)
     }
 
     func presentFallbackActionSheet(for emailId: String, title: String?, actions: [UIAlertAction]) {
@@ -242,6 +249,10 @@ struct ThreadWebView: UIViewRepresentable {
         private var tapRecognizer: UITapGestureRecognizer?
         private var lastTapPointInWebView: CGPoint?
         private var menuButtonsByEmailId: [String: UIButton] = [:]
+        /// Centre and size of each menu button in the page's own coordinates, before zooming.
+        private var menuButtonPageFrames: [String: CGRect] = [:]
+        private var imageRetryTask: Task<Void, Never>?
+        private let inlinePartLookup = InlinePartLookup()
         private var pendingScrollAnchor: (emailId: String, topOffset: Double)?
 
         init(parent: ThreadWebView) {
@@ -261,7 +272,8 @@ struct ThreadWebView: UIViewRepresentable {
                 }
             }
 
-            let provider = makeCIDProvider(for: parent.inlineParts)
+            inlinePartLookup.update(parent.inlineParts)
+            let provider = makeCIDProvider()
             let acquireStart = ThreadPerfLogger.nowNs()
             let instance = parent.webViewPool.acquire(
                 cidProvider: provider,
@@ -327,7 +339,7 @@ struct ThreadWebView: UIViewRepresentable {
 
             if parent.inlineParts != lastInlineParts {
                 lastInlineParts = parent.inlineParts
-                pooled.cidSchemeHandler.setProvider(makeCIDProvider(for: parent.inlineParts))
+                inlinePartLookup.update(parent.inlineParts)
             }
 
             // Before the load below, so the new document's images are allowed.
@@ -340,6 +352,8 @@ struct ThreadWebView: UIViewRepresentable {
                 scrollCaptureTask = nil
                 menuSyncTask?.cancel()
                 menuSyncTask = nil
+                imageRetryTask?.cancel()
+                imageRetryTask = nil
                 removeAllMenuButtons()
 
                 let isSameThreadRebuild = (lastLoadedThreadId == parent.threadId && lastLoadedPage != nil)
@@ -417,6 +431,8 @@ struct ThreadWebView: UIViewRepresentable {
             scrollCaptureTask = nil
             menuSyncTask?.cancel()
             menuSyncTask = nil
+            imageRetryTask?.cancel()
+            imageRetryTask = nil
             loadingObservation?.invalidate()
             loadingObservation = nil
             progressObservation?.invalidate()
@@ -489,6 +505,7 @@ struct ThreadWebView: UIViewRepresentable {
                     guard isLast, let syncDelayMs else { return }
                     Task { @MainActor [weak self] in
                         self?.scheduleMenuButtonSync(delayMs: syncDelayMs)
+                        self?.scheduleImageRetries()
                     }
                 }
             }
@@ -505,7 +522,24 @@ struct ThreadWebView: UIViewRepresentable {
             }
         }
 
-        /// Queries document-space coordinates (`r.left + window.scrollX`, `r.top + window.scrollY`)
+        /// Loads images again if they failed, as WebKit never does so itself: the network may have dropped,
+        /// or an inline image's details may not have been synced yet.
+        private func scheduleImageRetries() {
+            imageRetryTask?.cancel()
+            imageRetryTask = Task { @MainActor [weak self] in
+                for delay in [1, 4, 15] {
+                    try? await Task.sleep(for: .seconds(delay))
+                    guard !Task.isCancelled, let webView = self?.pooled?.webView else { return }
+                    let js = ThreadHTMLDocumentBuilder.retryFailedImagesJS
+                    let result = try? await webView.evaluateJavaScript(js, in: nil, contentWorld: .defaultClient)
+                    if let failed = result as? Int, failed > 0 {
+                        ThreadPerfLogger.log(threadId: self?.parent.threadId ?? "", stage: "image_retry", details: "images=\(failed)")
+                    }
+                }
+            }
+        }
+
+        /// Queries document-space coordinates (relative to the root element, so they don't depend on zoom)
         /// for all visible expanded `[data-fm-menu-id]` buttons and positions transparent native
         /// `UIButton` overlays (`showsMenuAsPrimaryAction = true`) inside `webView.scrollView`.
         private func syncMenuButtonsNow() async {
@@ -513,8 +547,7 @@ struct ThreadWebView: UIViewRepresentable {
             let script = """
             (function() {
               var out = [];
-              var sx = window.scrollX || window.pageXOffset || 0;
-              var sy = window.scrollY || window.pageYOffset || 0;
+              var page = document.documentElement.getBoundingClientRect();
               var sections = document.querySelectorAll('.fm-msg.is-expanded');
               for (var i = 0; i < sections.length; i++) {
                 var btn = sections[i].querySelector('[data-fm-menu-id]');
@@ -523,7 +556,7 @@ struct ThreadWebView: UIViewRepresentable {
                 if (!id) continue;
                 var r = btn.getBoundingClientRect();
                 if (r.width <= 0 || r.height <= 0) continue;
-                out.push([id, r.left + sx, r.top + sy, r.width, r.height]);
+                out.push([id, r.left - page.left, r.top - page.top, r.width, r.height]);
               }
               return out;
             })();
@@ -553,20 +586,9 @@ struct ThreadWebView: UIViewRepresentable {
                         continue
                     }
                     activeIds.insert(emailId)
-                    let minTarget: CGFloat = 44
-                    let w = max(CGFloat(width), minTarget)
-                    let h = max(CGFloat(height), minTarget)
-                    let centerX = CGFloat(left) + CGFloat(width) / 2
-                    let centerY = CGFloat(top) + CGFloat(height) / 2
-                    let frame = CGRect(
-                        x: (centerX - w / 2).rounded(),
-                        y: (centerY - h / 2).rounded(),
-                        width: w,
-                        height: h
-                    )
+                    menuButtonPageFrames[emailId] = CGRect(x: left, y: top, width: width, height: height)
 
                     let button = menuButtonsByEmailId[emailId] ?? makeNativeMenuButton(for: emailId)
-                    button.frame = frame
                     if button.superview !== scrollView {
                         scrollView.addSubview(button)
                     }
@@ -574,13 +596,33 @@ struct ThreadWebView: UIViewRepresentable {
                     menuButtonsByEmailId[emailId] = button
                 }
 
+                layoutMenuButtons()
+
                 // Remove buttons for collapsed or removed messages.
                 for (emailId, button) in menuButtonsByEmailId where !activeIds.contains(emailId) {
                     button.removeFromSuperview()
                     menuButtonsByEmailId.removeValue(forKey: emailId)
+                    menuButtonPageFrames.removeValue(forKey: emailId)
                 }
             } catch {
                 // Ignore transient JS evaluation errors while WebContent is initializing.
+            }
+        }
+
+        /// Places the native buttons over the page's own, wherever pinching to zoom has moved them.
+        private func layoutMenuButtons() {
+            guard let zoom = pooled?.webView.scrollView.zoomScale else { return }
+            let minTarget: CGFloat = 44
+            for (emailId, button) in menuButtonsByEmailId {
+                guard let page = menuButtonPageFrames[emailId] else { continue }
+                let w = max(page.width * zoom, minTarget)
+                let h = max(page.height * zoom, minTarget)
+                button.frame = CGRect(
+                    x: (page.midX * zoom - w / 2).rounded(),
+                    y: (page.midY * zoom - h / 2).rounded(),
+                    width: w,
+                    height: h
+                )
             }
         }
 
@@ -607,6 +649,7 @@ struct ThreadWebView: UIViewRepresentable {
                 button.removeFromSuperview()
             }
             menuButtonsByEmailId.removeAll()
+            menuButtonPageFrames.removeAll()
         }
 
         /// Fallback native action sheet if `fastermail-action://menu/<emailId>` is tapped directly
@@ -758,15 +801,17 @@ struct ThreadWebView: UIViewRepresentable {
                     self.parent.onDocumentLoaded?()
                     self.parent.controller.deliverUpdates()
                     self.scheduleMenuButtonSync(delayMs: 40)
+                    self.scheduleImageRetries()
                 }
             }
 
             contentSizeObservation = webView.scrollView.observe(\.contentSize, options: [.new]) { [weak self] _, change in
                 guard let newHeight = change.newValue?.height, newHeight.isFinite, newHeight > 1 else { return }
                 Task { @MainActor [weak self] in
-                    guard let self,
-                          self.pooled?.webView === webView,
-                          !webView.isLoading,
+                    guard let self, self.pooled?.webView === webView else { return }
+                    // Zooming changes the content size.
+                    self.layoutMenuButtons()
+                    guard !webView.isLoading,
                           abs(newHeight - self.lastObservedContentHeight) > 1 else { return }
                     self.lastObservedContentHeight = newHeight
                     self.scheduleMenuButtonSync(delayMs: 120)
@@ -852,17 +897,9 @@ struct ThreadWebView: UIViewRepresentable {
 
         // MARK: - CID Inline Image Provider
 
-        private func makeCIDProvider(for inlineParts: [EmailAttachmentValue]) -> (any CIDBlobProvider)? {
-            guard !inlineParts.isEmpty else { return nil }
-
-            var lookup: [String: EmailAttachmentValue] = [:]
-            for part in inlineParts {
-                guard let cid = part.cid, !cid.isEmpty else { continue }
-                let normalized = CIDURLUtility.normalizeContentID(cid).lowercased()
-                lookup[normalized] = part
-            }
-
-            let partLookup = lookup
+        /// One provider serves the view for its whole life, as replacing it cancels the images still loading.
+        private func makeCIDProvider() -> any CIDBlobProvider {
+            let partLookup = inlinePartLookup
             let cache = parent.attachmentCache
             let engine = parent.syncEngine
             let maxBytes = Self.maxInlineCIDBytes
@@ -870,17 +907,24 @@ struct ThreadWebView: UIViewRepresentable {
 
             return ClosureCIDBlobProvider { contentID in
                 let normalized = CIDURLUtility.normalizeContentID(contentID).lowercased()
-                guard let part = partLookup[normalized] else {
+                guard let part = await partLookup.part(forContentID: normalized) else {
                     return nil
                 }
 
-                let normalizedMIME = part.type
+                let declaredMIME = part.type
                     .split(separator: ";")
                     .first?
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                     .lowercased() ?? ""
-                guard allowedMIMEs.contains(normalizedMIME) else {
+                // Some senders don't say that an inline image is one, so look at the data instead.
+                let isUntyped = declaredMIME.isEmpty || declaredMIME == "application/octet-stream"
+                guard isUntyped || allowedMIMEs.contains(declaredMIME) else {
                     return nil
+                }
+                let makeBlob: (Data) -> CIDBlob? = { data in
+                    let mimeType = isUntyped ? Self.imageMIMEType(of: data) : declaredMIME
+                    guard let mimeType, allowedMIMEs.contains(mimeType) else { return nil }
+                    return CIDBlob(data: data, mimeType: mimeType)
                 }
 
                 guard part.size <= maxBytes else {
@@ -890,7 +934,7 @@ struct ThreadWebView: UIViewRepresentable {
                 if let cachedURL = cache.pinnedURL(forBlobId: part.blobId) {
                     defer { cache.unpin(blobId: part.blobId) }
                     if let data = try Self.readCappedFile(at: cachedURL, maxBytes: maxBytes) {
-                        return CIDBlob(data: data, mimeType: normalizedMIME)
+                        return makeBlob(data)
                     }
                 }
 
@@ -900,13 +944,19 @@ struct ThreadWebView: UIViewRepresentable {
                 let downloadedURL = try await engine.downloadAttachment(
                     blobId: part.blobId,
                     filename: part.name ?? "inline-\(part.blobId)",
-                    contentType: normalizedMIME
+                    contentType: declaredMIME.isEmpty ? "application/octet-stream" : declaredMIME
                 )
                 guard let data = try Self.readCappedFile(at: downloadedURL, maxBytes: maxBytes) else {
                     return nil
                 }
-                return CIDBlob(data: data, mimeType: normalizedMIME)
+                return makeBlob(data)
             }
+        }
+
+        nonisolated static func imageMIMEType(of data: Data) -> String? {
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let type = CGImageSourceGetType(source) else { return nil }
+            return UTType(type as String)?.preferredMIMEType
         }
 
         private nonisolated static func readCappedFile(at url: URL, maxBytes: Int64) throws -> Data? {
@@ -921,5 +971,28 @@ struct ThreadWebView: UIViewRepresentable {
             }
             return data
         }
+    }
+}
+
+/// The thread's inline images by Content-ID. The page may ask for one just before SwiftUI passes on
+/// the message it belongs to, so a missing image is waited for briefly.
+final class InlinePartLookup: Sendable {
+    private let parts = OSAllocatedUnfairLock<[String: EmailAttachmentValue]>(initialState: [:])
+
+    func update(_ inlineParts: [EmailAttachmentValue]) {
+        var lookup: [String: EmailAttachmentValue] = [:]
+        for part in inlineParts {
+            guard let cid = part.cid, !cid.isEmpty else { continue }
+            lookup[CIDURLUtility.normalizeContentID(cid).lowercased()] = part
+        }
+        parts.withLock { [lookup] in $0 = lookup }
+    }
+
+    func part(forContentID contentID: String) async -> EmailAttachmentValue? {
+        for attempt in 0..<4 {
+            if let part = parts.withLock({ $0[contentID] }) { return part }
+            if attempt < 3 { try? await Task.sleep(for: .milliseconds(150)) }
+        }
+        return nil
     }
 }

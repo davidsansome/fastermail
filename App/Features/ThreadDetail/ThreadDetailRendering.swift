@@ -519,6 +519,16 @@ extension ThreadDetailView {
         }
     }
 
+    func showSenderPictures() {
+        for email in emails {
+            let request = AvatarRequest(emailId: email.id, sender: email.primarySender)
+            Task {
+                guard let picture = await environment.avatarStore.picture(for: request) else { return }
+                webViewController.showAvatar(emailId: email.id, pngData: picture.pngData)
+            }
+        }
+    }
+
     func performInitialAutoScrollIfNeeded(for threadId: String) {
         guard autoScrolledThreadId != threadId || retargetsScrollOnLoad,
               !userInteractedWithExpansion,

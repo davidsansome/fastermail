@@ -55,6 +55,7 @@ public final class AppEnvironment {
     public let router: AppRouter
     public let launchConfiguration: LaunchConfiguration
     public let pushCoordinator: PushAndBackgroundCoordinator
+    let avatarStore = AvatarStore()
 
     public private(set) var jmapClient: JMAPClient?
     public private(set) var syncEngine: SyncEngine?
@@ -182,6 +183,22 @@ public final class AppEnvironment {
         self.fatalStorageErrorMessage = fatalStorageErrorMessage
         self.jmapURLSession = jmapURLSession
         self.temporaryDirectory = temporaryDirectory
+
+        self.webViewPool.fallbackRuleListCompiler = { [weak self] in
+            guard let self else { throw CancellationError() }
+            return try await ThreadProxyFactory.imageProxy(environment: self).contentRuleListBuilder.compile()
+        }
+        avatarStore.isLookupEnabled = { [settings = self.settings] in settings.senderPictureLookupEnabled }
+        avatarStore.proxiedURL = { [weak self] url in
+            guard let self else { return nil }
+            // As for images in mail: while the proxy is on but can't be used, nothing is loaded without it.
+            let proxy = ThreadProxyFactory.imageProxy(environment: self)
+            return proxy.mode == .off ? url : proxy.rewriter?.proxiedURL(for: url, trackerStripper: nil)
+        }
+        avatarStore.siteIconURL = { [weak self] domain in
+            guard let self else { return nil }
+            return ThreadProxyFactory.imageProxy(environment: self).rewriter?.siteIconURL(forDomain: domain)
+        }
     }
 
     /// Creates the default production/simulator environment backed by the App Group container.
@@ -453,6 +470,7 @@ public final class AppEnvironment {
         settings.isSignOutPending = true
         let areCredentialsRemoved = wipeCredentials()
         settings.deviceProxyKey = ""
+        avatarStore.signOut()
         await eraseLocalData()
 
         jmapClient = nil
@@ -534,6 +552,7 @@ public final class AppEnvironment {
             Self.logger.error("Failed to erase the database: \(error.localizedDescription, privacy: .public)")
         }
         attachmentCache.removeAll()
+        avatarStore.removeStoredPictures()
         searchHistory.removeAll()
         settings.resetAccountSettings()
         // Compose uploads, `.eml` attachments, downloads and shared files.
@@ -831,6 +850,7 @@ public final class AppEnvironment {
         if lastSuccessfulNSEWriteAt != nseAt {
             lastSuccessfulNSEWriteAt = nseAt
         }
+        Task { await pushCoordinator.removeNotificationsForReadMail() }
         if router.selectedDestination == nil, let inboxId = snapshot.inboxId {
             router.selectedDestination = .mailbox(id: inboxId)
         }
@@ -1125,6 +1145,7 @@ public final class AppEnvironment {
         self.accountDisplayName = displayName
         self.jmapClient = client
         pushCoordinator.allowPush()
+        avatarStore.activate(.init(id: accountId, client: client, reader: database.reader))
 
         let rollingWindowSeconds: TimeInterval
         #if DEBUG
@@ -1424,6 +1445,7 @@ public final class AppEnvironment {
         try? SharedKeychain(accessGroup: nil).deleteAll()
 
         let fm = FileManager.default
+        try? fm.removeItem(at: AvatarStore.defaultDirectory)
         if let container = try? AppGroupDatabase.appGroupContainerURL() {
             try? fm.removeItem(at: container.appendingPathComponent("Database", isDirectory: true))
             try? fm.removeItem(at: container.appendingPathComponent("AttachmentCache", isDirectory: true))

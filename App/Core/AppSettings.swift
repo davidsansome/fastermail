@@ -33,29 +33,6 @@ public enum AppearanceMode: String, CaseIterable, Codable, Identifiable, Hashabl
     #endif
 }
 
-/// Configurable swipe gestures supported by the thread list.
-public enum SwipeAction: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
-    case archive
-    case delete
-    case toggleRead
-    case togglePin
-    case move
-    case none
-
-    public var id: String { rawValue }
-
-    public var systemImage: String {
-        switch self {
-        case .archive: "archivebox"
-        case .delete: "trash"
-        case .toggleRead: "envelope.open"
-        case .togglePin: "pin"
-        case .move: "folder"
-        case .none: "minus.circle"
-        }
-    }
-}
-
 /// User preferences persisted in the shared App Group `UserDefaults`.
 @Observable
 @MainActor
@@ -63,14 +40,12 @@ public final class AppSettings {
     public enum Keys {
         public static let mailboxMode = "settings.mailboxMode"
         public static let hasManualMailboxModeOverride = "settings.mailboxMode.manualOverride"
-        public static let leadingSwipeAction = "settings.leadingSwipeAction"
-        public static let trailingSwipeAction = "settings.trailingSwipeAction"
-        public static let trailingSecondarySwipeAction = "settings.trailingSecondarySwipeAction"
         public static let undoSendDelaySeconds = "settings.undoSendDelaySeconds"
         public static let trackerBlockingEnabled = "settings.trackerBlockingEnabled"
         public static let imageProxyEnabled = "settings.imageProxyEnabled"
         public static let proxyKeyRetryAfter = "settings.proxyKeyRetryAfter"
         public static let loadRemoteImagesAutomatically = "settings.loadRemoteImagesAutomatically"
+        public static let senderPictureLookupEnabled = "settings.senderPictureLookupEnabled"
         public static let attachmentCacheLimitMB = "settings.attachmentCacheLimitMB"
         public static let workerBaseURL = "settings.workerBaseURL"
         /// Legacy UserDefaults key purged on init/reset; the HMAC secret lives strictly in Keychain (`PushKeychainKey.workerDeviceKey`).
@@ -102,18 +77,6 @@ public final class AppSettings {
         }
     }
 
-    public var leadingSwipeAction: SwipeAction {
-        didSet { defaults.set(leadingSwipeAction.rawValue, forKey: Keys.leadingSwipeAction) }
-    }
-
-    public var trailingSwipeAction: SwipeAction {
-        didSet { defaults.set(trailingSwipeAction.rawValue, forKey: Keys.trailingSwipeAction) }
-    }
-
-    public var trailingSecondarySwipeAction: SwipeAction {
-        didSet { defaults.set(trailingSecondarySwipeAction.rawValue, forKey: Keys.trailingSecondarySwipeAction) }
-    }
-
     public var undoSendDelaySeconds: Int {
         didSet {
             let clamped = Self.clamp(undoSendDelaySeconds, to: Self.undoSendDelayRange)
@@ -135,6 +98,10 @@ public final class AppSettings {
 
     public var loadRemoteImagesAutomatically: Bool {
         didSet { defaults.set(loadRemoteImagesAutomatically, forKey: Keys.loadRemoteImagesAutomatically) }
+    }
+
+    public var senderPictureLookupEnabled: Bool {
+        didSet { defaults.set(senderPictureLookupEnabled, forKey: Keys.senderPictureLookupEnabled) }
     }
 
     public var attachmentCacheLimitMB: Int {
@@ -186,12 +153,6 @@ public final class AppSettings {
         self.hasManualMailboxModeOverride = resolvedDefaults.bool(forKey: Keys.hasManualMailboxModeOverride)
         self.mailboxMode = resolvedDefaults.string(forKey: Keys.mailboxMode)
             .flatMap(MailboxMode.init(rawValue:)) ?? .labels
-        self.leadingSwipeAction = resolvedDefaults.string(forKey: Keys.leadingSwipeAction)
-            .flatMap(SwipeAction.init(rawValue:)) ?? .toggleRead
-        self.trailingSwipeAction = resolvedDefaults.string(forKey: Keys.trailingSwipeAction)
-            .flatMap(SwipeAction.init(rawValue:)) ?? .archive
-        self.trailingSecondarySwipeAction = resolvedDefaults.string(forKey: Keys.trailingSecondarySwipeAction)
-            .flatMap(SwipeAction.init(rawValue:)) ?? .delete
 
         let storedUndo = resolvedDefaults.object(forKey: Keys.undoSendDelaySeconds) as? Int
             ?? Self.defaultUndoSendDelaySeconds
@@ -200,6 +161,8 @@ public final class AppSettings {
         self.trackerBlockingEnabled = resolvedDefaults.object(forKey: Keys.trackerBlockingEnabled) as? Bool ?? true
         self.imageProxyEnabled = resolvedDefaults.object(forKey: Keys.imageProxyEnabled) as? Bool ?? true
         self.loadRemoteImagesAutomatically = resolvedDefaults.object(forKey: Keys.loadRemoteImagesAutomatically) as? Bool ?? true
+
+        self.senderPictureLookupEnabled = resolvedDefaults.object(forKey: Keys.senderPictureLookupEnabled) as? Bool ?? true
 
         let storedCacheMB = resolvedDefaults.object(forKey: Keys.attachmentCacheLimitMB) as? Int
             ?? Self.defaultAttachmentCacheLimitMB
@@ -294,14 +257,12 @@ public final class AppSettings {
         hasManualMailboxModeOverride = false
         defaults.removeObject(forKey: Keys.hasManualMailboxModeOverride)
 
-        leadingSwipeAction = .toggleRead
-        trailingSwipeAction = .archive
-        trailingSecondarySwipeAction = .delete
         undoSendDelaySeconds = Self.defaultUndoSendDelaySeconds
         trackerBlockingEnabled = true
         imageProxyEnabled = true
         proxyKeyRetryAfter = nil
         loadRemoteImagesAutomatically = true
+        senderPictureLookupEnabled = true
         attachmentCacheLimitMB = Self.defaultAttachmentCacheLimitMB
         workerBaseURLString = Self.defaultWorkerBaseURLString
         deviceProxyKey = ""

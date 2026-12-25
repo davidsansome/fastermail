@@ -171,34 +171,9 @@ public enum CIDURLUtility: Sendable {
     private static func rewriteCSSCIDURLs(_ css: String) -> String {
         // This runs for every style attribute.
         guard css.containsBytes("cid:", ignoringASCIICase: true) || css.utf8.contains(UInt8(ascii: "\\")) else { return css }
-        let tokens = CSSTokenizer.tokenize(css)
-        let bytes = Array(css.utf8)
-        var out: [UInt8] = []
-        var copied = 0
-        var i = 0
-        while i < tokens.count {
-            var address = ""
-            var next = i + 1
-            if tokens[i].kind == .url {
-                address = tokens[i].value
-            } else if tokens[i].kind == .function && tokens[i].name == "url" {
-                // Only a `url()` holding one string and nothing else.
-                next = tokens.end(ofBlockAt: i)
-                let arguments = tokens[(i + 1)..<next].filter { $0.kind != .whitespace }
-                if arguments.count == 2 && arguments[0].kind == .string && arguments[1].kind == .delim(")") {
-                    address = arguments[0].value
-                }
-            }
-            if let rewritten = rewriteSingleCIDString(address) {
-                out.append(contentsOf: bytes[copied..<tokens[i].range.lowerBound])
-                out.append(contentsOf: "url(\"\(rewritten)\")".utf8)
-                copied = tokens[next - 1].range.upperBound
-            }
-            i = next
+        return CSSTokenizer.replacingURLs(in: css) { address in
+            rewriteSingleCIDString(address).map { "url(\"\($0)\")" }
         }
-        guard copied > 0 else { return css }
-        out.append(contentsOf: bytes[copied...])
-        return String(decoding: out, as: UTF8.self)
     }
 }
 

@@ -34,9 +34,10 @@ Raw Email HTML / Plain Text
   - Recovers cleanly on WebKit content-process termination (`webViewWebContentProcessDidTerminate`).
 - **Tracker Protection (`TrackerStripper.swift`):**
   - Strips known tracker domains and heuristic spy pixels (`1x1`, `2x2`, `display:none`, `opacity:0`, `/open`, `/pixel`, `/track`, `/beacon`) across `<img src>`, `srcset`, `background`, `poster`, and `<input src>`.
+  - Domains that also host real pictures (such as `cdn.` and `images.` hosts) are only blocked when the image itself looks like a pixel.
   - Reports blocked count and deduplicated domains, displayed cleanly inside the message **Details** drawer with a compact popover (`TrackerBlockedPillView`).
 - **Stateless Image Proxy (`ImageProxyRewriter.swift`):**
-  - Rewrites safe remote image URLs to `GET /img?did=<deviceId>&u=<base64url>&exp=<nextWeekBucket>&sig=<hmac>` using `HMAC-SHA256(deviceKey, "v1|" + u + "|" + exp)`.
+  - Rewrites safe remote image URLs, including CSS backgrounds, to `GET /img?did=<deviceId>&u=<base64url>&exp=<nextWeekBucket>&sig=<hmac>` using `HMAC-SHA256(deviceKey, "v1|" + u + "|" + exp)`.
   - Uses weekly expiry buckets (`exp` pinned to next-week boundary, >= 7d / <= 14d) so Cloudflare `caches.default` gets high cache hit rates across reloads.
   - **Never passes through attacker-supplied `/img` URLs:** unwraps or strips inbound `/img` URLs before tracker checks and re-signs only verified safe targets.
 #### Checks read what WebKit reads
@@ -73,6 +74,7 @@ Every check reads `HTMLTokenizer`'s tokens, so `serialize` must write something 
   - Trusts **only** the topmost Fastmail `Authentication-Results` header matching Fastmail's `authserv-id`.
   - Requires `dkim=pass`, matching `header.d` and `header.b`/`header.s`, and a matching `DKIM-Signature` that covers **both** `List-Unsubscribe` and `List-Unsubscribe-Post` (rejecting prefix collisions and cross-signature spoofing).
   - Only allows RFC 8058 one-click `POST` (via Worker `/unsub`) when verified; otherwise falls back safely to `mailto:`.
+- **Images that fail to load:** WebKit never retries them, so `ThreadWebView` asks again after 1, 5 and 20 seconds. One CID provider serves each web view for its whole life, because replacing it cancels the images still loading.
 - **Anti-Phishing Link Inspector (`LinkPhishingInspector` in `EmailHTMLHelpers.swift`):**
   - Compares visible anchor text against actual destination URL host before opening links in Safari, alerting the user on spoofed lookalike URLs.
 
@@ -114,6 +116,19 @@ A message without its body must never pass for the whole message (`MessageBodyFe
 - **The note is part of `.fm-banners`**, outside the email's shadow root, and its link carries the document's action nonce, so an email can't imitate or trigger it. Updating a message in place keeps what is at the top of the screen where it was.
 - **Caches:** `CacheKey.missingBodies` holds the status of every message without a body. `RenderedMessageBodyCache` takes only whole bodies, and `PreparedThreadCache` holds no statuses.
 - **Compose** has one state, `ComposeViewModel.phase`: `loading`, `missing(reason)` or `ready`. Everything the message is filled in from is gathered first, and only from whole bodies, then applied in one step without waiting, ending in `ready`; an attempt that was overtaken is dropped whole. Only `ready` allows typing, attaching, sending, scheduling or saving, so a draft is never saved over with less, and the editor's page is hidden until its text is in it. Until then the sheet says what is missing (a new message shows its empty fields instead). A reply can go without the quote. A canceled scheduled message is likewise rebuilt as a draft only from its body.
+
+## Sender Pictures (`App/Core/AvatarStore.swift`)
+
+Uses the same sources as Fastmail's own client, in the same order. Mail in Spam, and senders whose name claims another address, only get initials.
+
+1. **BIMI logo:** the mail server checks the sender's domain and puts the logo in the message as a base64 SVG `BIMI-Indicator` header. The result is kept per message, never per domain, as another message claiming the domain may not have passed. `SVGLogoRenderer` draws the SVG through an `<img>` in a web view with no JavaScript or network.
+2. **Contact photo:** the `photo` entry in the ContactCard's `media`, downloaded as a JMAP blob.
+3. **Gravatar:** looked up by the SHA-256 of the address through the image proxy, unless turned off in Settings. While the proxy is on but can't be used, it isn't asked at all.
+4. **Website icon:** the icon of the website at the sender's domain, found by the Worker's `GET /icon`. The same setting turns it off. Fastmail uses its own logo service here, which is meant only for its own apps. This says nothing about whether the message is genuine.
+
+Every picture is decoded and redrawn as a small PNG before it is shown or cached in `Caches/SenderPictures`. Lookups never delay a message: the page loads with initials and the picture is added afterwards.
+
+---
 
 ## Native Read-Only Attachments & Recursive `.eml` (`App/Features/Attachments/` + `Packages/MIMEParser`)
 

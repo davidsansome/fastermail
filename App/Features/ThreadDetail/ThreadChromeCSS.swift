@@ -247,6 +247,8 @@ extension ThreadHTMLDocumentBuilder {
           flex-shrink: 0;
           letter-spacing: -0.02em;
         }
+        .fm-avatar { position: relative; overflow: hidden; }
+        .fm-avatar img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
         .fm-avatar-sm, .fm-avatar-md { width: 36px; height: 36px; font-size: 13px; }
 
         /* Expanded Header */

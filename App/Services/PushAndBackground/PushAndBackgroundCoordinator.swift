@@ -42,6 +42,7 @@ public final class PushAndBackgroundCoordinator {
     private var scheduler: BackgroundSyncScheduler?
     private var subscriptionManager: PushSubscriptionManager?
     private let actionHandler = NotificationActionHandler()
+    private let deliveredNotificationCleaner = DeliveredNotificationCleaner()
     private var notificationDelegateProxy: NotificationCenterDelegateProxy?
     private var didRegisterNotificationCenter = false
     private var lastBackgroundRenewalCheckAt: Date?
@@ -324,6 +325,12 @@ public final class PushAndBackgroundCoordinator {
         }
     }
 
+    /// Clears notifications whose email has been read here or on another device.
+    public func removeNotificationsForReadMail() async {
+        guard let environment else { return }
+        await deliveredNotificationCleaner.removeNotificationsForReadMail(in: environment.database.reader)
+    }
+
     /// Handles silent background pushes (`aps.content-available == 1`) from
     /// `UIApplicationDelegate.application(_:didReceiveRemoteNotification:fetchCompletionHandler:)`.
     /// Triggers incremental delta sync via `SyncEngine` while keeping SQLite suspension safe.
@@ -341,6 +348,8 @@ public final class PushAndBackgroundCoordinator {
         do {
             let delta = try await syncing.value
             env.refreshLocalMetrics()
+            // Finish this before returning, as iOS may then suspend the app.
+            await removeNotificationsForReadMail()
             let hasChanges =
                 delta.emailsCreatedOrUpdated > 0 ||
                 delta.emailsDestroyed > 0 ||

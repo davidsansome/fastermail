@@ -4,7 +4,7 @@ import Storage
 import SwiftUI
 import SyncEngine
 
-/// Full Settings sheet covering Account, Notifications, Mailbox Mode, Swipe Gestures,
+/// Full Settings sheet covering Account, Notifications, Mailbox Mode,
 /// Sending & Privacy, Offline Cache & Storage, and Appearance.
 public struct SettingsView: View {
     @Environment(AppEnvironment.self) private var environment
@@ -40,7 +40,6 @@ public struct SettingsView: View {
                 accountSection
                 notificationsSection
                 mailboxModeSection
-                swipeGesturesSection
                 sendingAndPrivacySection
                 offlineCacheSection
                 appearanceSection
@@ -378,102 +377,7 @@ public struct SettingsView: View {
         }
     }
 
-    // MARK: - 4. Swipe Gestures Customization
-
-    private var swipeGesturesSection: some View {
-        @Bindable var bindableSettings = settings
-
-        return Section {
-            swipePickerRow(
-                title: "Left",
-                directionSymbol: "arrow.left",
-                selection: $bindableSettings.trailingSwipeAction,
-                identifier: "settings.trailingPrimarySwipePicker"
-            )
-
-            swipePickerRow(
-                title: "Left Secondary",
-                directionSymbol: "arrow.left.to.line",
-                selection: $bindableSettings.trailingSecondarySwipeAction,
-                identifier: "settings.trailingSecondarySwipePicker"
-            )
-
-            swipePickerRow(
-                title: "Right",
-                directionSymbol: "arrow.right",
-                selection: $bindableSettings.leadingSwipeAction,
-                identifier: "settings.leadingSwipePicker"
-            )
-
-            // Live color-coded swipe summary strip
-            HStack(spacing: DesignMetrics.spacingSM) {
-                swipePreviewBadge(label: "Right", action: settings.leadingSwipeAction)
-                Spacer(minLength: 0)
-                swipePreviewBadge(label: "Left", action: settings.trailingSwipeAction)
-                swipePreviewBadge(label: "Left Secondary", action: settings.trailingSecondarySwipeAction)
-            }
-            .padding(.vertical, DesignMetrics.spacingXXS)
-            .listRowBackground(ThemePalette.backgroundElevated)
-            .accessibilityIdentifier("settings.swipePreviewStrip")
-        } header: {
-            sectionHeader("Swipe Gestures")
-        }
-    }
-
-    private func swipePickerRow(
-        title: String,
-        directionSymbol: String,
-        selection: Binding<SwipeAction>,
-        identifier: String
-    ) -> some View {
-        HStack(spacing: DesignMetrics.spacingMD) {
-            swipeDirectionBadge(symbol: directionSymbol, action: selection.wrappedValue)
-
-            Picker(title, selection: selection) {
-                ForEach(SwipeAction.allCases) { action in
-                    Label(swipeDisplayTitle(for: action), systemImage: action.systemImage)
-                        .tag(action)
-                }
-            }
-            .tint(ThemePalette.textSecondary)
-            .foregroundStyle(ThemePalette.textPrimary)
-            .accessibilityIdentifier(identifier)
-        }
-        .listRowBackground(ThemePalette.backgroundElevated)
-    }
-
-    private func swipeDirectionBadge(symbol: String, action: SwipeAction) -> some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: DesignMetrics.radiusSM, style: .continuous)
-                .fill(swipeColor(for: action))
-                .frame(width: 28, height: 28)
-
-            Image(systemName: symbol)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(action == .none ? ThemePalette.textSecondary : ThemePalette.onSwipeAction)
-        }
-        .accessibilityHidden(true)
-    }
-
-    private func swipePreviewBadge(label: String, action: SwipeAction) -> some View {
-        HStack(spacing: DesignMetrics.spacingXS) {
-            Image(systemName: action.systemImage)
-                .font(Typography.labelPill)
-            Text(shortSwipeLabel(for: action))
-                .font(Typography.labelPill)
-                .lineLimit(1)
-        }
-        .foregroundStyle(action == .none ? ThemePalette.textSecondary : ThemePalette.onSwipeAction)
-        .padding(.horizontal, DesignMetrics.spacingSM)
-        .padding(.vertical, DesignMetrics.spacingXS)
-        .background(
-            RoundedRectangle(cornerRadius: DesignMetrics.radiusSM, style: .continuous)
-                .fill(swipeColor(for: action))
-        )
-        .accessibilityLabel("\(label): \(swipeDisplayTitle(for: action))")
-    }
-
-    // MARK: - 5. Sending & Privacy
+    // MARK: - 4. Sending & Privacy
 
     private var sendingAndPrivacySection: some View {
         @Bindable var bindableSettings = settings
@@ -564,6 +468,23 @@ public struct SettingsView: View {
             .listRowBackground(ThemePalette.backgroundElevated)
             .accessibilityIdentifier("settings.imageProxyToggle")
 
+            Toggle(isOn: $bindableSettings.senderPictureLookupEnabled) {
+                VStack(alignment: .leading, spacing: DesignMetrics.spacingXXS) {
+                    Text("Look Up Sender Pictures")
+                        .font(.subheadline)
+                        .foregroundStyle(ThemePalette.textPrimary)
+                    Text("Checks Gravatar and the sender’s website when there is no verified logo or contact photo.")
+                        .font(Typography.previewSnippet)
+                        .foregroundStyle(ThemePalette.textSecondary)
+                }
+            }
+            .tint(ThemePalette.accent)
+            .onChange(of: settings.senderPictureLookupEnabled) { _, _ in
+                environment.avatarStore.resetLookups()
+            }
+            .listRowBackground(ThemePalette.backgroundElevated)
+            .accessibilityIdentifier("settings.senderPictureLookupToggle")
+
             Toggle(isOn: $bindableSettings.confirmBeforeDelete) {
                 VStack(alignment: .leading, spacing: DesignMetrics.spacingXXS) {
                     Text("Confirm Before Delete")
@@ -582,7 +503,7 @@ public struct SettingsView: View {
         }
     }
 
-    // MARK: - 6. Offline Cache & Storage
+    // MARK: - 5. Offline Cache & Storage
 
     private var offlineCacheSection: some View {
         let rangeMB = AppSettings.attachmentCacheLimitRangeMB
@@ -739,7 +660,7 @@ public struct SettingsView: View {
         }
     }
 
-    // MARK: - 7. Appearance
+    // MARK: - 6. Appearance
 
     private var appearanceSection: some View {
         Section {
@@ -985,39 +906,6 @@ public struct SettingsView: View {
             return "Labels mode lets each message belong to multiple labels simultaneously."
         case .folders:
             return "Folders mode keeps each message in a single folder when moved."
-        }
-    }
-
-    private func swipeDisplayTitle(for action: SwipeAction) -> String {
-        switch action {
-        case .archive: "Archive"
-        case .delete: "Delete"
-        case .toggleRead: "Toggle Read"
-        case .togglePin: "Toggle Pin"
-        case .move: "Move / Label"
-        case .none: "None"
-        }
-    }
-
-    private func shortSwipeLabel(for action: SwipeAction) -> String {
-        switch action {
-        case .archive: "Archive"
-        case .delete: "Delete"
-        case .toggleRead: "Read"
-        case .togglePin: "Pin"
-        case .move: "Move"
-        case .none: "None"
-        }
-    }
-
-    private func swipeColor(for action: SwipeAction) -> Color {
-        switch action {
-        case .archive: ThemePalette.swipeArchive
-        case .delete: ThemePalette.swipeDelete
-        case .toggleRead: ThemePalette.swipeRead
-        case .togglePin: ThemePalette.swipePin
-        case .move: ThemePalette.swipeMove
-        case .none: ThemePalette.badgeBackground
         }
     }
 

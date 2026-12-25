@@ -71,7 +71,14 @@ The key and the `deviceId` it was issued for are one Keychain item (`WorkerProxy
 - **`GET /img?did=&u=&exp=&sig=`**:
   - Verifies `HMAC-SHA256(deviceKey, "v1|" + u + "|" + exp)` (canonical 43-char unpadded base64url; 64-char hex fallback) and `now <= exp <= now + 14 days`.
   - **SSRF protection (`ssrf.ts`):** Blocks private/loopback/link-local/CGNAT/IPv6-mapped IP ranges, non-HTTP(S) schemes, credentials in URLs, redirect loops, and self-requests to `WORKER_HOSTNAMES`.
-  - Enforces **raster-image MIME types only** (rejecting SVG/HTML/JS), streams with a **10 MB cap**, strips upstream cookies/tracking headers, and caches in Cloudflare `caches.default`.
+  - Serves **raster images only** (rejecting SVG/HTML/JS), going by the data itself because senders often mislabel images. Passes on a 404 as a 404 and reports other upstream failures as 502.
+  - Allows each device 1,000 uncached images a minute. Cached images don't count.
+  - Streams with a **10 MB cap**, strips upstream cookies/tracking headers, and caches in Cloudflare `caches.default`.
+- **`GET /icon?did=&u=&exp=&sig=`** (`src/siteIcon.ts`):
+  - Finds the website icon for an email sender's domain. `u` is the domain, and the signature covers `"v1|icon|" + u + "|" + exp`.
+  - Uses the registered domain (`example.com` for `email.example.com`), and refuses personal mail providers such as Gmail.
+  - Tries the icons the home page declares, then `/apple-touch-icon.png` and `/favicon.ico`, with the same SSRF checks on every URL and redirect.
+  - Caches an icon for a week and a 404 for a day.
 - **`POST /unsub`**:
   - Verifies `HMAC-SHA256(deviceKey, "v1|unsub|" + u + "|" + exp)` and SSRF guards, then sends an RFC 8058 `POST` (`List-Unsubscribe=One-Click`) on the user's behalf so the user's IP address is never leaked to senders.
 
@@ -103,6 +110,10 @@ The extension asks for up to 30 unread Inbox emails from `lastNotifiedReceivedAt
 - There is one summary at a time (`mail-more|<accountId>`); a newer one replaces it.
 - The 10-minute reach covers deliveries that become visible out of `receivedAt` order. Mail older than that when it first appears (long delayed or imported) is not announced. Mail already on the phone at the first sync, or at the upgrade that added the ledger, counts as announced. Nothing is announced until the first sync has finished.
 - Without the database (schema mismatch, between an update and the app's first launch), only the notifications still showing guard against repeats, so one the user has cleared can come back within the 5-minute window.
+
+### Clearing Notifications for Read Mail
+- Reading an email elsewhere changes its `Email` state, so Fastmail calls the sync webhook and the silent push makes the app sync. `DeliveredNotificationCleaner` then removes delivered notifications whose email is `$seen` in SQLite. It also runs whenever the local metrics change, which covers mail read in the app and syncs without a push.
+- **Timing is best effort:** the Worker sends at most one silent push per 2 minutes, and iOS may delay or drop them. iOS sends none to an app the user has force-quit, so its notifications stay until it is next opened.
 
 ### Opening a Notification
 - `NotificationCenterDelegateProxy` must use the completion-handler delegate methods. Swift finishes the `async` versions on a background thread, and UIKit aborts the app when `didReceive` finishes off the main thread.

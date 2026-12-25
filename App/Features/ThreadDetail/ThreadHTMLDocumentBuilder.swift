@@ -254,7 +254,7 @@ enum ThreadHTMLDocumentBuilder {
         let page: DatedHTML = """
         <!DOCTYPE html>
         <html>
-        <head>\(cspMetaTag)<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"><meta name="color-scheme" content="\(colorScheme)"><meta name="fm-document" content="\(actionNonce)"><style id="fastermail-thread-chrome">\(chromeCSS)</style></head>
+        <head>\(cspMetaTag)<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=5.0"><meta name="color-scheme" content="\(colorScheme)"><meta name="fm-document" content="\(actionNonce)"><style id="fastermail-thread-chrome">\(chromeCSS)</style></head>
         <body>
           <main class="\(rootClass)">
             \(headerHTML)
@@ -679,6 +679,42 @@ enum ThreadHTMLDocumentBuilder {
         })();
         """
     }
+
+    /// Covers a sender's initials with their picture.
+    static func showAvatarJS(emailId: String, pngData: Data) -> String {
+        """
+        (function() {
+          var el = document.querySelector('[data-fm-email-id="' + CSS.escape(\(jsStringLiteral(emailId))) + '"]');
+          if (!el) return;
+          el.querySelectorAll('.fm-avatar').forEach(function(avatar) {
+            var img = avatar.querySelector('img') || avatar.appendChild(document.createElement('img'));
+            img.alt = '';
+            img.src = 'data:image/png;base64,\(pngData.base64EncodedString())';
+          });
+        })();
+        """
+    }
+
+    /// Reloads images that failed, and returns how many there were.
+    static let retryFailedImagesJS = """
+    (function() {
+      var count = 0;
+      function visit(root) {
+        root.querySelectorAll('img').forEach(function(img) {
+          var src = img.getAttribute('src') || '';
+          if (!/^(https?|fastermail-cid):/i.test(src) || !img.complete || img.naturalWidth > 0) return;
+          count++;
+          img.removeAttribute('src');
+          img.setAttribute('src', src);
+        });
+        root.querySelectorAll('.fm-body-host-main, .fm-body-host-quote').forEach(function(host) {
+          if (host.shadowRoot) visit(host.shadowRoot);
+        });
+      }
+      visit(document);
+      return count;
+    })();
+    """
 
     /// Returns `[x, y, width, height]` in WebView viewport coordinates for anchoring a native `UIMenu`.
     static func menuButtonRectJS(emailId: String) -> String {

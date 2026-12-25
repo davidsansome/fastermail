@@ -150,12 +150,12 @@ struct CurrentDatesTests {
 
     @Test("At midnight the list's rows keep their cells, the scroll position and all but the date")
     func listAtMidnight() async throws {
-        let controller = ThreadListCollectionViewController()
+        let controller = ThreadListCollectionViewController(avatarStore: AvatarStore())
         let window = try window(controller)
         defer { window.isHidden = true }
         let allRows = (0..<60).map { index in
             ThreadRowModel(
-                threadId: "t\(index)", latestEmailId: "t\(index)", senderText: "Sender", avatarInitials: "S",
+                threadId: "t\(index)", latestEmailId: "t\(index)", sender: nil, senderText: "Sender", avatarInitials: "S",
                 avatarColorToken: ThemePalette.labelColor(at: 0), subject: "Subject \(index)", preview: "Preview",
                 latestReceivedAt: at(evening).timeIntervalSince1970, messageCount: 1, unreadCount: 0, isUnread: false,
                 isPinned: false, hasAttachment: false, labels: [], allMailboxIds: []
@@ -167,11 +167,9 @@ struct CurrentDatesTests {
                 pinned: [], regular: rows ?? allRows, dates: dates, activeThreadId: nil, isMultiSelectMode: false,
                 selectedThreadIds: [], isLoadingOlderRemote: false, hasMoreLocalPages: false, canLoadOlder: false,
                 destinationKey: "inbox",
-                swipeConfig: ThreadListSwipeConfig(
-                    leading: .none, trailingPrimary: .none, trailingSecondary: .none, isTrashOrJunk: false, canArchive: false
-                ),
+                canArchive: false,
                 callbacks: ThreadListCollectionCallbacks(
-                    onSelectThread: { _ in }, onToggleMultiSelect: { _ in }, onSwipeAction: { _, _ in false },
+                    onSelectThread: { _ in }, onToggleMultiSelect: { _ in }, onArchive: { _, _ in },
                     onPullToRefresh: { $0() }, onReachBottom: {}, onVisibleThreadsChanged: { _ in reports += 1 }
                 )
             )

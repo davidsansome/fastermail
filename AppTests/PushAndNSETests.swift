@@ -911,6 +911,46 @@ struct PushAndNSETests {
         #expect(pendingCount >= 3)
     }
 
+    @Test("Only notifications whose email has been read are removed")
+    @MainActor
+    func readMailNotificationsAreRemoved() async throws {
+        let db = try AppGroupDatabase.openInMemory()
+        try await db.writer.write { grdb in
+            try AccountRecord(accountId: "acc-1", displayName: "Test", email: "t@example.com").insert(grdb)
+            for (id, keywords) in [("read", #"{"$seen":true}"#), ("unread", "{}")] {
+                try EmailRecord(
+                    accountId: "acc-1",
+                    id: id,
+                    threadId: "thread",
+                    receivedAt: 1_750_000_000,
+                    subject: "Test",
+                    keywordsJson: keywords,
+                    mailboxIdsJson: #"{"mb-inbox":true}"#
+                ).upsert(in: grdb)
+            }
+        }
+
+        let shown = Mutex([("acc-1", "read"), ("acc-1", "unread"), ("acc-1", "unsynced"), ("acc-2", "read")].map {
+            DeliveredNotificationCleaner.DeliveredEmail(
+                requestIdentifier: "\($0.0)/\($0.1)", accountId: $0.0, emailId: $0.1
+            )
+        })
+        let cleaner = DeliveredNotificationCleaner(
+            fetchDelivered: { shown.withLock { $0 } },
+            removeDelivered: { ids in shown.withLock { $0.removeAll { ids.contains($0.requestIdentifier) } } }
+        )
+
+        await cleaner.removeNotificationsForReadMail(in: db.reader)
+        #expect(shown.withLock { $0.map(\.requestIdentifier) } == ["acc-1/unread", "acc-1/unsynced", "acc-2/read"])
+
+        // Read later, e.g. on another device.
+        try await db.writer.write { grdb in
+            try grdb.execute(sql: #"UPDATE emails SET keywordsJson = '{"$seen":true}' WHERE id = 'unread'"#)
+        }
+        await cleaner.removeNotificationsForReadMail(in: db.reader)
+        #expect(shown.withLock { $0.map(\.requestIdentifier) } == ["acc-1/unsynced", "acc-2/read"])
+    }
+
     // MARK: 4. NSESyncHelper Expiration & Schema-Version-Mismatch Fallback
 
     @Test("NSESyncHelper handleExpiration cancels work and posts Database.suspendNotification (0xdead10cc safe)")
@@ -2193,5 +2233,29 @@ struct PushAndNSETests {
         #expect(truncRec?.htmlBody == nil)
         #expect(truncRec?.textBody == nil)
         #expect(truncRec?.preview == "Truncated")
+    }
+}
+
+@Suite("Image Proxy Signing Tests")
+@MainActor
+struct ImageProxySigningTests {
+    @Test("Proxy URLs name the device ID the Worker assigned, not the push client ID")
+    func usesWorkerDeviceId() throws {
+        let keychain = InMemoryKeychain()
+        try keychain.setString("client-id", forKey: PushKeychainKey.deviceClientId)
+        try keychain.setString("att-worker-id", forKey: PushKeychainKey.workerDeviceId)
+        try keychain.setString(String(repeating: "ab", count: 32), forKey: PushKeychainKey.workerDeviceKey)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("proxy-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let environment = AppEnvironment(
+            database: try AppGroupDatabase.openInMemory(),
+            keychain: keychain,
+            attachmentCache: try AttachmentDiskCache(rootDirectory: directory, maxBytes: 1024),
+            settings: AppSettings(defaults: UserDefaults(suiteName: "proxy-\(UUID().uuidString)")!)
+        )
+        let rewriter = try #require(ThreadProxyFactory.imageProxy(environment: environment).rewriter)
+        let url = try #require(rewriter.siteIconURL(forDomain: "example.com"))
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+        #expect(items?.first { $0.name == "did" }?.value == "att-worker-id")
     }
 }

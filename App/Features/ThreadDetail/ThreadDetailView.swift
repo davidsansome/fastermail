@@ -540,6 +540,7 @@ public struct ThreadDetailView: View {
                         terminationRetryCount = 0
                         performInitialAutoScrollIfNeeded(for: threadId)
                         scheduleLazyCollapsedHydration()
+                        showSenderPictures()
                         guard showsOpeningHeader else { return }
                         Task {
                             await webViewController.waitForPaint()

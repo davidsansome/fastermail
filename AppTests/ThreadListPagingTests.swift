@@ -43,7 +43,7 @@ struct ThreadListPagingTests {
     @Test("The bottom asks again when stored pages change, also offline, and when the user drags")
     func bottomAsksAgain() async throws {
         var asked = 0
-        let controller = ThreadListCollectionViewController()
+        let controller = ThreadListCollectionViewController(avatarStore: AvatarStore())
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 800))
         window.rootViewController = controller
         window.isHidden = false
@@ -63,13 +63,11 @@ struct ThreadListPagingTests {
                 hasMoreLocalPages: hasMoreLocalPages,
                 canLoadOlder: canLoadOlder,
                 destinationKey: "inbox",
-                swipeConfig: ThreadListSwipeConfig(
-                    leading: .none, trailingPrimary: .none, trailingSecondary: .none, isTrashOrJunk: false, canArchive: false
-                ),
+                canArchive: false,
                 callbacks: ThreadListCollectionCallbacks(
                     onSelectThread: { _ in },
                     onToggleMultiSelect: { _ in },
-                    onSwipeAction: { _, _ in false },
+                    onArchive: { _, _ in },
                     onPullToRefresh: { $0() },
                     onReachBottom: { asked += 1 },
                     onVisibleThreadsChanged: { _ in }
@@ -107,7 +105,7 @@ struct ThreadListPagingTests {
 
     private static func row(_ id: String) -> ThreadRowModel {
         ThreadRowModel(
-            threadId: id, latestEmailId: id, senderText: "Sender", avatarInitials: "S", avatarColorToken: ThemePalette.labelColor(at: 0),
+            threadId: id, latestEmailId: id, sender: nil, senderText: "Sender", avatarInitials: "S", avatarColorToken: ThemePalette.labelColor(at: 0),
             subject: "Subject", preview: "", latestReceivedAt: 0, messageCount: 1,
             unreadCount: 0, isUnread: false, isPinned: false, hasAttachment: false, labels: [], allMailboxIds: []
         )

@@ -139,6 +139,28 @@ struct AppGroupDatabaseTests {
         }
     }
 
+    @Test("A database left by the version with contact photos gets everything after it")
+    func migratesFromContactPhotos() throws {
+        let queue = try DatabaseQueue()
+        try Migrations.migrator.migrate(queue, upTo: "v5_contact_photos")
+        let oldVersion = try queue.write { db in
+            try ContactCacheRecord(accountId: "acc", id: "c", email: "a@example.test", photoBlobId: "blob").insert(db)
+            return try Int.fetchOne(db, sql: "PRAGMA user_version")
+        }
+        #expect(oldVersion == 5)
+        try Migrations.migrator.migrate(queue)
+        let (version, hasNewTables, contact) = try queue.read { db in
+            (
+                try Int.fetchOne(db, sql: "PRAGMA user_version"),
+                try db.tableExists("thread_completeness"),
+                try ContactCacheRecord.fetchOne(db)
+            )
+        }
+        #expect(version == Migrations.currentSchemaVersion)
+        #expect(hasNewTables)
+        #expect(contact?.photoBlobId == "blob")
+    }
+
     @Test("Migration v5 adds thread_completeness to a v4 database, keeping its mail")
     func migrationFromV4() throws {
         let queue = try DatabaseQueue()

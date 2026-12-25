@@ -6,7 +6,7 @@ import SwiftUI
 import SyncEngine
 
 /// Primary thread list screen backed by a 120Hz UIKit `UICollectionView`,
-/// sticky Pinned section, configurable swipe actions, full bulk multi-select,
+/// sticky Pinned section, swipe to archive, full bulk multi-select,
 /// Empty Trash/Spam shortcut, Saved Search execution, and Scheduled Send management.
 public struct ThreadListView: View {
     @Environment(AppEnvironment.self) private var environment
@@ -117,16 +117,6 @@ public struct ThreadListView: View {
             destination: destination,
             accountId: environment.accountId,
             reader: environment.database.reader
-        )
-    }
-
-    private var swipeConfig: ThreadListSwipeConfig {
-        ThreadListSwipeConfig(
-            leading: environment.settings.leadingSwipeAction,
-            trailingPrimary: environment.settings.trailingSwipeAction,
-            trailingSecondary: environment.settings.trailingSecondarySwipeAction,
-            isTrashOrJunk: displayInfo.isTrashOrJunk,
-            canArchive: displayInfo.canArchive
         )
     }
 
@@ -406,8 +396,9 @@ public struct ThreadListView: View {
                         canLoadOlder: isShowingCurrentDestination && olderMail.state == .idle && !environment.isOffline
                             && environment.syncEngine != nil,
                         destinationKey: destinationKey,
-                        swipeConfig: swipeConfig,
+                        canArchive: displayInfo.canArchive,
                         footer: displayInfo.coverageNote,
+                        avatarStore: environment.avatarStore,
                         callbacks: ThreadListCollectionCallbacks(
                             onSelectThread: { threadId in
                                 ThreadPerfLogger.markTap(threadId: threadId, source: "threadList")
@@ -422,8 +413,8 @@ public struct ThreadListView: View {
                             onToggleMultiSelect: { threadId in
                                 toggleSelection(threadId)
                             },
-                            onSwipeAction: { action, model in
-                                handleSwipeAction(action, on: model)
+                            onArchive: { threadId, completion in
+                                Task { completion(await executeArchive(threadIds: [threadId])) }
                             },
                             onPullToRefresh: { finish in
                                 Task { @MainActor in
@@ -1226,7 +1217,7 @@ public struct ThreadListView: View {
         }
     }
 
-    // MARK: - Selection & Swipe Mutations
+    // MARK: - Selection & Mutations
 
     private func toggleSelection(_ threadId: String) {
         if selectedThreadIds.contains(threadId) {
@@ -1243,40 +1234,6 @@ public struct ThreadListView: View {
         }
     }
 
-    /// Returns `true` when the action executes immediately, or `false` when a confirmation dialog is pending.
-    private func handleSwipeAction(_ action: SwipeAction, on model: ThreadRowModel) -> Bool {
-        switch action {
-        case .archive:
-            guard resolvedInfo.canArchive else { return false }
-            Task { await executeArchive(threadIds: [model.threadId]) }
-            return true
-        case .delete:
-            let requiresConfirmation = resolvedInfo.isTrashOrJunk || environment.settings.confirmBeforeDelete
-            if requiresConfirmation {
-                pendingConfirmDeleteThreads = [model.threadId]
-                return false
-            }
-            Task { await executeDelete(threadIds: [model.threadId], confirmed: true) }
-            return true
-        case .toggleRead:
-            Task { await executeSetRead(threadIds: [model.threadId], isRead: model.isUnread) }
-            return true
-        case .togglePin:
-            Task { await executeSetPinned(threadIds: [model.threadId], isPinned: !model.isPinned) }
-            return true
-        case .move:
-            labelMoveTarget = ThreadLabelMoveTarget(
-                threadIds: [model.threadId],
-                currentMailboxId: resolvedInfo.mailboxId,
-                currentMailboxRole: resolvedInfo.mailboxRole,
-                isRealMailbox: resolvedInfo.isRealMailbox
-            )
-            return true
-        case .none:
-            return false
-        }
-    }
-
     /// What every action does once recorded: the selection has been acted on. The list follows the database.
     private func finishListAction(closing threadIds: [String] = []) {
         actionCount &+= 1
@@ -1286,20 +1243,24 @@ public struct ThreadListView: View {
         exitMultiSelectIfNeeded()
     }
 
-    private func executeArchive(threadIds: [String]) async {
+    /// Returns whether the threads were archived.
+    @discardableResult
+    private func executeArchive(threadIds: [String]) async -> Bool {
         guard resolvedInfo.canArchive,
               let currentMailboxId = resolvedInfo.mailboxId,
               let engine = environment.syncEngine
-        else { return }
+        else { return false }
 
-        if await router.archive(
+        let isArchived = await router.archive(
             threadIds: threadIds,
             from: .mailbox(id: currentMailboxId),
             engine: engine,
             closesOpenThread: true
-        ) {
+        )
+        if isArchived {
             finishListAction()
         }
+        return isArchived
     }
 
     private func executeDelete(threadIds: [String], confirmed: Bool) async {
