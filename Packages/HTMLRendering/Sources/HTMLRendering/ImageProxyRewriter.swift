@@ -274,7 +274,8 @@ public struct ImageProxyRewriter: Sendable, Equatable {
         return CSSTokenizer.replacingURLs(in: css) { address in
             switch rewriteSingleURLString(address, now: now, trackerStripper: trackerStripper) {
             case .rewritten(let proxied): "url(\"\(proxied)\")"
-            case .strip: "none"
+            // The space keeps it apart from what follows, as in `url(a)no-repeat`.
+            case .strip: "none "
             case .keepOriginal: nil
             }
         }

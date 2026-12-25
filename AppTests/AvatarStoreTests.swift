@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import GRDB
 import JMAPClient
 import Storage
@@ -179,6 +180,26 @@ struct AvatarStoreTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         #expect(await store.picture(for: request) != nil)
         #expect(gravatarRequests == 0)
+    }
+
+    @Test("Signing out mid-request leaves no picture behind, whatever the request finds")
+    func signOutMidRequest() async throws {
+        let (store, directory) = try await makeStore(gravatarStatus: 200)
+        let started = Mutex(false)
+        let respond = AvatarTestURLProtocol.handler
+        AvatarTestURLProtocol.handler = { request in
+            if request.url?.host == "gravatar.com" {
+                started.withLock { $0 = true }
+                Thread.sleep(forTimeInterval: 0.3)
+            }
+            return respond?(request) ?? (500, Data())
+        }
+        let running = Task { await store.picture(for: request) }
+        try await waitUntil { started.withLock { $0 } }
+        store.signOut()
+        #expect(await running.value == nil)
+        #expect(store.cachedPicture(for: request) == nil)
+        #expect(!FileManager.default.fileExists(atPath: directory.path))
     }
 
     @Test("Gravatar is asked once, and a missing picture is remembered")

@@ -392,7 +392,10 @@ public enum Migrations: Sendable {
         migrator.registerMigration("v5_contact_photos") { db in
             try db.execute(sql: "ALTER TABLE contacts_cache RENAME COLUMN avatarUrl TO photoBlobId")
             try db.execute(sql: "DELETE FROM sync_states WHERE dataType = 'ContactCard'")
-            try db.execute(sql: "PRAGMA user_version = 5")
+            // A build from before this was merged may have run the later ones already.
+            if try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0 < 5 {
+                try db.execute(sql: "PRAGMA user_version = 5")
+            }
         }
 
         // Which threads are known to have all their emails stored (`pending = 0`), and which are waiting

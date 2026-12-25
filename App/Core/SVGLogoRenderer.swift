@@ -47,6 +47,7 @@ final class SVGLogoRenderer: NSObject, WKNavigationDelegate {
         }
         guard loaded else {
             // Start afresh next time rather than reuse a web view that may still be loading.
+            webView.navigationDelegate = nil
             webView.stopLoading()
             self.webView = nil
             return nil

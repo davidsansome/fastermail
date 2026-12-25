@@ -492,11 +492,13 @@ struct ImageProxyRewriterTests {
         <td style="background-image:url('https://cdn.example.com/b.png')">x</td>
         <td style="background:url(https://u1.ct.sendgrid.net/wf/open)">y</td>
         <td style="background:url(fastermail-cid://logo)">z</td>
+        <td style="background:url(https://u1.ct.sendgrid.net/wf/open)no-repeat">w</td>
         """
         let result = rewriter.rewriteHTML(html)
         #expect(result.components(separatedBy: "https://proxy.example/img?").count == 3)
         #expect(!result.contains("cdn.example.com"))
         #expect(!result.contains("sendgrid"))
+        #expect(result.contains("none no-repeat"))
         #expect(result.contains("fastermail-cid://logo"))
         #expect(result.contains("u=" + Base64URL.encode(Data("https://cdn.example.com/a.png?x=1&y=2".utf8))))
     }

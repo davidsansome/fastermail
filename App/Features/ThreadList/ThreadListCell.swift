@@ -374,6 +374,8 @@ final class ThreadListCell: UICollectionViewListCell {
         let offset = slidingView.layer.presentation()?.affineTransform().tx ?? swipeOffset
         slidingView.layer.removeAllAnimations()
         setSwipeOffset(offset)
+        // Each swipe starts unarmed.
+        swipeRevealView.setArmed(false, animated: false)
         return offset
     }
 

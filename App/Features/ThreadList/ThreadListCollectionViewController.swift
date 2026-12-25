@@ -58,7 +58,7 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
     private var archiveSwipe: ArchiveSwipeController!
     private var canArchive: Bool = false
     /// Threads hidden as soon as they are swiped away, until the list data catches up.
-    private var archivingThreadIds: Set<String> = []
+    private var archivingThreadIds: [String: UUID] = [:]
     /// Applies the last state again, for when `archivingThreadIds` changes.
     private var reapplyState: (() -> Void)?
     private var isCollapsingArchivedRow = false
@@ -273,7 +273,9 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
         }
         if !archivingThreadIds.isEmpty {
             // Once the data drops a thread there is nothing left to hide, and Undo can bring it back.
-            archivingThreadIds.formIntersection((pinned + regular).map(\.threadId))
+            // Another list may be right to show it, such as Archive.
+            let shown = destinationKey == lastDestinationKey ? Set((pinned + regular).map(\.threadId)) : []
+            archivingThreadIds = archivingThreadIds.filter { shown.contains($0.key) }
         }
         // The data source exists from here on, so that no input is remembered without being applied.
         loadViewIfNeeded()
@@ -284,7 +286,7 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
             pinned: pinned, regular: regular, activeThreadId: activeThreadId, isMultiSelectMode: isMultiSelectMode,
             selectedThreadIds: selectedThreadIds, isLoadingOlderRemote: isLoadingOlderRemote,
             hasMoreLocalPages: hasMoreLocalPages, canLoadOlder: canLoadOlder, destinationKey: destinationKey,
-            canArchive: canArchive, archivingThreadIds: archivingThreadIds, footer: footer
+            canArchive: canArchive, archivingThreadIds: Set(archivingThreadIds.keys), footer: footer
         )
         let datesChanged = dates != self.dates
         self.dates = dates
@@ -310,13 +312,13 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
         var nextRegularIds: [String] = []
         nextRegularIds.reserveCapacity(regular.count)
 
-        for row in pinned where !archivingThreadIds.contains(row.threadId) {
+        for row in pinned where archivingThreadIds[row.threadId] == nil {
             if nextMap[row.threadId] == nil {
                 nextMap[row.threadId] = row
                 nextPinnedIds.append(row.threadId)
             }
         }
-        for row in regular where !archivingThreadIds.contains(row.threadId) {
+        for row in regular where archivingThreadIds[row.threadId] == nil {
             if nextMap[row.threadId] == nil {
                 nextMap[row.threadId] = row
                 nextRegularIds.append(row.threadId)
@@ -347,6 +349,7 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
         self.activeThreadId = activeThreadId
         self.isMultiSelectMode = isMultiSelectMode
         self.selectedThreadIds = selectedThreadIds
+        let canArchiveChanged = self.canArchive != canArchive
         self.canArchive = canArchive
         archiveSwipe.isEnabled = canArchive && !isMultiSelectMode
         let previousFooterSection = Self.footerSection(self.footer, pinned: previousPinnedIds, regular: previousRegularIds)
@@ -373,7 +376,7 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
         // Determine which existing items need in-place reconfiguration (zero cell teardown!).
         var itemsToReconfigure: [String] = []
         for id in newSnapshot.itemIdentifiers where oldSet.contains(id) {
-            if previousMultiMode != isMultiSelectMode {
+            if previousMultiMode != isMultiSelectMode || canArchiveChanged {
                 itemsToReconfigure.append(id)
                 continue
             }
@@ -522,27 +525,30 @@ final class ThreadListCollectionViewController: UIViewController, UICollectionVi
     /// Collapses the thread's row right away, without waiting for the archive to be saved and the list reloaded.
     func archive(_ threadId: String) {
         guard let callbacks else { return }
-        archivingThreadIds.insert(threadId)
+        let attempt = UUID()
+        archivingThreadIds[threadId] = attempt
         isCollapsingArchivedRow = true
         reapplyState?()
         isCollapsingArchivedRow = false
 
         callbacks.onArchive(threadId) { [weak self] didArchive in
             guard didArchive else {
-                self?.stopHiding(threadId)
+                self?.stopHiding(threadId, attempt: attempt)
                 return
             }
             // The data normally drops the thread right away. Show it again if it stayed,
             // for example because a new reply arrived.
             Task {
                 try? await Task.sleep(for: .seconds(1.5))
-                self?.stopHiding(threadId)
+                self?.stopHiding(threadId, attempt: attempt)
             }
         }
     }
 
-    private func stopHiding(_ threadId: String) {
-        guard archivingThreadIds.remove(threadId) != nil else { return }
+    private func stopHiding(_ threadId: String, attempt: UUID) {
+        // It may have been brought back and archived again since.
+        guard archivingThreadIds[threadId] == attempt else { return }
+        archivingThreadIds[threadId] = nil
         reapplyState?()
     }
 

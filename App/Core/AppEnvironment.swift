@@ -334,6 +334,7 @@ public final class AppEnvironment {
                 try await database.eraseAccounts(keeping: keptAccountId)
                 if removesMail {
                     attachmentCache.removeAll()
+                    avatarStore.removeStoredPictures()
                 }
                 settings.isAccountCleanupPending = false
                 try await database.allowAccountRows()
@@ -723,6 +724,7 @@ public final class AppEnvironment {
     func proxyKeyDidChange(_ deviceKey: String) async {
         // The rule list first: pages redrawn for the new key load their images at once.
         await reconfigureContentRuleList()
+        avatarStore.resetLookups()
         settings.deviceProxyKey = deviceKey
     }
 
@@ -1039,6 +1041,7 @@ public final class AppEnvironment {
         guard settings.isAccountCleanupPending || (try? database.hasRows(otherThan: accountId)) == true else { return }
         settings.isAccountCleanupPending = true
         attachmentCache.removeAll()
+        avatarStore.removeStoredPictures()
         let work = lifecycle.beginWork("FastermailAccountCleanup")
         launchCleanupTask = Task { @MainActor [weak self] in
             guard let self else { return }

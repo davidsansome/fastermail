@@ -460,6 +460,7 @@ public struct SettingsView: View {
             }
             .tint(ThemePalette.accent)
             .onChange(of: settings.imageProxyEnabled) { _, _ in
+                environment.avatarStore.resetLookups()
                 Task {
                     await environment.reconfigureContentRuleList()
                     await environment.pushCoordinator.fetchProxyKeyIfNeeded(.settingChanged)

@@ -161,6 +161,19 @@ struct AppGroupDatabaseTests {
         #expect(contact?.photoBlobId == "blob")
     }
 
+    @Test("Adding contact photos to a database that has everything else keeps its version")
+    func contactPhotosLast() throws {
+        let queue = try DatabaseQueue()
+        try Migrations.migrator.migrate(queue)
+        try queue.write { db in
+            try db.execute(sql: "ALTER TABLE contacts_cache RENAME COLUMN photoBlobId TO avatarUrl")
+            try db.execute(sql: "DELETE FROM grdb_migrations WHERE identifier = 'v5_contact_photos'")
+        }
+        try Migrations.migrator.migrate(queue)
+        let version = try queue.read { try Int.fetchOne($0, sql: "PRAGMA user_version") }
+        #expect(version == Migrations.currentSchemaVersion)
+    }
+
     @Test("Migration v5 adds thread_completeness to a v4 database, keeping its mail")
     func migrationFromV4() throws {
         let queue = try DatabaseQueue()

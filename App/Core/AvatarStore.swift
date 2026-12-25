@@ -66,6 +66,7 @@ final class AvatarStore {
     }
 
     private static let logger = Logger(subsystem: "com.davidsansome.fastermail", category: "AvatarStore")
+    private static let writes = DispatchQueue(label: "com.davidsansome.fastermail.sender-pictures", qos: .utility)
     private static let retryInterval: TimeInterval = 5 * 60
     nonisolated private static let lookupLifetime: TimeInterval = 7 * 24 * 60 * 60
     nonisolated private static let missingLifetime: TimeInterval = 24 * 60 * 60
@@ -136,13 +137,17 @@ final class AvatarStore {
         account = nil
         contactObservation = nil
         contactPhotos = [:]
-        resetLookups()
-        pictures.removeAllObjects()
         removeStoredPictures()
     }
 
+    /// Forgets every picture, and stops the requests still running from storing theirs.
     func removeStoredPictures() {
-        try? FileManager.default.removeItem(at: directory)
+        inFlight.values.forEach { $0.cancel() }
+        inFlight = [:]
+        resetLookups()
+        pictures.removeAllObjects()
+        // After any write already on its way.
+        Self.writes.sync { try? FileManager.default.removeItem(at: directory) }
     }
 
     /// Makes the next request for each sender look again, such as after a setting changed.
@@ -166,7 +171,9 @@ final class AvatarStore {
         let task = Task { await load(request) }
         inFlight[request] = task
         let picture = await task.value
-        inFlight[request] = nil
+        if inFlight[request] == task {
+            inFlight[request] = nil
+        }
         return picture
     }
 
@@ -188,7 +195,7 @@ final class AvatarStore {
                 couldNotAsk = couldNotAsk || lookup == .unavailable
             }
         }
-        guard self.account?.id == account.id else { return nil }
+        guard !Task.isCancelled, self.account?.id == account.id else { return nil }
 
         var picture: SenderPicture?
         if case .found(let key) = lookup {
@@ -389,12 +396,15 @@ final class AvatarStore {
 
     private func writeFile(_ key: String, _ data: Data) async {
         // A request that was still running at sign-out must not bring the folder back.
-        guard account != nil else { return }
+        guard account != nil, !Task.isCancelled else { return }
         let directory = directory
-        await Task.detached {
-            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try? data.write(to: directory.appendingPathComponent(key), options: .atomic)
-        }.value
+        await withCheckedContinuation { continuation in
+            Self.writes.async {
+                try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                try? data.write(to: directory.appendingPathComponent(key), options: .atomic)
+                continuation.resume()
+            }
+        }
     }
 
     nonisolated private static func key(_ source: String, _ value: String) -> String {

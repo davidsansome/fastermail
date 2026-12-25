@@ -240,11 +240,11 @@ struct ListReloadTests {
                 hasAttachment: false, labels: [], allMailboxIds: []
             )
         }
-        func apply(_ ids: [String]) {
+        func apply(_ ids: [String], in destination: String = "inbox") {
             controller.applyState(
                 pinned: [], regular: ids.map(row), dates: DateDisplay(), activeThreadId: nil, isMultiSelectMode: false,
                 selectedThreadIds: [], isLoadingOlderRemote: false, hasMoreLocalPages: false,
-                canLoadOlder: false, destinationKey: "inbox", canArchive: true,
+                canLoadOlder: false, destinationKey: destination, canArchive: true,
                 callbacks: ThreadListCollectionCallbacks(
                     onSelectThread: { _ in }, onToggleMultiSelect: { _ in }, onArchive: { _, done in finish = done },
                     onPullToRefresh: { $0() }, onReachBottom: {}, onVisibleThreadsChanged: { _ in }
@@ -266,6 +266,11 @@ struct ListReloadTests {
         apply(["t2"])
         #expect(controller.shownThreadIds == ["t2"])
         apply(["t1", "t2"])
+        #expect(controller.shownThreadIds == ["t1", "t2"])
+
+        // Another list, such as Archive, shows it at once.
+        controller.archive("t1")
+        apply(["t1", "t2"], in: "archive")
         #expect(controller.shownThreadIds == ["t1", "t2"])
     }
 
