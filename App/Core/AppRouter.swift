@@ -240,6 +240,17 @@ public final class AppRouter {
         threadSourceDestination = selectedDestination
     }
 
+    /// Shows the thread that what was open has become, as opened from the same list, or none. Does nothing if
+    /// something else is open by now.
+    func replaceOpenThread(_ threadId: String, with newThreadId: String?) {
+        guard selectedThreadID == threadId, threadId != newThreadId else { return }
+        let source = threadSourceDestination
+        selectedThreadID = newThreadId
+        if newThreadId != nil {
+            threadSourceDestination = source
+        }
+    }
+
     public func presentCompose(_ context: ComposeContext) {
         composeContext = context
     }

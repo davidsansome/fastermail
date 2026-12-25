@@ -102,6 +102,8 @@ public struct ThreadDetailView: View {
     /// The plan shown in the open confirmation dialog; confirming carries out this and nothing newer.
     @State var pendingDeletePlan: ThreadDeletePlan?
     @State var pendingDiscardDraftEmail: EmailRecord?
+    /// The draft last opened in Compose from here, if there was nothing else in the thread.
+    @State var editedDraft: EditedDraft?
     @State var suspiciousLinkWarning: SuspiciousLinkWarning?
     @State var discardDraftErrorMessage: String?
     @State var loader = ThreadLoader()
@@ -395,6 +397,9 @@ public struct ThreadDetailView: View {
                 try? await environment.syncEngine?.completeThread(threadId: threadId)
             }
         }
+        .task(id: draftToFollow) {
+            await followEditedDraft()
+        }
         // Loading gives up after a few failed reads, so returning to the app tries again.
         .onChange(of: scenePhase) { _, phase in
             guard phase == .active else { return }
@@ -471,7 +476,7 @@ public struct ThreadDetailView: View {
     @ViewBuilder
     private func threadContent(threadId: String) -> some View {
         if emails.isEmpty {
-            if hasLoadedOnce {
+            if hasLoadedOnce, editedDraft == nil {
                 EmptyMailboxView(
                     systemImage: "tray",
                     title: "Conversation unavailable",

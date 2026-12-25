@@ -1,3 +1,5 @@
+import Foundation
+import GRDB
 import HTMLRendering
 import Storage
 import SwiftUI
@@ -12,6 +14,7 @@ extension ThreadDetailView {
         shownAccountId = accountId
         startBodyVisit()
         emails = []
+        editedDraft = nil
         mailboxes = []
         digests = [:]
         stamp = nil
@@ -104,6 +107,28 @@ extension ThreadDetailView {
         )
     }
 
+    /// `editedDraft`, once the thread has lost it.
+    var draftToFollow: EditedDraft? {
+        emails.isEmpty && hasLoadedOnce && router.composeContext == nil ? editedDraft : nil
+    }
+
+    /// Each upload of a draft replaces its email, and the new one may be in a thread of its own. Shows that
+    /// once it is stored. If the draft was sent or discarded there is nothing left to show.
+    func followEditedDraft() async {
+        guard let draft = draftToFollow, let threadId, let accountId = environment.accountId else { return }
+        await follow(environment.database.reader) { db in
+            try draft.fate(accountId: accountId, in: db)
+        } onChange: { fate in
+            guard draftToFollow == draft, shownThreadId == threadId else { return }
+            switch fate {
+            case .awaited: break
+            case .stored(let newThreadId): router.replaceOpenThread(threadId, with: newThreadId)
+            case .finished: router.replaceOpenThread(threadId, with: nil)
+            case .deletedElsewhere: editedDraft = nil
+            }
+        }
+    }
+
     private func applyLoadedSnapshot(_ thread: LoadedThread, threadId: String, source: String) {
         let loadedEmails = thread.content.emails
         let loadedMailboxes = thread.content.mailboxes
@@ -158,6 +183,10 @@ extension ThreadDetailView {
         self.hasLoadedOnce = true
 
         guard !loadedEmails.isEmpty else { return }
+        if let editedDraft, router.composeContext == nil, !loadedEmails.contains(where: { $0.id == editedDraft.emailId }) {
+            // Its new copy is here.
+            self.editedDraft = nil
+        }
 
         // 1. Default expansion: expand the latest unread message (or last message if all read).
         #if DEBUG
@@ -300,5 +329,30 @@ extension ThreadDetailView {
             guard !Task.isCancelled else { return }
             await engine.prefetchAttachments(for: hydratedWithMedia)
         }
+    }
+}
+
+/// A draft opened in Compose, and the email that was its copy on the server.
+struct EditedDraft: Equatable, Sendable {
+    let clientId: String
+    let emailId: String
+
+    /// What has become of it, once that email is gone.
+    enum Fate: Equatable, Sendable {
+        /// There is a new copy, not synced yet.
+        case awaited
+        case stored(threadId: String)
+        /// Sent or discarded.
+        case finished
+        case deletedElsewhere
+    }
+
+    func fate(accountId: String, in db: Database) throws -> Fate {
+        guard let draft = try LocalDraftRecord.fetchOne(accountId: accountId, clientId: clientId, in: db) else {
+            return .finished
+        }
+        guard let copyId = draft.serverEmailId, copyId != emailId else { return .deletedElsewhere }
+        let threadId = try EmailRecord.fetchOne(accountId: accountId, id: copyId, in: db)?.threadId
+        return threadId.map { .stored(threadId: $0) } ?? .awaited
     }
 }

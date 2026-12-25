@@ -131,9 +131,12 @@ extension ThreadDetailView {
         } else {
             localDraftId = nil
         }
+        // Named here if there is no local draft yet, so that it can be found again: see `followEditedDraft`.
+        let draftId = localDraftId ?? UUID().uuidString
+        editedDraft = emails.allSatisfy(\.isDraft) ? EditedDraft(clientId: draftId, emailId: email.id) : nil
         router.presentCompose(
             .editDraft(
-                localDraftId: localDraftId,
+                localDraftId: draftId,
                 serverEmailId: email.id,
                 threadId: email.threadId
             )
