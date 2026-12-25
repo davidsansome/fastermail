@@ -100,9 +100,10 @@ extension MutationOutbox {
         }
     }
 
-    /// Deletes a mailbox/label optimistically and enqueues `Mailbox/set destroy`.
+    /// Deletes a mailbox/label optimistically and enqueues `Mailbox/set destroy`. All mail in it is kept, also
+    /// what isn't stored here: `executeMailboxDestroy` takes it out first.
     @discardableResult
-    public func deleteMailbox(mailboxId: String, onDestroyRemoveEmails: Bool = false) async throws -> PendingMutationRecord {
+    public func deleteMailbox(mailboxId: String) async throws -> PendingMutationRecord {
         let now = configuration.now()
         let dependsOn = Self.isClientGeneratedId(mailboxId) ? mailboxId : nil
 
@@ -122,10 +123,7 @@ extension MutationOutbox {
                 in: db
             )
 
-            let payload = MailboxDestroyPayload(
-                mailboxId: mailboxId,
-                onDestroyRemoveEmails: onDestroyRemoveEmails
-            )
+            let payload = MailboxDestroyPayload(mailboxId: mailboxId)
             return try insertMailboxChange(
                 .mailboxDestroy, of: mailboxId, payload,
                 dependsOnClientId: resolvedId == mailboxId ? dependsOn : nil, now: now, in: db
@@ -292,19 +290,99 @@ extension MutationOutbox {
             try Self.resolveMappedId(accountId: accountId, entityType: .mailbox, id: payload.mailboxId, in: db)
         }
 
-        let response = try await client.setMailboxes(
-            accountId: accountId,
-            destroy: [resolvedId],
-            onDestroyRemoveEmails: payload.onDestroyRemoveEmails
-        )
-        if let notDestroyed = response.notDestroyed, !notDestroyed.isEmpty {
-            let nonNotFound = notDestroyed.filter { $0.value.type != .notFound }
-            if !nonNotFound.isEmpty {
-                throw JMAPError.setErrors(notCreated: [:], notUpdated: [:], notDestroyed: nonNotFound)
-            }
+        // Looked at before any mail is moved: a mailbox that can't go should keep its mail.
+        let mailboxes = try await client.getMailboxes(accountId: accountId).list
+        guard let mailbox = mailboxes.first(where: { $0.id == resolvedId }) else {
+            try await markAcked(row, newState: nil)
+            return
+        }
+        if mailboxes.contains(where: { $0.parentId == resolvedId }) {
+            throw Self.notDestroyed(resolvedId, .mailboxHasChild)
+        }
+        if mailbox.myRights?.mayDelete == false {
+            throw Self.notDestroyed(resolvedId, .forbidden)
         }
 
-        try await markAcked(row, newState: response.newState)
+        let archiveId = mailboxes.first { $0.role == .archive }?.id
+        for _ in 0..<5 {
+            try await takeAllMail(outOf: resolvedId, archiveId: archiveId)
+            // With `onDestroyRemoveEmails` the server would destroy mail that is in no other mailbox. Without
+            // it, it refuses if any has got there since.
+            let response = try await client.setMailboxes(
+                accountId: accountId, destroy: [resolvedId], onDestroyRemoveEmails: false
+            )
+            let refusal = response.notDestroyed?[resolvedId]
+            if refusal?.type == .mailboxHasEmail { continue }
+            if let refusal, refusal.type != .notFound {
+                throw JMAPError.setErrors(notCreated: [:], notUpdated: [:], notDestroyed: [resolvedId: refusal])
+            }
+            try await markAcked(row, newState: response.newState)
+            return
+        }
+        // Some may be out of reach, and changes to other mailboxes wait for this one.
+        if payload.timesOvertaken ?? 0 >= Self.maxMailboxDestroyDelays {
+            throw Self.notDestroyed(resolvedId, .mailboxHasEmail)
+        }
+        throw LocalDeferralSignal.overtaken
+    }
+
+    private static let maxMailboxDestroyDelays = 8
+
+    private static func notDestroyed(_ mailboxId: String, _ type: JMAPSetErrorType) -> JMAPError {
+        .setErrors(notCreated: [:], notUpdated: [:], notDestroyed: [mailboxId: JMAPSetError(type: type)])
+    }
+
+    /// Takes all the server's mail out of a mailbox, moving what is in no other to Archive. Safe to repeat.
+    private func takeAllMail(outOf mailboxId: String, archiveId: String?) async throws {
+        let session = try await client.discoverSession()
+        let limit = max(1, min(session.maxObjectsInGet, session.maxObjectsInSet))
+        var overtaken = 0
+        while overtaken < 5 {
+            try Task.checkCancellation()
+            if isHaltRequested { throw CancellationError() }
+            // Always the first page, as each round empties it.
+            let page = try await client.queryEmails(
+                accountId: accountId,
+                filter: .condition(EmailFilterCondition(inMailbox: mailboxId)),
+                sort: [Comparator(property: "receivedAt", isAscending: false)],
+                position: 0,
+                limit: limit
+            )
+            guard !page.ids.isEmpty else { return }
+            let check = try await client.getEmails(
+                accountId: accountId, ids: page.ids, properties: [EmailProperty.id, EmailProperty.mailboxIds]
+            )
+
+            var update: [String: PatchObject] = [:]
+            for email in check.list {
+                let mailboxIds = Set((email.mailboxIds ?? [:]).filter(\.value).keys)
+                guard mailboxIds.contains(mailboxId) else { continue }
+                var patch = PatchObject()
+                patch.setMailbox(mailboxId, included: false)
+                if mailboxIds.count == 1 {
+                    guard let archiveId, archiveId != mailboxId else {
+                        throw SyncEngineError.mailboxNotFound(StorageConstants.MailboxRole.archive)
+                    }
+                    patch.setMailbox(archiveId, included: true)
+                }
+                update[email.id] = patch
+            }
+            // The query lags behind. Whether the mailbox is empty shows when it is destroyed.
+            guard !update.isEmpty else { return }
+
+            do {
+                // Mail taken out of its other mailboxes since would otherwise be left in none.
+                let response = try await client.setEmails(accountId: accountId, ifInState: check.state, update: update)
+                let refused = (response.notUpdated ?? [:]).filter { $0.value.type != .notFound }
+                if !refused.isEmpty {
+                    throw JMAPError.setErrors(notCreated: [:], notUpdated: refused, notDestroyed: [:])
+                }
+                overtaken = 0
+            } catch JMAPError.methodError(let error) where error.type == .stateMismatch {
+                overtaken += 1
+            }
+        }
+        throw LocalDeferralSignal.overtaken
     }
 
     private func finalizeCreatedMailbox(

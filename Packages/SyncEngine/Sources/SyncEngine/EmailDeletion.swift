@@ -506,12 +506,19 @@ extension MutationOutbox {
         let now = configuration.now().timeIntervalSince1970
         try? await Self.runUninterruptible { [database, configuration] in
             try await database.writer.write { db in
-                guard var current = try Self.current(row, in: db),
-                      var payload = StorageJSON.decode(EmailDestroyPayload.self, from: current.payloadJson)
-                else { return }
-                let times = (payload.timesOvertaken ?? 0) + 1
-                payload.timesOvertaken = times
-                current.payloadJson = StorageJSON.encode(payload)
+                guard var current = try Self.current(row, in: db) else { return }
+                let times: Int
+                if var payload = StorageJSON.decode(EmailDestroyPayload.self, from: current.payloadJson) {
+                    times = (payload.timesOvertaken ?? 0) + 1
+                    payload.timesOvertaken = times
+                    current.payloadJson = StorageJSON.encode(payload)
+                } else if var payload = StorageJSON.decode(MailboxDestroyPayload.self, from: current.payloadJson) {
+                    times = (payload.timesOvertaken ?? 0) + 1
+                    payload.timesOvertaken = times
+                    current.payloadJson = StorageJSON.encode(payload)
+                } else {
+                    return
+                }
                 current.state = PendingMutationState.queued.rawValue
                 current.inFlightSince = nil
                 current.nextAttemptAt = now + min(

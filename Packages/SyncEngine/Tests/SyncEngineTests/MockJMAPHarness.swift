@@ -639,6 +639,7 @@ actor MockJMAPBackend {
             var created: [String: JSONValue] = [:]
             var updated: [String: JSONValue] = [:]
             var destroyed: [JSONValue] = []
+            var notDestroyed: [String: JSONValue] = [:]
 
             if let createMap = call.arguments["create"]?.objectValue {
                 for (cid, val) in createMap {
@@ -675,7 +676,18 @@ actor MockJMAPBackend {
             }
             if let destroyArr = call.arguments["destroy"]?.arrayValue {
                 for item in destroyArr {
-                    if let id = item.stringValue {
+                    guard let id = item.stringValue else { continue }
+                    func refuse(_ type: String) { notDestroyed[id] = .object(["type": .string(type)]) }
+                    if mailboxes[id] == nil {
+                        refuse("notFound")
+                    } else if mailboxes.values.contains(where: { $0.parentId == id }) {
+                        refuse("mailboxHasChild")
+                    } else if call.arguments["onDestroyRemoveEmails"] == .bool(true) {
+                        destroyMailboxElsewhere(id)
+                        destroyed.append(.string(id))
+                    } else if emails.values.contains(where: { $0.mailboxIds?[id] == true }) {
+                        refuse("mailboxHasEmail")
+                    } else {
                         mailboxes.removeValue(forKey: id)
                         destroyed.append(.string(id))
                     }
@@ -689,6 +701,7 @@ actor MockJMAPBackend {
                 "created": .object(created),
                 "updated": .object(updated),
                 "destroyed": .array(destroyed),
+                "notDestroyed": .object(notDestroyed),
             ])
 
         case "Thread/get":

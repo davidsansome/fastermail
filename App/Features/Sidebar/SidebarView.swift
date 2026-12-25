@@ -955,15 +955,13 @@ public struct SidebarView: View {
                 return
             }
 
-            // First remove the label from all member emails so any email whose only mailbox
-            // was this label is cleanly moved to Archive before destroying the mailbox.
+            // The stored mail leaves the label at once, for Archive if it is in no other mailbox. The rest
+            // follows on the server before the label is destroyed.
             if !memberEmailIds.isEmpty {
                 _ = try await engine.outbox.removeLabel(emailIds: memberEmailIds, mailboxId: mailbox.id)
             }
 
-            // Destroy with `onDestroyRemoveEmails: true` so the server won't reject with `mailboxHasEmail`
-            // if any email outside our local 90-day cache still references this mailbox.
-            _ = try await engine.outbox.deleteMailbox(mailboxId: mailbox.id, onDestroyRemoveEmails: true)
+            _ = try await engine.outbox.deleteMailbox(mailboxId: mailbox.id)
             if router.selectedDestination == .mailbox(id: mailbox.id) {
                 if let inbox = snapshot.systemMailboxes.first(where: { $0.role == .inbox }) {
                     router.selectedDestination = inbox.destination

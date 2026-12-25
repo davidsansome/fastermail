@@ -149,11 +149,11 @@ public struct MailboxUpdatePayload: Codable, Sendable, Equatable {
 /// Mailbox destroy payload (`Mailbox/set destroy`).
 public struct MailboxDestroyPayload: Codable, Sendable, Equatable {
     public let mailboxId: String
-    public let onDestroyRemoveEmails: Bool
+    /// See `EmailDestroyPayload.timesOvertaken`.
+    var timesOvertaken: Int?
 
-    public init(mailboxId: String, onDestroyRemoveEmails: Bool = false) {
+    public init(mailboxId: String) {
         self.mailboxId = mailboxId
-        self.onDestroyRemoveEmails = onDestroyRemoveEmails
     }
 }
 
