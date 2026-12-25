@@ -972,7 +972,9 @@ public struct SettingsView: View {
             return "Bootstrapping mailbox…"
         case .offline:
             return "Offline — showing cached mail"
-        case .failed(let reason):
+        case .failed(_, needsSignIn: true):
+            return "Sign-in expired"
+        case .failed(let reason, _):
             return "Sync error: \(reason)"
         }
     }

@@ -149,12 +149,12 @@ extension SyncEngine {
         }
         nextSyncAt = .now + .seconds(delay)
         isSyncOwed = true
-        if Self.isUnauthorized(error) {
+        if SyncStatus.failure(error).needsSignIn {
             // A rejected token is not tried again until the next start, reconnect or successful sync.
             isSyncOwed = false
             stopEventStream()
         }
-        updateStatus(.failed(error.localizedDescription))
+        updateStatus(.failure(error))
         liveSyncWake?.finish()
     }
 
@@ -169,15 +169,6 @@ extension SyncEngine {
     static func isDatabaseClosed(_ error: Error) -> Bool {
         guard let code = (error as? DatabaseError)?.resultCode else { return false }
         return code == .SQLITE_ABORT || code == .SQLITE_INTERRUPT
-    }
-
-    private static func isUnauthorized(_ error: Error) -> Bool {
-        switch error {
-        case JMAPError.unauthorized, SyncEngineError.jmapError(.unauthorized):
-            return true
-        default:
-            return false
-        }
     }
 
     private func startEventStream() {
@@ -246,7 +237,7 @@ extension SyncEngine {
         guard eventStreamToken == token else { return }
         eventStreamConnectionChanged(false, token: token)
         // A sync settles whether the token is rejected, which ends the retries.
-        if Self.isUnauthorized(error) {
+        if SyncStatus.failure(error).needsSignIn {
             isSyncOwed = true
             liveSyncWake?.finish()
         }

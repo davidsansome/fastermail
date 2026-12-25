@@ -35,6 +35,7 @@ public struct RootNavigationView: View {
             || router.presentedAttachment != nil
             || router.isSearchPresented
             || router.isSettingsPresented
+            || router.isSignInPresented
     }
 
     private var effectiveToastBottomPadding: CGFloat {
@@ -131,6 +132,9 @@ public struct RootNavigationView: View {
         }
         .sheet(isPresented: $bindableRouter.isSettingsPresented) {
             SettingsView()
+        }
+        .sheet(isPresented: $bindableRouter.isSignInPresented) {
+            SignInAgainView()
         }
         .overlay(alignment: .bottom) {
             if let banner = router.activeUndoBanner {
@@ -404,6 +408,7 @@ struct ToastBottomBarHeightPreferenceKey: PreferenceKey {
 /// changes with every sync and the rest of the screen shouldn't be evaluated again for it.
 private struct StatusBannered: ViewModifier {
     @Environment(AppEnvironment.self) private var environment
+    @Environment(AppRouter.self) private var router
 
     private var syncErrorMessage: String? {
         guard !environment.isOffline else { return nil }
@@ -455,11 +460,13 @@ private struct StatusBannered: ViewModifier {
                 .padding(.vertical, DesignMetrics.spacingSM)
 
             Button {
-                Task {
-                    await environment.triggerSync()
+                if environment.isSignInExpired {
+                    router.isSignInPresented = true
+                } else {
+                    Task { await environment.triggerSync() }
                 }
             } label: {
-                Text("Retry")
+                Text(environment.isSignInExpired ? "Sign In" : "Retry")
                     .font(Typography.labelPill)
                     .foregroundStyle(ThemePalette.destructive)
                     .padding(.horizontal, DesignMetrics.spacingSM)
@@ -478,7 +485,7 @@ private struct StatusBannered: ViewModifier {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityIdentifier("syncErrorBannerView.retryButton")
+            .accessibilityIdentifier(environment.isSignInExpired ? "syncErrorBannerView.signInButton" : "syncErrorBannerView.retryButton")
         }
         .padding(.leading, DesignMetrics.spacingLG)
         .padding(.trailing, DesignMetrics.spacingSM)

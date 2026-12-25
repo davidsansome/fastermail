@@ -20,6 +20,8 @@ public enum AppAuthError: LocalizedError, Sendable {
     case missingMailAccount
     /// Another account's unsent work is still stored; signing in would destroy it.
     case unsentWorkOfAnotherAccount(String)
+    /// A new token for the signed-in account belongs to another.
+    case differentAccount(email: String, signedInEmail: String)
 
     public var errorDescription: String? {
         switch self {
@@ -31,6 +33,8 @@ public enum AppAuthError: LocalizedError, Sendable {
             return "This Fastmail token does not grant access to a mail account."
         case .unsentWorkOfAnotherAccount(let warning):
             return "Mail of another account is still on this device. \(warning) Signing in deletes this for good."
+        case .differentAccount(let email, let signedInEmail):
+            return "This token is for \(email). Enter one for \(signedInEmail), or sign out in Settings to change accounts."
         }
     }
 }
@@ -78,17 +82,22 @@ public final class AppEnvironment {
     public private(set) var syncStatus: SyncStatus = .idle {
         didSet {
             var failure: String?
-            if case .failed(let message) = syncStatus {
+            if case .failed(let message, _) = syncStatus {
                 failure = message
             }
             if syncFailure != failure {
                 syncFailure = failure
+            }
+            if isSignInExpired != syncStatus.needsSignIn {
+                isSignInExpired = syncStatus.needsSignIn
             }
         }
     }
     /// Why the last sync failed. Apart from `syncStatus` for the screens that show only this, which would
     /// otherwise be drawn again at every step of every sync.
     public private(set) var syncFailure: String?
+    /// The last sync failed because the server no longer accepts the token: see `signInAgain`.
+    public private(set) var isSignInExpired = false
     public private(set) var unreadCount: Int = 0
     private var badgedCount: Int?
     /// The count the icon is still to be given; one update at a time, so that the latest wins.
@@ -351,6 +360,36 @@ public final class AppEnvironment {
         }
     }
 
+    /// Goes on with a new token for the signed-in account, once the old one is no longer accepted. Everything
+    /// stored stays, and what couldn't be sent meanwhile is.
+    func signInAgain(apiToken rawToken: String) async throws {
+        let token = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !token.isEmpty else { throw AppAuthError.emptyToken }
+        guard !isSigningOut, let client = jmapClient, let accountId else { throw CancellationError() }
+
+        let candidate = JMAPClient(
+            sessionURL: client.configuration.sessionURL, bearerToken: token, urlSession: jmapURLSession
+        )
+        let session = try await candidate.discoverSession(forceRefresh: true)
+        guard let newAccountId = session.primaryMailAccountId else { throw AppAuthError.missingMailAccount }
+        guard newAccountId == accountId else {
+            throw AppAuthError.differentAccount(email: session.username, signedInEmail: accountEmail ?? "your account")
+        }
+        try Task.checkCancellation()
+        // Signed out meanwhile.
+        guard !isSigningOut, jmapClient === client else { throw CancellationError() }
+        // Also what the notification extension uses.
+        try keychain.setString(token, forKey: CredentialKey.apiToken)
+        await client.replaceToken(token, session: session)
+        if isSignInExpired {
+            syncStatus = .idle
+        }
+        // The Worker checks for new mail with its own copy of the token.
+        Task { await pushCoordinator.bootstrapPushOnAuthenticatedLaunch() }
+        // Its success starts listening again.
+        Task { await triggerSync() }
+    }
+
     /// How long a sign-out waits for unsent changes to go out before asking about them.
     static let signOutSendBudget: Duration = .seconds(8)
 
@@ -437,6 +476,7 @@ public final class AppEnvironment {
         router.selectedDestination = nil
         router.selectedThreadID = nil
         pendingNotificationThread = nil
+        router.isSignInPresented = false
         router.composeContext = nil
         router.pendingMailtoContext = nil
         router.presentedAttachment = nil
@@ -531,6 +571,7 @@ public final class AppEnvironment {
         lifecycle.appIsReturning()
         // Uncover the thread. An open compose sheet stays, so no draft is interrupted.
         router.isSettingsPresented = false
+        router.isSignInPresented = false
         router.isSearchPresented = false
         router.presentedAttachment = nil
         router.selectedThreadID = threadId
@@ -543,6 +584,7 @@ public final class AppEnvironment {
         // A tap can arrive before the scene becomes active, and the list reads the database at once.
         lifecycle.appIsReturning()
         router.isSettingsPresented = false
+        router.isSignInPresented = false
         router.isSearchPresented = false
         router.presentedAttachment = nil
         router.selectedThreadID = nil
@@ -653,7 +695,7 @@ public final class AppEnvironment {
         } catch is CancellationError {
             // Stopped, e.g. by going to the background.
         } catch {
-            syncStatus = isOffline ? .offline : .failed(error.localizedDescription)
+            syncStatus = isOffline ? .offline : .failure(error)
             isAwaitingInitialInboxLoad = false
         }
     }
@@ -1054,7 +1096,7 @@ public final class AppEnvironment {
                 return
             } catch {
                 guard !Task.isCancelled else { return }
-                self.syncStatus = self.isOffline ? .offline : .failed(error.localizedDescription)
+                self.syncStatus = self.isOffline ? .offline : .failure(error)
                 self.isAwaitingInitialInboxLoad = false
                 // Sync and listen all the same; the engine retries.
             }

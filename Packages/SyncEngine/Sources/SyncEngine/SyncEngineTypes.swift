@@ -82,7 +82,23 @@ public enum SyncStatus: Sendable, Equatable {
     case syncing(SyncProgress? = nil)
     case listening
     case offline
-    case failed(String)
+    /// `needsSignIn`: the server no longer accepts the token.
+    case failed(String, needsSignIn: Bool = false)
+
+    /// What to show for an error that ended a sync.
+    public static func failure(_ error: any Error) -> SyncStatus {
+        switch error {
+        case JMAPError.unauthorized, SyncEngineError.jmapError(.unauthorized):
+            .failed("Your sign-in has expired.", needsSignIn: true)
+        default:
+            .failed(error.localizedDescription)
+        }
+    }
+
+    public var needsSignIn: Bool {
+        if case .failed(_, needsSignIn: true) = self { return true }
+        return false
+    }
 
     /// True whenever the engine is running an incremental sync pass (with or without determinate progress).
     public var isSyncing: Bool {

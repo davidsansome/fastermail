@@ -7,7 +7,7 @@ extension AppEnvironment {
     /// A banner shown now would sit behind a sheet.
     var isBannerCovered: Bool {
         router.composeContext != nil || router.isSettingsPresented || router.isSearchPresented
-            || router.presentedAttachment != nil
+            || router.presentedAttachment != nil || router.isSignInPresented
     }
 
     /// Tells the user about outbox failures, if there are any and a banner can be seen now. Call it whenever

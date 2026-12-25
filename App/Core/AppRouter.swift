@@ -207,6 +207,7 @@ public final class AppRouter {
     public var presentedAttachment: AttachmentPresentation?
     public var isSearchPresented: Bool = false
     public var isSettingsPresented: Bool = false
+    var isSignInPresented = false
     public var activeUndoBanner: UndoBannerState?
     /// The open conversation while it is being archived: see `archiveOpenThread`.
     @ObservationIgnored var archivingThreadId: String?

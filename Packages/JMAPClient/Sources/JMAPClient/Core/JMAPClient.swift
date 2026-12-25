@@ -41,8 +41,8 @@ public struct JMAPClientConfiguration: Sendable, Equatable {
 
 /// Pure Swift 6 actor implementing the JMAP HTTP client (RFC 8620, 8621, 9610).
 public actor JMAPClient {
-    public let configuration: JMAPClientConfiguration
-    public let authProvider: any JMAPAuthProvider
+    public nonisolated let configuration: JMAPClientConfiguration
+    public private(set) var authProvider: any JMAPAuthProvider
     public let urlSession: URLSession
 
     private var cachedSession: JMAPSession?
@@ -113,6 +113,12 @@ public actor JMAPClient {
         inFlightForcedRefresh = nil
         inFlightBackgroundRefresh?.cancel()
         inFlightBackgroundRefresh = nil
+    }
+
+    /// Goes on with another token for the same account, whose session it has given.
+    public func replaceToken(_ token: String, session: JMAPSession) {
+        authProvider = BearerTokenAuthProvider(token: token)
+        setSession(session)
     }
 
     /// Clears the cached session so the next call triggers fresh session discovery.
